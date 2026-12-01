@@ -5,12 +5,12 @@
     "": {
       "name": "rune-effect-monorepo",
       "dependencies": {
-        "effect": "https://pkg.pr.new/Effect-TS/effect/effect@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
+        "effect": "https://pkg.pr.new/Effect-TS/effect/effect@83ea661b2c0c77b0bed37684d334b01eed85a4fa",
       },
       "devDependencies": {
-        "@effect/platform-node": "https://pkg.pr.new/Effect-TS/effect/@effect/platform-node@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
-        "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/effect/@effect/ui-devtools@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
-        "@effect/vitest": "https://pkg.pr.new/Effect-TS/effect/@effect/vitest@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
+        "@effect/platform-node": "https://pkg.pr.new/Effect-TS/effect/@effect/platform-node@83ea661b2c0c77b0bed37684d334b01eed85a4fa",
+        "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/effect/@effect/ui-devtools@83ea661b2c0c77b0bed37684d334b01eed85a4fa",
+        "@effect/vitest": "https://pkg.pr.new/Effect-TS/effect/@effect/vitest@83ea661b2c0c77b0bed37684d334b01eed85a4fa",
         "@types/node": "^26.6.11",
         "esbuild": "^0.28.2",
         "typescript": "^7.0.2",
@@ -67,22 +67,22 @@
     },
   },
   "overrides": {
-    "effect": "https://pkg.pr.new/Effect-TS/effect/effect@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
+    "effect": "https://pkg.pr.new/Effect-TS/effect/effect@83ea661b2c0c77b0bed37684d334b01eed85a4fa",
   },
   "packages": {
-    "@effect/platform-node": ["@effect/platform-node@https://pkg.pr.new/Effect-TS/effect/@effect/platform-node@4641c9c7f75cd101f291dffca586c552c4a8aeeb", { "dependencies": { "@effect/platform-node-shared": "https://pkg.pr.new/Effect-TS/effect/@effect/platform-node-shared@4641c9c7f75cd101f291dffca586c552c4a8aeeb", "undici": "^8.13.1" }, "peerDependencies": { "effect": "^4.1.7", "redis": ">=5.1.0 <7.0.0" } }, "sha512-lHRHTinH2n6eqYz1aznWQHhEqRL/MGSEf4kzeyV1+xiHGbfYfDSwnspSYXB/wnKNsnxsZYT5UcxU3Kiaia8/Hg=="],
+    "@effect/platform-node": ["@effect/platform-node@https://pkg.pr.new/Effect-TS/effect/@effect/platform-node@83ea661b2c0c77b0bed37684d334b01eed85a4fa", { "dependencies": { "@effect/platform-node-shared": "https://pkg.pr.new/Effect-TS/effect/@effect/platform-node-shared@83ea661b2c0c77b0bed37684d334b01eed85a4fa", "undici": "^8.13.1" }, "peerDependencies": { "effect": "^4.1.7", "redis": ">=5.1.0 <7.0.0" } }, "sha512-Z2GOFS4/bwJXqwOB4dHnjwrFS3DcOV3Io0VzuqZYs8176rfXQj+zCBtpYlxnAugT1ny1slReebTorm6v1UJ2YQ=="],
 
-    "@effect/platform-node-shared": ["@effect/platform-node-shared@https://pkg.pr.new/Effect-TS/effect/@effect/platform-node-shared@4641c9c7f75cd101f291dffca586c552c4a8aeeb", { "dependencies": { "@types/ws": "^8.18.2", "ws": "^8.23.0" }, "peerDependencies": { "effect": "^4.1.7" } }, "sha512-Jl/AJJRW7F79Fcdj5naOW2dw1IKoBEXJN1FqUPyk8WiqbGUFhb3NGr4TYvYuqyAfzH75cbdCovEhvrP7nE36Ww=="],
+    "@effect/platform-node-shared": ["@effect/platform-node-shared@https://pkg.pr.new/Effect-TS/effect/@effect/platform-node-shared@83ea661b2c0c77b0bed37684d334b01eed85a4fa", { "dependencies": { "@types/ws": "^8.18.2", "ws": "^8.23.0" }, "peerDependencies": { "effect": "^4.1.7" } }, "sha512-wdZ0o63SpRcLPliR7I0bfCoqlquR4mGEARuSRzWtdhmcOv3TFIfHhYAvnKRliuX0r/v1g0h6m+BSmNPTiz8T8Q=="],
 
     "@effect/platform-rune": ["@effect/platform-rune@workspace:packages/platform-rune"],
 
-    "@effect/ui-devtools": ["@effect/ui-devtools@https://pkg.pr.new/Effect-TS/effect/@effect/ui-devtools@4641c9c7f75cd101f291dffca586c552c4a8aeeb", { "peerDependencies": { "@effect/platform-node": "^4.1.7", "effect": "^4.1.7" }, "optionalPeers": ["@effect/platform-node"], "bin": { "effect-ui-devtools": "./dist/node/internal/bin.js" } }, "sha512-I19wRfhCKv+66q9DUUSF0n9U0wGHo6rckcYcP38B2m6vrNE7fv6FKPod8X/mL8PnZbSDyE6oEjlNFMgzKgozqw=="],
+    "@effect/ui-devtools": ["@effect/ui-devtools@https://pkg.pr.new/Effect-TS/effect/@effect/ui-devtools@83ea661b2c0c77b0bed37684d334b01eed85a4fa", { "peerDependencies": { "@effect/platform-node": "^4.1.7", "effect": "^4.1.7" }, "optionalPeers": ["@effect/platform-node"], "bin": { "effect-ui-devtools": "./dist/node/internal/bin.js" } }, "sha512-t3SAhaytcToHXhujE5HKVfHs7oyZoVWaE2a+LNJQmgfU51IcnAA4itVT5/KQFbJ51vT3LhmwY+S1YtJ+se6ASw=="],
 
     "@effect/ui-rune": ["@effect/ui-rune@workspace:packages/ui-rune"],
 
     "@effect/ui-rune-kit": ["@effect/ui-rune-kit@workspace:packages/ui-rune-kit"],
 
-    "@effect/vitest": ["@effect/vitest@https://pkg.pr.new/Effect-TS/effect/@effect/vitest@4641c9c7f75cd101f291dffca586c552c4a8aeeb", { "peerDependencies": { "effect": "^4.1.7", "vitest": ">=5.0.0 <6.0.0" } }, "sha512-JM9srinrCpiVrBFc9p3vdkFZmdylJISIAh63/PcjM18OAKa6RZd8jsZSJMWw9fjgJ5a4U2CcwdmYHjFNiVlzsg=="],
+    "@effect/vitest": ["@effect/vitest@https://pkg.pr.new/Effect-TS/effect/@effect/vitest@83ea661b2c0c77b0bed37684d334b01eed85a4fa", { "peerDependencies": { "effect": "^4.1.7", "vitest": ">=5.0.0 <6.0.0" } }, "sha512-qknkFkmOFgb7emAuAaVKq2b8MjDPkKwpOyrQU3PQTv65JTTBiGKEv0PV6zAlNaC6lh5yzox7jwpy2+aSGqxE7g=="],
 
     "@esbuild/aix-ppc64": ["@esbuild/aix-ppc64@0.28.2", "", { "os": "aix", "cpu": "ppc64" }, "sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ=="],
 
@@ -254,7 +254,7 @@
 
     "detect-libc": ["detect-libc@2.1.2", "", {}, "sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ=="],
 
-    "effect": ["effect@https://pkg.pr.new/Effect-TS/effect/effect@4641c9c7f75cd101f291dffca586c552c4a8aeeb", {}, "sha512-fjBKtOHma9jMaabYhHiozNTs+IvTSt9HPcSCGSKSMACzXsDk/a6t4CEgJUd1fA0sZQdK37GJkXsoVIp2DKjRLg=="],
+    "effect": ["effect@https://pkg.pr.new/Effect-TS/effect/effect@83ea661b2c0c77b0bed37684d334b01eed85a4fa", {}, "sha512-Y+5SasbCpdUGUPZty2SU/64o43VJQtmKGB5XNMFSEtoShbTFE9UJo8V4+VXMapPdjHmlq8lGnRyK389AaO8x0Q=="],
 
     "es-module-lexer": ["es-module-lexer@2.3.2", "", {}, "sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw=="],
 
