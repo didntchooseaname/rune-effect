@@ -30,18 +30,19 @@ export const makeNet = (options: NetOptions): Effect.Effect<Socket.Socket> =>
 
     const reader: Socket.Socket["reader"] = Effect.gen(function*() {
       const n = natives()
-      const { id, ready } = yield* Effect.try({
-        try: () => n.net.connect(target),
-        catch: (cause) => socketError(new Socket.SocketOpenError({ kind: "Unknown", cause }))
-      })
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          n.stream.close(id)
-          if (current === id) {
-            current = undefined
-            latch.closeUnsafe()
-          }
-        })
+      const { id, ready } = yield* Effect.acquireRelease(
+        Effect.try({
+          try: () => n.net.connect(target),
+          catch: (cause) => socketError(new Socket.SocketOpenError({ kind: "Unknown", cause }))
+        }),
+        ({ id }) =>
+          Effect.sync(() => {
+            n.stream.close(id)
+            if (current === id) {
+              current = undefined
+              latch.closeUnsafe()
+            }
+          })
       )
       const open = Effect.tryPromise({
         try: () => ready,
