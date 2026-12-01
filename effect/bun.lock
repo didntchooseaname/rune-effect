@@ -21,6 +21,13 @@
         "@effect/ui-rune": "workspace:*",
       },
     },
+    "packages/platform-rune": {
+      "name": "@effect/platform-rune",
+      "version": "0.0.0",
+      "peerDependencies": {
+        "effect": "*",
+      },
+    },
     "packages/ui-rune": {
       "name": "@effect/ui-rune",
       "version": "0.0.0",
@@ -39,6 +46,8 @@
     "effect": "https://pkg.pr.new/Effect-TS/effect/effect@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
   },
   "packages": {
+    "@effect/platform-rune": ["@effect/platform-rune@workspace:packages/platform-rune"],
+
     "@effect/ui-rune": ["@effect/ui-rune@workspace:packages/ui-rune"],
 
     "@effect/vitest": ["@effect/vitest@https://pkg.pr.new/Effect-TS/effect/@effect/vitest@4641c9c7f75cd101f291dffca586c552c4a8aeeb", { "peerDependencies": { "effect": "^4.1.7", "vitest": ">=5.0.0 <6.0.0" } }, "sha512-JM9srinrCpiVrBFc9p3vdkFZmdylJISIAh63/PcjM18OAKa6RZd8jsZSJMWw9fjgJ5a4U2CcwdmYHjFNiVlzsg=="],
