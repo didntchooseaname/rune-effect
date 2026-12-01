@@ -1,5 +1,10 @@
 // Workers and the HTTP server, run by suite.ts inside the embedded engine.
 import * as Context from "effect/Context"
+import * as Aead from "effect/crypto/Aead"
+import * as Digest from "effect/crypto/Digest"
+import * as Kdf from "effect/crypto/Kdf"
+import * as Mac from "effect/crypto/Mac"
+import * as SecureRandom from "effect/crypto/SecureRandom"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
@@ -14,8 +19,9 @@ import * as Layer from "effect/Layer"
 import * as RpcClient from "effect/rpc/RpcClient"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
+import * as Terminal from "effect/Terminal"
 import * as Worker from "effect/workers/Worker"
-import { RuneHttpClient, RuneHttpServer, RuneWorker } from "../../src/index.ts"
+import { RuneCrypto, RuneHttpClient, RuneHttpServer, RuneWorker } from "../../src/index.ts"
 import { WorkerRpcs } from "./rpcs.ts"
 
 type Check = <A, E, R>(name: string, expected: unknown, effect: Effect.Effect<A, E, R>) => Effect.Effect<void, never, R>
@@ -152,3 +158,75 @@ export const httpServer = (check: Check, tmp: string) =>
       }).pipe(Effect.provide(RuneHttpClient.layer))
     )
   })
+
+const bytes = (s: string) => new TextEncoder().encode(s)
+
+export const crypto = (check: Check) =>
+  Effect.gen(function*() {
+    yield* check(
+      "crypto: digests, MACs and key derivation",
+      [
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "900150983cd24fb0d6963f7d28e17f72",
+        [true, false],
+        42,
+        "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957",
+        "Unsupported"
+      ],
+      Effect.gen(function*() {
+        const digest = yield* Digest.Digest
+        const mac = yield* Mac.Mac
+        const kdf = yield* Kdf.Kdf
+        const key = yield* mac.generateKey(Mac.hmacSha256)
+        const tag = yield* mac.sign(key, bytes("message"))
+        const salt = bytes("salt")
+        const hkdf = yield* kdf.derive(Kdf.hkdfSha256, bytes("secret"), { salt, length: 42 })
+        const pbkdf2 = yield* kdf.derive(Kdf.pbkdf2({ hash: Digest.sha1, iterations: 2 }), bytes("password"), {
+          salt,
+          length: 20
+        })
+        const argon = yield* Effect.flip(kdf.derive(Kdf.argon2id(), bytes("password"), { salt: bytes("saltsalt"), length: 32 }))
+        return [
+          yield* digest.digestHex(Digest.sha256, bytes("abc")),
+          yield* digest.digestHex(Digest.md5, bytes("abc")),
+          [yield* mac.verify(key, tag, bytes("message")), yield* mac.verify(key, tag, bytes("other"))],
+          hkdf.length,
+          Array.from(pbkdf2, (b) => b.toString(16).padStart(2, "0")).join(""),
+          argon.reason._tag
+        ]
+      })
+    )
+
+    yield* check(
+      "crypto: AEAD and secure random",
+      [true, "DecryptionFailed", true, true],
+      Effect.gen(function*() {
+        const aead = yield* Aead.Aead
+        const random = yield* SecureRandom.SecureRandom
+        const results: Array<unknown> = []
+        const key = yield* aead.generateKey(Aead.aes256Gcm)
+        const nonce = yield* random.randomBytes(12)
+        const sealed = yield* aead.encrypt(key, bytes("secret"), { nonce, aad: bytes("header") })
+        const opened = yield* aead.decrypt(key, sealed, { nonce, aad: bytes("header") })
+        results.push(new TextDecoder().decode(opened) === "secret")
+        sealed[0] = sealed[0]! ^ 1
+        results.push((yield* Effect.flip(aead.decrypt(key, sealed, { nonce, aad: bytes("header") }))).reason._tag)
+        const chacha = yield* aead.generateKey(Aead.chacha20Poly1305)
+        const boxed = yield* aead.encrypt(chacha, bytes("x"), { nonce })
+        results.push((yield* aead.decrypt(chacha, boxed, { nonce })).length === 1)
+        results.push(/^[0-9a-f-]{36}$/.test(yield* random.uuidV4()))
+        return results
+      })
+    )
+  }).pipe(Effect.provide(RuneCrypto.layer))
+
+export const terminal = (check: Check) =>
+  check(
+    "terminal: size and display",
+    ["number", "number"],
+    Effect.gen(function*() {
+      const terminal = yield* Terminal.Terminal
+      yield* terminal.display("")
+      return [typeof (yield* terminal.columns), typeof (yield* terminal.rows)]
+    })
+  )
