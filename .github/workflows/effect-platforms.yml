@@ -1,0 +1,72 @@
+name: effect-platforms
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: effect-platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUNE_ALLOW_NO_GPU: "1"
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: effect
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: effect
+      - run: bun install --frozen-lockfile
+      - run: cargo test --locked
+
+  mobile:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: aarch64-linux-android }
+          - { os: macos-latest, target: aarch64-apple-ios }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: effect
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: effect
+          key: ${{ matrix.target }}
+      - run: rustup target add ${{ matrix.target }}
+      - name: Android NDK compiler
+        if: contains(matrix.target, 'android')
+        shell: bash
+        run: |
+          bin="${ANDROID_NDK_LATEST_HOME:?}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc=$(ls -1 "$bin/${{ matrix.target }}"*-clang | sort -V | tail -n 1)
+          env_target="${{ matrix.target }}"
+          echo "CC_${env_target//-/_}=$cc" >> "$GITHUB_ENV"
+          echo "AR_${env_target//-/_}=$bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "CLANG_PATH=$bin/clang" >> "$GITHUB_ENV"
+          echo "BINDGEN_EXTRA_CLANG_ARGS=--sysroot=${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot" >> "$GITHUB_ENV"
+      - run: bun install --frozen-lockfile
+      - run: cargo check --locked --target ${{ matrix.target }} -p rune-effect-js -p rune-effect
