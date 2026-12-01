@@ -211,7 +211,9 @@ impl EffectUi {
     /// Sends a key no element handled to `RuneSubscription` listeners; true when one prevented
     /// its default.
     pub fn global_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-        self.emit("keydown", keys::key_payload(ev), tx) & protocol::answer::PREVENTED != 0
+        let editable = tx.focused().is_some_and(|key| self.bridge.tree.borrow().is_input(key));
+        let payload = keys::key_payload(ev, tx.key_repeat(), editable);
+        self.emit("keydown", payload, tx) & protocol::answer::PREVENTED != 0
     }
 
     fn emit(&mut self, event: &str, payload: Data, tx: &mut Tx) -> u32 {

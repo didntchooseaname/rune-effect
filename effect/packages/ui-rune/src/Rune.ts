@@ -198,7 +198,12 @@ export interface KeyPayload {
 export interface ValuePayload {
   readonly value: string
 }
+  /** The platform shortcut modifier: Command on macOS, Ctrl elsewhere. */
 
+  /** The key is held and this is the system's auto-repeat. */
+  readonly repeat: boolean
+  /** A text field has focus. */
+  readonly editable: boolean
 export interface StepPayload {
   readonly delta: number
 }
