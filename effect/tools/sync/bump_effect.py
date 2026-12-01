@@ -9,8 +9,8 @@ Effect UI lives in the Effect monorepo (`packages/effect/src/ui`, hosts in `pack
 isn't in an npm release yet, so `rune-effect` pins every `@effect` package to one commit's
 pkg.pr.new snapshot. This script:
 
-1. resolves the new commit (`git ls-remote`, honours `url.*.insteadOf` for a mirror) and checks
-   pkg.pr.new has its snapshot;
+1. resolves the new commit: the newest on main whose pkg.pr.new snapshot exists for every pinned
+   package (snapshots appear after Effect's CI, and not every commit gets one);
 2. diffs the **host contract** between the two snapshots: the `.d.ts` of `effect/ui`'s
    Renderer, View, Component, Command, Subscription, Mount and testing modules, which
    `@effect/ui-rune` implements; and lists the upstream commits touching `packages/effect/src/ui`
@@ -25,10 +25,12 @@ import argparse
 import difflib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -57,14 +59,41 @@ def current_sha():
         sys.exit(f"expected one pinned Effect commit across package.json files, found {sorted(shas)}")
     return shas.pop()
 
-def tip():
-    out = subprocess.run(["git", "ls-remote", REPO, "refs/heads/main"], capture_output=True, text=True, check=True).stdout
-    return out.split()[0]
+def pinned_packages():
+    return sorted({m.group(1) for p in manifests() for m in PIN.finditer(p.read_text())})
 
-def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "rune-effect-sync"})
+def fetch(url, method="GET"):
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": "rune-effect-sync"})
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.read()
+
+def has_snapshot(sha, packages):
+    try:
+        for package in packages:
+            fetch(SNAPSHOT.format(package=package, sha=sha), method="HEAD")
+    except urllib.error.HTTPError:
+        return False
+    return True
+
+def recent_commits():
+    req = urllib.request.Request(
+        "https://api.github.com/repos/Effect-TS/effect/commits?sha=main&per_page=50",
+        headers={"User-Agent": "rune-effect-sync", "Accept": "application/vnd.github+json"},
+    )
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return [c["sha"] for c in json.load(r)]
+
+def newest_snapshot(old, packages):
+    """The newest commit on main, past `old`, with a snapshot of every pinned package."""
+    for sha in recent_commits():
+        if sha.startswith(old) or old.startswith(sha):
+            return None
+        if has_snapshot(sha, packages):
+            return sha
+    return None
 
 def contract(sha):
     data = fetch(SNAPSHOT.format(package="effect", sha=sha))
@@ -101,7 +130,16 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     old = current_sha()
-    new = args.sha or tip()
+    packages = pinned_packages()
+    if args.sha:
+        new = args.sha
+        if not has_snapshot(new, packages):
+            sys.exit(f"pkg.pr.new has no snapshot of {', '.join(packages)} at {new[:9]}")
+    else:
+        new = newest_snapshot(old, packages)
+        if new is None:
+            print(f"Effect at {old[:9]}: no newer commit on main has a snapshot yet")
+            return 3
     if new.startswith(old) or old.startswith(new):
         print(f"Effect already at {old[:9]}")
         return 3
