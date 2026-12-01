@@ -47,6 +47,53 @@ fn a_hovered_toast_waits() {
     assert!(!shown(&rt, "toast-saved-0"));
 }
 
+/// Wheels the page until `key` is inside the window.
+fn reveal(rt: &mut Runtime<EffectUi>, key: &str) -> [f32; 4] {
+    for _ in 0..40 {
+        let r = find(rt, key).unwrap_or_else(|| panic!("no `{key}`")).rect;
+        if r[1] >= 0.0 && r[1] + r[3] <= 500.0 {
+            return r;
+        }
+        rt.wheel(300.0, 40.0, if r[1] < 0.0 { 80.0 } else { -80.0 });
+        settle(rt);
+    }
+    panic!("`{key}` never came into view");
+}
+
+#[test]
+fn avatars_show_the_image_once_it_decodes_and_fall_back_otherwise() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-data");
+    for _ in 0..200 {
+        if !shown(&rt, "avatar-photo-fallback") && find(&rt, "avatar-missing-fallback").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert!(!shown(&rt, "avatar-photo-fallback"), "the decoded photo replaced the initials");
+    assert!(find(&rt, "avatar-photo-image").is_some_and(|e| e.opacity > 0.5));
+    assert_eq!(text(&rt, "avatar-missing-fallback").as_deref(), Some("BK"));
+    assert_eq!(text(&rt, "avatar-none-fallback").as_deref(), Some("CM"));
+    assert!(find(&rt, "avatar-none-image").is_none());
+}
+
+#[test]
+fn the_file_drop_takes_accepted_files_and_reports_the_rest() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-data");
+    let r = reveal(&mut rt, "dropzone");
+    let at = Some((r[0] + r[2] / 2.0, r[1] + r[3] / 2.0));
+    rt.drag_files(vec!["/tmp/photo.png".into()], at);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "dropzone-note").as_deref(), Some("Release to add"));
+    rt.drop_files(vec!["/tmp/photo.png".into(), "/tmp/notes.md".into(), "/tmp/tool.exe".into()], at);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "dropzone-files").as_deref(), Some("photo.png, notes.md"));
+    assert_eq!(text(&rt, "dropzone-note").as_deref(), Some("Skipped tool.exe (invalid-type)"));
+}
+
 #[test]
 fn the_scroll_area_thumb_follows_the_wheel_and_drags_the_viewport() {
     let mut rt = runtime();

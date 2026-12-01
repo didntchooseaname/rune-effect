@@ -3,6 +3,7 @@ import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { ScrollArea } from "@effect/ui-rune-kit/ScrollArea"
 import { ToastProvider } from "@effect/ui-rune-kit/Toast"
+import { Media } from "./Media.ts"
 import { button, card } from "./ui.ts"
 
 const NotifierMsg = UiSchema.TaggedEnum({ Saved: {}, Failed: {} })
@@ -63,6 +64,7 @@ export const Data = Rune.component({ name: "Data", model: Schema.Struct({}), mes
         h.col.style({ gap: 14 }).children(
           Notifier(h, {}),
           Inbox(h),
+          Media(h, {}),
           provider.viewport(h.col.style({ id: "toasts", w: "full", h: "full", pad: 16, gap: 8, justify: "end", align: "end" })).children(
             ...provider.toasts.filter((toast) => !toast.limited).map((toast) =>
               provider.root({

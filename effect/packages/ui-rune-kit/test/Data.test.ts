@@ -3,9 +3,111 @@ import { Rune } from "@effect/ui-rune"
 import { RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Layer, Schema } from "effect"
 import { Command, Component, UiSchema } from "effect/ui"
-import { ToastProvider } from "../src/Toast.ts"
+import { Avatar } from "../src/Avatar.ts"
+import { accepts, FileDrop } from "../src/FileDrop.ts"
 import { ScrollArea } from "../src/ScrollArea.ts"
+import { ToastProvider } from "../src/Toast.ts"
 import { Toaster, ToasterRelay } from "../src/Toaster.ts"
+
+const Profile = Rune.component({
+  name: "Profile",
+  props: Schema.Struct({ src: Schema.optional(Schema.String), fallbackDelay: Schema.optional(Schema.Number) }),
+  model: Schema.Null,
+  message: Schema.Never
+}).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) =>
+    Avatar(h, {
+      props: { ...(h.props.src === undefined ? {} : { src: h.props.src }), ...(h.props.fallbackDelay === undefined ? {} : { fallbackDelay: h.props.fallbackDelay }) },
+      view: (avatar) =>
+        avatar.root(h.row.style({ id: "avatar", w: 40, h: 40 })).children(
+          avatar.image(h.image.style({ id: "photo", w: 40, h: 40 })),
+          avatar.fallback(h.text.style({ id: "initials" }))?.children("AB"),
+          h.text.style({ id: "status" }).children(avatar.imageLoadingStatus)
+        )
+    })
+})
+
+const DropMsg = UiSchema.TaggedEnum({ Picked: { files: Schema.Array(Schema.String) }, Rejected: { files: Schema.Array(Schema.String), reason: Schema.String } })
+
+const Uploads = Rune.component({
+  name: "Uploads",
+  props: Schema.Struct({ multiple: Schema.Boolean }),
+  model: Schema.Array(Schema.String),
+  message: DropMsg
+}).make({
+  init: () => [],
+  update: {
+    Picked: ($, m) => [...$.model, `picked:${m.files.join("+")}`],
+    Rejected: ($, m) => [...$.model, `${m.reason}:${m.files.join("+")}`]
+  },
+  view: (h, log) =>
+    FileDrop(h, {
+      props: { accept: ["image/*", ".md"], multiple: h.props.multiple },
+      onEmit: { Picked: ({ files }) => DropMsg.Picked({ files }), Rejected: ({ files, reason }) => DropMsg.Rejected({ files, reason }) },
+      view: (drop) =>
+        drop.root(h.col.style({ id: "zone" })).children(
+          h.text.style({ id: "over" }).children(String(drop.dragOver)),
+          h.text.style({ id: "log" }).children(log.join(" "))
+        )
+    })
+})
+
+describe("FileDrop", () => {
+  it("matches extensions and MIME types guessed from them", () => {
+    expect(accepts(["image/*"], "/a/photo.JPG")).toBe(true)
+    expect(accepts([".md"], "notes.md")).toBe(true)
+    expect(accepts(["application/pdf"], "doc.pdf")).toBe(true)
+    expect(accepts(["image/png"], "doc.pdf")).toBe(false)
+    expect(accepts(undefined, "anything")).toBe(true)
+  })
+
+  it.live("tracks drag-over and sorts drops into picked and rejected", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Uploads, { multiple: true })
+      const zone = t.find("zone")!
+      yield* t.emitTo(zone, "drophover", { inside: true })
+      expect(t.text("over")).toBe("true")
+      yield* t.emitTo(zone, "drop", { paths: ["/a.png", "/b.exe", "/c.md"] })
+      expect(t.text("over")).toBe("false")
+      expect(t.text("log")).toBe("picked:/a.png+/c.md invalid-type:/b.exe")
+      const single = yield* RuneTest.mount(Uploads, { multiple: false })
+      yield* single.emitTo(single.find("zone")!, "drop", { paths: ["/a.png", "/b.png"] })
+      expect(single.text("log")).toBe("too-many-files:/a.png+/b.png")
+    }).pipe(Effect.scoped))
+})
+
+describe("Avatar", () => {
+  it.live("hides the image while it loads and shows the fallback until it settles", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Profile, { src: "photo.png" })
+      expect(t.text("status")).toBe("loading")
+      expect(t.prop("photo", "src")).toBe("photo.png")
+      expect(t.prop("photo", "opacity")).toBe(0)
+      expect(t.text("initials")).toBe("AB")
+      yield* t.emitTo(t.find("photo")!, "load", { status: "loaded", width: 64, height: 64 })
+      expect(t.text("status")).toBe("loaded")
+      expect(t.prop("photo", "opacity")).toBeUndefined()
+      expect(t.prop("photo", "at")).toBeUndefined()
+      expect(t.find("initials")).toBeUndefined()
+    }).pipe(Effect.scoped))
+
+  it.live("falls back on an error, without a source, and after the delay", () =>
+    Effect.gen(function*() {
+      const failing = yield* RuneTest.mount(Profile, { src: "missing.png" })
+      yield* failing.emitTo(failing.find("photo")!, "load", { status: "error", width: 0, height: 0 })
+      expect(failing.text("status")).toBe("error")
+      expect(failing.text("initials")).toBe("AB")
+      const empty = yield* RuneTest.mount(Profile, {})
+      expect(empty.text("status")).toBe("error")
+      expect(empty.find("photo")).toBeUndefined()
+      const slow = yield* RuneTest.mount(Profile, { src: "slow.png", fallbackDelay: 30 })
+      expect(slow.find("initials")).toBeUndefined()
+      yield* Effect.sleep("60 millis")
+      expect(slow.text("initials")).toBe("AB")
+    }).pipe(Effect.scoped))
+})
 
 const NotifyMsg = UiSchema.TaggedEnum({ Add: { id: Schema.String, timeout: Schema.Number }, Post: {}, Update: {} })
 
