@@ -1,8 +1,9 @@
-import { describe, expect, it } from "@effect/vitest"
+import { describe, expect, it, layer } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
-import { RuneTest } from "@effect/ui-rune/testing"
+import { RuneLocator, RunePlay, RuneTest } from "@effect/ui-rune/testing"
 import { DateTime, Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
+import { TestHost } from "effect/ui/testing"
 import { DateField, formatDate, parseDate } from "../src/DateField.ts"
 import { DatePicker } from "../src/DatePicker.ts"
 import { formatTimeOfDay, parseTimeOfDay, TimeField, TimeOfDay } from "../src/TimeField.ts"
@@ -230,70 +231,79 @@ describe("TimeField", () => {
   })
 })
 
-describe("DatePicker", () => {
-  const dpDay = (d: string) => `dp-calendar-day-${d}`
+// Focus follows `focused` props and Commands, keys go to the focused element, and Escape and
+// outside clicks reach the positioner's `dismiss`, as Rune routes them.
+layer(TestHost.layer(), { buildPerTest: true })("DatePicker", (it) => {
+  const field = RuneLocator.id("dp-field")
+  const trigger = RuneLocator.id("dp-trigger")
+  const positioner = RuneLocator.id("dp-positioner")
+  const on = (d: string) => RuneLocator.id(`dp-calendar-day-${d}`)
+  const logged = RuneLocator.id("state")
+  const logIs = (...entries: ReadonlyArray<string>) => JSON.stringify(entries)
+
   it.effect("opens on the trigger, focuses the selected day and closes on a pick, giving focus back", () =>
     Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { locale: "en-US" })
-      expect(t.prop("dp-field", "value")).toBe("11/15/2026")
-      expect(t.prop("dp-trigger", "hasPopup")).toBe("dialog")
-      expect(t.prop("dp-trigger", "expanded")).toBe(false)
-      expect(t.prop("dp-trigger", "label")).toBe("Choose date")
-      yield* t.press("dp-trigger")
-      expect(log(t)).toEqual(["open trigger-press"])
-      expect(t.prop("dp-trigger", "expanded")).toBe(true)
-      expect(t.prop("dp-positioner", "anchor")).toBe("dp-field")
-      expect(t.prop("dp-positioner", "layer")).toBe(true)
-      expect(t.prop("dp-popup", "role")).toBe("dialog")
-      expect(t.prop("dp-trigger", "controls")).toBe("dp-popup")
-      expect(t.prop(dpDay("2026-11-15"), "focused")).toBe(true)
-      yield* t.emitTo(t.find(dpDay("2026-11-15"))!, "focus")
-      yield* t.emitTo(t.find(dpDay("2026-11-15"))!, "keydown", { key: "ArrowRight", shift: false, alt: false, ctrl: false, meta: false, mod: false })
-      expect(t.prop(dpDay("2026-11-16"), "focused")).toBe(true)
-      yield* t.press(dpDay("2026-11-16"))
-      expect(log(t).slice(1)).toEqual(["picked 2026-11-16", "close day-press"])
-      expect(t.find("dp-positioner")).toBeUndefined()
-      expect(t.prop("dp-field", "value")).toBe("11/16/2026")
-      expect(t.ops.filter((o) => o[0] === "focus").at(-1)).toEqual(["focus", t.find("dp-trigger")])
-    }).pipe(Effect.scoped))
+      const play = yield* RunePlay.make(Page, { locale: "en-US" })
+      yield* play.expect(field).toHaveValue("11/15/2026")
+      yield* play.expect(trigger).toHaveProp("hasPopup", "dialog")
+      yield* play.expect(trigger).toHaveProp("label", "Choose date")
+      yield* play.expect(trigger).toBeExpanded(false)
+      yield* play.click(trigger)
+      yield* play.expect(trigger).toBeExpanded()
+      yield* play.expect(trigger).toHaveProp("controls", "dp-popup")
+      yield* play.expect(positioner).toHaveProp("anchor", "dp-field")
+      yield* play.expect(RuneLocator.role("dialog", { name: "Due date" })).toExist()
+      yield* play.expect(on("2026-11-15")).toBeFocused()
+      yield* play.pressKey("ArrowRight")
+      yield* play.expect(on("2026-11-16")).toBeFocused()
+      yield* play.pressKey(" ")
+      yield* play.expect(logged).toHaveText(logIs("open trigger-press", "picked 2026-11-16", "close day-press"))
+      yield* play.expect(positioner).toBeAbsent()
+      yield* play.expect(field).toHaveValue("11/16/2026")
+      yield* play.expect(trigger).toBeFocused()
+    }))
 
-  it.effect("closes on Escape and on a press outside, which doesn't reopen it through the trigger", () =>
+  it.effect("closes on Escape and on a click outside, which doesn't reopen it through the trigger", () =>
     Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { locale: "en-US" })
-      yield* t.press("dp-trigger")
-      yield* t.emitTo(t.find("dp-positioner")!, "dismiss", { reason: "escape" })
-      expect(log(t)).toEqual(["open trigger-press", "close escape-key"])
-      yield* t.press("dp-trigger")
-      yield* t.emitTo(t.find("dp-positioner")!, "dismiss", { reason: "outside" })
-      yield* t.press("dp-trigger")
-      expect(log(t).slice(2)).toEqual(["open trigger-press", "close outside-press"])
-      yield* t.emitTo(t.find("dp-trigger")!, "hover", { inside: true })
-      yield* t.press("dp-trigger")
-      expect(log(t).at(-1)).toBe("open trigger-press")
-      yield* t.press("dp-trigger")
-      expect(log(t).at(-1)).toBe("close trigger-press")
-    }).pipe(Effect.scoped))
+      const play = yield* RunePlay.make(Page, { locale: "en-US" })
+      yield* play.click(trigger)
+      yield* play.pressKey("Escape")
+      yield* play.expect(logged).toHaveText(logIs("open trigger-press", "close escape-key"))
+      yield* play.expect(trigger).toBeFocused()
+      yield* play.click(trigger)
+      yield* play.click(trigger)
+      yield* play.expect(positioner).toBeAbsent()
+      yield* play.click(trigger)
+      yield* play.click(RuneLocator.id("date"))
+      yield* play.expect(logged).toHaveText(
+        logIs("open trigger-press", "close escape-key", "open trigger-press", "close outside-press", "open trigger-press", "close outside-press")
+      )
+      yield* play.hover(trigger)
+      yield* play.click(trigger)
+      yield* play.expect(positioner).toExist()
+    }))
 
   it.effect("picks a typed date, asks for its month, and ignores one outside min and max", () =>
     Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { locale: "en-US" })
-      yield* t.input("dp-field", "02/03/2027")
-      yield* blur(t, "dp-field")
-      expect(log(t)).toEqual(["picked 2027-02-03", "month 2027-02-01"])
-      yield* t.input("dp-field", "02/03/2030")
-      yield* blur(t, "dp-field")
-      expect(log(t)).toHaveLength(2)
-      expect(t.prop("dp-field", "value")).toBe("02/03/2027")
-      yield* t.press("dp-trigger")
-      expect(t.prop(dpDay("2027-02-03"), "focused")).toBe(true)
-      yield* t.press("dp-next")
-      expect(log(t).at(-1)).toBe("month 2027-03-01")
-    }).pipe(Effect.scoped))
+      const play = yield* RunePlay.make(Page, { locale: "en-US" })
+      yield* play.type(field, "02/03/2027")
+      yield* play.blur()
+      yield* play.expect(logged).toHaveText(logIs("picked 2027-02-03", "month 2027-02-01"))
+      yield* play.type(field, "02/03/2030")
+      yield* play.blur()
+      yield* play.expect(logged).toHaveText(logIs("picked 2027-02-03", "month 2027-02-01"))
+      yield* play.expect(field).toHaveValue("02/03/2027")
+      yield* play.click(trigger)
+      yield* play.expect(on("2027-02-03")).toBeFocused()
+      yield* play.click(RuneLocator.id("dp-next"))
+      yield* play.expect(logged).toHaveText(/"month 2027-03-01"\]$/)
+    }))
 
   it.effect("requests nothing while disabled", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { locale: "en-US", disabled: true })
       expect(t.prop("dp-trigger", "disabled")).toBe(true)
+      expect(t.prop("dp-field", "disabled")).toBe(true)
       yield* t.press("dp-trigger")
       expect(log(t)).toEqual([])
     }).pipe(Effect.scoped))

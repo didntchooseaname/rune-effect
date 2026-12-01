@@ -1,8 +1,9 @@
-import { describe, expect, it } from "@effect/vitest"
+import { describe, expect, it, layer } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
-import { RuneTest } from "@effect/ui-rune/testing"
+import { RuneLocator, RunePlay, RuneTest } from "@effect/ui-rune/testing"
 import { DateTime, Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
+import { TestHost } from "effect/ui/testing"
 import { Calendar } from "../src/Calendar.ts"
 import { RangeCalendar } from "../src/RangeCalendar.ts"
 
@@ -167,48 +168,6 @@ describe("Calendar", () => {
       expect(t.prop(day("2026-11-20"), "tabStop")).toBe(true)
     }).pipe(Effect.scoped))
 
-  it.effect("moves focus with the arrows, Home, End, PageUp and PageDown", () =>
-    Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { months: 1, value: null })
-      yield* focusOn(t, "2026-11-18")
-      expect(t.prop(day("2026-11-18"), "focused")).toBe(true)
-      yield* press(t, "2026-11-18", "ArrowRight")
-      expect(t.prop(day("2026-11-19"), "focused")).toBe(true)
-      expect(t.prop(day("2026-11-18"), "focused")).toBe(false)
-      yield* press(t, "2026-11-19", "ArrowDown")
-      expect(t.prop(day("2026-11-26"), "focused")).toBe(true)
-      yield* press(t, "2026-11-26", "ArrowLeft")
-      yield* press(t, "2026-11-25", "ArrowUp")
-      expect(t.prop(day("2026-11-18"), "focused")).toBe(true)
-      yield* press(t, "2026-11-18", "Home")
-      expect(t.prop(day("2026-11-15"), "focused")).toBe(true)
-      yield* press(t, "2026-11-15", "End")
-      expect(t.prop(day("2026-11-21"), "focused")).toBe(true)
-      yield* press(t, "2026-11-21", "PageDown")
-      expect(state(t).month).toBe("2026-12-01")
-      expect(t.text("cal-heading-0")).toBe("December 2026")
-      expect(t.prop(day("2026-12-21"), "focused")).toBe(true)
-      expect(t.ops.filter((o) => o[0] === "announce")).toEqual([])
-      yield* press(t, "2026-12-21", "PageUp")
-      expect(state(t).month).toBe("2026-11-01")
-      expect(t.prop(day("2026-11-21"), "focused")).toBe(true)
-      yield* press(t, "2026-11-21", "PageDown", { shift: true })
-      expect(state(t).month).toBe("2027-11-01")
-      expect(t.prop(day("2027-11-21"), "focused")).toBe(true)
-      yield* press(t, "2027-11-21", "Enter")
-      expect(state(t).date).toBe(null)
-    }).pipe(Effect.scoped))
-
-  it.effect("keeps focus where it was when the consumer keeps the month", () =>
-    Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { months: 1, value: null, keepMonth: true })
-      yield* focusOn(t, "2026-11-30")
-      yield* press(t, "2026-11-30", "ArrowRight")
-      expect(state(t).requested).toEqual(["2026-12-01"])
-      expect(state(t).month).toBe("2026-11-01")
-      expect(t.prop(day("2026-11-30"), "focused")).toBe(true)
-    }).pipe(Effect.scoped))
-
   it.effect("clamps to min and max, disables the days outside them and skips unavailable days' picks", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { months: 1, value: null, min: at("2026-11-10"), max: at("2026-11-20") })
@@ -234,22 +193,6 @@ describe("Calendar", () => {
       yield* press(t, "2026-11-20", "ArrowUp")
       yield* press(t, "2026-11-13", "ArrowUp")
       expect(t.prop(day("2026-11-10"), "focused")).toBe(true)
-    }).pipe(Effect.scoped))
-
-  it.effect("shows several months with disabled copies, moving between them without a request", () =>
-    Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { months: 2, value: null })
-      expect(t.text("cal-heading-1")).toBe("December 2026")
-      expect(t.prop("cal-copy-2026-12-01", "disabled")).toBe(true)
-      expect(t.prop("cal-copy-2026-12-01", "focusable")).toBe(false)
-      expect(t.prop(day("2026-12-01"), "focusable")).toBe(true)
-      yield* focusOn(t, "2026-11-30")
-      yield* press(t, "2026-11-30", "ArrowRight")
-      expect(t.prop(day("2026-12-01"), "focused")).toBe(true)
-      expect(state(t).requested).toEqual([])
-      yield* press(t, "2026-12-01", "PageDown")
-      expect(state(t).requested).toEqual(["2026-12-01"])
-      expect(t.prop(day("2027-01-01"), "focused")).toBe(true)
     }).pipe(Effect.scoped))
 
   it.effect("steps months with previous and next and announces the new title", () =>
@@ -311,12 +254,79 @@ describe("RangeCalendar", () => {
       yield* t.press(rcDay("2026-11-07"))
       expect(state(t).range).toEqual(["2026-11-07", "2026-11-07"])
     }).pipe(Effect.scoped))
+})
 
-  it.effect("moves through the grid with the keyboard like a Calendar", () =>
+// Focus follows the days' `focused` props here, and keys go to the focused day.
+layer(TestHost.layer(), { buildPerTest: true })("Calendar keyboard", (it) => {
+  const on = (d: string) => RuneLocator.id(`cal-day-${d}`)
+  const heading = RuneLocator.id("cal-heading-0")
+  const requested = RuneLocator.id("state")
+
+  it.effect("moves focus with the arrows, Home, End, PageUp and PageDown, and Space picks", () =>
     Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { months: 1, value: null })
-      yield* t.emitTo(t.find(rcDay("2026-11-10"))!, "focus")
-      yield* t.emitTo(t.find(rcDay("2026-11-10"))!, "keydown", key("ArrowDown"))
-      expect(t.prop(rcDay("2026-11-17"), "focused")).toBe(true)
-    }).pipe(Effect.scoped))
+      const play = yield* RunePlay.make(Page, { months: 1, value: null })
+      yield* play.focus(on("2026-11-18"))
+      yield* play.pressKey("ArrowRight")
+      yield* play.expect(on("2026-11-19")).toBeFocused()
+      yield* play.pressKey("ArrowDown")
+      yield* play.expect(on("2026-11-26")).toBeFocused()
+      yield* play.pressKey("ArrowLeft")
+      yield* play.pressKey("ArrowUp")
+      yield* play.expect(on("2026-11-18")).toBeFocused()
+      yield* play.pressKey("Home")
+      yield* play.expect(on("2026-11-15")).toBeFocused()
+      yield* play.pressKey("End")
+      yield* play.expect(on("2026-11-21")).toBeFocused()
+      yield* play.pressKey("PageDown")
+      yield* play.expect(heading).toHaveText("December 2026")
+      yield* play.expect(on("2026-12-21")).toBeFocused()
+      yield* play.pressKey("PageUp")
+      yield* play.expect(on("2026-11-21")).toBeFocused()
+      yield* play.pressKey("PageDown", { shift: true })
+      yield* play.expect(heading).toHaveText("November 2027")
+      yield* play.expect(on("2027-11-21")).toBeFocused()
+      yield* play.expect(RuneLocator.id("cal-cell-0-2027-11-21")).toBeSelected(false)
+      yield* play.pressKey(" ")
+      yield* play.expect(RuneLocator.id("cal-cell-0-2027-11-21")).toBeSelected()
+      yield* play.expect(on("2027-11-21")).toBeFocused()
+      expect(play.calls.filter((c) => c[0] === "announce")).toEqual([])
+    }))
+
+  it.effect("keeps focus where it was when the consumer keeps the month", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Page, { months: 1, value: null, keepMonth: true })
+      yield* play.click(on("2026-11-30"))
+      yield* play.expect(on("2026-11-30")).toBeFocused()
+      yield* play.pressKey("ArrowRight")
+      yield* play.expect(requested).toHaveText(/"requested":\["2026-12-01"\]/)
+      yield* play.expect(heading).toHaveText("November 2026")
+      yield* play.expect(on("2026-11-30")).toBeFocused()
+    }))
+
+  it.effect("moves between several months without a request, and past them with one", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Page, { months: 2, value: null })
+      yield* play.expect(RuneLocator.id("cal-heading-1")).toHaveText("December 2026")
+      yield* play.expect(RuneLocator.id("cal-copy-2026-12-01")).toBeDisabled()
+      yield* play.focus(on("2026-11-30"))
+      yield* play.pressKey("ArrowRight")
+      yield* play.expect(on("2026-12-01")).toBeFocused()
+      yield* play.expect(requested).toHaveText(/"requested":\[\]/)
+      yield* play.pressKey("PageDown")
+      yield* play.expect(requested).toHaveText(/"requested":\["2026-12-01"\]/)
+      yield* play.expect(on("2027-01-01")).toBeFocused()
+    }))
+
+  it.effect("moves a RangeCalendar's focus the same way and Escape drops its anchor", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Page, { months: 1, value: null })
+      const range = (d: string) => RuneLocator.id(`rc-day-${d}`)
+      yield* play.click(range("2026-11-10"))
+      yield* play.pressKey("ArrowDown")
+      yield* play.expect(range("2026-11-17")).toBeFocused()
+      yield* play.expect(range("2026-11-14")).toHaveProp("fill", "accent")
+      yield* play.pressKey("Escape")
+      yield* play.expect(range("2026-11-14")).toHaveProp("fill", undefined)
+      yield* play.expect(range("2026-11-17")).toBeFocused()
+    }))
 })
