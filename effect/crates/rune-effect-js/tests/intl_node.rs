@@ -47,7 +47,17 @@ const KNOWN: &[(&str, &str, &str)] = &[
     (r"^nf unit$", "error", "style unit is not supported"),
 ];
 
+// The documented differences were checked against Node's ICU 78 (CLDR 48); other ICU
+// versions format some cases differently, so the comparison runs only there.
+const ICU_MAJOR: &str = "78";
+
 fn node() -> Option<String> {
+    let icu = Command::new("node").arg("-p").arg("process.versions.icu").output().ok()?;
+    let icu = String::from_utf8_lossy(&icu.stdout).trim().to_owned();
+    if icu.split('.').next() != Some(ICU_MAJOR) {
+        eprintln!("skipping: node has ICU {icu}, the expectations are for ICU {ICU_MAJOR}");
+        return None;
+    }
     let script = format!("{CASES}\nprocess.stdout.write(JSON.stringify(intlCases()))");
     match Command::new("node").env("TZ", "UTC").arg("-e").arg(script).output() {
         Ok(out) if out.status.success() => Some(String::from_utf8(out.stdout).expect("utf-8")),
