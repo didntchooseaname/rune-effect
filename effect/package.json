@@ -10,6 +10,7 @@
   ],
   "scripts": {
     "new": "bun tools/new.ts",
+    "web": "bun tools/web/build.ts",
     "check": "tsc -p packages/ui-rune/tsconfig.json && tsc -p tools/bundle/tsconfig.json",
     "test": "vitest run"
   },

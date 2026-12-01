@@ -17,6 +17,7 @@ if (existsSync(root)) {
   process.exit(1)
 }
 const title = name.split("-").map((w) => w[0]!.toUpperCase() + w.slice(1)).join(" ")
+const crate = name.replaceAll("-", "_")
 
 const files: Record<string, string> = {
   "Cargo.toml": `[package]
@@ -28,6 +29,10 @@ publish = false
 [dependencies]
 rune-effect.workspace = true
 
+# The web build (\`bun run web ${name}\`) links the library as a cdylib.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
 [build-dependencies]
 rune-effect-build = { path = "../../crates/rune-effect-build" }
 `,
@@ -35,8 +40,21 @@ rune-effect-build = { path = "../../crates/rune-effect-build" }
     rune_effect_build::bundle("app/main.ts", "app.js");
 }
 `,
+  "src/lib.rs": `/// The app's window, shared by the desktop binary and the web build.
+pub fn app(bundle: &'static str) -> rune_effect::App {
+    rune_effect::App::new("${title}", (480.0, 360.0), bundle)
+}
+
+/// Starts Rune in the page's \`<canvas id=…>\`, or a full-window canvas without one. The page
+/// runs the app's TypeScript itself (\`@effect/ui-rune/web\`).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn start(canvas: Option<String>) {
+    rune_effect::run(rune_effect::App { canvas, ..app("") });
+}
+`,
   "src/main.rs": `fn main() {
-    rune_effect::run(rune_effect::App::new("${title}", (480.0, 360.0), include_str!(concat!(env!("OUT_DIR"), "/app.js"))));
+    rune_effect::run(${crate}::app(include_str!(concat!(env!("OUT_DIR"), "/app.js"))));
 }
 `,
   "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/ui-rune": "workspace:*" } }, null, 2)}
@@ -80,4 +98,4 @@ if (!cargo.includes(member)) {
   writeFileSync(manifest, cargo.replace(/members = \[([^\]]*)\]/, (_, list: string) => `members = [${list.trimEnd()}, ${member}]`))
 }
 spawnSync("bun", ["install"], { cwd: workspace, stdio: "ignore" })
-console.log(`apps/${name} created. Run it with: cargo run -p ${name}`)
+console.log(`apps/${name} created. Run it with: cargo run -p ${name}, or in a browser: bun run web ${name} --serve`)
