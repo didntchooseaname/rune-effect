@@ -14,9 +14,11 @@ export const defaults = <B extends Styled>(builder: B, style: Rune.Style & Rune.
 /** Applies `style`, replacing what the consumer set on the same keys. */
 export const force = <B extends Styled>(builder: B, style: Rune.Style & Rune.TextStyle): B => builder.style(style)
 
-export const layout = ["view", "row", "col"] as const
+export const layout = ["view", "row", "col", "scroll"] as const
 export const text = ["text"] as const
-export const heading = ["view", "row", "col", "text"] as const
+export const heading = ["view", "row", "col", "scroll", "text", "span"] as const
+export type LayoutTag = typeof layout[number]
+export type HeadingTag = typeof heading[number]
 
 export const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n))
 

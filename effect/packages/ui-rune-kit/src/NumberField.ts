@@ -2,7 +2,9 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { clamp, heading, layout, ownId, reading } from "./internal/parts.ts"
+import { clamp, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
+
+const scrubbable = ["view", "row", "col", "scroll", "text"] as const
 
 /** The formatting options the embedded engine can honor without `Intl`. */
 export const NumberFieldFormat = Schema.Struct({
@@ -192,12 +194,12 @@ export const NumberField = Rune.component({
         const el = b.style({ role: "button", disabled: off, focusable: false, controls: inputId, label: direction > 0 ? "Increase" : "Decrease" })
         return off ? el : el.on("press", NumberFieldMessage.Pressed({ direction }))
       })
-      return <B extends View.PartTarget<"view" | "row" | "col">>(options: { readonly element: B; readonly disabled?: boolean | undefined }) => {
+      return <B extends View.PartTarget<LayoutTag>>(options: { readonly element: B; readonly disabled?: boolean | undefined }) => {
         const atEnd = value !== null && (direction > 0 ? value >= r.max : value <= r.min)
         return part(options.element, options.disabled === true || !interactive || atEnd)
       }
     }
-    const scrub = p.part(heading, (b, vertical: boolean, sensitivity: number) =>
+    const scrub = p.part(scrubbable, (b, vertical: boolean, sensitivity: number) =>
       interactive
         ? b.style({ cursor: vertical ? "grab" : "move" }).on("drag", (d) =>
           NumberFieldMessage.Scrubbed({ phase: d.phase, distance: vertical ? -d.dy : d.dx, sensitivity }))
@@ -235,7 +237,7 @@ export const NumberField = Rune.component({
       ),
       decrement: button(-1),
       increment: button(1),
-      scrubArea: <B extends View.PartTarget<"view" | "row" | "col" | "text">>(options: {
+      scrubArea: <B extends View.PartTarget<typeof scrubbable[number]>>(options: {
         readonly element: B
         readonly direction?: "horizontal" | "vertical" | undefined
         readonly pixelSensitivity?: number | undefined

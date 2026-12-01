@@ -195,9 +195,9 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
         });
     }
     if has(Event::KeyDown) {
-        e = e.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-            dispatch(s, id, Event::KeyDown, key_payload(ev), tx) & answer::PREVENTED != 0
-        });
+        let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| dispatch(s, id, Event::KeyDown, key_payload(ev), tx) & answer::PREVENTED != 0;
+        // A text field's editor takes keys before `on_key`; `keydown` sees them first, as in the DOM.
+        e = if tag == Tag::Input { e.on_input_key(key) } else { e.on_key(key) };
     }
     if tag == Tag::Input {
         e = e.on_input_change(move |s: &mut S, tx: &mut Tx| {
