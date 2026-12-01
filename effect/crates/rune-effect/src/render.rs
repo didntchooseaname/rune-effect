@@ -22,7 +22,17 @@ pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
     // the stack with or without layers, so its elements keep their identity (and hover) when
     // the first layer opens.
     let mut stack = rune::el().w_full().h_full().child(body);
-    for id in tree.layered().filter(|&id| tree.is_shown(id)) {
+    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_shown(id)).collect();
+    // Overlays anchored to a rect anchor to an empty element placed there.
+    let mut proxies: Vec<String> = Vec::new();
+    for rect in layers.iter().filter_map(|&id| tree.get(id)?.prop(Prop::Anchor).and_then(style::rect_of)) {
+        let key = style::rect_anchor_key(rect);
+        if !proxies.contains(&key) {
+            stack = stack.child(rune::el().absolute(rect[0], rect[1]).w(rect[2]).h(rect[3]).key(key.clone()));
+            proxies.push(key);
+        }
+    }
+    for id in layers {
         let layer = node::<S>(&tree, ui, id, env);
         let placed = tree.get(id).is_some_and(|n| n.prop(Prop::Anchor).is_some() || n.prop(Prop::At).is_some());
         stack = stack.child(if placed { layer } else { layer.absolute(0.0, 0.0) });
@@ -73,7 +83,15 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     }
     e = handlers::<S>(e, id, n.events, tag, n.prop(Prop::Modal) == Some(&Data::Bool(true)));
     e = observers::<S>(e, ui, id, n.events);
-    e.key(key_of(n, id))
+    let key = key_of(n, id);
+    // Reading the placement makes the memo rebuild when a flip changes it.
+    if n.events & Event::Place.bit() != 0
+        && n.prop(Prop::Anchor).is_some()
+        && let Some((side, align)) = rune::memo::anchor_placement(&key)
+    {
+        ui.placements.borrow_mut().observe(id, side, align);
+    }
+    e.key(key)
 }
 
 fn input<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
@@ -208,7 +226,11 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
         });
     }
     if has(Event::KeyDown) {
-        let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| dispatch(s, id, Event::KeyDown, key_payload(ev), tx) & answer::PREVENTED != 0;
+        let editable = tag == Tag::Input;
+        let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let payload = key_payload(ev, tx.key_repeat(), editable);
+            dispatch(s, id, Event::KeyDown, payload, tx) & answer::PREVENTED != 0
+        };
         // A text field's editor takes keys before `on_key`; `keydown` sees them first, as in the DOM.
         e = if tag == Tag::Input { e.on_input_key(key) } else { e.on_key(key) };
     }

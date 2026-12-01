@@ -134,6 +134,7 @@ vocabulary! {
         Fit = "fit",
         At = "at",
         ActiveDescendant = "activeDescendant",
+        AnchorBoundary = "anchorBoundary",
         Dir = "dir",
         Hidden = "hidden",
         Autofocus = "autofocus",
@@ -161,6 +162,7 @@ vocabulary! {
         Load = "load",
         Drop = "drop",
         DropHover = "drophover",
+        Place = "place",
     }
 }
 

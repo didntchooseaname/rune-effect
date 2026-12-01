@@ -297,6 +297,23 @@ impl Tree {
         }
     }
 
+    /// Whether the element keyed `key` (its `id` prop, or `ru<node id>` without one) is an input.
+    pub fn is_input(&self, key: &str) -> bool {
+        let unkeyed = key.strip_prefix("ru").and_then(|n| n.parse::<NodeId>().ok()).and_then(|id| self.nodes.get(&id));
+        let input = |n: &Node| n.tag() == Some(Tag::Input);
+        if let Some(n) = unkeyed.filter(|n| n.prop(Prop::Id).is_none()) {
+            return input(n);
+        }
+        self.nodes.values().any(|n| {
+            input(n)
+                && match n.prop(Prop::Id) {
+                    Some(Data::Str(s)) => &**s == key,
+                    Some(Data::Num(v)) => v.to_string() == key,
+                    _ => false,
+                }
+        })
+    }
+
     pub fn text_of(&self, id: NodeId) -> String {
         let mut out = String::new();
         self.push_text(id, &mut out);

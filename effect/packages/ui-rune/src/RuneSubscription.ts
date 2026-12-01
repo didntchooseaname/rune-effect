@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause"
 import * as Context from "effect/Context"
 import * as Subscription from "effect/ui/Subscription"
 import type * as View from "effect/ui/View"
+import { hear } from "./internal/heard.ts"
 import type * as Rune from "./Rune.ts"
 import * as RuneKeyboard from "./RuneKeyboard.ts"
 
@@ -77,6 +78,7 @@ const listenFor = <K extends keyof WindowEvents, Msg>(
           try {
             if (latest.preventDefault === "always") preventDefault()
             const message = invoke(latest.handler, payload)
+            hear(message !== undefined)
             if (message !== undefined) {
               emit(message as Msg, latest.preventDefault === true ? preventDefault : undefined)
             }
