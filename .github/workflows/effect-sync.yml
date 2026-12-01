@@ -55,8 +55,9 @@ jobs:
         run: |
           branch="${{ steps.update.outputs.branch }}"
           git push --force origin "$branch"
-          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
-            gh pr create --base main --head "$branch" \
+          # A fork's gh commands default to the parent repository.
+          if [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --repo "${{ github.repository }}" --base main --head "$branch" \
               --title "Sync ${{ matrix.upstream }} ($(date -u +%F))" \
               --body-file "effect/target/sync/${{ matrix.upstream }}-changes.md"
           fi
