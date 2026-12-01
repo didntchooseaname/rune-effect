@@ -1,0 +1,18 @@
+{
+  "name": "@effect/platform-rune",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Effect platform services (file system, HTTP, processes, SQLite, sockets) for apps in the Rune embedded engine",
+  "sideEffects": [],
+  "exports": {
+    "./package.json": "./package.json",
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts",
+    "./internal/*": null
+  },
+  "peerDependencies": {
+    "effect": "*"
+  }
+}
