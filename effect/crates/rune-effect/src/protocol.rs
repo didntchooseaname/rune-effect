@@ -134,6 +134,8 @@ vocabulary! {
         Fit = "fit",
         At = "at",
         ActiveDescendant = "activeDescendant",
+        TabStop = "tabStop",
+        ReadOnly = "readOnly",
     }
 }
 

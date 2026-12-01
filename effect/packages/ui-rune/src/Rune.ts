@@ -113,6 +113,10 @@ export interface Style {
   readonly orientation?: "horizontal" | "vertical" | undefined
   /** Arrow keys, Home, End and type-to-select move focus among the focusable children. */
   readonly focusGroup?: boolean | undefined
+  /** The item of a `focusGroup` that Tab lands on, without the fill and selected state of `selected`. */
+  readonly tabStop?: boolean | undefined
+  /** Focusable and selectable but not editable (ARIA `aria-readonly`): an input refuses typing. */
+  readonly readOnly?: boolean | undefined
   /**
    * Traps focus and makes everything behind inert. `dismiss` reports Escape and outside presses,
    * on a non-modal element too.

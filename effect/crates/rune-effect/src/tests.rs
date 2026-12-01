@@ -238,6 +238,33 @@ fn scroll_to_moves_a_viewport_instantly() {
     assert_eq!(js(&rt, &last("scroll", "y")), "120", "the viewport around node 2 scrolled");
 }
 
+#[test]
+fn tab_enters_a_focus_group_on_its_tab_stop() {
+    let mut rt = runtime(
+        r#"el(1, "row", 0, { id: "group", focusGroup: true, role: "grid" }, []);
+        el(2, "view", 1, { id: "a", w: 20, h: 20, focusable: true }, []);
+        el(3, "view", 1, { id: "b", w: 20, h: 20, focusable: true, tabStop: true }, []);
+        el(4, "view", 1, { id: "c", w: 20, h: 20, focusable: true }, []);"#,
+    );
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    settle(&mut rt);
+    let focused: Vec<_> = rt.elements().into_iter().filter(|e| e.focused).filter_map(|e| e.key).collect();
+    assert_eq!(focused, ["b"]);
+}
+
+#[test]
+fn a_read_only_input_refuses_typing() {
+    let mut rt = runtime(r#"el(1, "input", 0, { id: "field", w: 200, h: 30, value: "kept", readOnly: true }, ["input"]);"#);
+    let (x, y) = rt.find("field").expect("field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("ab".into()), mods: rune::Mods::default() });
+    settle(&mut rt);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'input').length"), "0");
+    assert_eq!(rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).and_then(|e| e.text).as_deref(), Some("kept"));
+}
+
 mod window_events {
     use rune::Env;
 

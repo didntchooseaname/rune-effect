@@ -78,7 +78,15 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
             Data::Str(_) => Ok(()),
             _ => bad("an element id"),
         },
-        Prop::Expanded | Prop::Mixed | Prop::FocusGroup | Prop::Modal | Prop::Layer | Prop::AnchorFit | Prop::Raise => {
+        Prop::Expanded
+        | Prop::Mixed
+        | Prop::FocusGroup
+        | Prop::Modal
+        | Prop::Layer
+        | Prop::AnchorFit
+        | Prop::Raise
+        | Prop::TabStop
+        | Prop::ReadOnly => {
             match v {
                 Data::Bool(_) => Ok(()),
                 _ => bad("a boolean"),
@@ -506,6 +514,8 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
             _ => e,
         },
         Prop::FocusGroup if flag => e.focus_group(),
+        Prop::TabStop => e.focus_selected(flag),
+        Prop::ReadOnly => e.read_only(flag),
         Prop::Raise if flag => e.raise(),
         Prop::Anchor => {
             p.anchor = v.as_str().map(str::to_owned);
