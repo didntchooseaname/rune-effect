@@ -1,4 +1,5 @@
 import type { Rune } from "@effect/ui-rune"
+import type * as View from "effect/ui/View"
 
 type Styled = { readonly elementProps: Readonly<Record<string, unknown>>; style(options: any): any }
 
@@ -15,6 +16,7 @@ export const force = <B extends Styled>(builder: B, style: Rune.Style & Rune.Tex
 
 export const layout = ["view", "row", "col"] as const
 export const text = ["text"] as const
+export const heading = ["view", "row", "col", "text"] as const
 
 export const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n))
 
@@ -23,6 +25,33 @@ export const snap = (value: number, min: number, max: number, step: number) =>
 
 export const percent = (value: number, min: number, max: number) =>
   max === min ? 0 : (clamp(value, min, max) - min) / (max - min) * 100
+
+/** A part with a value, called as `part({ element, value })` like effect/ui/kit's keyed parts. */
+export type Keyed<Tag extends string, V, R = never> =
+  & (<B extends View.PartTarget<Tag>>(options: { readonly element: B; readonly value: V }) => ReturnType<B["attr"]>)
+  & Pick<View.Part<Tag, [value: V], R>, "~R">
+
+export const keyed = <Tag extends string, V, R>(part: View.Part<Tag, [value: V], R>): Keyed<Tag, V, R> =>
+  ((options: { readonly element: any; readonly value: V }) => part(options.element, options.value)) as Keyed<Tag, V, R>
+
+/**
+ * The `id` the consumer set on a builder, if any. A part decorates a blank builder that is
+ * merged onto the consumer's, so read it before applying the part.
+ */
+export const ownId = (builder: object): string | undefined => {
+  const id = (builder as { readonly elementProps?: Readonly<Record<string, unknown>> }).elementProps?.id
+  return typeof id === "string" ? id : undefined
+}
+
+/** A part whose extra argument is read from the consumer's builder before it applies. */
+export const reading = <Tag extends string, A, R>(
+  part: View.Part<Tag, [A], R>,
+  read: (builder: object) => A
+): View.Part<Tag, [], R> => ((builder: any) => part(builder, read(builder))) as View.Part<Tag, [], R>
+
+/** Toggles `item` in `value`: alone unless `multiple`, appended or removed otherwise. */
+export const toggled = (value: ReadonlyArray<string>, item: string, on: boolean, multiple: boolean): ReadonlyArray<string> =>
+  !on ? value.filter((v) => v !== item) : !multiple ? [item] : value.includes(item) ? value : [...value, item]
 
 /** Part ids: derived from the `id` prop when the consumer sets one, generated otherwise. */
 export const idOf = (p: { readonly props: { readonly id?: string | undefined }; id(name: string, key?: string | number): string }) =>

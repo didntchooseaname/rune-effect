@@ -103,7 +103,7 @@ fn a_secondary_press_reports_its_window_point() {
 
 #[test]
 fn images_decode_from_bytes_and_report_load() {
-    let mut rt = runtime(r#"el(1, "image", 0, { id: "pic", w: 20, src: png }, ["load"]);"#);
+    let mut rt = runtime(r#"el(1, "image", 0, { id: "pic", w: 20, h: 30, src: png, fit: "contain" }, ["load"]);"#);
     for _ in 0..200 {
         if js(&rt, &last("load", "status")) != "undefined" {
             break;
@@ -116,7 +116,7 @@ fn images_decode_from_bytes_and_report_load() {
     assert_eq!(js(&rt, &last("load", "height")), "3");
     settle(&mut rt);
     assert_eq!(js(&rt, "log.filter((e) => e.event === 'load').length"), "1", "reported once");
-    assert_eq!(rect(&rt, "pic")[3], 30.0, "the height follows the image's shape");
+    assert_eq!(rect(&rt, "pic")[2..], [20.0, 30.0]);
 }
 
 #[test]

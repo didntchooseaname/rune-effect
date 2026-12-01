@@ -264,7 +264,7 @@ pub fn text_style(props: &[(Prop, Data)], env: &Env) -> TextStyle {
 pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     let mut p = Pending::default();
     for (prop, v) in props {
-        e = apply_one(e, &mut p, *prop, v, env, text);
+        e = apply_one(e, &mut p, props, (*prop, v), env, text);
     }
     match (p.pad, p.sides) {
         (Some(v), 0) => e = e.padding(v),
@@ -324,7 +324,7 @@ pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     e
 }
 
-fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool) -> El {
+fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &Data), env: &Env, text: bool) -> El {
     let num = v.as_f32();
     let flag = v.as_bool().unwrap_or(false);
     let color = || v.as_str().and_then(|s| env.color(s));
@@ -449,6 +449,8 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
         Prop::Label => opt(e, label(v), |e, s| e.label(s)),
         Prop::Help => opt(e, label(v), |e, s| e.help(s)),
         Prop::Checked => e.checked(flag),
+        // A disabled element that stays focusable is only announced as disabled.
+        Prop::Disabled if flag && props.iter().any(|(k, v)| *k == Prop::Focusable && *v == Data::Bool(true)) => e.aria_disabled(true),
         Prop::Disabled => e.disabled(flag),
         Prop::Selected => {
             p.selected = flag;
@@ -483,7 +485,8 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
             Some("dialog") => e.has_popup(rune::HasPopup::Dialog),
             _ => e,
         },
-        Prop::Controls => opt(e, v.as_str(), |e, k| e.controls(k)),
+        // Rune names one controlled element: the first of an ARIA id list.
+        Prop::Controls => opt(e, v.as_str().and_then(|s| s.split_whitespace().next()), |e, k| e.controls(k)),
         Prop::LabelledBy => opt(e, v.as_str(), |e, k| e.labelled_by(k)),
         Prop::DescribedBy => opt(e, v.as_str(), |e, k| e.described_by(k)),
         Prop::Mixed if flag => e.checked_mixed(),
