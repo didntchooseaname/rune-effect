@@ -72,11 +72,11 @@ fn main() {
   "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/platform-rune": "workspace:*", "@effect/ui-rune": "workspace:*" } }, null, 2)}
 `,
   "app/main.ts": `import { Effect } from "effect"
-import { RuneDevTools } from "@effect/platform-rune"
+import { RuneDevTools, RuneRuntime } from "@effect/platform-rune"
 import { RuneHost } from "@effect/ui-rune"
 import { App } from "./App.ts"
 
-RuneHost.run(App, {}).pipe(Effect.provide(RuneDevTools.layerDev()), Effect.runFork)
+RuneHost.run(App, {}).pipe(Effect.provide(RuneDevTools.layerDev()), RuneRuntime.runMain)
 `,
   "app/App.ts": `import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
