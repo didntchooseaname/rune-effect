@@ -46,9 +46,9 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 
-const Msg = UiSchema.TaggedEnum({ Clicked: {} })
+const AppMessage = UiSchema.TaggedEnum({ PressedButton: {} })
 
-export const App = Rune.component({ name: "App", model: Schema.Number, message: Msg }).make({
+export const App = Rune.component({ name: "App", model: Schema.Number, message: AppMessage }).make({
   init: () => 0,
   update: ($) => $.model + 1,
   view: (h, clicks) =>
@@ -56,7 +56,7 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
       h.text.style({ size: 24, weight: "semibold" }).children("My App"),
       h.row
         .style({ px: 16, py: 8, radius: 8, fill: "card", hover: "hover", role: "button" })
-        .on("press", Msg.Clicked())
+        .on("press", AppMessage.PressedButton())
         .children(h.text(`Clicked ${clicks} times`))
     )
 })
@@ -89,7 +89,9 @@ Colours are palette names that follow light and dark mode (`bg`, `card`, `card-b
 
 Events: `press`, `hover`, `focus`, `blur`, `keydown` on every element, plus `input` and `submit` on `input`.
 
-Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `measure`, `writeClipboard`, `readClipboard`, `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts`, `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
+Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
+
+Anchored elements take `anchor` (an element id or a window rect), `side`, `anchorAlign`, `anchorGap`, `anchorFit` and `anchorBoundary`, and report where they ended up after flipping with the `place` event.
 
 ## Components
 
@@ -133,14 +135,32 @@ cargo run -p example-counter -- --snap counter.png
 
 Apps run headless with Rune's test runtime: find elements by `id`, tap, type, step the clock, read text and the accessibility tree. See `effect/examples/counter/src/tests.rs`.
 
-Without Rust, `@effect/ui-rune/testing` mounts a component in memory:
+Without Rust, `@effect/ui-rune/testing` has Effect UI's Scenes and Plays for the Rune vocabulary, with locators that read Rune's `id`, `role` and `label`:
 
 ```ts
-const t = yield* RuneTest.mount(Todo, {})
-yield* t.input("draft", "milk")
-yield* t.press("add")
-expect(t.text("item-0")).toBe("milk")
+const s = yield* RuneScene.make(Todo, {})
+s.type(RuneLocator.label("New item"), "Milk")
+  .click(RuneLocator.role("button", { name: "Add" }))
+  .expect(RuneLocator.role("status")).toHaveText("1 items")
+
+const play = yield* RunePlay.make(NoteEditor, {}) // under TestHost.layer()
+yield* play.type(RuneLocator.label("Body"), "Oat milk")
+yield* play.pressKey("s", { mod: true })
+yield* play.expect(RuneLocator.id("saves")).toHaveText("1 saves")
 ```
+
+A Scene drives the view alone; a Play also runs Commands, Subscriptions and the kit's parts, with keys routed and popups dismissed as Rune does. `RuneTest.mount` mounts on the real host transport and records what it sends to Rune. See `effect/examples/counter/app/Counter.test.ts`.
+
+## DevTools
+
+Debug builds stream every app's message log to Effect UI's DevTools:
+
+```sh
+bun run devtools          # in effect/: serves http://127.0.0.1:4774 and its MCP endpoint /mcp
+cargo run -p example-counter
+```
+
+The server lists sessions, instances, messages, causal chains and Model state, in the browser and over MCP for tools that speak it. Apps opt in with `RuneDevTools.layerDev()` from `@effect/platform-rune`, which release builds drop.
 
 ## How it works
 

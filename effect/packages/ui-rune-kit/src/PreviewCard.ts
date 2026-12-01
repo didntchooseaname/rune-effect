@@ -4,7 +4,7 @@ import * as Command from "effect/ui/Command"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { wait } from "./internal/menu.ts"
-import { layout, ownId, reading } from "./internal/parts.ts"
+import { layout, mounted, ownId, reading } from "./internal/parts.ts"
 
 export const PreviewCardSide = Schema.Literals(["top", "bottom", "left", "right"])
 export type PreviewCardSide = typeof PreviewCardSide.Type
@@ -18,6 +18,7 @@ export const PreviewCardProps = Schema.Struct({
   align: Schema.optional(PreviewCardAlign),
   sideOffset: Schema.optional(Schema.Number),
   triggerId: Schema.optional(Schema.NullOr(Schema.String)),
+  keepMounted: Schema.optional(Schema.Boolean),
   id: Schema.optional(Schema.String)
 })
 export type PreviewCardProps = typeof PreviewCardProps.Type
@@ -62,7 +63,8 @@ const CLOSE_DELAY = 300
 /**
  * A card that previews what a link points at when the pointer rests on it or focus reaches
  * it, whose `open` lives in the consumer's Model. Moving from the link onto the card keeps it
- * open.
+ * open. Draw the positioner inside `previewCard.portal(builder)`, which is `undefined` while the
+ * card is closed unless `keepMounted` keeps it drawn and `hidden`.
  */
 export const PreviewCard = Rune.component({
   name: "PreviewCard",
@@ -131,6 +133,7 @@ export const PreviewCard = Rune.component({
         drawnTrigger = ownId(o.element) ?? drawnTrigger
         return triggerPart(o.element as any, drawnTrigger, o.delay ?? DELAY, o.closeDelay ?? CLOSE_DELAY) as ReturnType<B["attr"]>
       },
+      portal: mounted(p.part(layout, (b, hidden: boolean) => b.style({ hidden })), props.open, props.keepMounted === true),
       backdrop: p.part(layout, (b) => b.style({ layer: true, w: "full", h: "full" })),
       positioner: p.part(layout, (b) =>
         b.style({ layer: true, anchor: anchorId(), side, anchorAlign: align, anchorGap: props.sideOffset ?? 8, anchorFit: true })

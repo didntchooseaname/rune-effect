@@ -33,6 +33,9 @@ rune-effect.workspace = true
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune-effect-platform.workspace = true
+
 [build-dependencies]
 rune-effect-build = { path = "../../crates/rune-effect-build" }
 `,
@@ -53,28 +56,35 @@ pub fn start(canvas: Option<String>) {
     rune_effect::run(rune_effect::App { canvas, ..app("") });
 }
 `,
-  "src/main.rs": `fn main() {
+  "src/main.rs": `// The web build starts from \`lib.rs\`.
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
     rune_effect::run(
         ${crate}::app(include_str!(concat!(env!("OUT_DIR"), "/app.js")))
-            .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc"))),
+            .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc")))
+            .natives(std::rc::Rc::new(rune_effect_platform::install)),
     );
 }
 `,
-  "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/ui-rune": "workspace:*" } }, null, 2)}
+  "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/platform-rune": "workspace:*", "@effect/ui-rune": "workspace:*" } }, null, 2)}
 `,
   "app/main.ts": `import { Effect } from "effect"
+import { RuneDevTools, RuneRuntime } from "@effect/platform-rune"
 import { RuneHost } from "@effect/ui-rune"
 import { App } from "./App.ts"
 
-RuneHost.run(App, {}).pipe(Effect.runFork)
+RuneHost.run(App, {}).pipe(Effect.provide(RuneDevTools.layerDev()), RuneRuntime.runMain)
 `,
   "app/App.ts": `import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 
-const Msg = UiSchema.TaggedEnum({ Clicked: {} })
+const AppMessage = UiSchema.TaggedEnum({ PressedButton: {} })
 
-export const App = Rune.component({ name: "App", model: Schema.Number, message: Msg }).make({
+export const App = Rune.component({ name: "App", model: Schema.Number, message: AppMessage }).make({
   init: () => 0,
   update: ($) => $.model + 1,
   view: (h, clicks) =>
@@ -82,7 +92,7 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
       h.text.style({ size: 24, weight: "semibold" }).children("${title}"),
       h.row
         .style({ px: 16, py: 8, radius: 8, fill: "card", hover: "hover", press: "press", role: "button", label: "Click", focusable: true })
-        .on("press", Msg.Clicked())
+        .on("press", AppMessage.PressedButton())
         .children(h.text(\`Clicked \${clicks} times\`))
     )
 })

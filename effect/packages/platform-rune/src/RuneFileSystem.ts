@@ -170,28 +170,27 @@ const make = Effect.gen(function*() {
       return call("makeTempDirectory", template, () => fs.mkdtemp(template))
     })
 
-  const makeTempFile: FileSystem.FileSystem["makeTempFile"] = (options) =>
-    Effect.gen(function*() {
-      const directory = yield* makeTempDirectory(options)
-      const random = randomHex(6)
-      const name = path.join(directory, options?.suffix ? `${random}${options.suffix}` : random)
-      yield* writeFile(name, new Uint8Array(0))
-      return name
-    })
+  const makeTempFile: FileSystem.FileSystem["makeTempFile"] = Effect.fnUntraced(function*(options) {
+    const directory = yield* makeTempDirectory(options)
+    const random = randomHex(6)
+    const name = path.join(directory, options?.suffix ? `${random}${options.suffix}` : random)
+    yield* writeFile(name, new Uint8Array(0))
+    return name
+  })
 
-  const snapshot = (root: string, info: FileSystem.File.Info, recursive: boolean) =>
-    Effect.gen(function*() {
-      const names = info.type === "Directory"
-        ? yield* call("watch", root, () => fs.readDir(root, recursive))
-        : [path.basename(root)]
-      const base = info.type === "Directory" ? root : path.dirname(root)
-      const entries = yield* Effect.forEach(names, (name) =>
-        stat(path.join(base, name)).pipe(
-          Effect.map((s) => [name, fingerprint(s)] as const),
-          Effect.catch(() => Effect.succeed(undefined))
-        ), { concurrency: 8 })
-      return new Map(entries.filter((e) => e !== undefined))
-    })
+  const snapshot = Effect.fnUntraced(function*(root: string, info: FileSystem.File.Info, recursive: boolean) {
+    const names = info.type === "Directory"
+      ? yield* call("watch", root, () => fs.readDir(root, recursive))
+      : [path.basename(root)]
+    const base = info.type === "Directory" ? root : path.dirname(root)
+    // An entry removed between the listing and its stat is left out, as if listed after.
+    const entries = yield* Effect.forEach(names, (name) =>
+      stat(path.join(base, name)).pipe(
+        Effect.map((s) => [name, fingerprint(s)] as const),
+        Effect.catch(() => Effect.succeed(undefined))
+      ), { concurrency: 8 })
+    return new Map(entries.filter((e) => e !== undefined))
+  })
 
   // Polls for changes, since the host has no file notification service.
   const pollWatch = (root: string, info: FileSystem.File.Info, options?: FileSystem.WatchOptions) =>

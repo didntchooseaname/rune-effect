@@ -1,8 +1,9 @@
-import { describe, expect, it } from "@effect/vitest"
+import { describe, expect, it, layer } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
-import { RuneTest } from "@effect/ui-rune/testing"
+import { RuneLocator, RunePlay, RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
+import { TestHost } from "effect/ui/testing"
 import { Accordion, AccordionItem, Checkbox, CheckboxGroup, ToggleGroup, Toolbar } from "../src/index.ts"
 
 const Msg = UiSchema.TaggedEnum({
@@ -85,53 +86,57 @@ const Page = Rune.component({
     )
 })
 
-describe("Accordion", () => {
-  it.live("opens one item at a time and names each panel by its trigger", () =>
-    Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { multiple: false })
-      expect(t.prop("shipping-header", "role")).toBe("heading")
-      expect(t.prop("shipping-header", "level")).toBe(3)
-      expect(t.prop("shipping-trigger", "expanded")).toBe(true)
-      expect(t.prop("shipping-trigger", "controls")).toBe("shipping-trigger-panel")
-      expect(t.prop("shipping-trigger-panel", "labelledBy")).toBe("shipping-trigger")
-      expect(t.prop("shipping-trigger-panel", "role")).toBe("region")
-      expect(t.text("shipping-answer")).toBe("About shipping")
-      yield* t.press("returns-trigger")
-      expect(t.find("shipping-answer")).toBeUndefined()
-      expect(t.text("returns-answer")).toBe("About returns")
-      yield* t.press("returns-trigger")
-      expect(t.find("returns-answer")).toBeUndefined()
-      expect(t.prop("warranty-trigger", "disabled")).toBe(true)
-      yield* t.press("warranty-trigger")
-      expect(t.text("state")).toBe("|left|cheese|0")
-    }).pipe(Effect.scoped))
+const trigger = (question: string) => RuneLocator.id(`${question}-trigger`)
+const answer = (question: string) => RuneLocator.id(`${question}-answer`)
+const state = RuneLocator.id("state")
 
-  it.live("keeps several items open with multiple", () =>
+// The kit's parts run their own updates, so they are tested in a Play.
+layer(TestHost.layer(), { buildPerTest: true })("Accordion", (it) => {
+  it.effect("opens one item at a time and names each panel by its trigger", () =>
     Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { multiple: true })
-      yield* t.press("returns-trigger")
-      expect(t.text("state")!.split("|")[0]).toBe("shipping,returns")
-      expect(t.find("shipping-answer")).toBeDefined()
-    }).pipe(Effect.scoped))
+      const play = yield* RunePlay.make(Page, { multiple: false })
+      yield* play.expect(RuneLocator.role("heading", { name: "shipping" })).toHaveProp("level", 3)
+      yield* play.expect(trigger("shipping")).toBeExpanded()
+      yield* play.expect(trigger("shipping")).toHaveProp("controls", "shipping-trigger-panel")
+      yield* play.expect(RuneLocator.role("region", { name: "shipping" })).toHaveText("About shipping")
+      yield* play.click(trigger("returns"))
+      yield* play.expect(answer("shipping")).toBeAbsent()
+      yield* play.expect(RuneLocator.role("region", { name: "returns" })).toHaveText("About returns")
+      yield* play.click(trigger("returns"))
+      yield* play.expect(answer("returns")).toBeAbsent()
+      yield* play.expect(trigger("warranty")).toBeDisabled()
+      yield* play.click(trigger("warranty"))
+      yield* play.expect(state).toHaveText("|left|cheese|0")
+    }))
+
+  it.effect("keeps several items open with multiple", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Page, { multiple: true })
+      yield* play.click("returns")
+      yield* play.expect(state).toHaveText("shipping,returns|left|cheese|0")
+      yield* play.expect(answer("shipping")).toExist()
+    }))
 })
 
-describe("ToggleGroup", () => {
-  it.live("presses one item at a time and skips disabled ones", () =>
+layer(TestHost.layer(), { buildPerTest: true })("ToggleGroup", (it) => {
+  it.effect("presses one item at a time and skips disabled ones", () =>
     Effect.gen(function*() {
-      const t = yield* RuneTest.mount(Page, { multiple: false })
-      expect(t.prop("align", "focusGroup")).toBe(true)
-      expect(t.prop("align-left", "checked")).toBe(true)
-      yield* t.press("align-center")
-      expect(t.prop("align-center", "checked")).toBe(true)
-      expect(t.prop("align-left", "checked")).toBe(false)
-      expect(t.prop("align-right", "disabled")).toBe(true)
-      yield* t.press("align-center")
-      expect(t.text("state")!.split("|")[1]).toBe("")
-    }).pipe(Effect.scoped))
+      const play = yield* RunePlay.make(Page, { multiple: false })
+      const align = (value: string) => RuneLocator.id(`align-${value}`)
+      yield* play.expect(RuneLocator.id("align")).toHaveProp("focusGroup", true)
+      yield* play.expect(align("left")).toBeChecked()
+      yield* play.click(align("center"))
+      yield* play.expect(align("center")).toBeChecked()
+      yield* play.expect(align("center")).toBeFocused()
+      yield* play.expect(align("left")).toBeChecked(false)
+      yield* play.expect(align("right")).toBeDisabled()
+      yield* play.click(align("center"))
+      yield* play.expect(state).toHaveText("shipping||cheese|0")
+    }))
 })
 
 describe("Toolbar", () => {
-  it.live("is one focus group and keeps a disabled item focusable when asked", () =>
+  it.effect("is one focus group and keeps a disabled item focusable when asked", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       expect(t.prop("toolbar", "role")).toBe("toolbar")
@@ -145,7 +150,7 @@ describe("Toolbar", () => {
 })
 
 describe("CheckboxGroup", () => {
-  it.live("ticks members and cycles the parent through mixed, all and none", () =>
+  it.effect("ticks members and cycles the parent through mixed, all and none", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       const toppingsOf = () => t.text("state")!.split("|")[2]

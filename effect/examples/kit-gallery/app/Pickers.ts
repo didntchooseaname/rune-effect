@@ -18,14 +18,17 @@ const languages = ["Elixir", "Erlang", "Gleam", "Go", "Haskell", "OCaml", "Rust"
 
 const cities = ["Amsterdam", "Athens", "Berlin", "Bern", "Lisbon", "London", "Madrid", "Oslo", "Paris", "Prague", "Rome", "Vienna"].map((c) => ({ value: c }))
 
-const Msg = UiSchema.TaggedEnum({
-  ThemeOpen: { open: Schema.Boolean },
-  Theme: { value: Schema.String },
-  LanguageOpen: { open: Schema.Boolean },
-  LanguageInput: { text: Schema.String },
-  Language: { value: Schema.NullOr(Schema.String) },
-  CityOpen: { open: Schema.Boolean },
-  City: { value: Schema.String }
+const PickersMessage = UiSchema.TaggedEnum({
+  RequestedOpenThemeSelect: {},
+  RequestedCloseThemeSelect: {},
+  PickedThemeSelect: { value: Schema.String },
+  RequestedOpenLanguageCombobox: {},
+  RequestedCloseLanguageCombobox: {},
+  RequestedInputLanguageCombobox: { text: Schema.String },
+  PickedLanguageCombobox: { value: Schema.NullOr(Schema.String) },
+  RequestedOpenCityAutocomplete: {},
+  RequestedCloseCityAutocomplete: {},
+  UpdatedCityAutocomplete: { value: Schema.String }
 })
 
 const field = { h: 30, px: 8, radius: 6, border: "separator", fill: "bg", w: 220 } as const
@@ -43,17 +46,20 @@ export const Pickers = Rune.component({
     cityOpen: Schema.Boolean,
     city: Schema.String
   }),
-  message: Msg
+  message: PickersMessage
 }).make({
   init: () => ({ themeOpen: false, theme: "system", languageOpen: false, languageInput: "", language: null, cityOpen: false, city: "" }),
   update: {
-    ThemeOpen: ($, m) => $.evolve({ themeOpen: () => m.open }),
-    Theme: ($, m) => $.evolve({ theme: () => m.value }),
-    LanguageOpen: ($, m) => $.evolve({ languageOpen: () => m.open }),
-    LanguageInput: ($, m) => $.evolve({ languageInput: () => m.text }),
-    Language: ($, m) => $.evolve({ language: () => m.value }),
-    CityOpen: ($, m) => $.evolve({ cityOpen: () => m.open }),
-    City: ($, m) => $.evolve({ city: () => m.value })
+    RequestedOpenThemeSelect: ($) => $.evolve({ themeOpen: true }),
+    RequestedCloseThemeSelect: ($) => $.evolve({ themeOpen: false }),
+    PickedThemeSelect: ($, m) => $.evolve({ theme: () => m.value }),
+    RequestedOpenLanguageCombobox: ($) => $.evolve({ languageOpen: true }),
+    RequestedCloseLanguageCombobox: ($) => $.evolve({ languageOpen: false }),
+    RequestedInputLanguageCombobox: ($, m) => $.evolve({ languageInput: () => m.text }),
+    PickedLanguageCombobox: ($, m) => $.evolve({ language: () => m.value }),
+    RequestedOpenCityAutocomplete: ($) => $.evolve({ cityOpen: true }),
+    RequestedCloseCityAutocomplete: ($) => $.evolve({ cityOpen: false }),
+    UpdatedCityAutocomplete: ($, m) => $.evolve({ city: () => m.value })
   },
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
@@ -61,9 +67,9 @@ export const Pickers = Rune.component({
         Select(h, {
           props: { open: model.themeOpen, items: themes, value: model.theme, id: "theme" },
           onEmit: {
-            RequestedOpen: () => Msg.ThemeOpen({ open: true }),
-            RequestedClose: () => Msg.ThemeOpen({ open: false }),
-            Picked: ({ value }) => (typeof value === "string" ? Msg.Theme({ value }) : undefined)
+            RequestedOpen: () => PickersMessage.RequestedOpenThemeSelect(),
+            RequestedClose: () => PickersMessage.RequestedCloseThemeSelect(),
+            Picked: ({ value }) => (typeof value === "string" ? PickersMessage.PickedThemeSelect({ value }) : undefined)
           },
           view: (select) =>
             h.row.style({ gap: 10, align: "center" }).children(
@@ -91,10 +97,10 @@ export const Pickers = Rune.component({
         Combobox(h, {
           props: { open: model.languageOpen, inputValue: model.languageInput, items: languages, value: model.language, id: "language", autoHighlight: true, placeholder: "Search languages" },
           onEmit: {
-            RequestedOpen: () => Msg.LanguageOpen({ open: true }),
-            RequestedClose: () => Msg.LanguageOpen({ open: false }),
-            RequestedInputValue: ({ inputValue }) => Msg.LanguageInput({ text: inputValue }),
-            Picked: ({ value }) => (typeof value === "string" || value === null ? Msg.Language({ value }) : undefined),
+            RequestedOpen: () => PickersMessage.RequestedOpenLanguageCombobox(),
+            RequestedClose: () => PickersMessage.RequestedCloseLanguageCombobox(),
+            RequestedInputValue: ({ inputValue }) => PickersMessage.RequestedInputLanguageCombobox({ text: inputValue }),
+            Picked: ({ value }) => (typeof value === "string" || value === null ? PickersMessage.PickedLanguageCombobox({ value }) : undefined),
             Highlighted: () => undefined
           },
           view: (combo) =>
@@ -121,9 +127,9 @@ export const Pickers = Rune.component({
         Autocomplete(h, {
           props: { open: model.cityOpen, value: model.city, items: cities, id: "city", filter: "startsWith", placeholder: "City" },
           onEmit: {
-            RequestedOpen: () => Msg.CityOpen({ open: true }),
-            RequestedClose: () => Msg.CityOpen({ open: false }),
-            Updated: ({ value }) => Msg.City({ value }),
+            RequestedOpen: () => PickersMessage.RequestedOpenCityAutocomplete(),
+            RequestedClose: () => PickersMessage.RequestedCloseCityAutocomplete(),
+            Updated: ({ value }) => PickersMessage.UpdatedCityAutocomplete({ value }),
             Highlighted: () => undefined
           },
           view: (auto) =>

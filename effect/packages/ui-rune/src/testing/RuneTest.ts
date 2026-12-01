@@ -39,7 +39,15 @@ export interface Harness<Model, Msg> {
   readonly settle: Effect.Effect<void>
 }
 
-const settle = Effect.sleep("2 millis")
+declare const setTimeout: (f: () => void, ms: number) => unknown
+
+const turn = Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
+/**
+ * Waits two event loop turns, which runs the flushes, Commands and Subscriptions an event
+ * started. It never reads the Clock, so it works under `TestClock`.
+ */
+export const settle: Effect.Effect<void> = Effect.andThen(turn, turn)
 
 /** Mounts a Rune component on an in-memory transport, for tests without a window. */
 export const mount = <Name extends string, Props, Model, Msg, Events, R, V extends View.Elements>(
@@ -48,7 +56,7 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
 ): Effect.Effect<Harness<Model, Msg>, never, Exclude<R, Rune.Host> | Scope.Scope> =>
   Effect.gen(function*() {
     const rec = recording()
-    const root = yield* RuneHost.mount(component, props, { transport: rec.transport })
+    const root = yield* RuneHost.mountEffect(component, props, { transport: rec.transport })
     yield* settle
     const tree = (): Map<number, Mirror> => {
       const nodes = new Map<number, Mirror>([[0, { tag: "view", text: undefined, props: new Map(), children: [], parent: undefined }]])
@@ -62,6 +70,8 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
         const id = a[0] as number
         if (op === "create") nodes.set(id, { tag: tagNames[a[1] as number], text: undefined, props: new Map(), children: [], parent: undefined })
         else if (op === "createText") nodes.set(id, { tag: undefined, text: a[1] as string, props: new Map(), children: [], parent: undefined })
+        else if (op === "createContainer") nodes.set(id, { tag: undefined, text: undefined, props: new Map(), children: [], parent: undefined })
+        else if (op === "releaseContainer") nodes.delete(id)
         else if (op === "setText") nodes.get(id)!.text = a[1] as string
         else if (op === "prop") nodes.get(id)?.props.set(propNames[a[1] as number]!, a[2])
         else if (op === "propNamed") nodes.get(id)?.props.set(a[1] as string, a[2])
@@ -120,7 +130,16 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
       key: (payload) =>
         Effect.tap(
           Effect.sync(() =>
-            rec.emit("keydown", { shift: false, ctrl: false, alt: false, meta: false, mod: false, ...payload })
+            rec.emit("keydown", {
+              shift: false,
+              ctrl: false,
+              alt: false,
+              meta: false,
+              mod: false,
+              repeat: false,
+              editable: false,
+              ...payload
+            })
           ),
           () => settle
         ),

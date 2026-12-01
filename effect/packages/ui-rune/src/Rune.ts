@@ -113,6 +113,10 @@ export interface Style {
   readonly orientation?: "horizontal" | "vertical" | undefined
   /** Arrow keys, Home, End and type-to-select move focus among the focusable children. */
   readonly focusGroup?: boolean | undefined
+  /** The item of a `focusGroup` that Tab lands on, without the fill and selected state of `selected`. */
+  readonly tabStop?: boolean | undefined
+  /** Focusable and selectable but not editable (ARIA `aria-readonly`): an input refuses typing. */
+  readonly readOnly?: boolean | undefined
   /**
    * Traps focus and makes everything behind inert. `dismiss` reports Escape and outside presses,
    * on a non-modal element too.
@@ -120,15 +124,44 @@ export interface Style {
   readonly modal?: boolean | undefined
   /** Draws above everything, out of its ancestors' clipping. */
   readonly layer?: boolean | undefined
-  /** Places this element next to the element with this id, flipping when it doesn't fit. */
-  readonly anchor?: string | undefined
-  readonly side?: "top" | "bottom" | "left" | "right" | undefined
+  /**
+   * Places this element next to the element with this id, or next to a window rect
+   * `[x, y, width, height]` (on a layered element), flipping when it doesn't fit.
+   */
+  readonly anchor?: string | readonly [number, number, number, number] | undefined
+  /** The inline sides are the left and right ones: layered elements sit at the root, which lays out left to right. */
+  readonly side?: "top" | "bottom" | "left" | "right" | "inline-start" | "inline-end" | undefined
   readonly anchorAlign?: "start" | "center" | "end" | undefined
   readonly anchorGap?: number | undefined
   readonly anchorFit?: boolean | undefined
+  /** Flips and shifts an anchored element inside the element with this id instead of the window. */
+  readonly anchorBoundary?: string | undefined
   readonly raise?: boolean | undefined
   /** Out of flow at this offset from the parent's top-left; a layered element's parent is the window. */
   readonly at?: readonly [number, number] | undefined
+  /**
+   * Lays this element and what it holds out in a direction, as HTML's `dir`: `rtl` mirrors rows,
+   * start and end, anchored sides and the keys of sliders and focus groups; `auto` follows the
+   * first strong character of its text. Unset, it takes its parent's.
+   */
+  readonly dir?: "ltr" | "rtl" | "auto" | undefined
+  /** Kept with its state but not drawn: it takes no room, no input and no focus, nor does what it holds. */
+  readonly hidden?: boolean | undefined
+  /** The control a `modal` element focuses when it opens, such as a dialog's Cancel. */
+  readonly autofocus?: boolean | undefined
+  /** The current item of a set (ARIA `aria-current`), such as the link to the page shown. */
+  readonly current?: "page" | "step" | "location" | "date" | "time" | "true" | undefined
+  /**
+   * Arrow keys move focus to the nearest focusable element inside in their direction, by
+   * where it sits; every one stays a Tab stop, and focus stops at the edges.
+   */
+  readonly directionalFocus?: boolean | undefined
+  /** The name a form submits this element's value under. */
+  readonly name?: string | undefined
+  /** The `id` of the form this element belongs to, when it isn't inside it. */
+  readonly form?: string | undefined
+  /** What a named element submits: a string, one entry per string of an array, nothing when unset. */
+  readonly formValue?: string | number | ReadonlyArray<string> | undefined
 }
 
 export interface TextStyle extends Style {
@@ -192,7 +225,12 @@ export interface KeyPayload {
   readonly ctrl: boolean
   readonly alt: boolean
   readonly meta: boolean
+  /** The platform shortcut modifier: Command on macOS, Ctrl elsewhere. */
   readonly mod: boolean
+  /** The key is held and this is the system's auto-repeat. */
+  readonly repeat: boolean
+  /** A text field has focus. */
+  readonly editable: boolean
 }
 
 export interface ValuePayload {
@@ -200,6 +238,7 @@ export interface ValuePayload {
 }
 
 export interface StepPayload {
+  /** Steps: ±1 for an arrow, ±10 for Page Up and Down, ±Infinity for a slider's Home and End. */
   readonly delta: number
 }
 
@@ -219,6 +258,8 @@ export interface DragPayload {
   readonly height: number
   readonly dx: number
   readonly dy: number
+  /** The dragged element lays out right to left, so its start is at its right. */
+  readonly rtl: boolean
 }
 
 /** A secondary press (right-click, Menu key, Shift+F10) at a window point. */
@@ -256,6 +297,12 @@ export interface DropHoverPayload {
   readonly inside: boolean
 }
 
+/** Where an anchored element ended up, after flipping: on its first placement and when it changes. */
+export interface PlacePayload {
+  readonly side: "top" | "bottom" | "left" | "right"
+  readonly align: "start" | "center" | "end"
+}
+
 export interface Events {
   readonly press: PressPayload
   readonly hover: HoverPayload
@@ -271,6 +318,7 @@ export interface Events {
   readonly layout: LayoutPayload
   readonly drop: DropPayload
   readonly drophover: DropHoverPayload
+  readonly place: PlacePayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
@@ -296,11 +344,14 @@ export class Host extends Context.Service<Host, {
   readonly scrollIntoView: (node: RuneNode) => void
   readonly measure: (node: RuneNode) => Promise<Rect | undefined>
   readonly writeClipboard: (text: string) => void
-  readonly readClipboard: () => Promise<string | undefined>
+  /** The clipboard's text, `""` when it holds none. Rejects when the clipboard can't be read. */
+  readonly readClipboard: () => Promise<string>
   readonly openUrl: (url: string) => void
   readonly announce: (text: string, assertive: boolean) => void
   /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
+  /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
+  readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {

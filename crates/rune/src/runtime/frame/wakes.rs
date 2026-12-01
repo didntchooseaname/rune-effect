@@ -20,6 +20,18 @@ impl RuntimeCore {
         self.now_clock()
     }
 
+    /// The window's content size in view points for [`Cx::window_size`]: `self.viewport`, except
+    /// in `App::web_document` page mode where `self.viewport.1` is the overscan canvas band and
+    /// the layout viewport's height is `page.view / zoom`.
+    #[inline]
+    pub(in crate::runtime) fn cx_window_size(&self) -> (f32, f32) {
+        let h = match self.host.page {
+            Some(page) if page.view > 0.0 => page.view / self.host.zoom.k,
+            _ => self.viewport.1,
+        };
+        (self.viewport.0, h)
+    }
+
     /// The window's size in its points and its scale. The view lays out in them over its zoom
     /// ([`Cx::zoom`]), at the scale times the zoom.
     pub fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
@@ -182,6 +194,15 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn schedule_wakes_from(&mut self, now: f64, wakes: impl IntoIterator<Item = std::time::Duration>) {
         self.frame.schedule_wakes_from(now, wakes);
+    }
+
+    /// Schedules an immediate wake at `now_clock()` so an async host callback (such as a
+    /// Wayland `open_url_then` completion) still runs via `covered_wake` if the window's
+    /// `wl_surface.frame` callback stalls while covered.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(crate) fn wake_now(&mut self) {
+        let now = self.now_clock();
+        self.schedule_wakes_from(now, [std::time::Duration::ZERO]);
     }
 
     /// Next requested wake on the unscaled app clock. None lets the shell sleep indefinitely.

@@ -1018,6 +1018,7 @@ dependencies = [
  "rune",
  "rune-effect",
  "rune-effect-build",
+ "rune-effect-platform",
  "wasm-bindgen",
 ]
 
@@ -1028,6 +1029,7 @@ dependencies = [
  "rune",
  "rune-effect",
  "rune-effect-build",
+ "rune-effect-platform",
 ]
 
 [[package]]

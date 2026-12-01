@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
 import { RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Schema } from "effect"
+import { TestClock } from "effect/testing"
 import { UiSchema } from "effect/ui"
 import { ContextMenu } from "../src/ContextMenu.ts"
 import { Menu, type MenuEvents } from "../src/Menu.ts"
@@ -125,7 +126,7 @@ const Page = Rune.component({ name: "Page", model: Model, message: Msg }).make({
 const logOf = (t: { readonly text: (id: string) => string | undefined }) => t.text("log")!.split(" ").filter((s) => s !== "")
 
 describe("Menu", () => {
-  it.live("opens from its trigger, picks items and keeps a checkbox item open", () =>
+  it.effect("opens from its trigger, picks items and keeps a checkbox item open", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       expect(t.prop("file", "hasPopup")).toBe("menu")
@@ -155,7 +156,7 @@ describe("Menu", () => {
       expect(t.prop("file", "focused")).toBe(true)
     }).pipe(Effect.scoped))
 
-  it.live("closes on Escape and outside presses", () =>
+  it.effect("closes on Escape and outside presses", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       yield* t.press("file")
@@ -172,7 +173,7 @@ describe("Menu", () => {
       ])
     }).pipe(Effect.scoped))
 
-  it.live("opens a submenu from its item and closes the whole tree on a pick", () =>
+  it.effect("opens a submenu from its item and closes the whole tree on a pick", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       yield* t.press("file")
@@ -194,7 +195,7 @@ describe("Menu", () => {
       ])
     }).pipe(Effect.scoped))
 
-  it.live("closes a submenu with ArrowLeft and when another parent item is highlighted", () =>
+  it.effect("closes a submenu with ArrowLeft and when another parent item is highlighted", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       yield* t.press("file")
@@ -216,7 +217,7 @@ describe("Menu", () => {
 })
 
 describe("ContextMenu", () => {
-  it.live("opens at the pointer and anchors its popup to that point", () =>
+  it.effect("opens at the pointer and anchors its popup to that point", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       expect(t.prop("area", "focusable")).toBe(true)
@@ -233,7 +234,7 @@ describe("ContextMenu", () => {
 })
 
 describe("Menubar", () => {
-  it.live("switches menus on hover while one is open", () =>
+  it.effect("switches menus on hover while one is open", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       expect(t.prop("bar", "role")).toBe("menubar")
@@ -274,7 +275,7 @@ const Overlays = Rune.component({
     h.col.children(
       Drawer(h, {
         props: { open: model.drawer, swipeDirection: "down" },
-        onEmit: (e) => Overlay.Opened({ what: "drawer", open: e._tag === "RequestedOpen", reason: e.reason }),
+        onEmit: (e) => (e._tag === "Snapped" ? undefined : Overlay.Opened({ what: "drawer", open: e._tag === "RequestedOpen", reason: e.reason })),
         view: (drawer) =>
           h.col.children(
             drawer.trigger(h.row.style({ id: "drawer-trigger" })),
@@ -318,15 +319,15 @@ const overlayLog = (t: { readonly text: (id: string) => string | undefined }) =>
 
 const drag = (phase: "down" | "move" | "up", dy: number) => ({ phase, x: 0, y: 0, width: 300, height: 200, dx: 0, dy })
 
-const wait = (ms: number) => Effect.sleep(`${ms} millis`)
+const wait = (ms: number) => Effect.andThen(TestClock.adjust(`${ms} millis`), RuneTest.settle)
 
 describe("Drawer", () => {
-  it.live("opens from its trigger and follows a swipe that closes it past a threshold", () =>
+  it.effect("opens from its trigger and follows a swipe that closes it past a threshold", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Overlays, {})
       expect(t.prop("drawer-trigger", "hasPopup")).toBe("dialog")
       yield* t.press("drawer-trigger")
-      expect(t.prop("drawer-backdrop", "modal")).toBe(true)
+      expect(t.prop("drawer-popup", "modal")).toBe(true)
       expect(t.prop("drawer-backdrop", "justify")).toBe("end")
       expect(t.prop("drawer-popup", "role")).toBe("dialog")
       expect(t.prop("drawer-popup", "labelledBy")).toMatch(/-title$/)
@@ -338,13 +339,13 @@ describe("Drawer", () => {
       yield* t.emitTo(popup, "drag", drag("up", 120))
       expect(t.find("drawer-popup")).toBeUndefined()
       yield* t.emitTo(t.find("drawer-edge")!, "drag", drag("up", -60))
-      yield* t.emitTo(t.find("drawer-backdrop")!, "dismiss", { reason: "escape" })
+      yield* t.emitTo(t.find("drawer-popup")!, "dismiss", { reason: "escape" })
       expect(overlayLog(t)).toEqual(["drawer:open:trigger-press", "drawer:close:swipe", "drawer:open:swipe", "drawer:close:escape-key"])
     }).pipe(Effect.scoped))
 })
 
 describe("PreviewCard", () => {
-  it.live("opens on hover, stays open while the pointer is on the card, and closes after it leaves", () =>
+  it.effect("opens on hover, stays open while the pointer is on the card, and closes after it leaves", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Overlays, {})
       expect(t.prop("card-link", "role")).toBe("link")
@@ -365,7 +366,7 @@ describe("PreviewCard", () => {
 })
 
 describe("NavigationMenu", () => {
-  it.live("opens panels on press and hover, switches between triggers and closes on a link", () =>
+  it.effect("opens panels on press and hover, switches between triggers and closes on a link", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Overlays, {})
       expect(t.prop("nav", "role")).toBe("navigation")

@@ -7,8 +7,10 @@ import * as Renderer from "effect/ui/Renderer"
 import type * as View from "effect/ui/View"
 import { RuneNode } from "./internal/node.ts"
 import { answer, events as eventIds, props as propIds, tags as tagIds } from "./internal/protocol.ts"
+import { formEntries, formProps, type FormTree } from "./internal/formData.ts"
 import { installed, type Transport } from "./internal/transport.ts"
 import * as Rune from "./Rune.ts"
+import * as RuneCommand from "./RuneCommand.ts"
 import * as RuneSubscription from "./RuneSubscription.ts"
 
 export type { Transport } from "./internal/transport.ts"
@@ -28,6 +30,7 @@ export const makeHost = (transport: Transport): {
   const root = new RuneNode(ROOT, "view")
   const nodes = new Map<number, RuneNode>([[ROOT, root]])
   const removed = new Set<RuneNode>()
+  const containers = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
     nodes.set(n.id, n)
@@ -62,6 +65,10 @@ export const makeHost = (transport: Transport): {
   })
 
   const setProp = (n: RuneNode, name: string, value: unknown) => {
+    if (formProps.has(name)) {
+      if (value === undefined) delete n.fields?.[name]
+      else (n.fields ??= {})[name] = value
+    }
     const id = (propIds as Record<string, number>)[name]
     if (id !== undefined) transport.prop(n.id, id, value)
     else transport.propNamed(n.id, name, value)
@@ -87,6 +94,7 @@ export const makeHost = (transport: Transport): {
     createContainer() {
       const n = new RuneNode(nextId++, undefined, "container")
       nodes.set(n.id, n)
+      containers.add(n)
       transport.createContainer(n.id)
       return n
     },
@@ -129,6 +137,14 @@ export const makeHost = (transport: Transport): {
     commit() {
       for (const n of removed) if (n.parent === undefined) forget(n)
       removed.clear()
+      // The renderer makes a new container for each park and never reuses one, so an empty
+      // container holds nothing it will ask for again.
+      for (const n of containers) {
+        if (n.first !== undefined) continue
+        containers.delete(n)
+        nodes.delete(n.id)
+        transport.releaseContainer(n.id)
+      }
       transport.commit()
     },
     head(head: { readonly title?: string | undefined } | undefined) {
@@ -140,7 +156,9 @@ export const makeHost = (transport: Transport): {
 
 const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents => {
   const listeners = new Map<string, Set<(payload: any, preventDefault: () => void) => void>>()
+  const last = new Map<string, any>()
   transport.listen((event, payload) => {
+    if (event !== "keydown") last.set(event, { ...(payload as object), defaultPrevented: false })
     let prevented = false
     const preventDefault = () => {
       prevented = true
@@ -156,8 +174,18 @@ const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents =
       set.add(listener)
       listeners.set(event, set)
       return () => void set.delete(listener)
-    }
+    },
+    last: (event) => last.get(event)
   }
+}
+
+const runeTree: FormTree<RuneNode> = {
+  parent: (n) => n.parent,
+  *children(n) {
+    for (let c = n.first; c !== undefined; c = c.next) yield c
+  },
+  tag: (n) => n.tag,
+  prop: (n, name) => n.fields?.[name]
 }
 
 const makeContext = (transport: Transport): {
@@ -177,9 +205,11 @@ const makeContext = (transport: Transport): {
       readClipboard: () => transport.paste(),
       openUrl: (url) => transport.openUrl(url),
       announce: (text, assertive) => transport.announce(text, assertive),
-      scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth)
+      scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth),
+      formData: (node) => formEntries(runeTree, node)
     }),
-    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport))
+    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport)),
+    Context.add(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody)
   )
   return { context, root }
 }
@@ -203,7 +233,8 @@ export interface MountOptions<V extends View.Elements, RF, Events> {
 export const layer = (transport?: Transport | undefined): Layer.Layer<Renderer.Renderer | Rune.Host> =>
   Layer.effectContext(Effect.sync(() => makeContext(transport ?? defaultTransport()).context))
 
-export const mount = <
+/** Mounts `component` for the life of the current Scope and returns its root. */
+export const mountEffect = <
   Name extends string,
   Props,
   Model,
@@ -227,6 +258,24 @@ export const mount = <
     )
   }) as any
 
+/** A Layer that keeps `component` mounted while it is alive. */
+export const mount = <
+  Name extends string,
+  Props,
+  Model,
+  Msg,
+  Events,
+  R,
+  V extends View.Elements,
+  RF = never,
+  RP = never
+>(
+  component: Component.Members<Name, Props, Model, Msg, Events, R, V, any>,
+  props: Component.PropsInput<Props, never, RP>,
+  options?: MountOptions<V, RF, Events> | undefined
+): Layer.Layer<never, never, Exclude<R | RF | RP, Rune.Host>> =>
+  Layer.effectDiscard(mountEffect(component, props, options)) as any
+
 export const run = <
   Name extends string,
   Props,
@@ -242,4 +291,4 @@ export const run = <
   props: Component.PropsInput<Props, never, RP>,
   options?: MountOptions<V, RF, Events> | undefined
 ): Effect.Effect<never, never, Exclude<R | RF | RP, Rune.Host>> =>
-  Effect.scoped(Effect.andThen(mount(component, props, options), Effect.never)) as any
+  Effect.scoped(Effect.andThen(mountEffect(component, props, options), Effect.never)) as any

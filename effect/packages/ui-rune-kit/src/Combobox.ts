@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug, valuesOf } from "./internal/listbox.ts"
-import { heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading, toggled } from "./internal/parts.ts"
+import { formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading, toggled } from "./internal/parts.ts"
 
 export const ComboboxFilterMode = FilterMode
 export type ComboboxFilterMode = FilterMode
@@ -56,6 +56,8 @@ export const ComboboxProps = Schema.Struct({
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String),
+  form: Schema.optional(Schema.String),
   id: Schema.optional(Schema.String)
 })
 export type ComboboxProps = typeof ComboboxProps.Type
@@ -222,6 +224,7 @@ export const Combobox = Rune.component({
             controls: listId,
             labelledBy: labelId,
             disabled,
+            ...formField(props.name, props.form, props.multiple === true ? values : values[0] ?? ""),
             ...(highlighted === null ? {} : { activeDescendant: itemId(highlighted) }),
             ...(props.placeholder === undefined ? {} : { placeholder: props.placeholder })
           }).value(props.inputValue)

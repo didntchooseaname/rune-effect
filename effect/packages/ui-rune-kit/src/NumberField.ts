@@ -2,7 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { clamp, layout, type LayoutTag, ownId, reading, targets } from "./internal/parts.ts"
+import { clamp, formField, layout, type LayoutTag, ownId, reading, targets } from "./internal/parts.ts"
 
 /** The formatting options the embedded engine can honor without `Intl`. */
 export const NumberFieldFormat = Schema.Struct({
@@ -23,7 +23,9 @@ export const NumberFieldProps = Schema.Struct({
   format: Schema.optional(NumberFieldFormat),
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
-  required: Schema.optional(Schema.Boolean)
+  required: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String),
+  form: Schema.optional(Schema.String)
 })
 export type NumberFieldProps = typeof NumberFieldProps.Type
 
@@ -218,6 +220,7 @@ export const NumberField = Rune.component({
             id,
             role: "spinbutton",
             disabled: r.disabled,
+            ...formField(p.props.name, p.props.form, value === null ? "" : String(value)),
             ...(value !== null && Number.isFinite(r.min) && Number.isFinite(r.max) ? { range: [value, r.min, r.max] as const, step: r.step } : {})
           }).value(inputValue)
           return interactive

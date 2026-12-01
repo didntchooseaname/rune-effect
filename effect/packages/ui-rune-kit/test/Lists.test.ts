@@ -53,7 +53,7 @@ describe("windowOf", () => {
 })
 
 describe("VirtualList", () => {
-  it.live("draws the items in view with room for the rest", () =>
+  it.effect("draws the items in view with room for the rest", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Feed, {})
       expect(t.prop("list", "role")).toBe("list")
@@ -73,7 +73,7 @@ describe("VirtualList", () => {
       expect(t.text("range")).toBe("995-999 end")
     }).pipe(Effect.scoped))
 
-  it.live("scrolls to an index when asked", () =>
+  it.effect("scrolls to an index when asked", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Feed, {})
       const viewport = t.find("viewport")!
@@ -141,7 +141,7 @@ const Chores = Rune.component({ name: "Chores", model: Schema.Array(Schema.Strin
 const keyOf = (key: string) => ({ key, shift: false, ctrl: false, alt: false, meta: false, mod: false })
 
 describe("SortableList", () => {
-  it.live("moves a row with its handle and the keyboard", () =>
+  it.effect("moves a row with its handle and the keyboard", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Chores, {})
       expect(t.prop("chores", "role")).toBe("list")
@@ -164,7 +164,7 @@ describe("SortableList", () => {
       expect(t.text("order")).toBe("plants,dishes,trash,laundry")
     }).pipe(Effect.scoped))
 
-  it.live("moves a row dragged by the pointer", () =>
+  it.effect("moves a row dragged by the pointer", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Chores, {})
       const row = t.find("chore-dishes")!
@@ -180,7 +180,7 @@ describe("SortableList", () => {
 })
 
 describe("VirtualGrid", () => {
-  it.live("windows rows and columns from the scroll", () =>
+  it.effect("windows rows and columns from the scroll", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Sheet, {})
       expect(t.prop("sheet", "scrollX")).toBe(true)

@@ -16,7 +16,7 @@ fn table(names: impl Iterator<Item = &'static str>) -> String {
 
 /// A bundle that drives the bridge directly: `el(id, tag, parent, props, events)` and a log of
 /// every dispatched event.
-fn bundle(body: &str) -> &'static str {
+pub(crate) fn bundle(body: &str) -> &'static str {
     let src = format!(
         "const T = {}, P = {}, E = {};\n\
          const r = globalThis.__rune;\n\
@@ -39,7 +39,7 @@ fn bundle(body: &str) -> &'static str {
     Box::leak(src.into_boxed_str())
 }
 
-fn runtime(body: &str) -> Runtime<EffectUi> {
+pub(crate) fn runtime(body: &str) -> Runtime<EffectUi> {
     let mut app = crate::App::new("test", (400.0, 400.0), bundle(body));
     app.options = Options { clock: ClockMode::Manual, ..Options::default() };
     let mut rt = App::new(crate::spec(app)).headless_runtime((400.0, 400.0), Env::new(false, 1.0));
@@ -48,22 +48,22 @@ fn runtime(body: &str) -> Runtime<EffectUi> {
     rt
 }
 
-fn settle(rt: &mut Runtime<EffectUi>) {
+pub(crate) fn settle(rt: &mut Runtime<EffectUi>) {
     rt.frame(0.0);
     for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
 }
 
-fn js(rt: &Runtime<EffectUi>, expr: &str) -> String {
+pub(crate) fn js(rt: &Runtime<EffectUi>, expr: &str) -> String {
     rt.state.engine().enter(|ctx| ctx.eval::<String, _>(format!("String({expr})"))).expect("evaluates")
 }
 
-fn last(event: &str, field: &str) -> String {
+pub(crate) fn last(event: &str, field: &str) -> String {
     format!("log.filter((e) => e.event === {event:?}).at(-1)?.payload?.{field}")
 }
 
-fn rect(rt: &Runtime<EffectUi>, key: &str) -> [f32; 4] {
+pub(crate) fn rect(rt: &Runtime<EffectUi>, key: &str) -> [f32; 4] {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no `{key}`")).rect
 }
 
@@ -238,6 +238,57 @@ fn scroll_to_moves_a_viewport_instantly() {
     assert_eq!(js(&rt, &last("scroll", "y")), "120", "the viewport around node 2 scrolled");
 }
 
+#[test]
+fn a_layer_coming_in_keeps_a_scrolled_view_where_it_was() {
+    let mut rt = runtime(
+        r#"el(1, "scroll", 0, { id: "list", w: 200, h: 100 }, []);
+        el(2, "col", 1, { id: "content", w: 200, h: 400 }, []);
+        el(3, "row", 0, { id: "open", w: 50, h: 20 }, ["press"]);
+        r.register((id, event) => {
+          if (event === "press") { el(4, "view", 0, { id: "popup", layer: true, w: 40, h: 40 }, []); r.commit() }
+          return 1
+        });"#,
+    );
+    let (x, y) = rt.find("list").expect("list");
+    rt.wheel(x, y, -60.0);
+    settle(&mut rt);
+    let scrolled = rect(&rt, "content")[1];
+    assert!(scrolled < 0.0, "scrolled: {scrolled}");
+    let (x, y) = rt.find("open").expect("open");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(rt.find("popup").is_some(), "the layer came in");
+    assert_eq!(rect(&rt, "content")[1], scrolled);
+}
+
+#[test]
+fn tab_enters_a_focus_group_on_its_tab_stop() {
+    let mut rt = runtime(
+        r#"el(1, "row", 0, { id: "group", focusGroup: true, role: "grid" }, []);
+        el(2, "view", 1, { id: "a", w: 20, h: 20, focusable: true }, []);
+        el(3, "view", 1, { id: "b", w: 20, h: 20, focusable: true, tabStop: true }, []);
+        el(4, "view", 1, { id: "c", w: 20, h: 20, focusable: true }, []);"#,
+    );
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    settle(&mut rt);
+    let focused: Vec<_> = rt.elements().into_iter().filter(|e| e.focused).filter_map(|e| e.key).collect();
+    assert_eq!(focused, ["b"]);
+}
+
+#[test]
+fn a_read_only_input_refuses_typing() {
+    let mut rt = runtime(r#"el(1, "input", 0, { id: "field", w: 200, h: 30, value: "kept", readOnly: true }, ["input"]);"#);
+    let (x, y) = rt.find("field").expect("field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    rt.key(rune::KeyEvent { key: rune::Key::Text("ab".into()), mods: rune::Mods::default() });
+    settle(&mut rt);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'input').length"), "0");
+    assert_eq!(rt.elements().into_iter().find(|e| e.key.as_deref() == Some("field")).and_then(|e| e.text).as_deref(), Some("kept"));
+}
+
 mod window_events {
     use rune::Env;
 
@@ -266,6 +317,6 @@ mod window_events {
         for _ in 0..4 {
             rt.frame(0.05);
         }
-        assert_eq!(seen(&rt), "resize appearance reducedmotion");
+        assert_eq!(seen(&rt), "resize appearance reducedmotion keyboard");
     }
 }

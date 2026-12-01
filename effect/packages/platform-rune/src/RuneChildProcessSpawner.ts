@@ -162,38 +162,24 @@ const make = Effect.gen(function*() {
       : shellCommand(shell, cmd.command, platform)
     const group = platform !== "win32" && options.detached !== false
 
-    const spawned = yield* Effect.try({
-      try: () =>
-        n.process.spawn({ command, args, cwd, env, stdin: stdinIo, stdout: stdoutIo, stderr: stderrIo, group }),
-      catch: failure(cmd, "spawn")
-    })
-    const pid = spawned.pid
-    const exitSignal = Deferred.makeUnsafe<RawExit, PlatformError.PlatformError>()
-    spawned.exit.then(
-      (status) => Deferred.doneUnsafe(exitSignal, Exit.succeed(status)),
-      (cause) => Deferred.doneUnsafe(exitSignal, Exit.fail(failure(cmd, "exitCode")(cause)))
-    )
-    let referenced = true
-
-    const signal = (name: ChildProcess.Signal) =>
-      Effect.suspend(() => {
-        if (Deferred.isDoneUnsafe(exitSignal) && !group) return Effect.void
-        return Effect.try({
-          try: () => {
-            try {
-              n.process.kill(pid, name, group)
-            } catch (cause) {
-              if (!group) throw cause
-              // The group may be gone while the leader lingers, or the reverse.
-              if (!Deferred.isDoneUnsafe(exitSignal)) n.process.kill(pid, name, false)
-            }
-          },
-          catch: failure(cmd, "kill")
+    const control = (pid: number, exitSignal: Deferred.Deferred<RawExit, PlatformError.PlatformError>) => {
+      const signal = (name: ChildProcess.Signal) =>
+        Effect.suspend(() => {
+          if (Deferred.isDoneUnsafe(exitSignal) && !group) return Effect.void
+          return Effect.try({
+            try: () => {
+              try {
+                n.process.kill(pid, name, group)
+              } catch (cause) {
+                if (!group) throw cause
+                // The group may be gone while the leader lingers, or the reverse.
+                if (!Deferred.isDoneUnsafe(exitSignal)) n.process.kill(pid, name, false)
+              }
+            },
+            catch: failure(cmd, "kill")
+          })
         })
-      })
-
-    const kill = (killOptions?: ChildProcess.KillOptions) =>
-      Effect.gen(function*() {
+      const kill = Effect.fnUntraced(function*(killOptions?: ChildProcess.KillOptions) {
         yield* signal(killOptions?.killSignal ?? options.killSignal ?? "SIGTERM")
         const forceAfter = killOptions?.forceKillAfter ?? options.forceKillAfter
         if (forceAfter !== undefined) {
@@ -202,15 +188,40 @@ const make = Effect.gen(function*() {
         }
         yield* Effect.asVoid(Deferred.await(exitSignal))
       })
+      return { signal, kill }
+    }
 
     const inputScope = Scope.makeUnsafe()
-    yield* Effect.addFinalizer((exit) =>
-      Effect.gen(function*() {
+    let referenced = true
+    const { exitSignal, spawned } = yield* Effect.acquireRelease(
+      Effect.try({
+        try: () => {
+          const spawned = n.process.spawn({
+            command,
+            args,
+            cwd,
+            env,
+            stdin: stdinIo,
+            stdout: stdoutIo,
+            stderr: stderrIo,
+            group
+          })
+          const exitSignal = Deferred.makeUnsafe<RawExit, PlatformError.PlatformError>()
+          spawned.exit.then(
+            (status) => Deferred.doneUnsafe(exitSignal, Exit.succeed(status)),
+            (cause) => Deferred.doneUnsafe(exitSignal, Exit.fail(failure(cmd, "exitCode")(cause)))
+          )
+          return { spawned, exitSignal }
+        },
+        catch: failure(cmd, "spawn")
+      }),
+      Effect.fnUntraced(function*({ exitSignal, spawned }, exit) {
         yield* Scope.close(inputScope, exit)
         for (const id of [spawned.stdin, spawned.stdout, spawned.stderr]) {
           if (id !== undefined) n.stream.close(id)
         }
         if (!referenced) return
+        const { kill, signal } = control(spawned.pid, exitSignal)
         if (Deferred.isDoneUnsafe(exitSignal)) {
           if (group) yield* Effect.ignore(signal(options.killSignal ?? "SIGTERM"))
           return
@@ -218,6 +229,8 @@ const make = Effect.gen(function*() {
         yield* Effect.ignore(kill())
       })
     )
+    const pid = spawned.pid
+    const { kill } = control(pid, exitSignal)
 
     const pipeline = parent ?? makePipeline()
     const onError = (name: string) => failure(cmd, name)

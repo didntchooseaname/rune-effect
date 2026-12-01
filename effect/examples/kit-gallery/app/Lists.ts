@@ -6,10 +6,10 @@ import { VirtualGrid } from "@effect/ui-rune-kit/VirtualGrid"
 import { VirtualList, type VirtualListScrollTo } from "@effect/ui-rune-kit/VirtualList"
 import { button, card } from "./ui.ts"
 
-const Msg = UiSchema.TaggedEnum({
-  Scrolled: { first: Schema.Number, last: Schema.Number },
-  Jump: {},
-  Reordered: { from: Schema.Number, to: Schema.Number }
+const ListsMessage = UiSchema.TaggedEnum({
+  ScrolledInboxList: { first: Schema.Number, last: Schema.Number },
+  PressedJump: {},
+  ReorderedChoresList: { from: Schema.Number, to: Schema.Number }
 })
 
 const COUNT = 10000
@@ -18,13 +18,13 @@ const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 export const Lists = Rune.component({
   name: "Lists",
   model: Schema.Struct({ first: Schema.Number, last: Schema.Number, jumps: Schema.Number, chores: Schema.Array(Schema.String) }),
-  message: Msg
+  message: ListsMessage
 }).make({
   init: () => ({ first: 0, last: 0, jumps: 0, chores: ["Dishes", "Laundry", "Plants", "Trash"] }),
   update: {
-    Scrolled: ($, m) => $.evolve({ first: () => m.first, last: () => m.last }),
-    Jump: ($) => $.evolve({ jumps: (n) => n + 1 }),
-    Reordered: ($, m) =>
+    ScrolledInboxList: ($, m) => $.evolve({ first: () => m.first, last: () => m.last }),
+    PressedJump: ($) => $.evolve({ jumps: (n) => n + 1 }),
+    ReorderedChoresList: ($, m) =>
       $.evolve({
         chores: (chores) => {
           const next = [...chores]
@@ -42,7 +42,7 @@ export const Lists = Rune.component({
       card(h, "SORTABLE LIST").children(
         SortableList(h, {
           props: { items: model.chores },
-          onEmit: { Reordered: ({ from, to }) => Msg.Reordered({ from, to }) },
+          onEmit: { Reordered: ({ from, to }) => ListsMessage.ReorderedChoresList({ from, to }) },
           view: (sort) =>
             h.col.style({ gap: 6 }).children(
               sort.list(h.col.style({ gap: 2, label: "Chores" })).children(
@@ -81,11 +81,11 @@ export const Lists = Rune.component({
           h.text.style({ id: "list-range", grow: 1, color: "text-secondary", size: 11 }).children(
             `Showing ${model.first + 1} to ${model.last + 1} of ${COUNT}`
           ),
-          button(h, "list-jump").on("press", Msg.Jump()).children(h.text("Go to 5001"))
+          button(h, "list-jump").on("press", ListsMessage.PressedJump()).children(h.text("Go to 5001"))
         ),
         VirtualList(h, {
           props: { count: COUNT, itemSize: 28, ...(scrollTo === undefined ? {} : { scrollTo }) },
-          onEmit: { Scrolled: ({ first, last }) => Msg.Scrolled({ first, last }) },
+          onEmit: { Scrolled: ({ first, last }) => ListsMessage.ScrolledInboxList({ first, last }) },
           view: (list) =>
             list.viewport(h.scroll.style({ id: "list-viewport", h: 160, radius: 6, border: "separator" })).children(
               list.list(h.col).children(

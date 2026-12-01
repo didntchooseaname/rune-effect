@@ -1,4 +1,5 @@
 export * as RuneChildProcessSpawner from "./RuneChildProcessSpawner.ts"
+export * as RuneDevTools from "./RuneDevTools.ts"
 export * as RuneFileSystem from "./RuneFileSystem.ts"
 export * as RuneHttpClient from "./RuneHttpClient.ts"
 export * as RuneKeyValueStore from "./RuneKeyValueStore.ts"

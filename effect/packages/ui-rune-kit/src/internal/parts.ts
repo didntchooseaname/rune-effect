@@ -53,6 +53,17 @@ export const reading = <Tag extends string, A, R>(
   read: (builder: object) => A
 ): View.Part<Tag, [], R> => ((builder: any) => part(builder, read(builder))) as View.Part<Tag, [], R>
 
+/**
+ * The form props of an element a `Form` gets a value from: `name` and `form` when the component
+ * has a `name`, and the `formValue` it submits.
+ */
+export const formField = (
+  name: string | undefined,
+  form: string | undefined,
+  value: string | ReadonlyArray<string> | undefined
+): { readonly name?: string; readonly form?: string; readonly formValue?: string | ReadonlyArray<string> } =>
+  name === undefined ? {} : { name, ...(form === undefined ? {} : { form }), ...(value === undefined ? {} : { formValue: value }) }
+
 /** Toggles `item` in `value`: alone unless `multiple`, appended or removed otherwise. */
 export const toggled = (value: ReadonlyArray<string>, item: string, on: boolean, multiple: boolean): ReadonlyArray<string> =>
   !on ? value.filter((v) => v !== item) : !multiple ? [item] : value.includes(item) ? value : [...value, item]
@@ -69,3 +80,11 @@ export type Indexed<Tag extends string, R = never> =
 
 export const indexed = <Tag extends string, R>(part: View.Part<Tag, [index: number], R>): Indexed<Tag, R> =>
   ((options: { readonly element: any; readonly index: number }) => part(options.element, options.index)) as Indexed<Tag, R>
+
+/**
+ * A part drawn while `open`, or kept drawn and `hidden` while closed with `keepMounted`, and
+ * `undefined` otherwise, as effect/ui/kit's panels and portals are.
+ */
+export const mounted = <Tag extends string, R>(part: View.Part<Tag, [hidden: boolean], R>, open: boolean, keepMounted: boolean) =>
+<B extends View.PartTarget<Tag>>(builder: B): ReturnType<B["attr"]> | undefined =>
+  open || keepMounted ? part(builder, !open) : undefined

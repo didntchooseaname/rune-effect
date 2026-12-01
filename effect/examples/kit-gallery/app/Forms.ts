@@ -4,13 +4,13 @@ import { Rune } from "@effect/ui-rune"
 import { Field, Fieldset, Form, Input, NumberField, OTPField, Switch } from "@effect/ui-rune-kit"
 import { button, card } from "./ui.ts"
 
-const Msg = UiSchema.TaggedEnum({
-  Email: { value: Schema.String },
-  Quantity: { value: Schema.NullOr(Schema.Number) },
-  Code: { value: Schema.String },
-  Verified: {},
-  Gift: { checked: Schema.Boolean },
-  Saved: { fields: Schema.Record(Schema.String, Schema.String) }
+const FormsMessage = UiSchema.TaggedEnum({
+  UpdatedEmailInput: { value: Schema.String },
+  UpdatedQuantityField: { value: Schema.NullOr(Schema.Number) },
+  UpdatedCodeField: { value: Schema.String },
+  CompletedCodeField: {},
+  ToggledGiftSwitch: { checked: Schema.Boolean },
+  SubmittedOrderForm: { fields: Schema.Record(Schema.String, Schema.String) }
 })
 
 const inputStyle = { h: 30, px: 8, radius: 6, border: "separator", fill: "bg" } as const
@@ -25,24 +25,24 @@ export const Forms = Rune.component({
     gift: Schema.Boolean,
     saved: Schema.String
   }),
-  message: Msg
+  message: FormsMessage
 }).make({
   init: () => ({ email: "", quantity: 1, code: "", verified: false, gift: false, saved: "" }),
   update: {
-    Email: ($, m) => $.evolve({ email: () => m.value }),
-    Quantity: ($, m) => $.evolve({ quantity: () => m.value }),
-    Code: ($, m) => $.evolve({ code: () => m.value, verified: () => false }),
-    Verified: ($) => $.evolve({ verified: () => true }),
-    Gift: ($, m) => $.evolve({ gift: () => m.checked }),
-    Saved: ($, m) => $.evolve({ saved: () => Object.entries(m.fields).map(([k, v]) => `${k}=${v}`).join(" ") })
+    UpdatedEmailInput: ($, m) => $.evolve({ email: () => m.value }),
+    UpdatedQuantityField: ($, m) => $.evolve({ quantity: () => m.value }),
+    UpdatedCodeField: ($, m) => $.evolve({ code: () => m.value, verified: () => false }),
+    CompletedCodeField: ($) => $.evolve({ verified: () => true }),
+    ToggledGiftSwitch: ($, m) => $.evolve({ gift: () => m.checked }),
+    SubmittedOrderForm: ($, m) => $.evolve({ saved: () => Object.entries(m.fields).map(([k, v]) => `${k}=${v}`).join(" ") })
   },
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
       Form(h, {
-        onEmit: { Submitted: ({ fields }) => Msg.Saved({ fields }) },
+        onEmit: { Submitted: ({ fields }) => FormsMessage.SubmittedOrderForm({ fields }) },
         view: (form) =>
           card(h, "FIELD, FIELDSET AND FORM").children(
-            form.root(h.col.style({ gap: 10 })).children(
+            form.root(h.col.style({ id: "order-form", gap: 10 })).children(
               Field(h, {
                 props: { id: "email", invalid: model.email !== "" && !model.email.includes("@"), described: true },
                 view: (field) =>
@@ -52,7 +52,7 @@ export const Forms = Rune.component({
                       element: Input(h, {
                         element: field.control(h.input.style({ ...inputStyle, placeholder: "you@example.com" })),
                         props: { value: model.email },
-                        onUpdate: ({ value }) => Msg.Email({ value })
+                        onUpdate: ({ value }) => FormsMessage.UpdatedEmailInput({ value })
                       }),
                       name: "email"
                     }),
@@ -61,8 +61,8 @@ export const Forms = Rune.component({
                   )
               }),
               Switch(h, {
-                props: { checked: model.gift },
-                onToggle: ({ checked }) => Msg.Gift({ checked }),
+                props: { checked: model.gift, name: "gift" },
+                onToggle: ({ checked }) => FormsMessage.ToggledGiftSwitch({ checked }),
                 view: (s) =>
                   h.row.style({ gap: 8, align: "center" }).children(
                     s.root(h.row.style({ id: "gift", label: "Ship as a gift", w: 34, h: 20, radius: 10, pad: 2, fill: s.checked ? "accent" : "control-off", justify: s.checked ? "end" : "start" }))
@@ -95,8 +95,8 @@ export const Forms = Rune.component({
       }),
       card(h, "NUMBER FIELD").children(
         NumberField(h, {
-          props: { value: model.quantity, min: 1, max: 9 },
-          onEmit: { Updated: ({ value }) => Msg.Quantity({ value }), Committed: () => undefined },
+          props: { value: model.quantity, min: 1, max: 9, name: "quantity", form: "order-form" },
+          onEmit: { Updated: ({ value }) => FormsMessage.UpdatedQuantityField({ value }), Committed: () => undefined },
           view: (n) =>
             n.root(h.row.style({ gap: 8, align: "center" })).children(
               n.scrubArea({ element: h.text.style({ weight: "medium" }), pixelSensitivity: 8 }).children("Quantity"),
@@ -112,7 +112,7 @@ export const Forms = Rune.component({
       card(h, "ONE-TIME CODE").children(
         OTPField(h, {
           props: { value: Redacted.make(model.code), length: 6, id: "code" },
-          onEmit: { Updated: ({ value }) => Msg.Code({ value: Redacted.value(value) }), Completed: () => Msg.Verified(), Rejected: () => undefined },
+          onEmit: { Updated: ({ value }) => FormsMessage.UpdatedCodeField({ value: Redacted.value(value) }), Completed: () => FormsMessage.CompletedCodeField(), Rejected: () => undefined },
           view: (otp) =>
             otp.root(h.row.style({ gap: 6, label: "Verification code" })).children(
               ...Array.from({ length: otp.length }, (_, index) =>
