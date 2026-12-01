@@ -63,7 +63,7 @@ describe("RuneCommand and RuneSubscription", () => {
   it.live("routes window events to subscriptions and prevents matched shortcuts", () =>
     Effect.gen(function*() {
       const rec = recording()
-      yield* RuneHost.mount(App, {}, { transport: rec.transport })
+      yield* RuneHost.mountEffect(App, {}, { transport: rec.transport })
       yield* settle
       const key = { key: "S", shift: false, ctrl: true, alt: false, meta: false, mod: true }
       expect(rec.emit("keydown", key)).toBe(answer.prevented)
@@ -77,7 +77,7 @@ describe("RuneCommand and RuneSubscription", () => {
   it.live("runs host commands against refs and the clipboard", () =>
     Effect.gen(function*() {
       const rec = recording()
-      const root = yield* RuneHost.mount(App, {}, { transport: rec.transport })
+      const root = yield* RuneHost.mountEffect(App, {}, { transport: rec.transport })
       yield* settle
       const input = rec.ops.find((op) => op[0] === "create" && op[2] === 6)![1] as number
       rec.setRect(input, { x: 0, y: 0, width: 120, height: 24 })
@@ -113,7 +113,7 @@ describe("RuneCommand.scrollTo", () => {
   it.live("asks the host to scroll the referenced viewport", () =>
     Effect.gen(function*() {
       const rec = recording()
-      const root = yield* RuneHost.mount(Scroller, {}, { transport: rec.transport })
+      const root = yield* RuneHost.mountEffect(Scroller, {}, { transport: rec.transport })
       yield* settle
       const scroll = rec.ops.find((op) => op[0] === "create" && op[2] === 3)![1] as number
       root.send(ScrollMsg.Jump())

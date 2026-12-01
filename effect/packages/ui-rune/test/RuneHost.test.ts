@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
-import { Effect, Schema } from "effect"
+import { Effect, Exit, Layer, Schema, Scope } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune, RuneHost } from "../src/index.ts"
 import { answer, events, props, tags } from "../src/internal/protocol.ts"
@@ -33,7 +33,7 @@ describe("RuneHost", () => {
   it.live("mounts a tree as operations and routes events to handlers", () =>
     Effect.gen(function*() {
       const rec = recording()
-      yield* RuneHost.mount(Counter, {}, { transport: rec.transport })
+      yield* RuneHost.mountEffect(Counter, {}, { transport: rec.transport })
       yield* settle
       const created = rec.ops.filter((op) => op[0] === "create").map((op) => op[2])
       expect(created).toEqual([tags.col, tags.text, tags.row, tags.text, tags.input])
@@ -53,7 +53,7 @@ describe("RuneHost", () => {
   it.live("re-sends a controlled value after an input event", () =>
     Effect.gen(function*() {
       const rec = recording()
-      yield* RuneHost.mount(Counter, {}, { transport: rec.transport })
+      yield* RuneHost.mountEffect(Counter, {}, { transport: rec.transport })
       yield* settle
       const input = rec.ops.find((op) => op[0] === "create" && op[2] === tags.input)![1] as number
       rec.ops.length = 0
@@ -63,10 +63,23 @@ describe("RuneHost", () => {
       expect(rec.send(999, "press")).toBe(0)
     }).pipe(Effect.scoped))
 
+  it.live("mount keeps the tree mounted while its Layer is alive", () =>
+    Effect.gen(function*() {
+      const rec = recording()
+      const scope = yield* Scope.make()
+      yield* Layer.buildWithScope(RuneHost.mount(Counter, {}, { transport: rec.transport }), scope)
+      yield* settle
+      const created = rec.ops.filter((op) => op[0] === "create").map((op) => op[1])
+      expect(created).toHaveLength(5)
+      yield* Scope.close(scope, Exit.void)
+      yield* settle
+      expect(rec.ops).toContainEqual(["remove", created[0]])
+    }))
+
   it.live("releases each keep-alive container once it is emptied", () =>
     Effect.gen(function*() {
       const rec = recording()
-      yield* RuneHost.mount(Shelf, {}, { transport: rec.transport })
+      yield* RuneHost.mountEffect(Shelf, {}, { transport: rec.transport })
       yield* settle
       const toggle = rec.ops.find((op) => op[0] === "create" && op[2] === tags.row)![1] as number
       for (let i = 0; i < 3; i++) {

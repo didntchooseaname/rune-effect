@@ -213,7 +213,8 @@ export interface MountOptions<V extends View.Elements, RF, Events> {
 export const layer = (transport?: Transport | undefined): Layer.Layer<Renderer.Renderer | Rune.Host> =>
   Layer.effectContext(Effect.sync(() => makeContext(transport ?? defaultTransport()).context))
 
-export const mount = <
+/** Mounts `component` for the life of the current Scope and returns its root. */
+export const mountEffect = <
   Name extends string,
   Props,
   Model,
@@ -237,6 +238,24 @@ export const mount = <
     )
   }) as any
 
+/** A Layer that keeps `component` mounted while it is alive. */
+export const mount = <
+  Name extends string,
+  Props,
+  Model,
+  Msg,
+  Events,
+  R,
+  V extends View.Elements,
+  RF = never,
+  RP = never
+>(
+  component: Component.Members<Name, Props, Model, Msg, Events, R, V, any>,
+  props: Component.PropsInput<Props, never, RP>,
+  options?: MountOptions<V, RF, Events> | undefined
+): Layer.Layer<never, never, Exclude<R | RF | RP, Rune.Host>> =>
+  Layer.effectDiscard(mountEffect(component, props, options)) as any
+
 export const run = <
   Name extends string,
   Props,
@@ -252,4 +271,4 @@ export const run = <
   props: Component.PropsInput<Props, never, RP>,
   options?: MountOptions<V, RF, Events> | undefined
 ): Effect.Effect<never, never, Exclude<R | RF | RP, Rune.Host>> =>
-  Effect.scoped(Effect.andThen(mount(component, props, options), Effect.never)) as any
+  Effect.scoped(Effect.andThen(mountEffect(component, props, options), Effect.never)) as any

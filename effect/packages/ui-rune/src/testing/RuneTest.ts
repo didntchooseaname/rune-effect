@@ -48,7 +48,7 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
 ): Effect.Effect<Harness<Model, Msg>, never, Exclude<R, Rune.Host> | Scope.Scope> =>
   Effect.gen(function*() {
     const rec = recording()
-    const root = yield* RuneHost.mount(component, props, { transport: rec.transport })
+    const root = yield* RuneHost.mountEffect(component, props, { transport: rec.transport })
     yield* settle
     const tree = (): Map<number, Mirror> => {
       const nodes = new Map<number, Mirror>([[0, { tag: "view", text: undefined, props: new Map(), children: [], parent: undefined }]])
