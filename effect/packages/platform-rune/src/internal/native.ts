@@ -124,6 +124,29 @@ export interface Natives {
     backup(id: number, destination: string): Promise<{ readonly totalPages: number; readonly remainingPages: number }>
     close(id: number): void
   }
+  readonly server: {
+    listen(
+      options: { readonly host?: string | undefined; readonly port?: number | undefined } | { readonly path: string }
+    ): {
+      readonly id: number
+      readonly ready: Promise<{ readonly address: string; readonly port: number } | { readonly path: string }>
+    }
+    next(id: number): Promise<ServerRequestEvent | undefined>
+    read(id: number, request: number): Promise<Uint8Array | undefined>
+    respond(
+      id: number,
+      request: number,
+      status: number,
+      statusText: string | undefined,
+      headers: Pairs,
+      body: Uint8Array | undefined,
+      streaming: boolean
+    ): { readonly stream?: number; readonly done: Promise<void> }
+    discard(id: number, request: number): void
+    close(id: number): Promise<void>
+    destroy(id: number): void
+    drop(id: number): void
+  }
   readonly worker: {
     spawn(source: WorkerSource, label: string | undefined): number
     post(id: number, data: string, buffers: ReadonlyArray<Uint8Array>): void
@@ -131,6 +154,16 @@ export interface Natives {
     terminate(id: number): void
     drop(id: number): void
   }
+}
+
+export interface ServerRequestEvent {
+  readonly id: number
+  readonly method: string
+  readonly url: string
+  readonly version: string
+  readonly headers: Pairs
+  readonly remote?: string | undefined
+  readonly body: boolean
 }
 
 export type WorkerSource =

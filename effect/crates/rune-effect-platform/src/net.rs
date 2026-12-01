@@ -17,7 +17,7 @@ enum Target {
     Unix(String),
 }
 
-enum Conn {
+pub(crate) enum Conn {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
@@ -36,7 +36,7 @@ impl Conn {
         }
     }
 
-    fn try_clone(&self) -> io::Result<Self> {
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
         Ok(match self {
             Self::Tcp(s) => Self::Tcp(s.try_clone()?),
             #[cfg(unix)]
@@ -44,12 +44,29 @@ impl Conn {
         })
     }
 
-    fn shutdown(&self, how: Shutdown) {
+    pub(crate) fn shutdown(&self, how: Shutdown) {
         let _ = match self {
             Self::Tcp(s) => s.shutdown(how),
             #[cfg(unix)]
             Self::Unix(s) => s.shutdown(how),
         };
+    }
+
+    pub(crate) fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    /// The peer's IP address; Unix sockets have none.
+    pub(crate) fn peer_ip(&self) -> Option<String> {
+        match self {
+            Self::Tcp(s) => s.peer_addr().ok().map(|a| a.ip().to_string()),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
     }
 }
 

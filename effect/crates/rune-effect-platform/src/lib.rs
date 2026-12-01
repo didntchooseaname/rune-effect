@@ -3,6 +3,7 @@ mod http;
 mod mailbox;
 mod net;
 mod process;
+mod server;
 mod sqlite;
 mod streams;
 mod sys;
@@ -33,6 +34,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Result<()
     root.set("ws", ws::install(ctx, handle)?)?;
     root.set("sql", sqlite::install(ctx, handle)?)?;
     root.set("worker", worker::install(ctx, handle)?)?;
+    root.set("server", server::install(ctx, handle, &streams)?)?;
     ctx.globals().set("__rune_platform", root)
 }
 

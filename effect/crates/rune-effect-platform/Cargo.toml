@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 getrandom = "0.3"
+httparse = "1.10"
 rune-effect-js.workspace = true
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "backup", "cache"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
