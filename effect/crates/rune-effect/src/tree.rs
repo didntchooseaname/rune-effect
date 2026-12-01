@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::data::Data;
+use rune_effect_js::Data;
 use crate::protocol::{Prop, Tag};
 
 pub type NodeId = u32;

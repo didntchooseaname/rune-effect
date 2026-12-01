@@ -1,6 +1,6 @@
 use rune::{Key, KeyEvent};
 
-use crate::data::Data;
+use rune_effect_js::Data;
 
 pub fn key_name(key: &Key) -> String {
     match key {
