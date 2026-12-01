@@ -123,8 +123,13 @@ fn modules_evaluate_and_compile_to_bytecode() {
     let e = engine();
     e.eval_module("m.js", "export const x = 41; globalThis.fromModule = x + 1;").unwrap();
     assert_eq!(eval::<i32>(&e, "fromModule"), 42);
-    let bytes = e.compile_module("n.js", "export const y = 1;").unwrap();
-    assert!(!bytes.is_empty());
+    let bytes = e.compile_module("n.js", "globalThis.fromBytecode = 7;").unwrap();
+    let fresh = engine();
+    fresh.eval_module_bytecode(&bytes).unwrap();
+    assert_eq!(eval::<i32>(&fresh, "fromBytecode"), 7);
+    let mut stale = bytes.clone();
+    stale[5] ^= 0xff;
+    assert!(fresh.eval_module_bytecode(&stale).is_err(), "a foreign fingerprint is refused");
 }
 
 #[test]

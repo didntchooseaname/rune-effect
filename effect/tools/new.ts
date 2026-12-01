@@ -36,7 +36,7 @@ rune-effect-build = { path = "../../crates/rune-effect-build" }
 }
 `,
   "src/main.rs": `fn main() {
-    rune_effect::run(rune_effect::App::new("${title}", (480.0, 360.0), include_str!(concat!(env!("OUT_DIR"), "/app.js"))));
+    rune_effect::run(rune_effect::bundled_app!("${title}", (480.0, 360.0)));
 }
 `,
   "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/ui-rune": "workspace:*" } }, null, 2)}
