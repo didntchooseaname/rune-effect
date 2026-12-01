@@ -67,3 +67,17 @@ fn the_autocomplete_suggests_and_fills_the_input() {
     assert_eq!(text(&rt, "city-state").as_deref(), Some("Going to Bern"));
     assert!(find(&rt, "city-list").is_none());
 }
+
+#[test]
+fn the_autocomplete_matches_without_accents_or_case() {
+    let mut rt = pickers();
+    tap(&mut rt, "city");
+    typed(&mut rt, "MA");
+    assert!(find(&rt, "city-list-Madrid").is_some() && find(&rt, "city-list-M_laga").is_some(), "á matches a");
+    for c in ["l", "a", "g"] {
+        typed(&mut rt, c);
+    }
+    assert!(find(&rt, "city-list-Madrid").is_none());
+    tap(&mut rt, "city-list-M_laga");
+    assert_eq!(text(&rt, "city-state").as_deref(), Some("Going to Málaga"));
+}
