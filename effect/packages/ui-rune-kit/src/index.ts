@@ -1,4 +1,5 @@
 export * from "./Accordion.ts"
+export * from "./AlertDialog.ts"
 export * from "./Autocomplete.ts"
 export * from "./Avatar.ts"
 export * from "./Button.ts"

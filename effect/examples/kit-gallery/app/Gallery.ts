@@ -7,6 +7,7 @@ import { Forms } from "./Forms.ts"
 import { Groups } from "./Groups.ts"
 import { Layout } from "./Layout.ts"
 import { Menus } from "./Menus.ts"
+import { Overlays } from "./Overlays.ts"
 import { Pickers } from "./Pickers.ts"
 import { card } from "./ui.ts"
 
@@ -25,7 +26,7 @@ const GalleryMessage = UiSchema.TaggedEnum({
 })
 type GalleryMessage = typeof GalleryMessage.Type
 
-const pages = ["general", "audio", "about", "groups", "forms", "pickers", "menus", "data", "layout"]
+const pages = ["general", "audio", "about", "groups", "forms", "pickers", "menus", "data", "layout", "overlays"]
 const tabs = pages.map((value) => ({ value }))
 const sizes = ["small", "medium", "large"].map((value) => ({ value }))
 
@@ -155,6 +156,7 @@ export const Gallery = Rune.component({
                 model.page === "menus" && Menus(h, {}),
                 model.page === "data" && Data(h, {}),
                 model.page === "layout" && Layout(h, {}),
+                model.page === "overlays" && Overlays(h, {}),
                 model.page === "about" &&
                   card(h, "ABOUT").children(
                     Collapsible(h, {

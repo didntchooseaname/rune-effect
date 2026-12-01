@@ -137,6 +137,8 @@ export interface Style {
   readonly dir?: "ltr" | "rtl" | "auto" | undefined
   /** Kept with its state but not drawn: it takes no room, no input and no focus, nor does what it holds. */
   readonly hidden?: boolean | undefined
+  /** The control a `modal` element focuses when it opens, such as a dialog's Cancel. */
+  readonly autofocus?: boolean | undefined
 }
 
 export interface TextStyle extends Style {

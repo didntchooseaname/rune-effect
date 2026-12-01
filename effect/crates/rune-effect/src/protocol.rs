@@ -136,6 +136,7 @@ vocabulary! {
         ActiveDescendant = "activeDescendant",
         Dir = "dir",
         Hidden = "hidden",
+        Autofocus = "autofocus",
     }
 }
 

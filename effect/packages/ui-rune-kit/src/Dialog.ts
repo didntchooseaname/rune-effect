@@ -1,7 +1,7 @@
 import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
-import { heading, idOf, layout, mounted, ownId, reading, text } from "./internal/parts.ts"
+import { heading, idOf, layout, mounted, ownId, reading, targets, text } from "./internal/parts.ts"
 
 export const DialogProps = Schema.Struct({
   open: Schema.Boolean,
@@ -92,7 +92,9 @@ export const Dialog = Rune.component({
       popup: reading(popupPart, (b) => ownId(b) ?? popupId),
       title: p.part(heading, (b) => b.style({ id: titleId, role: "heading", level: 2 })),
       description: p.part(text, (b) => b.style({ id: descriptionId })),
-      close: p.part(layout, (b) => b.style({ role: "button", focusable: true }).on("press", DialogMessage.PressedClose()))
+      close: p.part(layout, (b) => b.style({ role: "button", focusable: true }).on("press", DialogMessage.PressedClose())),
+      /** The control the popup focuses when it opens, instead of its first one. */
+      initialFocus: p.part(targets, (b) => b.style({ autofocus: true }))
     }
   }
 })

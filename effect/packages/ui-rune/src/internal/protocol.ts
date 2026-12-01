@@ -113,6 +113,7 @@ export const props = {
   activeDescendant: 94,
   dir: 95,
   hidden: 96,
+  autofocus: 97,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */

@@ -19,4 +19,6 @@ mod layout_tests;
 #[cfg(test)]
 mod menus_tests;
 #[cfg(test)]
+mod overlays_tests;
+#[cfg(test)]
 mod pickers_tests;

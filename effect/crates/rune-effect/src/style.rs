@@ -134,7 +134,8 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         | Prop::Layout
         | Prop::Secure
         | Prop::Focused
-        | Prop::Hidden => match v {
+        | Prop::Hidden
+        | Prop::Autofocus => match v {
             Data::Bool(_) => Ok(()),
             _ => bad("a boolean"),
         },
@@ -509,6 +510,7 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
         },
         Prop::FocusGroup if flag => e.focus_group(),
         Prop::Raise if flag => e.raise(),
+        Prop::Autofocus if flag => e.autofocus(),
         Prop::Anchor => {
             p.anchor = v.as_str().map(str::to_owned);
             e
