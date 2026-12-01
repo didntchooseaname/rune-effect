@@ -59,3 +59,29 @@ fn the_tree_is_accessible() {
     let a11y = a11y.to_string();
     assert!(a11y.contains("\"Reset\""), "{a11y}");
 }
+
+#[test]
+fn unhandled_keys_reach_shortcut_subscriptions() {
+    let mut rt = runtime();
+    tap(&mut rt, "inc");
+    tap(&mut rt, "inc");
+    rt.key(KeyEvent { key: Key::Text("=".into()), mods: Mods::default() });
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(text(&rt, "count").as_deref(), Some("3"));
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(text(&rt, "count").as_deref(), Some("0"));
+}
+
+#[test]
+fn commands_focus_and_measure_through_rune() {
+    let mut rt = runtime();
+    tap(&mut rt, "edit");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.presented_focus_key(), Some("name"));
+    assert_eq!(text(&rt, "info").as_deref(), Some("window 420x320, field 220"));
+}

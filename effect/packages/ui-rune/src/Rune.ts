@@ -171,9 +171,24 @@ export type EventsOf<K extends string> = K extends "input" ? Events & {
   : K extends "span" ? {}
   : Events
 
+export interface Rect {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
 export class Host extends Context.Service<Host, {
   readonly quit: () => void
   readonly setTitle: (title: string) => void
+  readonly focus: (node: RuneNode) => void
+  readonly blur: () => void
+  readonly scrollIntoView: (node: RuneNode) => void
+  readonly measure: (node: RuneNode) => Promise<Rect | undefined>
+  readonly writeClipboard: (text: string) => void
+  readonly readClipboard: () => Promise<string | undefined>
+  readonly openUrl: (url: string) => void
+  readonly announce: (text: string, assertive: boolean) => void
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {

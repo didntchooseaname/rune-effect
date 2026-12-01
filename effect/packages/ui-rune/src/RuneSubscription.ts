@@ -1,0 +1,105 @@
+import * as Cause from "effect/Cause"
+import * as Context from "effect/Context"
+import * as Subscription from "effect/ui/Subscription"
+import type * as View from "effect/ui/View"
+import type * as Rune from "./Rune.ts"
+import * as RuneKeyboard from "./RuneKeyboard.ts"
+
+export interface ResizePayload {
+  readonly width: number
+  readonly height: number
+}
+
+export interface AppearancePayload {
+  readonly dark: boolean
+}
+
+export interface ReducedMotionPayload {
+  readonly reduce: boolean
+}
+
+export interface WindowEvents {
+  readonly keydown: Rune.KeyPayload
+  readonly resize: ResizePayload
+  readonly appearance: AppearancePayload
+  readonly reducedmotion: ReducedMotionPayload
+}
+
+export type GlobalPayload<P> = P & { readonly defaultPrevented: boolean }
+
+export interface GlobalEvents {
+  readonly listen: <K extends keyof WindowEvents>(
+    event: K,
+    listener: (payload: GlobalPayload<WindowEvents[K]>, preventDefault: () => void) => void
+  ) => () => void
+}
+
+const silent: GlobalEvents = { listen: () => () => {} }
+
+export const GlobalEvents: Context.Reference<GlobalEvents> = Context.Reference<GlobalEvents>(
+  "@effect/ui-rune/RuneSubscription/GlobalEvents",
+  { defaultValue: () => silent }
+)
+
+interface Declared {
+  readonly handler: View.Handler<unknown, any>
+  readonly preventDefault: boolean | "always" | undefined
+}
+
+const invoke = <Msg, P>(handler: View.Handler<Msg, P>, payload: P): Msg | undefined =>
+  typeof handler === "function" ? (handler as (payload: P) => Msg | undefined)(payload) : handler
+
+const listenFor = <K extends keyof WindowEvents, Msg>(
+  event: K,
+  handler: View.Handler<Msg, GlobalPayload<WindowEvents[K]>>,
+  options?: View.EventOptions | undefined
+): Subscription.Subscription<Msg> => {
+  const input = event === "keydown"
+  return Subscription.direct<Declared, Msg>(
+    "@effect/ui-rune/window",
+    event,
+    { handler, preventDefault: options?.preventDefault },
+    (context, { drawn, emit, enter, fail }) =>
+      Context.get(context, GlobalEvents).listen(event, (payload, preventDefault) =>
+        enter((latest) => {
+          if (input && !drawn()) return
+          try {
+            if (latest.preventDefault === "always") preventDefault()
+            const message = invoke(latest.handler, payload)
+            if (message !== undefined) {
+              emit(message as Msg, latest.preventDefault === true ? preventDefault : undefined)
+            }
+          } catch (error) {
+            fail(Cause.die(error))
+          }
+        }))
+  )
+}
+
+/** Keys no element handled. */
+export const onKeyDown = <Msg>(
+  handler: View.Handler<Msg, GlobalPayload<Rune.KeyPayload>>,
+  options?: View.EventOptions | undefined
+): Subscription.Subscription<Msg> => listenFor("keydown", handler, options)
+
+/** The window's content size, on start and whenever it changes. */
+export const onResize = <Msg>(
+  handler: View.Handler<Msg, GlobalPayload<ResizePayload>>
+): Subscription.Subscription<Msg> => listenFor("resize", handler)
+
+/** Light or dark appearance, on start and whenever it changes. */
+export const onAppearance = <Msg>(
+  handler: View.Handler<Msg, GlobalPayload<AppearancePayload>>
+): Subscription.Subscription<Msg> => listenFor("appearance", handler)
+
+/** The system's reduced motion setting, on start and whenever it changes. */
+export const onReducedMotion = <Msg>(
+  handler: View.Handler<Msg, GlobalPayload<ReducedMotionPayload>>
+): Subscription.Subscription<Msg> => listenFor("reducedmotion", handler)
+
+/** Keyboard shortcuts; matching keys are prevented by default. */
+export const shortcuts = <const Rows extends ReadonlyArray<RuneKeyboard.Shortcut<unknown>>>(
+  table: Rows,
+  options?: View.EventOptions | undefined
+): Subscription.Subscription<Rows[number]["message"]> =>
+  onKeyDown(RuneKeyboard.shortcuts(table), { ...options, preventDefault: options?.preventDefault ?? true })

@@ -7,12 +7,28 @@ export interface Transport {
   prop(id: number, prop: number, value: unknown): void
   propNamed(id: number, name: string, value: unknown): void
   events(id: number, mask: number): void
-    insert(parent: number, id: number, before: number): void
+  insert(parent: number, id: number, before: number): void
   remove(id: number): void
   commit(): void
-    register(dispatch: (id: number, event: string, payload: unknown) => number): void
+  register(dispatch: (id: number, event: string, payload: unknown) => number): void
   quit(): void
   title(title: string): void
+  focus(id: number): void
+  blur(): void
+  scrollIntoView(id: number): void
+  measure(id: number): Promise<Rect | undefined>
+  copy(text: string): void
+  paste(): Promise<string | undefined>
+  openUrl(url: string): void
+  announce(text: string, assertive: boolean): void
+  listen(listener: (event: string, payload: unknown) => number): void
+}
+
+export interface Rect {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
 }
 
 export const installed = (): Transport | undefined => (globalThis as { __rune?: Transport }).__rune
@@ -22,6 +38,9 @@ export type Op = readonly [name: keyof Transport, ...args: ReadonlyArray<unknown
 export const recording = () => {
   const ops: Array<Op> = []
   let dispatch: ((id: number, event: string, payload: unknown) => number) | undefined
+  let global: ((event: string, payload: unknown) => number) | undefined
+  const rects = new Map<number, Rect>()
+  let clipboard: string | undefined
   const record = (name: keyof Transport) => (...args: ReadonlyArray<unknown>) => {
     ops.push([name, ...args])
   }
@@ -41,11 +60,33 @@ export const recording = () => {
       dispatch = f
     },
     quit: record("quit"),
-    title: record("title")
+    title: record("title"),
+    focus: record("focus"),
+    blur: record("blur"),
+    scrollIntoView: record("scrollIntoView"),
+    measure(id) {
+      ops.push(["measure", id])
+      return Promise.resolve(rects.get(id))
+    },
+    copy(text) {
+      ops.push(["copy", text])
+      clipboard = text
+    },
+    paste() {
+      ops.push(["paste"])
+      return Promise.resolve(clipboard)
+    },
+    openUrl: record("openUrl"),
+    announce: record("announce"),
+    listen(f) {
+      global = f
+    }
   }
   return {
     transport,
     ops,
-    send: (id: number, event: string, payload: unknown = {}): number => dispatch?.(id, event, payload) ?? 0
+    send: (id: number, event: string, payload: unknown = {}): number => dispatch?.(id, event, payload) ?? 0,
+    emit: (event: string, payload: unknown = {}): number => global?.(event, payload) ?? 0,
+    setRect: (id: number, rect: Rect) => void rects.set(id, rect)
   }
 }

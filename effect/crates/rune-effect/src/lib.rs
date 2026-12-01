@@ -3,9 +3,11 @@ mod keys;
 pub mod motion;
 pub mod protocol;
 mod render;
+mod requests;
 pub mod style;
 pub mod tree;
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -59,7 +61,17 @@ pub struct EffectUi {
     options: Options,
     error: Option<String>,
     waker: Option<Waker>,
+    attach: Cell<Option<&'static requests::Attach>>,
+    seen: Cell<Option<Seen>>,
+    globals: RefCell<Vec<(&'static str, Data)>>,
     engine: Engine,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Seen {
+    size: [f32; 2],
+    dark: bool,
+    reduced_motion: bool,
 }
 
 impl HostState for EffectUi {
@@ -74,7 +86,7 @@ impl HostState for EffectUi {
 impl Drop for EffectUi {
     fn drop(&mut self) {
         // Must drop before the runtime.
-        self.bridge.dispatch.borrow_mut().take();
+        self.bridge.release();
     }
 }
 
@@ -86,7 +98,7 @@ impl EffectUi {
         let handle = engine.async_handle();
         let mut error = engine
             .with(|ctx| {
-                bridge::install(&ctx, &bridge)?;
+                bridge::install(&ctx, &bridge, &handle)?;
                 options.natives.iter().try_for_each(|install| install(&ctx, &handle))
             })
             .map_err(|e| e.to_string())
@@ -94,7 +106,18 @@ impl EffectUi {
         if error.is_none() {
             error = engine.eval_module("app.js", bundle).err().map(|e| e.to_string());
         }
-        let mut ui = Self { bridge, edits: HashMap::new(), scratch: TextEdit::new(""), options, error, waker: None, engine };
+        let mut ui = Self {
+            bridge,
+            edits: HashMap::new(),
+            scratch: TextEdit::new(""),
+            options,
+            error,
+            waker: None,
+            attach: Cell::new(None),
+            seen: Cell::new(None),
+            globals: RefCell::new(Vec::new()),
+            engine,
+        };
         ui.after_entry(None);
         ui
     }
@@ -105,10 +128,6 @@ impl EffectUi {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
-    }
-
-    pub fn quit_requested(&self) -> bool {
-        self.bridge.quit.get()
     }
 
     pub fn with_tree<R>(&self, f: impl FnOnce(&tree::Tree) -> R) -> R {
@@ -130,7 +149,54 @@ impl EffectUi {
         if let Some(e) = &self.error {
             return error_card(e, &env);
         }
+        if self.attach.get().is_none() {
+            self.attach.set(Some(requests::attach::<S>()));
+        }
+        let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
+        let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
+        self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion });
         render::root::<S>(self, &env)
+    }
+
+    /// Queues window-level events for what changed since the last view.
+    fn observe(&self, now: Seen) {
+        let before = self.seen.replace(Some(now));
+        if before == Some(now) {
+            return;
+        }
+        let mut globals = self.globals.borrow_mut();
+        if before.is_none_or(|b| b.size != now.size) {
+            let [w, h] = now.size;
+            globals.push(("resize", Data::map([("width", Data::Num(w.into())), ("height", Data::Num(h.into()))])));
+        }
+        if before.is_none_or(|b| b.dark != now.dark) {
+            globals.push(("appearance", Data::map([("dark", Data::Bool(now.dark))])));
+        }
+        if before.is_none_or(|b| b.reduced_motion != now.reduced_motion) {
+            globals.push(("reducedmotion", Data::map([("reduce", Data::Bool(now.reduced_motion))])));
+        }
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    /// Sends a key no element handled to `RuneSubscription` listeners; true when one prevented
+    /// its default.
+    pub fn global_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        self.emit("keydown", keys::key_payload(ev), tx) & protocol::answer::PREVENTED != 0
+    }
+
+    fn emit(&mut self, event: &str, payload: Data, tx: &mut Tx) -> u32 {
+        let Some(f) = self.bridge.global.borrow().clone() else { return 0 };
+        let answer = self.engine.enter(|ctx| {
+            let payload = (&payload).into_js(ctx)?;
+            f.restore(ctx)?.call::<_, u32>((event, payload))
+        });
+        self.after_entry(Some(tx));
+        answer.unwrap_or_else(|e| {
+            self.report(&e);
+            0
+        })
     }
 
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
@@ -140,14 +206,10 @@ impl EffectUi {
             return true;
         }
         self.after_entry(Some(tx));
-        if self.bridge.quit.get() {
-            tx.quit();
+        for (event, payload) in self.globals.take() {
+            self.emit(event, payload, tx);
         }
-        let dirty = self.bridge.tree.borrow_mut().take_dirty();
-        if let Some(title) = self.bridge.title.borrow_mut().take() {
-            tx.set_title(title);
-        }
-        dirty
+        self.bridge.tree.borrow_mut().take_dirty()
     }
 
     pub fn dispatch(&mut self, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
@@ -219,6 +281,10 @@ impl EffectUi {
             }
         }
         let Some(tx) = tx else { return };
+        let requests = self.bridge.requests.take();
+        if !requests.is_empty() {
+            requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx);
+        }
         for id in changes.focus {
             let key = self.bridge.tree.borrow().get(id).map(|n| key_of(n, id));
             if let Some(key) = key {
@@ -293,9 +359,13 @@ fn setup(s: &mut EffectUi, waker: Waker) {
     s.set_waker(waker);
 }
 
+fn on_key(s: &mut EffectUi, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    s.global_key(ev, tx)
+}
+
 pub fn spec(app: App) -> AppSpec<EffectUi> {
     STARTED.with(|s| *s.borrow_mut() = Some((app.bundle, app.options.clone())));
-    AppSpec { setup: Some(setup), poll: Some(poll), ..AppSpec::new(app.title, app.size, init, view) }
+    AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), ..AppSpec::new(app.title, app.size, init, view) }
 }
 
 pub fn run(app: App) {
