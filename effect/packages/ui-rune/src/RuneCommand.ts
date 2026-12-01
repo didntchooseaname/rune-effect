@@ -73,17 +73,38 @@ export const WriteClipboard: Command.Factory<{ readonly text: string }, Componen
   ({ text }) => fire((host) => host.writeClipboard(text))
 )
 
-export const ReadClipboard: Command.Factory<{}, Option.Option<string>> = Command.make(
-  "RuneCommand.readClipboard",
-  { args: {} },
-  () =>
-    Rune.Host.use((host) =>
-      Effect.map(
-        Effect.promise(() => host.readClipboard().catch(() => undefined)),
-        Option.fromUndefinedOr
-      )
+/** The clipboard couldn't be read: there is none, or the system or the browser refused. */
+export class ClipboardError extends Schema.TaggedError<ClipboardError>()("ClipboardError", {
+  message: Schema.String
+}) {}
+
+/**
+ * Reads the clipboard's text: `Option.none()` when it holds none, a `ClipboardError` when it can't
+ * be read. Rune hosts provide it, so issuing it adds no requirement; map both outcomes with
+ * `Command.match`, as `readClipboard` does.
+ */
+export class ReadClipboard extends Command.Service<ReadClipboard>()("RuneCommand.readClipboard", {
+  success: Schema.Option(Schema.String),
+  error: ClipboardError
+}) {}
+
+declare module "effect/ui/Command" {
+  interface FrameworkServices {
+    readonly RuneReadClipboard: ReadClipboard
+  }
+}
+
+/** `ReadClipboard`'s body over the `Rune.Host` a host provides. */
+export const readClipboardBody = (): Effect.Effect<Option.Option<string>, ClipboardError, Rune.Host> =>
+  Rune.Host.use((host) =>
+    Effect.map(
+      Effect.tryPromise({
+        try: () => host.readClipboard(),
+        catch: (cause) => new ClipboardError({ message: cause instanceof Error ? cause.message : String(cause) })
+      }),
+      (text) => text === "" ? Option.none() : Option.some(text)
     )
-)
+  )
 
 export const OpenUrl: Command.Factory<{ readonly url: string }, Component.Noop> = Command.make(
   "RuneCommand.openUrl",
@@ -122,7 +143,10 @@ export const measure = <Msg>(ref: Renderer.Ref<any>, f: (rect: Option.Option<Run
 
 export const writeClipboard = (text: string) => WriteClipboard.make({ text })
 
-export const readClipboard = <Msg>(f: (text: Option.Option<string>) => Msg) => Command.map(ReadClipboard.make({}), f)
+export const readClipboard = <A, B>(options: {
+  readonly onSuccess: (text: Option.Option<string>) => A
+  readonly onFailure: (error: ClipboardError) => B
+}) => ReadClipboard.make().pipe(Command.match(options))
 
 export const openUrl = (url: string) => OpenUrl.make({ url })
 

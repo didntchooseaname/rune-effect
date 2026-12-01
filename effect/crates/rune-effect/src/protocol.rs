@@ -134,6 +134,7 @@ vocabulary! {
         Fit = "fit",
         At = "at",
         ActiveDescendant = "activeDescendant",
+        AnchorBoundary = "anchorBoundary",
         TabStop = "tabStop",
         ReadOnly = "readOnly",
     }
@@ -158,6 +159,7 @@ vocabulary! {
         Load = "load",
         Drop = "drop",
         DropHover = "drophover",
+        Place = "place",
     }
 }
 

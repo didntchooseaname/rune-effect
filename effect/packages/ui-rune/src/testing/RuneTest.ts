@@ -130,7 +130,16 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
       key: (payload) =>
         Effect.tap(
           Effect.sync(() =>
-            rec.emit("keydown", { shift: false, ctrl: false, alt: false, meta: false, mod: false, ...payload })
+            rec.emit("keydown", {
+              shift: false,
+              ctrl: false,
+              alt: false,
+              meta: false,
+              mod: false,
+              repeat: false,
+              editable: false,
+              ...payload
+            })
           ),
           () => settle
         ),

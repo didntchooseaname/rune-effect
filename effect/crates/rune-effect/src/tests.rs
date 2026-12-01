@@ -16,7 +16,7 @@ fn table(names: impl Iterator<Item = &'static str>) -> String {
 
 /// A bundle that drives the bridge directly: `el(id, tag, parent, props, events)` and a log of
 /// every dispatched event.
-fn bundle(body: &str) -> &'static str {
+pub(crate) fn bundle(body: &str) -> &'static str {
     let src = format!(
         "const T = {}, P = {}, E = {};\n\
          const r = globalThis.__rune;\n\
@@ -39,7 +39,7 @@ fn bundle(body: &str) -> &'static str {
     Box::leak(src.into_boxed_str())
 }
 
-fn runtime(body: &str) -> Runtime<EffectUi> {
+pub(crate) fn runtime(body: &str) -> Runtime<EffectUi> {
     let mut app = crate::App::new("test", (400.0, 400.0), bundle(body));
     app.options = Options { clock: ClockMode::Manual, ..Options::default() };
     let mut rt = App::new(crate::spec(app)).headless_runtime((400.0, 400.0), Env::new(false, 1.0));
@@ -48,22 +48,22 @@ fn runtime(body: &str) -> Runtime<EffectUi> {
     rt
 }
 
-fn settle(rt: &mut Runtime<EffectUi>) {
+pub(crate) fn settle(rt: &mut Runtime<EffectUi>) {
     rt.frame(0.0);
     for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
 }
 
-fn js(rt: &Runtime<EffectUi>, expr: &str) -> String {
+pub(crate) fn js(rt: &Runtime<EffectUi>, expr: &str) -> String {
     rt.state.engine().enter(|ctx| ctx.eval::<String, _>(format!("String({expr})"))).expect("evaluates")
 }
 
-fn last(event: &str, field: &str) -> String {
+pub(crate) fn last(event: &str, field: &str) -> String {
     format!("log.filter((e) => e.event === {event:?}).at(-1)?.payload?.{field}")
 }
 
-fn rect(rt: &Runtime<EffectUi>, key: &str) -> [f32; 4] {
+pub(crate) fn rect(rt: &Runtime<EffectUi>, key: &str) -> [f32; 4] {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no `{key}`")).rect
 }
 

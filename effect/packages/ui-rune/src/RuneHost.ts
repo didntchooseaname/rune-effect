@@ -9,6 +9,7 @@ import { RuneNode } from "./internal/node.ts"
 import { answer, events as eventIds, props as propIds, tags as tagIds } from "./internal/protocol.ts"
 import { installed, type Transport } from "./internal/transport.ts"
 import * as Rune from "./Rune.ts"
+import * as RuneCommand from "./RuneCommand.ts"
 import * as RuneSubscription from "./RuneSubscription.ts"
 
 export type { Transport } from "./internal/transport.ts"
@@ -189,7 +190,8 @@ const makeContext = (transport: Transport): {
       announce: (text, assertive) => transport.announce(text, assertive),
       scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth)
     }),
-    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport))
+    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport)),
+    Context.add(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody)
   )
   return { context, root }
 }

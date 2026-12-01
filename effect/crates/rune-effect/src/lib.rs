@@ -2,6 +2,7 @@ mod bridge;
 mod images;
 mod keys;
 pub mod motion;
+mod placement;
 pub mod protocol;
 #[cfg(not(target_arch = "wasm32"))]
 mod quickjs;
@@ -87,6 +88,7 @@ pub struct EffectUi {
     pub(crate) scratch: TextEdit,
     pub(crate) scrolls: scrolls::SharedScrolls,
     pub(crate) images: RefCell<images::Images>,
+    pub(crate) placements: RefCell<placement::Placements>,
     options: Options,
     error: Option<String>,
     waker: Option<Waker>,
@@ -130,6 +132,7 @@ impl EffectUi {
             scratch: TextEdit::new(""),
             scrolls: Rc::default(),
             images: RefCell::default(),
+            placements: RefCell::default(),
             options,
             error,
             waker: None,
@@ -159,6 +162,7 @@ impl EffectUi {
         self.js.set_waker(waker.clone());
         self.scrolls.borrow_mut().set_waker(waker.clone());
         self.images.borrow_mut().set_waker(waker.clone());
+        self.placements.borrow_mut().set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -174,6 +178,10 @@ impl EffectUi {
         }
         if self.attach.get().is_none() {
             self.attach.set(Some(requests::attach::<S>()));
+            // Requests that waited for this view run on the next poll.
+            if let Some(w) = self.waker.as_ref().filter(|_| !self.bridge.requests.borrow().is_empty()) {
+                w();
+            }
         }
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
@@ -211,7 +219,9 @@ impl EffectUi {
     /// Sends a key no element handled to `RuneSubscription` listeners; true when one prevented
     /// its default.
     pub fn global_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
-        self.emit("keydown", keys::key_payload(ev), tx) & protocol::answer::PREVENTED != 0
+        let editable = tx.focused().is_some_and(|key| self.bridge.tree.borrow().is_input(key));
+        let payload = keys::key_payload(ev, tx.key_repeat(), editable);
+        self.emit("keydown", payload, tx) & protocol::answer::PREVENTED != 0
     }
 
     fn emit(&mut self, event: &str, payload: Data, tx: &mut Tx) -> u32 {
@@ -243,7 +253,12 @@ impl EffectUi {
         }
         let scrolls = self.scrolls.borrow_mut().take();
         let loads = self.images.borrow_mut().settled();
-        let observed = scrolls.into_iter().map(|(id, p)| (id, Event::Scroll, p)).chain(loads.into_iter().map(|(id, p)| (id, Event::Load, p)));
+        let placed = self.placements.borrow_mut().take();
+        let observed = scrolls
+            .into_iter()
+            .map(|(id, p)| (id, Event::Scroll, p))
+            .chain(loads.into_iter().map(|(id, p)| (id, Event::Load, p)))
+            .chain(placed.into_iter().map(|(id, p)| (id, Event::Place, p)));
         for (id, event, payload) in observed {
             if self.wants(id, event) {
                 self.dispatch(id, event, payload, tx);
@@ -319,6 +334,7 @@ impl EffectUi {
             self.edits.remove(&id);
             self.scrolls.borrow_mut().forget(id);
             self.images.borrow_mut().forget(id);
+            self.placements.borrow_mut().forget(id);
         }
         for id in changes.values {
             // The user's newer text stands until the model answers it.
@@ -339,7 +355,8 @@ impl EffectUi {
         let Some(tx) = tx else { return };
         let requests = self.bridge.requests.take();
         if !requests.is_empty() {
-            requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx);
+            let waiting = requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx);
+            self.bridge.requests.borrow_mut().splice(0..0, waiting);
         }
         for id in changes.focus {
             let key = self.bridge.tree.borrow().get(id).map(|n| key_of(n, id));

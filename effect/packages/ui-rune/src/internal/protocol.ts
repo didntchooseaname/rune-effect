@@ -111,8 +111,9 @@ export const props = {
   fit: 92,
   at: 93,
   activeDescendant: 94,
-  tabStop: 95,
-  readOnly: 96,
+  anchorBoundary: 95,
+  tabStop: 96,
+  readOnly: 97,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */
@@ -134,6 +135,7 @@ export const events = {
   load: 14,
   drop: 15,
   drophover: 16,
+  place: 17,
 } as const
 
 /** Bits of a dispatch answer. */
