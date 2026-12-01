@@ -1,0 +1,8 @@
+{
+  "name": "@rune-effect/example-counter",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@effect/ui-rune": "workspace:*"
+  }
+}

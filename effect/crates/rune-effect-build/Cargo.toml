@@ -1,0 +1,9 @@
+[package]
+name = "rune-effect-build"
+description = "Build-script helper: bundles an Effect UI app (TypeScript) for rune-effect with bun."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "example-counter"
+description = "An Effect UI counter (TypeScript, Elm architecture) drawn by Rune."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "counter"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-effect.workspace = true
+
+[build-dependencies]
+rune-effect-build = { path = "../../crates/rune-effect-build" }
+
+[lints]
+workspace = true

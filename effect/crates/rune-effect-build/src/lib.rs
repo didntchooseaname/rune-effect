@@ -1,0 +1,61 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn bundle(entry: &str, out: &str) {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("run from build.rs"));
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("run from build.rs"));
+    let target = out_dir.join(out);
+    let env_key = format!("RUNE_EFFECT_PREBUILT_{}", out.replace(['.', '-'], "_").to_uppercase());
+    println!("cargo:rerun-if-env-changed={env_key}");
+    println!("cargo:rerun-if-env-changed=RUNE_EFFECT_DEV");
+    if let Ok(prebuilt) = std::env::var(&env_key) {
+        std::fs::copy(&prebuilt, &target).unwrap_or_else(|e| panic!("{env_key}={prebuilt}: {e}"));
+        return;
+    }
+    let workspace = find_workspace(&manifest);
+    let entry_path = manifest.join(entry);
+    for dir in [entry_path.parent().unwrap().to_path_buf(), workspace.join("packages"), workspace.join("tools/bundle")] {
+        watch(&dir);
+    }
+    println!("cargo:rerun-if-changed={}", workspace.join("package.json").display());
+    let bun = std::env::var("RUNE_EFFECT_BUN").unwrap_or_else(|_| "bun".into());
+    let mut cmd = Command::new(&bun);
+    cmd.current_dir(&workspace).arg(workspace.join("tools/bundle/build.ts")).arg(&entry_path).arg(&target);
+    let release = std::env::var("PROFILE").is_ok_and(|p| p == "release");
+    if std::env::var_os("RUNE_EFFECT_DEV").is_some() {
+        cmd.arg("--dev");
+    } else if release {
+        cmd.arg("--minify");
+    }
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => panic!("bundling {} failed ({s})", entry_path.display()),
+        Err(e) => panic!("can't run `{bun}` to bundle {} ({e}); install bun or set {env_key}", entry_path.display()),
+    }
+}
+
+fn find_workspace(start: &Path) -> PathBuf {
+    let mut dir = start;
+    loop {
+        if dir.join("tools/bundle/build.ts").is_file() {
+            return dir.to_path_buf();
+        }
+        dir = dir.parent().expect("rune-effect workspace (tools/bundle/build.ts) not found above the crate");
+    }
+}
+
+fn watch(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" {
+            continue;
+        }
+        if path.is_dir() {
+            watch(&path);
+        } else if path.extension().is_some_and(|e| e == "ts" || e == "json") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
