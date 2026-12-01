@@ -298,6 +298,8 @@ export class Host extends Context.Service<Host, {
   readonly readClipboard: () => Promise<string | undefined>
   readonly openUrl: (url: string) => void
   readonly announce: (text: string, assertive: boolean) => void
+  /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
+  readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {

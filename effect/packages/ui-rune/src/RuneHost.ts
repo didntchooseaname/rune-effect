@@ -176,7 +176,8 @@ const makeContext = (transport: Transport): {
       writeClipboard: (text) => transport.copy(text),
       readClipboard: () => transport.paste(),
       openUrl: (url) => transport.openUrl(url),
-      announce: (text, assertive) => transport.announce(text, assertive)
+      announce: (text, assertive) => transport.announce(text, assertive),
+      scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth)
     }),
     Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport))
   )

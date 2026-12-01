@@ -109,6 +109,11 @@ pub(crate) fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) 
         }
     });
     native!("copy", |b, text: String| b.request(Request::Copy(text)));
+    native!("scrollTo", |b, id: f64, x: f64, y: f64, smooth: bool| {
+        if let Some(id) = id_of(id) {
+            b.request(Request::ScrollTo(id, x as f32, y as f32, smooth));
+        }
+    });
     native!("openUrl", |b, url: String| b.request(Request::OpenUrl(url)));
     native!("announce", |b, text: String, assertive: bool| b.request(Request::Announce(text, assertive)));
     {

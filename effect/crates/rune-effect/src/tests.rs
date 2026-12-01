@@ -202,3 +202,16 @@ fn scroll_reports_coalesce_until_the_next_poll() {
     s.queue(1, &pos(20.0));
     assert!(s.take().is_empty(), "an unchanged position is not reported again");
 }
+
+#[test]
+fn scroll_to_moves_a_viewport_instantly() {
+    let mut rt = runtime(&format!(
+        "{SCROLLER}\nel(3, \"row\", 0, {{ id: \"jump\", w: 50, h: 20 }}, [\"press\"]);\n\
+         r.register((id, event, payload) => {{ log.push({{ id, event, payload }}); if (event === \"press\") r.scrollTo(2, 0, 120, false); return 1 }});"
+    ));
+    let (x, y) = rt.find("jump").expect("jump");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("scroll", "y")), "120", "the viewport around node 2 scrolled");
+}
