@@ -174,6 +174,17 @@ fn serve_ws(stream: TcpStream) {
     }
 }
 
+static DEVTOOLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn serve_devtools(stream: TcpStream) {
+    let Ok(mut ws) = tungstenite::accept(stream) else { return };
+    while let Ok(message) = ws.read() {
+        if let tungstenite::Message::Text(t) = message {
+            DEVTOOLS.lock().unwrap().push(t.to_string());
+        }
+    }
+}
+
 fn temp_dir() -> PathBuf {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("rune-platform-{}-{nanos}", std::process::id()));
@@ -207,13 +218,14 @@ fn platform_services_run_in_the_engine() {
     let tcp = spawn_server(serve_echo);
     let greeting = spawn_server(serve_greeting);
     let ws = spawn_server(serve_ws);
+    let devtools = spawn_server(serve_devtools);
 
     let engine = Engine::new(EngineOptions { clock: ClockMode::Wall, ..Default::default() }).unwrap();
     let handle = engine.async_handle();
     engine.with(|ctx| rune_effect_platform::install(&ctx, &handle)).unwrap();
     engine
         .eval_script(&format!(
-            "globalThis.__platformTest = {{ tmp: {}, http: \"http://127.0.0.1:{http}\", tcpPort: {tcp}, greetingPort: {greeting}, ws: \"ws://127.0.0.1:{ws}/\" }}",
+            "globalThis.__platformTest = {{ tmp: {}, http: \"http://127.0.0.1:{http}\", tcpPort: {tcp}, greetingPort: {greeting}, ws: \"ws://127.0.0.1:{ws}/\", devtools: \"http://127.0.0.1:{devtools}\" }}",
             json_str(&tmp.to_string_lossy())
         ))
         .unwrap();
@@ -248,6 +260,10 @@ fn platform_services_run_in_the_engine() {
     let errors = engine.take_errors();
     let _ = std::fs::remove_dir_all(&tmp);
     let failed: Vec<&str> = report.lines().filter(|l| !l.starts_with("ok\t")).collect();
+    let frames = DEVTOOLS.lock().unwrap().clone();
+    assert!(frames.first().is_some_and(|f| f.contains("\"Hello\"") && f.contains("\"native\"")), "devtools hello: {frames:?}");
+    assert!(frames.iter().any(|f| f.contains("Ticker")), "devtools saw no Ticker entry in {} frames", frames.len());
+    assert!(frames.iter().filter(|f| f.contains("Pressed")).count() >= 2, "devtools saw fewer than two presses");
     assert!(report.lines().count() >= 50, "only {} checks reported", report.lines().count());
     assert!(failed.is_empty(), "failed checks:\n{}\nerrors: {errors:#?}", failed.join("\n"));
     assert!(errors.is_empty(), "engine errors: {errors:#?}");

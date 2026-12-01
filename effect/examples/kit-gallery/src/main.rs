@@ -1,5 +1,5 @@
 fn app() -> rune_effect::App {
-    rune_effect::bundled_app!("Kit Gallery", (600.0, 520.0))
+    rune_effect::bundled_app!("Kit Gallery", (600.0, 520.0)).natives(std::rc::Rc::new(rune_effect_platform::install))
 }
 
 fn main() {

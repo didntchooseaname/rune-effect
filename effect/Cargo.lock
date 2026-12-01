@@ -969,6 +969,7 @@ dependencies = [
  "rune",
  "rune-effect",
  "rune-effect-build",
+ "rune-effect-platform",
  "wasm-bindgen",
 ]
 
@@ -979,6 +980,7 @@ dependencies = [
  "rune",
  "rune-effect",
  "rune-effect-build",
+ "rune-effect-platform",
 ]
 
 [[package]]
@@ -1177,6 +1179,16 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gen-check"
+version = "0.1.0"
+dependencies = [
+ "rune-effect",
+ "rune-effect-build",
+ "rune-effect-platform",
+ "wasm-bindgen",
 ]
 
 [[package]]

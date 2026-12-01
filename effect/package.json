@@ -12,12 +12,15 @@
     "new": "bun tools/new.ts",
     "web": "bun tools/web/build.ts",
     "check": "tsc -p packages/ui-rune/tsconfig.json && tsc -p packages/ui-rune-kit/tsconfig.json && tsc -p packages/platform-rune/tsconfig.json && tsc -p examples/tsconfig.json && tsc -p tools/bundle/tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run",
+    "devtools": "effect-ui-devtools"
   },
   "dependencies": {
     "effect": "https://pkg.pr.new/Effect-TS/effect/effect@4641c9c7f75cd101f291dffca586c552c4a8aeeb"
   },
   "devDependencies": {
+    "@effect/platform-node": "https://pkg.pr.new/Effect-TS/effect/@effect/platform-node@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
+    "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/effect/@effect/ui-devtools@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
     "@effect/vitest": "https://pkg.pr.new/Effect-TS/effect/@effect/vitest@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
     "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",

@@ -142,6 +142,17 @@ yield* t.press("add")
 expect(t.text("item-0")).toBe("milk")
 ```
 
+## DevTools
+
+Debug builds stream every app's message log to Effect UI's DevTools:
+
+```sh
+bun run devtools          # in effect/: serves http://127.0.0.1:4774 and its MCP endpoint /mcp
+cargo run -p example-counter
+```
+
+The server lists sessions, instances, messages, causal chains and Model state, in the browser and over MCP for tools that speak it. Apps opt in with `RuneDevTools.layerDev()` from `@effect/platform-rune`, which release builds drop.
+
 ## How it works
 
 ```

@@ -22,6 +22,7 @@ const Msg = UiSchema.TaggedEnum({
 
 const person = (h: Rune.H<any>, id: string, src: string | Uint8Array | undefined, initials: string) =>
   Avatar(h, {
+    key: id,
     props: src === undefined ? {} : { src },
     view: (avatar) =>
       avatar.root(h.row.style({ id, w: 40, h: 40, radius: 20, clip: 20, center: true, fill: "control-off", label: initials })).children(

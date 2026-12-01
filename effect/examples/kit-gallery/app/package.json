@@ -4,6 +4,7 @@
   "type": "module",
   "dependencies": {
     "@effect/ui-rune": "workspace:*",
-    "@effect/ui-rune-kit": "workspace:*"
+    "@effect/ui-rune-kit": "workspace:*",
+    "@effect/platform-rune": "workspace:*"
   }
 }

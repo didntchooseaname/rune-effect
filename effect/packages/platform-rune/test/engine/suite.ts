@@ -17,7 +17,12 @@ import * as Socket from "effect/socket/Socket"
 import * as SqlClient from "effect/sql/SqlClient"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
+import * as Schema from "effect/Schema"
+import * as UiSchema from "effect/ui/UiSchema"
+import { Rune } from "@effect/ui-rune"
+import { RuneTest } from "@effect/ui-rune/testing"
 import {
+  RuneDevTools,
   RuneHttpClient,
   RuneKeyValueStore,
   RuneServices,
@@ -31,6 +36,7 @@ interface Config {
   readonly tcpPort: number
   readonly greetingPort: number
   readonly ws: string
+  readonly devtools: string
 }
 
 interface Row {
@@ -472,7 +478,23 @@ const suite = Effect.gen(function*() {
   yield* sockets
 }).pipe(Effect.provide(services))
 
-Effect.runPromise(suite).then(
+const Tick = UiSchema.TaggedEnum({ Pressed: {} })
+const Ticker = Rune.component({ name: "Ticker", model: Schema.Number, message: Tick }).make({
+  init: () => 0,
+  update: ($) => $.model + 1,
+  view: (h, n) => h.row.style({ id: "tick" }).on("press", Tick.Pressed()).children(h.text(String(n)))
+})
+
+// The test server records what arrives; Rust checks the frames once the suite is done.
+const devtools = check("devtools: the message log streams to the server", "2", Effect.gen(function*() {
+  const t = yield* RuneTest.mount(Ticker, {})
+  yield* t.press("tick")
+  yield* t.press("tick")
+  yield* Effect.sleep("300 millis")
+  return t.text("tick")
+}).pipe(Effect.scoped, Effect.provide(RuneDevTools.layer({ server: config.devtools }))))
+
+Effect.runPromise(Effect.andThen(suite, devtools)).then(
   () => {
     state.report = state.rows.map((r) => `${r.ok ? "ok" : "FAIL"}\t${r.name}\t${r.detail}`).join("\n")
     state.done = true
