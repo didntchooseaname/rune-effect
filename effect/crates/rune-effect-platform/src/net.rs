@@ -17,7 +17,7 @@ enum Target {
     Unix(String),
 }
 
-enum Conn {
+pub(crate) enum Conn {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
@@ -36,7 +36,7 @@ impl Conn {
         }
     }
 
-    fn try_clone(&self) -> io::Result<Self> {
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
         Ok(match self {
             Self::Tcp(s) => Self::Tcp(s.try_clone()?),
             #[cfg(unix)]
@@ -44,12 +44,29 @@ impl Conn {
         })
     }
 
-    fn shutdown(&self, how: Shutdown) {
+    pub(crate) fn shutdown(&self, how: Shutdown) {
         let _ = match self {
             Self::Tcp(s) => s.shutdown(how),
             #[cfg(unix)]
             Self::Unix(s) => s.shutdown(how),
         };
+    }
+
+    pub(crate) fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    /// The peer's IP address; Unix sockets have none.
+    pub(crate) fn peer_ip(&self) -> Option<String> {
+        match self {
+            Self::Tcp(s) => s.peer_addr().ok().map(|a| a.ip().to_string()),
+            #[cfg(unix)]
+            Self::Unix(_) => None,
+        }
     }
 }
 
@@ -140,12 +157,44 @@ fn connect(
     read_loop(conn, &mailbox);
 }
 
+/// The `DnsError` reason for a failed `getaddrinfo`.
+pub(crate) fn lookup_reason(e: &io::Error) -> &'static str {
+    let text = e.to_string().to_ascii_lowercase();
+    if ["not known", "no address", "nodename nor servname", "no such host", "not found"]
+        .iter()
+        .any(|t| text.contains(t))
+    {
+        "NotFound"
+    } else if text.contains("temporary") || text.contains("try again") {
+        "Temporary"
+    } else if text.contains("timed out") {
+        "Timeout"
+    } else {
+        "Unknown"
+    }
+}
+
+/// The system resolver's addresses for `host`, in its order.
+fn lookup(host: &str) -> Result<Data, String> {
+    use std::net::ToSocketAddrs;
+    let addrs = (host, 0).to_socket_addrs().map_err(|e| format!("{}: {e}", lookup_reason(&e)))?;
+    Ok(Data::List(addrs.map(|a| Data::Str(a.ip().to_string().into())).collect()))
+}
+
 pub(crate) fn install<'js>(
     ctx: &Ctx<'js>,
     handle: &AsyncHandle,
     streams: &Rc<Streams>,
 ) -> rquickjs::Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
+    // lookup(host) -> Promise<string[]>, on the I/O pool: getaddrinfo blocks.
+    o.set(
+        "lookup",
+        crate::pool_fn(ctx, handle, |a| {
+            let host = a.str(0, "host")?;
+            Ok(move || lookup(&host))
+        })?,
+    )?;
     let (h, s) = (handle.clone(), streams.clone());
     // connect({ host, port } | { path }) -> { id, ready: Promise }; the id is a duplex stream.
     o.set(

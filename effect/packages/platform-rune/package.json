@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Effect platform services (file system, HTTP, processes, SQLite, sockets) for apps in the Rune embedded engine",
+  "description": "Effect platform services (file system, HTTP client and server, processes, SQLite, sockets, workers, crypto, terminal) for apps in the Rune embedded engine",
   "sideEffects": [],
   "exports": {
     "./package.json": "./package.json",

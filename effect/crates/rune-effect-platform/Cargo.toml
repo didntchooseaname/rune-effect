@@ -1,12 +1,14 @@
 [package]
 name = "rune-effect-platform"
-description = "Host natives for @effect/platform-rune: files, HTTP, processes, SQLite and sockets for Effect apps in the embedded engine."
+description = "Host natives for @effect/platform-rune: files, HTTP client and server, processes, SQLite, sockets, workers, crypto and the terminal for Effect apps in the embedded engine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 getrandom = "0.3"
+httparse = "1.10"
+ring = "0.17"
 rune-effect-js.workspace = true
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "backup", "cache"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
