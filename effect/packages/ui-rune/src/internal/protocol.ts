@@ -11,6 +11,7 @@ export const tags = {
   span: 5,
   input: 6,
   spacer: 7,
+  image: 8,
 } as const
 
 /** Element props by id. */
@@ -106,6 +107,9 @@ export const props = {
   anchorGap: 88,
   anchorFit: 89,
   raise: 90,
+  src: 91,
+  fit: 92,
+  at: 93,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */
@@ -121,6 +125,12 @@ export const events = {
   setvalue: 8,
   dismiss: 9,
   drag: 10,
+  contextmenu: 11,
+  scroll: 12,
+  layout: 13,
+  load: 14,
+  drop: 15,
+  drophover: 16,
 } as const
 
 /** Bits of a dispatch answer. */

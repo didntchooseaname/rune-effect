@@ -122,6 +122,8 @@ export interface Style {
   readonly anchorGap?: number | undefined
   readonly anchorFit?: boolean | undefined
   readonly raise?: boolean | undefined
+  /** Out of flow at this offset from the parent's top-left; a layered element's parent is the window. */
+  readonly at?: readonly [number, number] | undefined
 }
 
 export interface TextStyle extends Style {
@@ -149,6 +151,13 @@ export interface InputStyle extends TextStyle {
   readonly secure?: boolean | undefined
 }
 
+export interface ImageStyle extends Style {
+  /** A URL, a file path or the encoded bytes (PNG, JPEG, GIF, WebP, BMP, ICO or SVG). */
+  readonly src?: string | Uint8Array | undefined
+  /** `contain` letterboxes, `cover` crops, `fill` (the default) stretches. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
+}
+
 export interface TagStyleMap {
   readonly view: Style
   readonly row: Style
@@ -158,6 +167,7 @@ export interface TagStyleMap {
   readonly text: TextStyle
   readonly span: TextStyle
   readonly input: InputStyle
+  readonly image: ImageStyle
 }
 
 export interface PressPayload {}
@@ -205,6 +215,41 @@ export interface DragPayload {
   readonly dy: number
 }
 
+/** A secondary press (right-click, Menu key, Shift+F10) at a window point. */
+export interface ContextMenuPayload {
+  readonly x: number
+  readonly y: number
+}
+
+/** Where a scroll viewport is scrolled to, and its own and its content's size. */
+export interface ScrollPayload {
+  readonly x: number
+  readonly y: number
+  readonly viewportWidth: number
+  readonly viewportHeight: number
+  readonly contentWidth: number
+  readonly contentHeight: number
+}
+
+/** The element's laid-out rect in window points, after scrolling. */
+export interface LayoutPayload extends Rect {}
+
+/** An image settled. */
+export interface LoadPayload {
+  readonly status: "loaded" | "error"
+  readonly width: number
+  readonly height: number
+}
+
+/** Files dropped on the element from another app. */
+export interface DropPayload {
+  readonly paths: ReadonlyArray<string>
+}
+
+export interface DropHoverPayload {
+  readonly inside: boolean
+}
+
 export interface Events {
   readonly press: PressPayload
   readonly hover: HoverPayload
@@ -215,12 +260,18 @@ export interface Events {
   readonly setvalue: SetValuePayload
   readonly dismiss: DismissPayload
   readonly drag: DragPayload
+  readonly contextmenu: ContextMenuPayload
+  readonly scroll: ScrollPayload
+  readonly layout: LayoutPayload
+  readonly drop: DropPayload
+  readonly drophover: DropHoverPayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
     readonly input: ValuePayload
     readonly submit: ValuePayload
   }
+  : K extends "image" ? Events & { readonly load: LoadPayload }
   : K extends "span" ? {}
   : Events
 
@@ -345,7 +396,7 @@ export class TextElement<
 
 export const layoutTags = ["view", "row", "col", "scroll"] as const
 export const textParents = ["text", "span"] as const
-export const voidTags = ["input", "spacer"] as const
+export const voidTags = ["input", "spacer", "image"] as const
 
 export type LayoutTag = typeof layoutTags[number]
 export type TextParentTag = typeof textParents[number]

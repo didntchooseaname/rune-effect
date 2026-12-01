@@ -26,8 +26,8 @@ pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
     let mut stack = rune::el().w_full().h_full().child(body);
     for id in layers {
         let layer = node::<S>(&tree, ui, id, env);
-        let anchored = tree.get(id).is_some_and(|n| n.prop(Prop::Anchor).is_some());
-        stack = stack.child(if anchored { layer } else { layer.absolute(0.0, 0.0) });
+        let placed = tree.get(id).is_some_and(|n| n.prop(Prop::Anchor).is_some() || n.prop(Prop::At).is_some());
+        stack = stack.child(if placed { layer } else { layer.absolute(0.0, 0.0) });
     }
     stack.key("rune-effect-layers")
 }
@@ -56,6 +56,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         Tag::Spacer => spacer(),
         Tag::Text | Tag::Span => text(tree.text_of(id)),
         Tag::Input => input::<S>(ui, id, n, env),
+        Tag::Image => ui.images.borrow_mut().element(id, n),
     };
     e = style::apply(e, &n.props, env, is_text);
     if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) {
@@ -66,6 +67,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         }
     }
     e = handlers::<S>(e, id, n.events, tag, n.prop(Prop::Modal) == Some(&Data::Bool(true)));
+    e = observers::<S>(e, ui, id, n.events);
     e.key(key_of(n, id))
 }
 
@@ -84,6 +86,42 @@ fn input<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
 
 fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
     s.effect_ui_mut().dispatch(id, event, payload, tx)
+}
+
+fn num(n: f32) -> Data {
+    Data::Num(n.into())
+}
+
+/// Events that report where things are: context menus, scrolling, layout and dropped files.
+fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u32) -> El {
+    let has = |ev: Event| mask & ev.bit() != 0;
+    if has(Event::ContextMenu) {
+        e = e.on_secondary_press(move |s: &mut S, p: rune::PointerPress, tx: &mut Tx| {
+            dispatch(s, id, Event::ContextMenu, Data::map([("x", num(p.x)), ("y", num(p.y))]), tx);
+        });
+    }
+    if has(Event::Scroll) {
+        let scrolls = ui.scrolls.clone();
+        e = e.on_scroll_offset(move |pos| scrolls.borrow_mut().queue(id, &pos));
+    }
+    if has(Event::Layout) {
+        e = e.on_layout_tx(move |s: &mut S, [x, y, w, h]: [f32; 4], tx: &mut Tx| {
+            let payload = Data::map([("x", num(x)), ("y", num(y)), ("width", num(w)), ("height", num(h))]);
+            dispatch(s, id, Event::Layout, payload, tx);
+        });
+    }
+    if has(Event::Drop) {
+        e = e.on_drop_files(move |s: &mut S, paths: &[std::path::PathBuf], tx: &mut Tx| {
+            let paths = paths.iter().map(|p| Data::str(&p.to_string_lossy())).collect();
+            dispatch(s, id, Event::Drop, Data::map([("paths", Data::List(paths))]), tx);
+        });
+    }
+    if has(Event::DropHover) {
+        e = e.on_drop_hover(move |s: &mut S, inside: bool, tx: &mut Tx| {
+            dispatch(s, id, Event::DropHover, Data::map([("inside", Data::Bool(inside))]), tx);
+        });
+    }
+    e
 }
 
 fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: bool) -> El {

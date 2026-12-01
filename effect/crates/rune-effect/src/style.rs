@@ -61,6 +61,15 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
             Data::List(l) if l.len() == 3 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
             _ => bad("[value, min, max]"),
         },
+        Prop::At => match v {
+            Data::List(l) if l.len() == 2 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
+            _ => bad("[x, y]"),
+        },
+        Prop::Src => match v {
+            Data::Str(_) | Data::Bytes(_) => Ok(()),
+            _ => bad("a URL, a file path or bytes"),
+        },
+        Prop::Fit => one_of(v, name, &["contain", "cover", "fill"]),
         Prop::HasPopup => one_of(v, name, &["menu", "listbox", "tree", "grid", "dialog"]),
         Prop::Orientation => one_of(v, name, &["horizontal", "vertical"]),
         Prop::Side => one_of(v, name, &["top", "bottom", "left", "right"]),
@@ -525,6 +534,13 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
             p.anchor_fit = flag;
             e
         }
+        Prop::At => match v {
+            Data::List(l) => match (l.first().and_then(Data::as_f32), l.get(1).and_then(Data::as_f32)) {
+                (Some(x), Some(y)) => e.absolute(x, y),
+                _ => e,
+            },
+            _ => e,
+        },
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),
         Prop::Rotate => opt(e, num, |e, n| e.rotate(n.to_radians())),
         _ => e,
