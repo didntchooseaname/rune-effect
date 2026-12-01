@@ -10,6 +10,7 @@
     "./package.json": "./package.json",
     ".": "./src/index.ts",
     "./testing": "./src/testing/index.ts",
+    "./web": "./src/web/index.ts",
     "./*": "./src/*.ts",
     "./internal/*": null
   },
