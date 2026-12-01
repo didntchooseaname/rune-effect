@@ -1,13 +1,14 @@
 import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
-import { heading, idOf, layout, ownId, reading, text } from "./internal/parts.ts"
+import { heading, idOf, layout, mounted, ownId, reading, text } from "./internal/parts.ts"
 
 export const DialogProps = Schema.Struct({
   open: Schema.Boolean,
   modal: Schema.optional(Schema.Boolean),
   disablePointerDismissal: Schema.optional(Schema.Boolean),
   triggerId: Schema.optional(Schema.NullOr(Schema.String)),
+  keepMounted: Schema.optional(Schema.Boolean),
   id: Schema.optional(Schema.String)
 })
 export type DialogProps = typeof DialogProps.Type
@@ -37,8 +38,10 @@ const DialogMessage = UiSchema.TaggedEnum({
 /**
  * A dialog whose `open` lives in the consumer's Model. A press on a trigger asks to open it,
  * and Escape, a press outside the popup and the close part ask to close it, which the consumer
- * may refuse. Draw the backdrop only while `dialog.open`: it covers the window and holds the
- * viewport, which centers the popup. The popup is modal unless `modal` is `false`.
+ * may refuse. Draw the backdrop inside `dialog.portal(builder)`, which is `undefined` while the
+ * dialog is closed unless `keepMounted` keeps it drawn and `hidden`: the backdrop covers the
+ * window and holds the viewport, which centers the popup. The popup is modal unless `modal` is
+ * `false`.
  */
 export const Dialog = Rune.component({
   name: "Dialog",
@@ -83,6 +86,7 @@ export const Dialog = Rune.component({
       open: props.open,
       triggerId: props.open ? triggerId : null,
       trigger: reading(triggerPart, (b) => (drawnTrigger = ownId(b) ?? drawnTrigger)),
+      portal: mounted(p.part(layout, (b, hidden: boolean) => b.style({ hidden })), props.open, props.keepMounted === true),
       backdrop: p.part(layout, (b) => b.style({ layer: true, w: "full", h: "full", enter: "fade", exit: "fade" })),
       viewport: p.part(layout, (b) => b.style({ w: "full", h: "full", center: true })),
       popup: reading(popupPart, (b) => ownId(b) ?? popupId),

@@ -69,3 +69,11 @@ export type Indexed<Tag extends string, R = never> =
 
 export const indexed = <Tag extends string, R>(part: View.Part<Tag, [index: number], R>): Indexed<Tag, R> =>
   ((options: { readonly element: any; readonly index: number }) => part(options.element, options.index)) as Indexed<Tag, R>
+
+/**
+ * A part drawn while `open`, or kept drawn and `hidden` while closed with `keepMounted`, and
+ * `undefined` otherwise, as effect/ui/kit's panels and portals are.
+ */
+export const mounted = <Tag extends string, R>(part: View.Part<Tag, [hidden: boolean], R>, open: boolean, keepMounted: boolean) =>
+<B extends View.PartTarget<Tag>>(builder: B): ReturnType<B["attr"]> | undefined =>
+  open || keepMounted ? part(builder, !open) : undefined

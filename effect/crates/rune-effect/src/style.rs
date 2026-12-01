@@ -133,7 +133,8 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         | Prop::StickBottom
         | Prop::Layout
         | Prop::Secure
-        | Prop::Focused => match v {
+        | Prop::Focused
+        | Prop::Hidden => match v {
             Data::Bool(_) => Ok(()),
             _ => bad("a boolean"),
         },

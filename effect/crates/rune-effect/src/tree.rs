@@ -280,6 +280,23 @@ impl Tree {
         }
     }
 
+    /// Whether `id` hangs from the root with no `hidden` element on the way, itself included.
+    pub fn is_shown(&self, mut id: NodeId) -> bool {
+        loop {
+            let Some(n) = self.nodes.get(&id) else { return false };
+            if n.prop(Prop::Hidden) == Some(&Data::Bool(true)) {
+                return false;
+            }
+            if id == ROOT {
+                return true;
+            }
+            match n.parent {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+
     pub fn text_of(&self, id: NodeId) -> String {
         let mut out = String::new();
         self.push_text(id, &mut out);
@@ -350,6 +367,21 @@ mod tests {
         t.insert(ROOT, 11, None);
         t.release_container(10);
         assert!(t.get(10).is_none() && t.get(11).is_some());
+    }
+
+    #[test]
+    fn a_hidden_ancestor_hides_a_layered_descendant() {
+        let mut t = Tree::default();
+        t.create(1, Tag::View);
+        t.create(2, Tag::View);
+        t.insert(ROOT, 1, None);
+        t.insert(1, 2, None);
+        t.set_prop(2, Prop::Layer, Data::Bool(true));
+        assert!(t.is_shown(2));
+        t.set_prop(1, Prop::Hidden, Data::Bool(true));
+        assert!(!t.is_shown(2) && !t.is_shown(1));
+        t.set_prop(1, Prop::Hidden, Data::Bool(false));
+        assert!(t.is_shown(2));
     }
 
     #[test]

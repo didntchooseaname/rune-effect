@@ -2,7 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { heading, layout, ownId, reading, text } from "./internal/parts.ts"
+import { heading, layout, mounted, ownId, reading, text } from "./internal/parts.ts"
 
 export const PopoverSide = Schema.Literals(["top", "bottom", "left", "right"])
 export type PopoverSide = typeof PopoverSide.Type
@@ -14,6 +14,7 @@ export const PopoverProps = Schema.Struct({
   open: Schema.Boolean,
   modal: Schema.optional(Schema.Boolean),
   triggerId: Schema.optional(Schema.NullOr(Schema.String)),
+  keepMounted: Schema.optional(Schema.Boolean),
   side: Schema.optional(PopoverSide),
   align: Schema.optional(PopoverAlign),
   sideOffset: Schema.optional(Schema.Number),
@@ -57,8 +58,9 @@ const PopoverMessage = UiSchema.TaggedEnum({
 /**
  * A popup anchored to its trigger, whose `open` lives in the consumer's Model. A press on the
  * trigger asks to open it or, while it is open for that trigger, to close it. Escape and a
- * press outside ask to close it. Draw the positioner and popup only while `popover.open`; the
- * positioner flips to the other side when the popup doesn't fit.
+ * press outside ask to close it. Draw the positioner and popup inside `popover.portal(builder)`,
+ * which is `undefined` while the popover is closed unless `keepMounted` keeps it drawn and
+ * `hidden`; the positioner flips to the other side when the popup doesn't fit.
  */
 export const Popover = Rune.component({
   name: "Popover",
@@ -122,6 +124,7 @@ export const Popover = Rune.component({
         drawnTrigger = ownId(o.element) ?? drawnTrigger
         return triggerPart(o.element as any, drawnTrigger, o.disabled === true) as ReturnType<B["attr"]>
       },
+      portal: mounted(p.part(layout, (b, hidden: boolean) => b.style({ hidden })), props.open, props.keepMounted === true),
       positioner: p.part(layout, (b) =>
         b.style({
           layer: true,

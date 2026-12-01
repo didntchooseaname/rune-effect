@@ -158,12 +158,12 @@ export const Gallery = Rune.component({
                 model.page === "about" &&
                   card(h, "ABOUT").children(
                     Collapsible(h, {
-                      props: { open: model.more, id: "more" },
+                      props: { open: model.more, id: "more", keepMounted: true },
                       onEmit: { Toggled: ({ open }) => GalleryMessage.ToggledMoreCollapsible({ open }) },
                       view: (collapsible) =>
                         collapsible.root(h.col.style({ gap: 6 })).children(
                           collapsible.trigger(h.row.style({ id: "more-trigger", gap: 6 })).children(h.text(collapsible.open ? "Hide details" : "Show details")),
-                          collapsible.open && collapsible.panel(h.col).children(h.text.style({ id: "more-text", color: "text-secondary" }).children("Rendered by Rune, driven by Effect."))
+                          collapsible.panel(h.col)?.children(h.text.style({ id: "more-text", color: "text-secondary" }).children("Rendered by Rune, driven by Effect."))
                         )
                     })
                   )
@@ -180,16 +180,18 @@ export const Gallery = Rune.component({
             view: (popover) =>
               h.row.children(
                 Tooltip(popover.trigger({ element: h.row.style({ id: "info-trigger", px: 12, py: 6, radius: 6, fill: "card", border: "card-border", hover: "hover" }) }), "What is this?").children(h.text("Info")),
-                popover.open && popover.positioner(h.view).children(
-                  popover.popup(h.col.style({ pad: 12, gap: 6, radius: 8, fill: "card", border: "card-border", maxW: 240 })).children(
-                    popover.description(h.text.style({ id: "info-text" })).children("Settings save to this device."),
-                    popover.close(h.row.style({ id: "info-close" })).children(h.text.style({ color: "accent" }).children("Got it"))
+                popover.portal(h.view)?.children(
+                  popover.positioner(h.view).children(
+                    popover.popup(h.col.style({ pad: 12, gap: 6, radius: 8, fill: "card", border: "card-border", maxW: 240 })).children(
+                      popover.description(h.text.style({ id: "info-text" })).children("Settings save to this device."),
+                      popover.close(h.row.style({ id: "info-close" })).children(h.text.style({ color: "accent" }).children("Got it"))
+                    )
                   )
                 )
               )
           }),
           Dialog(h, {
-            props: { open: model.saving, id: "confirm" },
+            props: { open: model.saving, id: "confirm", keepMounted: true },
             onEmit: {
               RequestedOpen: () => GalleryMessage.RequestedOpenSaveDialog(),
               RequestedClose: () => GalleryMessage.RequestedCloseSaveDialog()
@@ -197,7 +199,7 @@ export const Gallery = Rune.component({
             view: (dialog) =>
               h.row.children(
                 dialog.trigger(h.row.style({ id: "save", px: 12, py: 6, radius: 6, fill: "accent" })).children(h.text.style({ color: "white", weight: "medium" }).children(`Save${model.saved > 0 ? ` (${model.saved})` : ""}`)),
-                dialog.open &&
+                dialog.portal(h.view)?.children(
                   dialog.backdrop(h.view.style({ id: "backdrop", fill: "#00000066" })).children(
                     dialog.viewport(h.col).children(
                       dialog.popup(h.col.style({ pad: 18, gap: 12, radius: 12, fill: "card", border: "card-border", w: 300 })).children(
@@ -210,6 +212,7 @@ export const Gallery = Rune.component({
                       )
                     )
                   )
+                )
               )
           })
         )

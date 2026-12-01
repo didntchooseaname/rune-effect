@@ -135,6 +135,8 @@ export interface Style {
    * first strong character of its text. Unset, it takes its parent's.
    */
   readonly dir?: "ltr" | "rtl" | "auto" | undefined
+  /** Kept with its state but not drawn: it takes no room, no input and no focus, nor does what it holds. */
+  readonly hidden?: boolean | undefined
 }
 
 export interface TextStyle extends Style {

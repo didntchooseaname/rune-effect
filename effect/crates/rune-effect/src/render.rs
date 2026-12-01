@@ -19,7 +19,7 @@ pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
     let tree = ui.bridge.tree.borrow();
     let body = node::<S>(&tree, ui, ROOT, env).w_full().h_full();
     // Layered elements draw above the body, out of their ancestors' clipping.
-    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_attached(id)).collect();
+    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_shown(id)).collect();
     if layers.is_empty() {
         return body;
     }
@@ -48,6 +48,10 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         Kind::Container => return spacer(),
         Kind::Element(tag) => *tag,
     };
+    // Kept in the mirror with its state, but not drawn: it takes no room, input or focus.
+    if n.prop(Prop::Hidden) == Some(&Data::Bool(true)) {
+        return rune::el().key(key_of(n, id));
+    }
     let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input);
     let mut e = match tag {
         Tag::View | Tag::Col => col(),

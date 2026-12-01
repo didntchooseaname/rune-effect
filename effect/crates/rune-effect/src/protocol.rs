@@ -135,6 +135,7 @@ vocabulary! {
         At = "at",
         ActiveDescendant = "activeDescendant",
         Dir = "dir",
+        Hidden = "hidden",
     }
 }
 

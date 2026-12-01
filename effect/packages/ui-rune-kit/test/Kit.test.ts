@@ -114,7 +114,7 @@ const Settings = Rune.component({
         view: (c) =>
           c.root(h.col).children(
             c.trigger(h.row.style({ id: "more-trigger" })).children(h.text("More")),
-            c.open && c.panel(h.col).children(h.text.style({ id: "more-text" }).children("Details"))
+            c.panel(h.col)?.children(h.text.style({ id: "more-text" }).children("Details"))
           )
       }),
       Dialog(h, {

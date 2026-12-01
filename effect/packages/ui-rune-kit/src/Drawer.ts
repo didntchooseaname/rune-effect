@@ -2,7 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { heading, layout, ownId, reading, text } from "./internal/parts.ts"
+import { heading, layout, mounted, ownId, reading, text } from "./internal/parts.ts"
 
 export const DrawerSwipeDirection = Schema.Literals(["up", "down", "left", "right"])
 export type DrawerSwipeDirection = typeof DrawerSwipeDirection.Type
@@ -12,6 +12,7 @@ export const DrawerProps = Schema.Struct({
   modal: Schema.optional(Schema.Boolean),
   disablePointerDismissal: Schema.optional(Schema.Boolean),
   triggerId: Schema.optional(Schema.NullOr(Schema.String)),
+  keepMounted: Schema.optional(Schema.Boolean),
   id: Schema.optional(Schema.String),
   swipeDirection: Schema.optional(DrawerSwipeDirection)
 })
@@ -66,7 +67,9 @@ const edges = {
 /**
  * A panel that slides in from an edge of the window, whose `open` lives in the consumer's
  * Model. Dragging the popup toward its edge past a threshold asks to close it; dragging a
- * `swipeArea` away from the edge asks to open it.
+ * `swipeArea` away from the edge asks to open it. Draw the backdrop inside
+ * `drawer.portal(builder)`, which is `undefined` while the drawer is closed unless `keepMounted`
+ * keeps it drawn and `hidden`.
  */
 export const Drawer = Rune.component({
   name: "Drawer",
@@ -143,6 +146,7 @@ export const Drawer = Rune.component({
       swipeDirection: direction,
       swipeMovement: model.swipe,
       trigger: reading(triggerPart, (b) => (drawnTrigger = ownId(b) ?? drawnTrigger)),
+      portal: mounted(p.part(layout, (b, hidden: boolean) => b.style({ hidden })), props.open, props.keepMounted === true),
       backdrop: p.part(layout, (b) =>
         b.style({ layer: true, w: "full", h: "full", justify: edge.justify, align: edge.align, enter: "fade", exit: "fade" })),
       viewport: p.part(layout, (b) => b),
