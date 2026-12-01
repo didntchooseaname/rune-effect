@@ -44,7 +44,18 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "currency data: the JPY symbol in fr (JP¥) and spacing next to NaN come from ICU4X's currency data",
     ),
     (r"^nf numbering$", "loose", "-u-nu-arab on en: ICU4X keeps en symbols with arab digits, ICU4C switches to arab symbols"),
-    (r"^nf unit$", "error", "style unit is not supported"),
+    (
+        r"^nf unit (unsupported|compound|percent long)$",
+        "error",
+        "units: ICU4X has names for length, mass, volume, area and duration only, no compound patterns and no percent names",
+    ),
+    (r"^kit nf parts fa-IR usdAccounting$", "loose", "currency data: ICU4X's fa accounting pattern writes the symbol after the number"),
+    (r"^kit nf parts de-CH eur$", "types", "currency data: ICU4C writes EUR by its code in de-CH, ICU4X with the symbol of de"),
+    (
+        r"^kit col de-DE base$",
+        "types",
+        "search collation: ICU4X's compiled data has no search tailorings, so German search matches ä, ö and ü with a, o and u",
+    ),
 ];
 
 // The documented differences were checked against Node's ICU 78 (CLDR 48); other ICU

@@ -7,7 +7,7 @@ import { Field } from "../src/Field.ts"
 import { Fieldset } from "../src/Fieldset.ts"
 import { Form } from "../src/Form.ts"
 import { Input } from "../src/Input.ts"
-import { formatNumber, NumberField, parseNumber } from "../src/NumberField.ts"
+import { NumberField } from "../src/NumberField.ts"
 import { OTPField } from "../src/OTPField.ts"
 
 const Msg = UiSchema.TaggedEnum({
@@ -139,15 +139,7 @@ describe("Form", () => {
 })
 
 describe("NumberField", () => {
-  it("formats and parses without Intl", () => {
-    expect(formatNumber(1.5, { minimumFractionDigits: 2 })).toBe("1.50")
-    expect(formatNumber(1.23456, { maximumFractionDigits: 2 })).toBe("1.23")
-    expect(parseNumber(" 3,5 ")).toBe(3.5)
-    expect(parseNumber("")).toBe(null)
-    expect(parseNumber("abc")).toBe(undefined)
-  })
-
-  it.effect("steps with the buttons and keys, clamps on blur and scrubs", () =>
+  it.effect("steps with the buttons and keys, keeps typed values in range and scrubs", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       expect(t.prop("qty", "role")).toBe("spinbutton")
@@ -159,7 +151,7 @@ describe("NumberField", () => {
       expect(t.prop("qty-inc", "disabled")).toBe(true)
       yield* t.press("qty-dec")
       yield* t.input("qty", "42")
-      expect(part(t, 0)).toBe("42")
+      expect(part(t, 0)).toBe("10")
       expect(t.prop("qty", "value")).toBe("42")
       yield* t.emitTo(t.find("qty")!, "blur")
       expect(part(t, 0)).toBe("10")

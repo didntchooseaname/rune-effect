@@ -16,7 +16,24 @@ const languages = ["Elixir", "Erlang", "Gleam", "Go", "Haskell", "OCaml", "Rust"
   label: l
 }))
 
-const cities = ["Amsterdam", "Athens", "Berlin", "Bern", "Lisbon", "London", "Madrid", "Oslo", "Paris", "Prague", "Rome", "Vienna"].map((c) => ({ value: c }))
+const cities = [
+  "Amsterdam",
+  "Athens",
+  "Berlin",
+  "Bern",
+  "Genève",
+  "Kraków",
+  "Lisbon",
+  "London",
+  "Madrid",
+  "Málaga",
+  "Oslo",
+  "Paris",
+  "Prague",
+  "Rome",
+  "Vienna",
+  "Zürich"
+].map((c) => ({ value: c }))
 
 const PickersMessage = UiSchema.TaggedEnum({
   RequestedOpenThemeSelect: {},
@@ -125,7 +142,7 @@ export const Pickers = Rune.component({
       ),
       card(h, "AUTOCOMPLETE").children(
         Autocomplete(h, {
-          props: { open: model.cityOpen, value: model.city, items: cities, id: "city", filter: "startsWith", placeholder: "City" },
+          props: { open: model.cityOpen, value: model.city, items: cities, id: "city", filter: "startsWith", locale: "en-US", placeholder: "City" },
           onEmit: {
             RequestedOpen: () => PickersMessage.RequestedOpenCityAutocomplete(),
             RequestedClose: () => PickersMessage.RequestedCloseCityAutocomplete(),

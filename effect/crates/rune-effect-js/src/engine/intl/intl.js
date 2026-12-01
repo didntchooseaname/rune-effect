@@ -243,6 +243,20 @@
 
   const keyOf = (locale, options) => JSON.stringify([locale, options])
 
+  // IsWellFormedUnitIdentifier: a sanctioned simple unit, or two joined by "-per-".
+  const SIMPLE_UNITS = new Set([
+    "acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit", "fluid-ounce", "foot", "gallon",
+    "gigabit", "gigabyte", "gram", "hectare", "hour", "inch", "kilobit", "kilobyte", "kilogram", "kilometer", "liter",
+    "megabit", "megabyte", "meter", "microsecond", "mile", "mile-scandinavian", "milliliter", "millimeter",
+    "millisecond", "minute", "month", "nanosecond", "ounce", "percent", "petabyte", "pound", "second", "stone",
+    "terabit", "terabyte", "week", "yard", "year"
+  ])
+  const isWellFormedUnit = (unit) => {
+    if (SIMPLE_UNITS.has(unit)) return true
+    const parts = unit.split("-per-")
+    return parts.length === 2 && SIMPLE_UNITS.has(parts[0]) && SIMPLE_UNITS.has(parts[1])
+  }
+
   // NumberFormat
   function NumberFormat() {
     if (!new.target) return new NumberFormat(...arguments)
@@ -261,9 +275,10 @@
     const currencyDisplay = getOption(options, "currencyDisplay", "string", ["code", "symbol", "narrowSymbol", "name"], "symbol")
     const currencySign = getOption(options, "currencySign", "string", ["standard", "accounting"], "standard")
     const unit = getOption(options, "unit", "string", undefined, undefined)
-    if (unit === undefined && style === "unit") throw new TypeError("Unit is required with unit style.")
-    getOption(options, "unitDisplay", "string", ["short", "narrow", "long"], "short")
-    if (style === "unit") throw new RangeError('Intl.NumberFormat style "unit" is not supported')
+    if (unit === undefined) {
+      if (style === "unit") throw new TypeError("Unit is required with unit style.")
+    } else if (!isWellFormedUnit(unit)) throw new RangeError(`Invalid unit argument for Intl.NumberFormat() '${unit}'`)
+    const unitDisplay = getOption(options, "unitDisplay", "string", ["short", "narrow", "long"], "short")
     if (currency !== undefined) currency = currency.toUpperCase()
     const cDigits = style === "currency" ? n.currencyDigits(currency) : 0
     const notation = getOption(options, "notation", "string", ["standard", "scientific", "engineering", "compact"], "standard")
@@ -290,6 +305,8 @@
       currency: style === "currency" ? currency : undefined,
       currencyDisplay,
       currencySign,
+      unit: style === "unit" ? unit : undefined,
+      unitDisplay,
       notation,
       compactDisplay,
       useGrouping: useGrouping === false ? "false" : useGrouping,
@@ -300,6 +317,7 @@
     const id = n.nfNew(keyOf(r.locale, native), r.locale, native)
     const resolved = { locale: r.locale, numberingSystem: n.nfNumbering(id), style }
     if (style === "currency") Object.assign(resolved, { currency, currencyDisplay, currencySign })
+    if (style === "unit") Object.assign(resolved, { unit, unitDisplay })
     digitResolved(resolved, digits)
     resolved.useGrouping = useGrouping
     resolved.notation = notation

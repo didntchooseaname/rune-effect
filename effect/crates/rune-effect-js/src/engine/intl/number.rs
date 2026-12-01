@@ -13,6 +13,7 @@ use icu_provider::prelude::*;
 use rquickjs::Value;
 
 use super::parts::{Pieces, Sink, push_affix};
+use super::unit::UnitNames;
 use super::{Error, Natives, State, data_error, js, locale, numbering_system, opt, opt_num, range};
 use crate::Data;
 
@@ -190,8 +191,11 @@ impl Digits {
 enum Shell {
     Decimal,
     Compact(CompactDecimalFormatter),
-    Percent(PercentFormatter<DecimalFormatter>, PercentFormatter<DecimalFormatter>),
+    /// The standard and explicit-sign formatters, and whether the value is scaled by 100: the
+    /// `percent` unit writes the value as it is.
+    Percent(PercentFormatter<DecimalFormatter>, PercentFormatter<DecimalFormatter>, bool),
     Currency(CurrencyFormatter<DecimalFormatter>),
+    Unit(UnitNames),
 }
 
 pub(crate) struct NumberFormat {
@@ -204,6 +208,8 @@ pub(crate) struct NumberFormat {
     minus: String,
     plus: String,
     pub(crate) numbering: &'static str,
+    /// Urdu keeps the ASCII percent sign with Extended Arabic-Indic digits.
+    arabic_percent: bool,
 }
 
 impl NumberFormat {
@@ -224,6 +230,16 @@ impl NumberFormat {
         let decimal = DecimalFormatter::try_new(prefs, options).map_err(data_error)?;
         let plain = DecimalFormatter::try_new(prefs, Default::default()).map_err(data_error)?;
         let compact = opt(o, "notation") == Some("compact");
+        let percent = |scaled| {
+            let mut pprefs = PercentFormatterPreferences::from(&locale);
+            pprefs.numbering_system = prefs.numbering_system;
+            let make = |display| {
+                let mut options = PercentFormatterOptions::default();
+                options.display = display;
+                PercentFormatter::try_new(pprefs, options).map_err(data_error)
+            };
+            Ok::<_, Error>(Shell::Percent(make(Display::Standard)?, make(Display::ExplicitSign)?, scaled))
+        };
         let shell = match (opt(o, "style").unwrap_or("decimal"), compact) {
             ("decimal", false) => Shell::Decimal,
             ("decimal", true) => {
@@ -237,15 +253,18 @@ impl NumberFormat {
                 };
                 Shell::Compact(f.map_err(data_error)?)
             }
-            ("percent", false) => {
-                let mut pprefs = PercentFormatterPreferences::from(&locale);
-                pprefs.numbering_system = prefs.numbering_system;
-                let make = |display| {
-                    let mut options = PercentFormatterOptions::default();
-                    options.display = display;
-                    PercentFormatter::try_new(pprefs, options).map_err(data_error)
-                };
-                Shell::Percent(make(Display::Standard)?, make(Display::ExplicitSign)?)
+            ("percent", false) => percent(true)?,
+            ("unit", false) => {
+                let unit = opt(o, "unit").ok_or_else(|| Error::Type("Unit is required with unit style.".into()))?;
+                let width = opt(o, "unitDisplay").unwrap_or("short");
+                match (unit, width) {
+                    // ICU4X has percent symbols but no names for the unit.
+                    ("percent", "long") => {
+                        return Err(range("Intl.NumberFormat unit \"percent\" is not supported with unitDisplay \"long\""));
+                    }
+                    ("percent", _) => percent(false)?,
+                    _ => Shell::Unit(UnitNames::new(&locale, unit, width)?),
+                }
             }
             ("currency", false) => {
                 let code =
@@ -287,6 +306,7 @@ impl NumberFormat {
             digits: Digits::from_options(o),
             sign_display: opt(o, "signDisplay").unwrap_or("auto").to_owned(),
             numbering,
+            arabic_percent: locale.id.language.as_str() != "ur",
         })
     }
 
@@ -311,7 +331,7 @@ impl NumberFormat {
             Num::Finite(d) => (d.clone(), None),
         };
         let mut value = value;
-        if matches!(self.shell, Shell::Percent(..)) {
+        if matches!(self.shell, Shell::Percent(_, _, true)) {
             value.multiply_pow10(2);
         }
         let negative = value.sign == Sign::Negative;
@@ -342,7 +362,7 @@ impl NumberFormat {
                 Err(_) => Sink::of(&self.decimal.format(&signed)),
             },
             Shell::Compact(_) => Sink::of(&self.decimal.format(&one)),
-            Shell::Percent(standard, explicit) => {
+            Shell::Percent(standard, explicit, _) => {
                 let input = if special.is_some() { &one } else { &signed };
                 // The explicit-sign formatter adds the plus itself.
                 let mut sink = if sign == Sign::Positive {
@@ -350,7 +370,11 @@ impl NumberFormat {
                 } else {
                     Sink::of(&standard.format(input))
                 };
-                // ICU4X keeps percent data per locale only; CLDR's `arab` symbols use U+066A.
+                // ICU4X keeps percent data per locale only; CLDR's `arab` and most `arabext`
+                // symbols use U+066A.
+                if self.numbering == "arabext" && self.arabic_percent {
+                    sink = Sink { text: sink.text.replace('%', "\u{66a}"), spans: Vec::new() };
+                }
                 if self.numbering == "arab" {
                     sink = Sink {
                         text: sink
@@ -365,11 +389,15 @@ impl NumberFormat {
                 sink
             }
             Shell::Currency(f) => Sink::of(&f.format_fixed_decimal(if special.is_some() { &one } else { &signed })),
+            Shell::Unit(names) => {
+                names.format(if special.is_some() { &one } else { &signed }, &self.decimal, special.is_some())
+            }
         };
         let symbol = match self.shell {
             Shell::Decimal => "literal",
             Shell::Compact(_) => "compact",
-            Shell::Percent(..) => "percentSign",
+            Shell::Percent(_, _, true) => "percentSign",
+            Shell::Percent(_, _, false) | Shell::Unit(_) => "unit",
             Shell::Currency(_) => "currency",
         };
         let shown = if special.is_some() { Decimal::from(1u32) } else { Decimal::new(Sign::None, rounded.absolute) };
@@ -383,8 +411,11 @@ impl NumberFormat {
             (Some(start), Some(end)) => (start, end),
             _ => {
                 let plain = Sink::of(&self.plain.format(shown)).text;
-                let at = shell.text.find(&plain).unwrap_or(shell.text.len());
-                (at, (at + plain.len()).min(shell.text.len()))
+                match shell.text.find(&plain) {
+                    Some(at) => (at, at + plain.len()),
+                    // A unit pattern can name the quantity without the number, as Arabic's "one".
+                    None => (shell.text.len(), shell.text.len()),
+                }
             }
         };
         let mut sign = match sign {
@@ -393,6 +424,10 @@ impl NumberFormat {
             Sign::None => None,
         };
         let mut out = Pieces::default();
+        if start == shell.text.len() && matches!(self.shell, Shell::Unit(_)) {
+            push_affix(&mut out, &shell.text, symbol, &mut sign);
+            return out;
+        }
         push_affix(&mut out, &shell.text[..start], symbol, &mut sign);
         out.0.extend(core.0);
         push_affix(&mut out, &shell.text[end.max(start)..], symbol, &mut sign);
