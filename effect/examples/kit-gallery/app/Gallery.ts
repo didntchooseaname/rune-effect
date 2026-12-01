@@ -21,6 +21,8 @@ const GalleryMessage = UiSchema.TaggedEnum({
   RequestedCloseSaveDialog: {},
   RequestedOpenInfoPopover: {},
   RequestedCloseInfoPopover: {},
+  RequestedOpenInfoTooltip: {},
+  RequestedCloseInfoTooltip: {},
   ToggledMoreCollapsible: { open: Schema.Boolean },
   PressedConfirmSave: {}
 })
@@ -42,12 +44,13 @@ export const Gallery = Rune.component({
     page: Schema.String,
     saving: Schema.Boolean,
     info: Schema.Boolean,
+    tip: Schema.Boolean,
     more: Schema.Boolean,
     saved: Schema.Number
   }),
   message: GalleryMessage
 }).make({
-  init: () => ({ notify: true, agree: false, volume: 40, size: "medium", page: "general", saving: false, info: false, more: false, saved: 0 }),
+  init: () => ({ notify: true, agree: false, volume: 40, size: "medium", page: "general", saving: false, info: false, tip: false, more: false, saved: 0 }),
   update: {
     ToggledNotifySwitch: ($, { checked }) => $.evolve({ notify: checked }),
     ToggledAgreeCheckbox: ($, { checked }) => $.evolve({ agree: checked }),
@@ -58,6 +61,8 @@ export const Gallery = Rune.component({
     RequestedCloseSaveDialog: ($) => $.evolve({ saving: false }),
     RequestedOpenInfoPopover: ($) => $.evolve({ info: true }),
     RequestedCloseInfoPopover: ($) => $.evolve({ info: false }),
+    RequestedOpenInfoTooltip: ($) => $.evolve({ tip: true }),
+    RequestedCloseInfoTooltip: ($) => $.evolve({ tip: false }),
     ToggledMoreCollapsible: ($, { open }) => $.evolve({ more: open }),
     PressedConfirmSave: ($) => $.evolve({ saved: (n) => n + 1, saving: false })
   },
@@ -181,7 +186,20 @@ export const Gallery = Rune.component({
             },
             view: (popover) =>
               h.row.children(
-                Tooltip(popover.trigger({ element: h.row.style({ id: "info-trigger", px: 12, py: 6, radius: 6, fill: "card", border: "card-border", hover: "hover" }) }), "What is this?").children(h.text("Info")),
+                Tooltip(h, {
+                  props: { open: model.tip, describesTrigger: true, id: "info-tooltip" },
+                  onEmit: {
+                    RequestedOpen: () => GalleryMessage.RequestedOpenInfoTooltip(),
+                    RequestedClose: () => GalleryMessage.RequestedCloseInfoTooltip()
+                  },
+                  view: (tooltip) =>
+                    h.row.children(
+                      tooltip.trigger(popover.trigger({ element: h.row.style({ id: "info-trigger", px: 12, py: 6, radius: 6, fill: "card", border: "card-border", hover: "hover" }) })).children(h.text("Info")),
+                      tooltip.positioner(h.view).children(
+                        tooltip.popup(h.view.style({ px: 8, py: 4, radius: 6, fill: "text" })).children(h.text.style({ color: "bg", size: 11 }).children("What is this?"))
+                      )
+                    )
+                }),
                 popover.portal(h.view)?.children(
                   popover.positioner(h.view).children(
                     popover.popup(h.col.style({ pad: 12, gap: 6, radius: 8, fill: "card", border: "card-border", maxW: 240 })).children(

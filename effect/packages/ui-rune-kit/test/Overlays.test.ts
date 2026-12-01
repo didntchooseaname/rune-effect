@@ -2,8 +2,13 @@ import { describe, expect, it } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
 import { RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Schema } from "effect"
+import { TestClock } from "effect/testing"
 import { UiSchema } from "effect/ui"
 import { AlertDialog } from "../src/AlertDialog.ts"
+import { DirectionProvider } from "../src/DirectionProvider.ts"
+import { Tooltip } from "../src/Tooltip.ts"
+
+const wait = (ms: number) => Effect.andThen(TestClock.adjust(`${ms} millis`), RuneTest.settle)
 
 const ConfirmMessage = UiSchema.TaggedEnum({
   RequestedOpenConfirmAlertDialog: {},
@@ -62,5 +67,96 @@ describe("AlertDialog", () => {
       yield* t.press("open")
       yield* t.press("cancel")
       expect(t.text("reason")).toBe("close-press")
+    }).pipe(Effect.scoped))
+})
+
+const TipMessage = UiSchema.TaggedEnum({
+  RequestedOpenTooltip: {},
+  RequestedCloseTooltip: {},
+  PressedBold: {}
+})
+
+const Tip = Rune.component({
+  name: "Tip",
+  props: Schema.Struct({ closeDelay: Schema.optional(Schema.Number) }),
+  model: Schema.Struct({ open: Schema.Boolean, requests: Schema.Array(Schema.String), bold: Schema.Number }),
+  message: TipMessage
+}).make({
+  init: () => ({ open: false, requests: [], bold: 0 }),
+  update: {
+    RequestedOpenTooltip: ($) => $.evolve({ open: true, requests: (r) => [...r, "open"] }),
+    RequestedCloseTooltip: ($) => $.evolve({ open: false, requests: (r) => [...r, "close"] }),
+    PressedBold: ($) => $.evolve({ bold: (n) => n + 1 })
+  },
+  view: (h, model) =>
+    DirectionProvider(h, {
+      props: { direction: "rtl" },
+      view: () =>
+        Tooltip(h, {
+          props: { open: model.open, describesTrigger: true, side: "inline-start", id: "bold", ...(h.props.closeDelay === undefined ? {} : { closeDelay: h.props.closeDelay }) },
+          onEmit: { RequestedOpen: () => TipMessage.RequestedOpenTooltip(), RequestedClose: () => TipMessage.RequestedCloseTooltip() },
+          view: (tooltip) =>
+            h.col.children(
+              tooltip.trigger(h.row.style({ id: "bold-button" }).on("press", TipMessage.PressedBold())),
+              tooltip.positioner(h.view.style({ id: "bold-positioner" })).children(
+                tooltip.popup(h.view).children(tooltip.arrow(h.view), h.text("Bold"))
+              ),
+              h.text.style({ id: "requests" }).children(`${model.requests.join(" ")} ${model.bold}`)
+            )
+        })
+    })
+})
+
+describe("Tooltip", () => {
+  it.effect("asks to open after the hover delay and to close when the pointer leaves", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Tip, {})
+      const trigger = t.find("bold-button")!
+      expect(t.prop("bold-positioner", "hidden")).toBe(true)
+      expect(t.prop("bold-button", "describedBy")).toBe("bold-popup")
+      expect(t.prop("bold-popup", "role")).toBe("tooltip")
+      expect(t.prop("bold-positioner", "side")).toBe("right")
+      yield* t.emitTo(trigger, "hover", { inside: true })
+      yield* wait(500)
+      expect(t.prop("bold-positioner", "hidden")).toBe(true)
+      yield* wait(100)
+      expect(t.prop("bold-positioner", "hidden")).toBe(false)
+      expect(t.prop("bold-positioner", "anchor")).toBe("bold-button")
+      yield* t.emitTo(trigger, "hover", { inside: false })
+      expect(t.prop("bold-positioner", "hidden")).toBe(true)
+      expect(t.text("requests")).toBe("open close 0")
+    }).pipe(Effect.scoped))
+
+  it.effect("waits closeDelay, which the popup holds open, and closes on a press", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Tip, { closeDelay: 200 })
+      const trigger = t.find("bold-button")!
+      yield* t.emitTo(trigger, "hover", { inside: true })
+      yield* wait(600)
+      yield* t.emitTo(trigger, "hover", { inside: false })
+      yield* t.emitTo(t.find("bold-positioner")!, "hover", { inside: true })
+      yield* wait(300)
+      expect(t.prop("bold-positioner", "hidden")).toBe(false)
+      yield* t.emitTo(t.find("bold-positioner")!, "hover", { inside: false })
+      yield* wait(200)
+      expect(t.prop("bold-positioner", "hidden")).toBe(true)
+      yield* t.emitTo(trigger, "hover", { inside: true })
+      yield* wait(600)
+      yield* t.press("bold-button")
+      expect(t.text("requests")).toBe("open close open close 1")
+    }).pipe(Effect.scoped))
+
+  it.effect("opens on focus the pointer didn't bring, and closes on Escape", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Tip, {})
+      const trigger = t.find("bold-button")!
+      yield* t.emitTo(trigger, "focus")
+      expect(t.prop("bold-positioner", "hidden")).toBe(false)
+      yield* t.emitTo(trigger, "keydown", { key: "Escape", shift: false, ctrl: false, alt: false, meta: false, mod: false })
+      expect(t.prop("bold-positioner", "hidden")).toBe(true)
+      yield* t.emitTo(trigger, "hover", { inside: true })
+      yield* t.emitTo(trigger, "blur")
+      yield* t.emitTo(trigger, "focus")
+      expect(t.text("requests")).toBe("open close 0")
     }).pipe(Effect.scoped))
 })
