@@ -186,6 +186,14 @@ fn a_non_modal_popup_hears_presses_outside_it() {
 }
 
 #[test]
+fn escape_dismisses_a_non_modal_popup_with_nothing_focused() {
+    let mut rt = runtime(r#"el(1, "view", 0, { id: "popup", w: 100, h: 40, layer: true }, ["dismiss"]);"#);
+    rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("dismiss", "reason")), "escape");
+}
+
+#[test]
 fn scroll_reports_coalesce_until_the_next_poll() {
     let mut s = crate::scrolls::Scrolls::default();
     let pos = |y: f32| {

@@ -35,7 +35,9 @@ const NavigationMenuModel = Schema.Struct({
   reason: Schema.NullOr(NavigationMenuOpenReason),
   trigger: Schema.NullOr(Schema.String),
   // A trigger pressed closed doesn't reopen on hover until another trigger is hovered.
-  pressedClosed: Schema.NullOr(Schema.String)
+  pressedClosed: Schema.NullOr(Schema.String),
+  // The panel an outside press closed: the same press may land on its trigger next.
+  dismissed: Schema.NullOr(Schema.String)
 })
 
 const NavigationMenuMessage = UiSchema.TaggedEnum({
@@ -64,10 +66,10 @@ export const NavigationMenu = Rune.component({
   message: NavigationMenuMessage,
   events: NavigationMenuEvents
 }).make({
-  init: () => ({ pending: null, reason: null, trigger: null, pressedClosed: null }),
+  init: () => ({ pending: null, reason: null, trigger: null, pressedClosed: null, dismissed: null }),
   update: ($, message) => {
     const open = (value: string, reason: NavigationMenuOpenReason) =>
-      $.evolve({ pending: () => null, reason: () => reason, pressedClosed: () => null })
+      $.evolve({ pending: () => null, reason: () => reason, pressedClosed: () => null, dismissed: () => null })
         .run(Command.interrupt(WaitBeforeOpening), Command.interrupt(WaitBeforeClosing))
         .emit(NavigationMenuEvents.RequestedOpen({ value, reason }))
     const close = (reason: NavigationMenuDismissReason) =>
@@ -77,6 +79,7 @@ export const NavigationMenu = Rune.component({
     const current = $.props.value
     switch (message._tag) {
       case "PressedTrigger":
+        if ($.model.dismissed === message.value) return $.evolve({ dismissed: () => null, pressedClosed: () => message.value })
         return current === message.value
           ? close("trigger-press").evolve({ pressedClosed: () => message.value })
           : open(message.value, "trigger-press")
@@ -92,7 +95,7 @@ export const NavigationMenu = Rune.component({
         if (current === message.value) return $.run(Command.interrupt(WaitBeforeClosing))
         if ($.model.pressedClosed === message.value) return $.model
         if (current !== null) return open(message.value, "trigger-hover")
-        return $.evolve({ pending: () => message.value, pressedClosed: () => null })
+        return $.evolve({ pending: () => message.value, pressedClosed: () => null, dismissed: () => null })
           .run(WaitBeforeOpening.make({ delay: $.props.delay ?? 50 }))
       case "HoveredPopup":
         return message.inside
@@ -105,7 +108,11 @@ export const NavigationMenu = Rune.component({
       case "CompletedWaitBeforeClosing":
         return current === null ? $.model : close("trigger-hover")
       case "Dismissed":
-        return current === null ? $.model : close(message.reason === "escape" ? "escape-key" : "outside-press")
+        return current === null
+          ? $.model
+          : message.reason === "escape"
+          ? close("escape-key")
+          : close("outside-press").evolve({ dismissed: () => current })
       case "PressedLink":
         return current === null ? $.model : close("link-press")
     }
