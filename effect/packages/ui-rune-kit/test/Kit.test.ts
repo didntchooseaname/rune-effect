@@ -112,7 +112,7 @@ const Settings = Rune.component({
 })
 
 describe("ui-rune-kit", () => {
-  it.live("drives every first-wave component through events", () =>
+  it.effect("drives every first-wave component through events", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Settings, {})
       expect(t.prop("notify", "role")).toBe("switch")

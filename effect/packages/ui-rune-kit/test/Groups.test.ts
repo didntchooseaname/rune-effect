@@ -86,7 +86,7 @@ const Page = Rune.component({
 })
 
 describe("Accordion", () => {
-  it.live("opens one item at a time and names each panel by its trigger", () =>
+  it.effect("opens one item at a time and names each panel by its trigger", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       expect(t.prop("shipping-header", "role")).toBe("heading")
@@ -106,7 +106,7 @@ describe("Accordion", () => {
       expect(t.text("state")).toBe("|left|cheese|0")
     }).pipe(Effect.scoped))
 
-  it.live("keeps several items open with multiple", () =>
+  it.effect("keeps several items open with multiple", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: true })
       yield* t.press("returns-trigger")
@@ -116,7 +116,7 @@ describe("Accordion", () => {
 })
 
 describe("ToggleGroup", () => {
-  it.live("presses one item at a time and skips disabled ones", () =>
+  it.effect("presses one item at a time and skips disabled ones", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       expect(t.prop("align", "focusGroup")).toBe(true)
@@ -131,7 +131,7 @@ describe("ToggleGroup", () => {
 })
 
 describe("Toolbar", () => {
-  it.live("is one focus group and keeps a disabled item focusable when asked", () =>
+  it.effect("is one focus group and keeps a disabled item focusable when asked", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       expect(t.prop("toolbar", "role")).toBe("toolbar")
@@ -145,7 +145,7 @@ describe("Toolbar", () => {
 })
 
 describe("CheckboxGroup", () => {
-  it.live("ticks members and cycles the parent through mixed, all and none", () =>
+  it.effect("ticks members and cycles the parent through mixed, all and none", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       const toppingsOf = () => t.text("state")!.split("|")[2]

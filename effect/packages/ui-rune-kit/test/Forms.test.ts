@@ -104,7 +104,7 @@ const Page = Rune.component({
 const part = (t: { text: (id: string) => string | undefined }, i: number) => t.text("state")!.split("|")[i]
 
 describe("Field and Fieldset", () => {
-  it.live("label, description and error describe the control, and focus is tracked", () =>
+  it.effect("label, description and error describe the control, and focus is tracked", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       expect(t.prop("name", "labelledBy")).toBe("name-label")
@@ -126,7 +126,7 @@ describe("Field and Fieldset", () => {
 })
 
 describe("Form", () => {
-  it.live("submits the named inputs on Enter and on the submit button", () =>
+  it.effect("submits the named inputs on Enter and on the submit button", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       yield* t.input("name", "Ada")
@@ -147,7 +147,7 @@ describe("NumberField", () => {
     expect(parseNumber("abc")).toBe(undefined)
   })
 
-  it.live("steps with the buttons and keys, clamps on blur and scrubs", () =>
+  it.effect("steps with the buttons and keys, clamps on blur and scrubs", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       expect(t.prop("qty", "role")).toBe("spinbutton")
@@ -173,7 +173,7 @@ describe("NumberField", () => {
 })
 
 describe("OTPField", () => {
-  it.live("fills slots in turn, rejects letters, accepts a paste and goes back on Backspace", () =>
+  it.effect("fills slots in turn, rejects letters, accepts a paste and goes back on Backspace", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, {})
       expect(t.prop("otp", "label")).toBe("Character 1 of 4")

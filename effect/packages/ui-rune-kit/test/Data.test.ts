@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
 import { RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Layer, Schema } from "effect"
+import { TestClock } from "effect/testing"
 import { Command, Component, UiSchema } from "effect/ui"
 import { Avatar } from "../src/Avatar.ts"
 import { accepts, FileDrop } from "../src/FileDrop.ts"
@@ -63,7 +64,7 @@ describe("FileDrop", () => {
     expect(accepts(undefined, "anything")).toBe(true)
   })
 
-  it.live("tracks drag-over and sorts drops into picked and rejected", () =>
+  it.effect("tracks drag-over and sorts drops into picked and rejected", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Uploads, { multiple: true })
       const zone = t.find("zone")!
@@ -79,7 +80,7 @@ describe("FileDrop", () => {
 })
 
 describe("Avatar", () => {
-  it.live("hides the image while it loads and shows the fallback until it settles", () =>
+  it.effect("hides the image while it loads and shows the fallback until it settles", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Profile, { src: "photo.png" })
       expect(t.text("status")).toBe("loading")
@@ -93,7 +94,7 @@ describe("Avatar", () => {
       expect(t.find("initials")).toBeUndefined()
     }).pipe(Effect.scoped))
 
-  it.live("falls back on an error, without a source, and after the delay", () =>
+  it.effect("falls back on an error, without a source, and after the delay", () =>
     Effect.gen(function*() {
       const failing = yield* RuneTest.mount(Profile, { src: "missing.png" })
       yield* failing.emitTo(failing.find("photo")!, "load", { status: "error", width: 0, height: 0 })
@@ -104,7 +105,8 @@ describe("Avatar", () => {
       expect(empty.find("photo")).toBeUndefined()
       const slow = yield* RuneTest.mount(Profile, { src: "slow.png", fallbackDelay: 30 })
       expect(slow.find("initials")).toBeUndefined()
-      yield* Effect.sleep("60 millis")
+      yield* TestClock.adjust("60 millis")
+      yield* slow.settle
       expect(slow.text("initials")).toBe("AB")
     }).pipe(Effect.scoped))
 })
@@ -171,7 +173,7 @@ const Shell = Rune.component({
 const titleOf = (t: RuneTest.Harness<any, any>, id: string) => t.text(String(t.prop(`toast-${id}`, "labelledBy")))
 
 describe("ToastProvider", () => {
-  it.live("adds, announces, updates and closes toasts", () =>
+  it.effect("adds, announces, updates and closes toasts", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Shell, {})
       expect(t.prop("toasts", "role")).toBe("region")
@@ -188,7 +190,7 @@ describe("ToastProvider", () => {
       expect(t.text("dismissed")).toBe("a")
     }).pipe(Effect.scoped))
 
-  it.live("limits the stack, and Escape and a swipe dismiss", () =>
+  it.effect("limits the stack, and Escape and a swipe dismiss", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Shell, {})
       yield* t.press("add-a")
@@ -205,25 +207,27 @@ describe("ToastProvider", () => {
       expect(t.text("dismissed")).toBe("c,b")
     }).pipe(Effect.scoped))
 
-  it.live("times out, and pauses while a toast is hovered", () =>
+  it.effect("times out, and pauses while a toast is hovered", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Shell, {})
       yield* t.press("add-quick")
       yield* t.emitTo(t.find("toast-quick")!, "hover", { inside: true })
       expect(t.text("expanded")).toBe("true")
-      yield* Effect.sleep("80 millis")
+      yield* TestClock.adjust("80 millis")
+      yield* t.settle
       expect(t.find("toast-quick")).toBeDefined()
       yield* t.emitTo(t.find("toast-quick")!, "hover", { inside: false })
-      yield* Effect.sleep("80 millis")
+      yield* TestClock.adjust("80 millis")
+      yield* t.settle
       expect(t.find("toast-quick")).toBeUndefined()
       expect(t.text("dismissed")).toBe("quick")
     }).pipe(Effect.scoped))
 
-  it.live("relays toasts a service posts through Toaster", () =>
+  it.effect("relays toasts a service posts through Toaster", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Shell, {})
       yield* t.press("post")
-      yield* Effect.sleep("10 millis")
+      yield* t.settle
       expect(titleOf(t, "service")).toBe("From a service")
     }).pipe(Effect.scoped))
 })
@@ -249,7 +253,7 @@ const Feed = Rune.component({ name: "Feed", model: Schema.Null, message: Schema.
 const scrolled = (y: number) => ({ x: 0, y, viewportWidth: 200, viewportHeight: 100, contentWidth: 200, contentHeight: 400 })
 
 describe("ScrollArea", () => {
-  it.live("tracks overflow and draws a thumb sized and placed by the scroll", () =>
+  it.effect("tracks overflow and draws a thumb sized and placed by the scroll", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Feed, {})
       expect(t.find("track")).toBeUndefined()
@@ -266,7 +270,7 @@ describe("ScrollArea", () => {
       expect(t.text("flags")!.endsWith("true")).toBe(true)
     }).pipe(Effect.scoped))
 
-  it.live("scrolls the viewport when the thumb drags or the track is pressed", () =>
+  it.effect("scrolls the viewport when the thumb drags or the track is pressed", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Feed, {})
       const viewport = t.find("viewport")!
