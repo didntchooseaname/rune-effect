@@ -116,6 +116,7 @@ export interface Natives {
     kill(pid: number, signal: string, group: boolean): void
   }
   readonly net: {
+    lookup(host: string): Promise<ReadonlyArray<string>>
     connect(
       options: { readonly host?: string | undefined; readonly port: number } | { readonly path: string }
     ): { readonly id: number; readonly ready: Promise<void> }

@@ -157,12 +157,44 @@ fn connect(
     read_loop(conn, &mailbox);
 }
 
+/// The `DnsError` reason for a failed `getaddrinfo`.
+pub(crate) fn lookup_reason(e: &io::Error) -> &'static str {
+    let text = e.to_string().to_ascii_lowercase();
+    if ["not known", "no address", "nodename nor servname", "no such host", "not found"]
+        .iter()
+        .any(|t| text.contains(t))
+    {
+        "NotFound"
+    } else if text.contains("temporary") || text.contains("try again") {
+        "Temporary"
+    } else if text.contains("timed out") {
+        "Timeout"
+    } else {
+        "Unknown"
+    }
+}
+
+/// The system resolver's addresses for `host`, in its order.
+fn lookup(host: &str) -> Result<Data, String> {
+    use std::net::ToSocketAddrs;
+    let addrs = (host, 0).to_socket_addrs().map_err(|e| format!("{}: {e}", lookup_reason(&e)))?;
+    Ok(Data::List(addrs.map(|a| Data::Str(a.ip().to_string().into())).collect()))
+}
+
 pub(crate) fn install<'js>(
     ctx: &Ctx<'js>,
     handle: &AsyncHandle,
     streams: &Rc<Streams>,
 ) -> rquickjs::Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
+    // lookup(host) -> Promise<string[]>, on the I/O pool: getaddrinfo blocks.
+    o.set(
+        "lookup",
+        crate::pool_fn(ctx, handle, |a| {
+            let host = a.str(0, "host")?;
+            Ok(move || lookup(&host))
+        })?,
+    )?;
     let (h, s) = (handle.clone(), streams.clone());
     // connect({ host, port } | { path }) -> { id, ready: Promise }; the id is a duplex stream.
     o.set(

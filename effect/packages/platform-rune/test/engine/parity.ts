@@ -16,12 +16,14 @@ import * as HttpServer from "effect/http/HttpServer"
 import { HttpServerRequest } from "effect/http/HttpServerRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
+import * as Dns from "effect/net/Dns"
+import * as NetAddress from "effect/net/NetAddress"
 import * as RpcClient from "effect/rpc/RpcClient"
 import * as Scope from "effect/Scope"
 import * as Stream from "effect/Stream"
 import * as Terminal from "effect/Terminal"
 import * as Worker from "effect/workers/Worker"
-import { RuneCrypto, RuneHttpClient, RuneHttpServer, RuneWorker } from "../../src/index.ts"
+import { RuneCrypto, RuneDns, RuneHttpClient, RuneHttpServer, RuneWorker } from "../../src/index.ts"
 import { WorkerRpcs } from "./rpcs.ts"
 
 type Check = <A, E, R>(name: string, expected: unknown, effect: Effect.Effect<A, E, R>) => Effect.Effect<void, never, R>
@@ -229,4 +231,17 @@ export const terminal = (check: Check) =>
       yield* terminal.display("")
       return [typeof (yield* terminal.columns), typeof (yield* terminal.rows)]
     })
+  )
+
+export const dns = (check: Check) =>
+  check(
+    "dns: lookups go through the system resolver",
+    [true, "NotFound", "Unsupported"],
+    Effect.gen(function*() {
+      const resolver = yield* Dns.Dns
+      const local = yield* resolver.lookup("localhost")
+      const missing = yield* Effect.flip(resolver.lookup("nowhere.invalid"))
+      const records = yield* Effect.flip(resolver.resolve("localhost", "TXT"))
+      return [local.some((ip) => NetAddress.isLoopback(ip)), missing.reason, records.reason]
+    }).pipe(Effect.provide(RuneDns.layer))
   )
