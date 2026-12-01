@@ -4,6 +4,7 @@ import { UiSchema } from "effect/ui"
 import { Rune, RuneHost } from "../src/index.ts"
 import { answer, events, props, tags } from "../src/internal/protocol.ts"
 import { recording } from "../src/internal/transport.ts"
+import { RuneTest } from "../src/testing/index.ts"
 
 const Msg = UiSchema.TaggedEnum({ Pressed: {}, Typed: { value: Schema.String } })
 
@@ -27,10 +28,10 @@ const Counter = Rune.component({
     )
 })
 
-const settle = Effect.sleep("1 millis")
+const settle = RuneTest.settle
 
 describe("RuneHost", () => {
-  it.live("mounts a tree as operations and routes events to handlers", () =>
+  it.effect("mounts a tree as operations and routes events to handlers", () =>
     Effect.gen(function*() {
       const rec = recording()
       yield* RuneHost.mountEffect(Counter, {}, { transport: rec.transport })
@@ -50,7 +51,7 @@ describe("RuneHost", () => {
 
     }).pipe(Effect.scoped))
 
-  it.live("re-sends a controlled value after an input event", () =>
+  it.effect("re-sends a controlled value after an input event", () =>
     Effect.gen(function*() {
       const rec = recording()
       yield* RuneHost.mountEffect(Counter, {}, { transport: rec.transport })
@@ -63,7 +64,7 @@ describe("RuneHost", () => {
       expect(rec.send(999, "press")).toBe(0)
     }).pipe(Effect.scoped))
 
-  it.live("mount keeps the tree mounted while its Layer is alive", () =>
+  it.effect("mount keeps the tree mounted while its Layer is alive", () =>
     Effect.gen(function*() {
       const rec = recording()
       const scope = yield* Scope.make()
@@ -76,7 +77,7 @@ describe("RuneHost", () => {
       expect(rec.ops).toContainEqual(["remove", created[0]])
     }))
 
-  it.live("releases each keep-alive container once it is emptied", () =>
+  it.effect("releases each keep-alive container once it is emptied", () =>
     Effect.gen(function*() {
       const rec = recording()
       yield* RuneHost.mountEffect(Shelf, {}, { transport: rec.transport })

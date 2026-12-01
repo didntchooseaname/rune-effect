@@ -25,7 +25,7 @@ const Todo = Rune.component({
 })
 
 describe("RuneTest", () => {
-  it.live("finds elements by id, presses, types and reads text", () =>
+  it.effect("finds elements by id, presses, types and reads text", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Todo, {})
       yield* t.input("draft", "milk")
@@ -69,7 +69,7 @@ const Observer = Rune.component({
 })
 
 describe("RuneTest vocabulary", () => {
-  it.live("sends image props and the observer events", () =>
+  it.effect("sends image props and the observer events", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Observer, {})
       expect(t.prop("pic", "fit")).toBe("cover")

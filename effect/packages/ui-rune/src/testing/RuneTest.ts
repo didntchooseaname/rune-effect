@@ -39,7 +39,15 @@ export interface Harness<Model, Msg> {
   readonly settle: Effect.Effect<void>
 }
 
-const settle = Effect.sleep("2 millis")
+declare const setTimeout: (f: () => void, ms: number) => unknown
+
+const turn = Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
+/**
+ * Waits two event loop turns, which runs the flushes, Commands and Subscriptions an event
+ * started. It never reads the Clock, so it works under `TestClock`.
+ */
+export const settle: Effect.Effect<void> = Effect.andThen(turn, turn)
 
 /** Mounts a Rune component on an in-memory transport, for tests without a window. */
 export const mount = <Name extends string, Props, Model, Msg, Events, R, V extends View.Elements>(
