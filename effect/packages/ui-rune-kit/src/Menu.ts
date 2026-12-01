@@ -4,8 +4,10 @@ import * as Command from "effect/ui/Command"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
+import { textFilter } from "./internal/filter.ts"
+import { moveHighlight, slug } from "./internal/listbox.ts"
 import { MenubarKey, MenubarMessage, wait } from "./internal/menu.ts"
-import { layout, ownId, reading } from "./internal/parts.ts"
+import { layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
 
 export const MenuItem = Schema.Struct({
   value: Schema.String,
@@ -36,6 +38,17 @@ export type MenuChangeReason = typeof MenuChangeReason.Type
 export const MenuHighlightReason = Schema.Literals(["keyboard", "pointer", "none"])
 export type MenuHighlightReason = typeof MenuHighlightReason.Type
 
+/** Why the filter's query changes: typing, emptying the input, the `clear` part, or closing. */
+export const MenuQueryReason = Schema.Literals(["input-change", "input-clear", "clear-press", "none"])
+export type MenuQueryReason = typeof MenuQueryReason.Type
+
+/**
+ * How a filtering menu matches an item's label against the query: anywhere in it, at its start,
+ * or at its end. Each ignores case, accents and punctuation.
+ */
+export const MenuFilterMode = Schema.Literals(["contains", "startsWith", "endsWith"])
+export type MenuFilterMode = typeof MenuFilterMode.Type
+
 export const MenuProps = Schema.Struct({
   open: Schema.Boolean,
   items: Schema.Array(MenuItem),
@@ -53,7 +66,12 @@ export const MenuProps = Schema.Struct({
   triggerId: Schema.optional(Schema.NullOr(Schema.String)),
   openMethod: Schema.optional(MenuInteraction),
   openReason: Schema.optional(MenuChangeReason),
-  id: Schema.optional(Schema.String)
+  id: Schema.optional(Schema.String),
+  loopFocus: Schema.optional(Schema.Boolean),
+  query: Schema.optional(Schema.String),
+  filter: Schema.optional(Schema.NullOr(MenuFilterMode)),
+  locale: Schema.optional(Schema.String),
+  autoHighlight: Schema.optional(Schema.Union([Schema.Boolean, Schema.Literal("always")]))
 })
 export type MenuProps = typeof MenuProps.Type
 
@@ -61,7 +79,8 @@ export const MenuEvents = UiSchema.TaggedEnum({
   Highlighted: { value: Schema.NullOr(Schema.String), reason: MenuHighlightReason },
   Picked: { value: Schema.String, checked: Schema.optional(Schema.Boolean) },
   RequestedClose: { reason: MenuChangeReason },
-  RequestedOpen: { reason: MenuChangeReason, triggerId: Schema.NullOr(Schema.String) }
+  RequestedOpen: { reason: MenuChangeReason, triggerId: Schema.NullOr(Schema.String) },
+  RequestedQuery: { query: Schema.String, reason: MenuQueryReason }
 })
 export type MenuEvents = typeof MenuEvents.Type
 
@@ -100,7 +119,10 @@ const MenuMessage = UiSchema.TaggedEnum({
   KeyedPopup: { key: Schema.String },
   RequestedCloseByChild: { reason: MenuChangeReason, item: Schema.String },
   ChangedParent: { parent: MenuShared },
-  ChangedMenubar: { current: Schema.NullOr(Schema.String) }
+  ChangedMenubar: { current: Schema.NullOr(Schema.String) },
+  ChangedInput: { value: Schema.String },
+  PressedInputKey: { key: Schema.Literals(["next", "previous", "first", "last"]) },
+  PressedClear: {}
 })
 
 const WaitBeforeHoverOpen = wait("WaitBeforeHoverOpen", MenuMessage.CompletedWaitBeforeHoverOpen)
@@ -114,6 +136,45 @@ export interface MenuTriggerOptions {
 type Layout = View.PartTarget<"view" | "row" | "col">
 
 const firstEnabled = (items: ReadonlyArray<MenuItem>) => items.find((i) => i.disabled !== true)?.value ?? null
+
+const filteringOf = (props: MenuProps) => props.query !== undefined
+
+const matcherOf = (props: MenuProps) => {
+  const query = (props.query ?? "").trim()
+  if (query === "" || props.filter === null) return null
+  const match = textFilter(props.locale)[props.filter ?? "contains"]
+  return (label: string) => match(label, query)
+}
+
+const visibleOf = (props: MenuProps, matches = matcherOf(props)) =>
+  matches === null ? props.items : props.items.filter((item) => matches(item.label))
+
+/** The item a query highlights: the first match with `autoHighlight`, the first item with "always". */
+const autoHighlighted = (props: MenuProps, query: string) => {
+  const auto = props.autoHighlight
+  if (auto === undefined || auto === false || (auto === true && query.trim() === "")) return null
+  const matches = matcherOf({ ...props, query })
+  return (matches === null ? props.items[0] : props.items.find((item) => matches(item.label)))?.value ?? null
+}
+
+/**
+ * Text matching as a filtering menu does it, for a `filter: null` menu that filters its own
+ * items: `contains`, `startsWith` and `endsWith` of a text and a query.
+ */
+export interface MenuFilter {
+  readonly contains: (text: string, query: string) => boolean
+  readonly startsWith: (text: string, query: string) => boolean
+  readonly endsWith: (text: string, query: string) => boolean
+}
+
+/**
+ * Makes a `MenuFilter` for `locale`, the runtime's when left out, and `Intl.Collator` options
+ * over the defaults: search usage, base sensitivity, punctuation ignored.
+ */
+export const menuFilter = (options: Intl.CollatorOptions & { readonly locale?: string | undefined } = {}): MenuFilter => {
+  const { locale, ...collator } = options
+  return textFilter(locale, collator)
+}
 
 /**
  * A button that opens a list of actions, checkbox and radio items, and submenus. The consumer
@@ -162,8 +223,14 @@ export const Menu = Rune.component({
     const parent = nested ? $.reads.parent : undefined
     const menubar = nested ? undefined : $.reads.menubar
     const disabled = props.disabled === true || parent?.disabled === true || menubar?.disabled === true
+    const highlight = (value: string | null, reason: MenuHighlightReason) => {
+      const next = $.evolve({ highlighted: () => value, focus: () => null })
+      return value === $.model.highlighted ? next : next.emit(MenuEvents.Highlighted({ value, reason }))
+    }
     const open = (reason: MenuChangeReason, trigger: string | null) => {
-      const opened = $.evolve({ highlighted: () => null, focus: () => null, trigger: () => trigger, pending: () => null, refocus: () => false })
+      const active = filteringOf(props) && props.autoHighlight === "always" ? visibleOf(props)[0]?.value ?? null : null
+      const opened = highlight(active, "none")
+        .evolve({ focus: () => null, trigger: () => trigger, pending: () => null, refocus: () => false })
         .run(Command.interrupt(WaitBeforeHoverOpen))
         .emit(MenuEvents.RequestedOpen({ reason, triggerId: trigger }))
       return menubar !== undefined && trigger !== null ? opened.send(MenubarKey, MenubarMessage.Opened({ trigger })) : opened
@@ -177,7 +244,8 @@ export const Menu = Rune.component({
         : picked === undefined
         ? $.emit(event)
         : $.emit(picked).emit(event)
-      const closed = first.evolve({
+      const cleared = (props.query ?? "") === "" ? first : first.emit(MenuEvents.RequestedQuery({ query: "", reason: "none" }))
+      const closed = cleared.evolve({
         highlighted: () => null,
         focus: () => null,
         pending: () => null,
@@ -247,6 +315,26 @@ export const Menu = Rune.component({
         return props.open && message.current !== null && $.model.trigger !== null && message.current !== $.model.trigger
           ? close("sibling-open")
           : $.model
+      case "ChangedInput":
+        return !props.open || disabled
+          ? $.model
+          : highlight(autoHighlighted(props, message.value), "none").emit(MenuEvents.RequestedQuery({
+            query: message.value,
+            reason: message.value === "" ? "input-clear" : "input-change"
+          }))
+      case "PressedInputKey": {
+        if (!props.open) return $.model
+        const items = visibleOf(props)
+        // From no item, a step forward lands on the first one and a step back on the last.
+        const target = message.key === "first" || message.key === "last"
+          ? moveHighlight(items, null, message.key === "first" ? 1 : -1, false)
+          : moveHighlight(items, $.model.highlighted, message.key === "next" ? 1 : -1, props.loopFocus !== false)
+        return target === undefined ? $.model : highlight(target.value, "keyboard")
+      }
+      case "PressedClear":
+        return !props.open || disabled || (props.query ?? "") === ""
+          ? $.model
+          : highlight(autoHighlighted(props, ""), "none").emit(MenuEvents.RequestedQuery({ query: "", reason: "clear-press" }))
     }
   },
   parts: (p, model) => {
@@ -267,9 +355,17 @@ export const Menu = Rune.component({
     const align = props.align ?? "start"
     const submenuOpen = p.collected.some((s) => s.open && s.item !== "")
     const highlighted = open ? model.highlighted : null
-    const focusFirst = model.highlighted === null && model.focus === null ? firstEnabled(props.items) : null
+    // A filtering menu keeps focus in its input and highlights items without focusing them.
+    const filtering = filteringOf(props)
+    const query = props.query ?? ""
+    const matches = matcherOf(props)
+    const visible = new Set(visibleOf(props, matches).map((item) => item.value))
+    const nothingMatches = filtering && query.trim() !== "" && visible.size === 0
+    const listId = `${popupId}-list`
+    const actions = new Map<string, { readonly kind: typeof ItemKind.Type; readonly close: boolean }>()
+    const focusFirst = !filtering && model.highlighted === null && model.focus === null ? firstEnabled(props.items) : null
     const itemOf = (value: string) => props.items.find((i) => i.value === value)
-    const itemId = (value: string) => p.id("item", value)
+    const itemId = (value: string) => (filtering ? `${listId}-${slug(value)}` : p.id("item", value))
     const groupLabelId = (group: string) => p.id("group-label", group)
     const modal = menubar?.modal ?? props.modal !== false
     const placement = { side, anchorAlign: align, anchorGap: props.sideOffset ?? (nested ? 0 : 4), anchorFit: true } as const
@@ -278,11 +374,13 @@ export const Menu = Rune.component({
       p.part(layout, (b, value: string, id: string, closeOnClick: boolean | undefined) => {
         const item = itemOf(value)
         const off = disabled || item?.disabled === true
+        actions.set(value, { kind, close: closeOnClick ?? closes })
         const styled = b.style({
           id,
           role,
           disabled: off,
-          focusable: true,
+          focusable: !filtering,
+          hidden: matches !== null && !visible.has(value),
           ...(role === "menuitem" ? {} : { checked: item?.checked === true })
         })
         const el = (open && !submenuOpen && (model.focus === value || focusFirst === value) ? styled.focused(true) : styled)
@@ -292,7 +390,8 @@ export const Menu = Rune.component({
       })
     const itemPart = (part: ReturnType<typeof menuItem>) =>
     <B extends Layout>(o: { readonly element: B; readonly value: string; readonly closeOnClick?: boolean | undefined }) =>
-      part(o.element as any, o.value, ownId(o.element) ?? itemId(o.value), o.closeOnClick) as ReturnType<B["attr"]>
+      // A filtering menu's input points at the highlighted item by the id it gives it.
+      part(o.element as any, o.value, (filtering ? undefined : ownId(o.element)) ?? itemId(o.value), o.closeOnClick) as ReturnType<B["attr"]>
     const indicator = <B extends Layout>(o: { readonly element: B; readonly value: string; readonly keepMounted?: boolean | undefined }) =>
       itemOf(o.value)?.checked === true || o.keepMounted === true ? (o.element as any as ReturnType<B["attr"]>) : undefined
     const triggerPart = p.part(layout, (b, id: string, o: MenuTriggerOptions) => {
@@ -328,12 +427,14 @@ export const Menu = Rune.component({
     const popupPart = p.part(layout, (b, id: string) => {
       const el = b.style({
         id,
-        role: "menu",
-        focusGroup: true,
-        orientation,
+        ...(filtering ? {} : { role: "menu", focusGroup: true, orientation }),
         enter: "fade scale:0.97",
         exit: "fade",
-        ...(context ? { layer: true, modal: true, anchor: pointId, side: "bottom", anchorAlign: "start", anchorGap: 0, anchorFit: true } : { labelledBy: anchorId() })
+        ...(context
+          ? { layer: true, modal: true, anchor: pointId, side: "bottom", anchorAlign: "start", anchorGap: 0, anchorFit: true }
+          : filtering
+          ? {}
+          : { labelledBy: anchorId() })
       })
       const back = orientation === "vertical" ? "ArrowLeft" : "ArrowUp"
       // A menu that isn't modal hears Escape in its popup too.
@@ -348,12 +449,49 @@ export const Menu = Rune.component({
     })
     const groupPart = p.part(layout, (b, group: string) => b.style({ role: "group", labelledBy: groupLabelId(group) }))
     const groupLabelPart = p.part(["view", "row", "col", "text"], (b, group: string) => b.style({ id: groupLabelId(group) }))
+    const navigation = orientation === "vertical"
+      ? { ArrowDown: "next", ArrowUp: "previous" } as const
+      : { ArrowRight: "next", ArrowLeft: "previous" } as const
+    // Home and End move the caret while there is a query or no item is highlighted, and so do
+    // the arrows of a horizontal menu.
+    const inputKey = (key: string) => {
+      if (key === "Home" || key === "End") return highlighted === null || query !== "" ? undefined : key === "Home" ? "first" : "last"
+      const step = (navigation as Record<string, "next" | "previous">)[logicalKey(key, rtl)]
+      return orientation === "horizontal" && query !== "" && highlighted === null ? undefined : step
+    }
+    const pickHighlighted = () => {
+      const action = highlighted === null || !visible.has(highlighted) ? undefined : actions.get(highlighted)
+      return action === undefined ? undefined : MenuMessage.PressedItem({ value: highlighted!, kind: action.kind, close: action.close })
+    }
+    const inputPart = p.part(["input"], (b, id: string) => {
+      const el = b.style({
+        id,
+        role: "searchbox",
+        controls: listId,
+        disabled,
+        ...(highlighted !== null && visible.has(highlighted) ? { activeDescendant: itemId(highlighted) } : {})
+      }).value(query)
+      const focused = open && !submenuOpen ? el.focused(true) : el
+      return disabled ? focused : focused
+        .on("input", (e) => MenuMessage.ChangedInput({ value: e.value }))
+        .on("keydown", (k) => {
+          if (k.key === "Enter") return pickHighlighted()
+          const key = k.alt || k.ctrl || k.meta || k.shift ? undefined : inputKey(k.key)
+          return key === undefined ? undefined : MenuMessage.PressedInputKey({ key })
+        }, { preventDefault: true })
+    })
+    const clearPart = p.part(layout, (b) => {
+      const el = b.style({ role: "button", label: "Clear", focusable: false, disabled })
+      return disabled ? el : el.on("press", MenuMessage.PressedClear())
+    })
+    const emptyPart = p.part(["view", "row", "col", "text"], (b) => b.style({ role: "status" }))
     return {
       open,
       nested,
       side,
       align,
       highlighted,
+      nothingMatches,
       openMethod: open ? props.openMethod ?? null : null,
       trigger: <B extends Layout>(o: MenuTriggerOptions & { readonly element: B }) => {
         drawnTrigger = ownId(o.element) ?? drawnTrigger
@@ -373,12 +511,12 @@ export const Menu = Rune.component({
         (b) => (pointId = ownId(b) ?? pointId)
       ),
       popup: reading(popupPart, (b) => ownId(b) ?? popupId),
+      list: p.part(layout, (b) =>
+        b.style({ id: listId, ...(filtering ? { role: "menu", orientation, ...(context ? {} : { labelledBy: anchorId() }) } : {}) })),
+      input: reading(inputPart, (b) => ownId(b) ?? p.id("input")),
+      clear: <B extends View.PartTarget<LayoutTag>>(element: B) => (query === "" ? undefined : clearPart(element)),
+      empty: <B extends View.PartTarget<"view" | "row" | "col" | "text">>(element: B) => (nothingMatches ? emptyPart(element) : undefined),
       arrow: p.part(layout, (b) => b),
-          role: "menu",
-          focusGroup: true,
-          orientation,
-          enter: "fade scale:0.97",
-          exit: "fade",
       item: itemPart(menuItem("menuitem", "item", true)),
       checkboxItem: itemPart(menuItem("menuitemcheckbox", "checkbox", false)),
       checkboxItemIndicator: indicator,
