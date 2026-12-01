@@ -72,6 +72,7 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
 | `scroll` | Scrolling column (`scrollX`, `stickBottom`) |
 | `text`, `span` | A paragraph and styled runs inside it |
 | `input` | Single-line text field, controlled by `.value(...)` |
+| `image` | A URL, path or bytes, with `fit` |
 | `spacer` | Flexible gap |
 
 Style props, set with `.style({...})` and fully typed:
@@ -87,7 +88,7 @@ Style props, set with `.style({...})` and fully typed:
 
 Colours are palette names that follow light and dark mode (`bg`, `card`, `card-border`, `text`, `text-secondary`, `separator`, `hover`, `press`, `accent`, ...) or `#rrggbb[aa]`.
 
-Events: `press`, `hover`, `focus`, `blur`, `keydown` on every element, plus `input` and `submit` on `input`.
+Events: `press`, `hover`, `focus`, `blur`, `keydown`, `contextmenu`, `layout`, `drag`, `drop` and `drophover` on every element; `input` and `submit` on `input`; `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays.
 
 Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
 
@@ -112,18 +113,43 @@ Switch(h, {
 | Actions and toggles | `Button`, `Toggle`, `ToggleGroup`, `Toolbar`, `Switch`, `Checkbox`, `CheckboxGroup`, `RadioGroup` |
 | Forms | `Field`, `Fieldset`, `Form`, `Input`, `NumberField`, `OTPField`, `Slider` |
 | Pickers | `Select`, `Combobox`, `Autocomplete` |
-| Disclosure and navigation | `Accordion`, `Collapsible`, `Tabs`, `NavigationMenu` |
+| Dates and times | `Calendar`, `RangeCalendar`, `DateField`, `TimeField`, `DatePicker` |
+| Disclosure and navigation | `Accordion`, `Collapsible`, `Tabs`, `NavigationMenu`, `NavigationLinks` |
 | Menus | `Menu`, `ContextMenu`, `Menubar` |
-| Overlays | `Dialog`, `Drawer`, `Popover`, `PreviewCard`, `Tooltip`, `Toast` and `Toaster` |
+| Overlays | `Dialog`, `AlertDialog`, `Drawer`, `Popover`, `PreviewCard`, `Tooltip`, `Toast` and `Toaster` |
 | Data and media | `ScrollArea`, `VirtualList`, `VirtualGrid`, `SortableList`, `Avatar`, `FileDrop`, `Progress`, `Meter`, `Separator` |
+| Environment | `DirectionProvider`, `VirtualKeyboard` |
 
-The kit draws on these parts of the vocabulary: `image` (a URL, path or bytes, with `fit`, reporting `load`), the `contextmenu`, `scroll`, `layout`, `drop` and `drophover` events, `at` to place an element at a point, `activeDescendant` for inputs that keep focus over a list, light dismissal of non-modal popups, and the `scrollTo` command. Where Rune has no equivalent of a browser feature, a component does the closest thing: `Form` submits the inputs it names, `FileDrop` gives paths instead of `File` objects, `NumberField` formats fraction digits without `Intl`, and parts return values instead of CSS variables.
+The kit draws on these parts of the vocabulary: `image` (a URL, path or bytes, with `fit`, reporting `load`), the `contextmenu`, `scroll`, `layout`, `drop` and `drophover` events, `at` to place an element at a point, `activeDescendant` for inputs that keep focus over a list, light dismissal of non-modal popups, and the `scrollTo` command. Where Rune has no equivalent of a browser feature, a component does the closest thing: `Form` submits the inputs it names, `FileDrop` gives paths instead of `File` objects, and parts return values instead of CSS variables. Dates, times and numbers are formatted by the engine's `Intl`, compiled from ICU4X and checked against Node's.
 
 <p align="center">
   <img src="assets/kit-gallery.png" alt="The component gallery" width="520">
 </p>
 
 Run it with `cargo run -p example-kit-gallery`.
+
+## Platform
+
+`@effect/platform-rune` gives an app Effect's platform services, backed by Rust on desktop and mobile. `bun run new` wires the natives (`rune_effect_platform::install`) into the app.
+
+| Module | Provides |
+| --- | --- |
+| `RuneServices` | `FileSystem`, `Path`, `ChildProcessSpawner`, `Stdio`, `Terminal`, like `NodeServices` |
+| `RuneHttpClient`, `RuneHttpServer` | `HttpClient`, and an HTTP/1.1 `HttpServer` that drains on scope close |
+| `RuneSocket` | TCP sockets and WebSockets |
+| `RuneKeyValueStore` | `KeyValueStore` |
+| `RuneSqliteClient`, `RuneSqliteMigrator` | `SqlClient` on SQLite |
+| `RuneWorker`, `RuneWorkerRunner` | Workers, each its own engine on its own thread, RPC included |
+| `RuneCrypto`, `RuneDns` | Random bytes, digests, HMAC, HKDF, PBKDF2, AES-GCM, ChaCha20-Poly1305; address lookup |
+| `RuneRuntime` | `runMain` |
+
+## On the web
+
+```sh
+bun run web counter --serve
+```
+
+The Rust side compiles to wasm and the app's TypeScript runs in the browser's own engine. The first run names the `wasm-bindgen-cli` version to install if yours doesn't match the lockfile. The platform natives are not built for the web.
 
 ## Testing
 
@@ -182,13 +208,17 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 | Effect runtime in the embedded engine | Works |
 | Host, core elements, events, controlled inputs | Works |
 | Linux desktop | Works |
-| Commands and Subscriptions (focus, scroll, measure, clipboard, keys, resize, appearance) | Works |
-| `@effect/platform-rune` (files, HTTP, sockets, SQLite, workers) | Planned |
+| macOS and Windows desktop | Tests pass in CI |
+| Web (wasm) | Works with `bun run web` |
+| iOS and Android | The engine and host compile in CI; no app shell yet |
+| Commands and Subscriptions (focus, scroll, measure, clipboard, keys, resize, appearance, on-screen keyboard) | Works |
+| Scenes, Plays and locators for tests | Works |
+| `@effect/platform-rune` (files, processes, terminal, HTTP client and server, sockets, SQLite, key-value, workers, crypto) | Works |
 | Images; scroll, layout, context menu, load and file drop events | Works |
 | Component kit, first wave (Button, Toggle, Switch, Checkbox, RadioGroup, Slider, Tabs, Collapsible, Dialog, Popover, Tooltip, Progress, Meter, Separator) | Works |
 | Component kit, second wave (Accordion, ToggleGroup, Toolbar, CheckboxGroup, Field, Fieldset, Form, Input, NumberField, OTPField, Select, Combobox, Autocomplete, Menu, ContextMenu, Menubar, NavigationMenu, Drawer, PreviewCard, Toast, Toaster, ScrollArea, Avatar, VirtualList, VirtualGrid, FileDrop, SortableList) | Works |
-| Date and time components (Calendar, RangeCalendar, DateField, DatePicker, TimeField) | Planned: the embedded engine has no `Intl` |
-| macOS, Windows, web, iOS, Android | Planned |
+| Component kit, third wave (AlertDialog, NavigationLinks, DirectionProvider, VirtualKeyboard; Calendar, RangeCalendar, DateField, TimeField, DatePicker) | Works |
+| Transition end (`Settled`) events, swipe velocity | Waiting on Rune |
 
 ## Staying current
 
