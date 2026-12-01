@@ -65,7 +65,9 @@ const CalendarModel = Schema.Struct({
   shownMonth: Schema.DateTimeUtc,
   shownMonths: Schema.Number,
   pendingFocus: Schema.NullOr(Schema.DateTimeUtc),
-  pickedDay: Schema.NullOr(Schema.DateTimeUtc)
+  pickedDay: Schema.NullOr(Schema.DateTimeUtc),
+  // `previous` or `next` asked for other months: their titles are read once they show.
+  stepped: Schema.Boolean
 })
 type CalendarModel = typeof CalendarModel.Type
 
@@ -141,7 +143,8 @@ export const Calendar = Rune.component({
     shownMonth: startOfMonth(props.month),
     shownMonths: monthCount(props.months),
     pendingFocus: null,
-    pickedDay: null
+    pickedDay: null,
+    stepped: false
   }),
   update: {
     ClickedDay: ($, { date, unavailable }) => {
@@ -154,7 +157,7 @@ export const Calendar = Rune.component({
     ClickedStep: ($, { months }) => {
       const context = contextOf($.props)
       if ($.props.disabled === true || !canStepMonth(context, months)) return $.model
-      return $.set({ ...syncFocus($.model, context), pendingFocus: null })
+      return $.set({ ...syncFocus($.model, context), pendingFocus: null, stepped: true })
         .emit(CalendarEvents.RequestedMonth({ month: addMonths(context.monthStart, months) }))
     },
     // A day of the shown months took focus, so the focus state follows them from here.
@@ -175,7 +178,8 @@ export const Calendar = Rune.component({
       const context = contextOf($.props)
       const synced = syncFocus($.model, context)
       if (synced === $.model) return $.model
-      return $.set({ ...synced, pickedDay: null }).run(RuneCommand.announce(titles(context, $.props)))
+      const next = $.set({ ...synced, pickedDay: null, stepped: false })
+      return $.model.stepped ? next.run(RuneCommand.announce(titles(context, $.props))) : next
     }
   },
   subscriptions: ({ model, props }) => {

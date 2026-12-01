@@ -188,6 +188,7 @@ describe("Calendar", () => {
       expect(state(t).month).toBe("2026-12-01")
       expect(t.text("cal-heading-0")).toBe("December 2026")
       expect(t.prop(day("2026-12-21"), "focused")).toBe(true)
+      expect(t.ops.filter((o) => o[0] === "announce")).toEqual([])
       yield* press(t, "2026-12-21", "PageUp")
       expect(state(t).month).toBe("2026-11-01")
       expect(t.prop(day("2026-11-21"), "focused")).toBe(true)
