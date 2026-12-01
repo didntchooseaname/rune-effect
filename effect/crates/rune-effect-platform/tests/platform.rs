@@ -13,25 +13,30 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
-fn bundle() -> Option<String> {
-    if let Ok(path) = std::env::var("RUNE_PLATFORM_SUITE_BUNDLE") {
-        return Some(std::fs::read_to_string(path).expect("RUNE_PLATFORM_SUITE_BUNDLE"));
+/// Bundles `entry` with bun, or reads the prebuilt bundle `env` names.
+fn build(env: &str, entry: &str, out: &str) -> Option<String> {
+    if let Ok(path) = std::env::var(env) {
+        return Some(std::fs::read_to_string(path).expect(env));
     }
     let root = workspace();
-    let out = root.join("target/js/platform-suite.js");
-    let status = Command::new("bun")
-        .current_dir(&root)
-        .args(["tools/bundle/build.ts", "packages/platform-rune/test/engine/suite.ts"])
-        .arg(&out)
-        .status();
+    let out = root.join("target/js").join(out);
+    let status = Command::new("bun").current_dir(&root).args(["tools/bundle/build.ts", entry]).arg(&out).status();
     match status {
         Ok(s) if s.success() => Some(std::fs::read_to_string(out).unwrap()),
-        Ok(s) => panic!("bundling the platform suite failed: {s}"),
+        Ok(s) => panic!("bundling {entry} failed: {s}"),
         Err(e) => {
-            eprintln!("skipping: bun not found ({e}); set RUNE_PLATFORM_SUITE_BUNDLE to a prebuilt bundle");
+            eprintln!("skipping: bun not found ({e}); set {env} to a prebuilt bundle");
             None
         }
     }
+}
+
+/// The suite, with the worker entry it spawns registered.
+fn bundle() -> Option<String> {
+    let worker =
+        build("RUNE_PLATFORM_WORKER_BUNDLE", "packages/platform-rune/test/engine/worker.ts", "platform-worker.js")?;
+    rune_effect_platform::register_worker("platform-worker", worker, &[][..]);
+    build("RUNE_PLATFORM_SUITE_BUNDLE", "packages/platform-rune/test/engine/suite.ts", "platform-suite.js")
 }
 
 struct Request {
