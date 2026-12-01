@@ -105,6 +105,18 @@ Switch(h, {
 })
 ```
 
+| Group | Components |
+| --- | --- |
+| Actions and toggles | `Button`, `Toggle`, `ToggleGroup`, `Toolbar`, `Switch`, `Checkbox`, `CheckboxGroup`, `RadioGroup` |
+| Forms | `Field`, `Fieldset`, `Form`, `Input`, `NumberField`, `OTPField`, `Slider` |
+| Pickers | `Select`, `Combobox`, `Autocomplete` |
+| Disclosure and navigation | `Accordion`, `Collapsible`, `Tabs`, `NavigationMenu` |
+| Menus | `Menu`, `ContextMenu`, `Menubar` |
+| Overlays | `Dialog`, `Drawer`, `Popover`, `PreviewCard`, `Tooltip`, `Toast` and `Toaster` |
+| Data and media | `ScrollArea`, `VirtualList`, `VirtualGrid`, `SortableList`, `Avatar`, `FileDrop`, `Progress`, `Meter`, `Separator` |
+
+The kit draws on these parts of the vocabulary: `image` (a URL, path or bytes, with `fit`, reporting `load`), the `contextmenu`, `scroll`, `layout`, `drop` and `drophover` events, `at` to place an element at a point, `activeDescendant` for inputs that keep focus over a list, light dismissal of non-modal popups, and the `scrollTo` command. Where Rune has no equivalent of a browser feature, a component does the closest thing: `Form` submits the inputs it names, `FileDrop` gives paths instead of `File` objects, `NumberField` formats fraction digits without `Intl`, and parts return values instead of CSS variables.
+
 <p align="center">
   <img src="assets/kit-gallery.png" alt="The component gallery" width="520">
 </p>
@@ -152,8 +164,10 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 | Linux desktop | Works |
 | Commands and Subscriptions (focus, scroll, measure, clipboard, keys, resize, appearance) | Works |
 | `@effect/platform-rune` (files, HTTP, sockets, SQLite, workers) | Planned |
+| Images; scroll, layout, context menu, load and file drop events | Works |
 | Component kit, first wave (Button, Toggle, Switch, Checkbox, RadioGroup, Slider, Tabs, Collapsible, Dialog, Popover, Tooltip, Progress, Meter, Separator) | Works |
-| Component kit, next waves (Menu, Select, Combobox, Toast, date and number fields, ...) | In progress |
+| Component kit, second wave (Accordion, ToggleGroup, Toolbar, CheckboxGroup, Field, Fieldset, Form, Input, NumberField, OTPField, Select, Combobox, Autocomplete, Menu, ContextMenu, Menubar, NavigationMenu, Drawer, PreviewCard, Toast, Toaster, ScrollArea, Avatar, VirtualList, VirtualGrid, FileDrop, SortableList) | Works |
+| Date and time components (Calendar, RangeCalendar, DateField, DatePicker, TimeField) | Planned: the embedded engine has no `Intl` |
 | macOS, Windows, web, iOS, Android | Planned |
 
 ## Staying current
