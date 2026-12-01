@@ -1,11 +1,15 @@
+mod crypto;
 mod fs;
 mod http;
 mod mailbox;
 mod net;
 mod process;
+mod server;
 mod sqlite;
 mod streams;
 mod sys;
+mod term;
+mod worker;
 mod ws;
 
 use std::cell::{Cell, RefCell};
@@ -17,11 +21,14 @@ use std::sync::Arc;
 use rune_effect_js::rquickjs::{self, Ctx, Exception, Function, IntoJs, Object};
 use rune_effect_js::{AsyncHandle, Completer, Data, host_fn};
 
+pub use worker::register_worker;
+
 /// Installs the natives as `globalThis.__rune_platform`.
 pub fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Result<()> {
     let streams = Rc::new(streams::Streams::default());
     let root = Object::new(ctx.clone())?;
     root.set("sys", sys::install(ctx, handle, &streams)?)?;
+    root.set("term", term::install(ctx, handle, &streams)?)?;
     root.set("stream", streams::install(ctx, handle, &streams)?)?;
     root.set("fs", fs::install(ctx, handle)?)?;
     root.set("http", http::install(ctx, handle, &streams)?)?;
@@ -29,6 +36,9 @@ pub fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Result<()
     root.set("net", net::install(ctx, handle, &streams)?)?;
     root.set("ws", ws::install(ctx, handle)?)?;
     root.set("sql", sqlite::install(ctx, handle)?)?;
+    root.set("worker", worker::install(ctx, handle)?)?;
+    root.set("crypto", crypto::install(ctx, handle)?)?;
+    root.set("server", server::install(ctx, handle, &streams)?)?;
     ctx.globals().set("__rune_platform", root)
 }
 

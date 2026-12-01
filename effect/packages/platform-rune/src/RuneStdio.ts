@@ -5,6 +5,7 @@ import * as Sink from "effect/Sink"
 import * as Stdio from "effect/Stdio"
 import * as Stream from "effect/Stream"
 import { natives, toPlatformError } from "./internal/native.ts"
+import * as Stdin from "./internal/stdin.ts"
 
 const encoder = new TextEncoder()
 
@@ -23,7 +24,7 @@ const output = (fd: 1 | 2, method: string) =>
 export const layer: Layer.Layer<Stdio.Stdio> = Layer.sync(Stdio.Stdio, () => {
   const sys = natives().sys
   const read = Effect.flatMap(
-    Effect.tryPromise({ try: () => natives().stream.read(sys.stdio(0)), catch: toPlatformError("Stdio", "stdin") }),
+    Effect.mapError(Stdin.next, toPlatformError("Stdio", "stdin")),
     (chunk) => chunk === undefined ? Cause.done() : Effect.succeed([chunk] as const)
   )
   return Stdio.make({

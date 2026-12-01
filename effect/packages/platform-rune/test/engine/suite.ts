@@ -29,6 +29,7 @@ import {
   RuneSocket,
   RuneSqliteClient
 } from "../../src/index.ts"
+import { crypto, dns, httpServer, terminal, workers } from "./parity.ts"
 
 interface Config {
   readonly tmp: string
@@ -476,6 +477,11 @@ const suite = Effect.gen(function*() {
   yield* processes
   yield* sqlite.pipe(Effect.provide(RuneSqliteClient.layer({ filename: `${config.tmp}/test.sqlite` })))
   yield* sockets
+  yield* workers(check, config.tmp)
+  yield* httpServer(check, config.tmp)
+  yield* crypto(check)
+  yield* terminal(check)
+  yield* dns(check)
 }).pipe(Effect.provide(services))
 
 const Tick = UiSchema.TaggedEnum({ Pressed: {} })

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub use error::EngineError;
-pub use pending::{AsyncHandle, Completer, Waker, host_fn, spawn_blocking};
+pub use pending::{AsyncHandle, Completer, Stopper, Waker, host_fn, spawn_blocking};
 pub use rquickjs;
 use rquickjs::{Context, Ctx, Function, Module, Persistent, Runtime};
 
@@ -128,14 +128,16 @@ impl Engine {
             errors: RefCell::new(Vec::new()),
             locale: options.locale,
         });
+        let pending = Rc::new(Pending::default());
         {
             let shared = shared.clone();
+            let inbox = pending.inbox.clone();
             rt.set_interrupt_handler(Some(Box::new(move || {
                 let over = shared.deadline.get().is_some_and(|d| Instant::now() >= d);
                 if over {
                     shared.interrupted.set(true);
                 }
-                over
+                over || inbox.is_stopped()
             })));
         }
         {
@@ -167,7 +169,7 @@ impl Engine {
             ctx,
             rt,
             shared,
-            pending: Rc::new(Pending::default()),
+            pending,
             entry_budget: options.entry_budget,
             module_budget: options.module_budget,
         })
@@ -193,6 +195,9 @@ impl Engine {
         budget: Duration,
         f: impl for<'js> FnOnce(&Ctx<'js>) -> rquickjs::Result<R>,
     ) -> Result<R, EngineError> {
+        if self.pending.inbox.is_stopped() {
+            return Err(EngineError::Stopped);
+        }
         let outer = self.shared.deadline.get().is_none();
         if outer {
             self.shared.interrupted.set(false);
@@ -210,7 +215,10 @@ impl Engine {
     }
 
     fn error(&self, ctx: &Ctx<'_>, e: rquickjs::Error) -> EngineError {
-        if self.shared.interrupted.get() {
+        if self.pending.inbox.is_stopped() {
+            let _ = ctx.catch();
+            EngineError::Stopped
+        } else if self.shared.interrupted.get() {
             let _ = ctx.catch();
             EngineError::Timeout
         } else {
@@ -223,6 +231,9 @@ impl Engine {
             match ctx.drain_jobs() {
                 Ok(()) => return,
                 Err(job) => {
+                    if self.pending.inbox.is_stopped() {
+                        return;
+                    }
                     if self.shared.interrupted.get() {
                         self.shared.log(Level::Error, "script interrupted: entry budget exceeded");
                         return;
@@ -368,9 +379,18 @@ impl Engine {
         self.pending.len()
     }
 
-    /// Blocks until some host work finished or `timeout` passed (headless runs and tests).
+    /// Blocks until some host work finished, `timeout` passed or a [`Stopper`] stopped the engine.
     pub fn wait_async(&self, timeout: Duration) -> bool {
         self.pending.wait(timeout)
+    }
+
+    /// Stops this engine from another thread (a worker's `terminate`).
+    pub fn stopper(&self) -> Stopper {
+        Stopper(self.pending.inbox.clone())
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.pending.inbox.is_stopped()
     }
 
     pub fn next_deadline(&self) -> Option<f64> {

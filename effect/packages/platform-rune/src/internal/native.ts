@@ -32,6 +32,25 @@ export interface Natives {
     stdio(fd: 0 | 1 | 2): number
     isTerminal(fd: 0 | 1 | 2): boolean
   }
+  readonly crypto: {
+    digest(hash: string, data: Uint8Array): Uint8Array
+    hmac(hash: string, key: Uint8Array, data: Uint8Array): Uint8Array
+    hkdf(hash: string, secret: Uint8Array, salt: Uint8Array, info: Uint8Array, length: number): Uint8Array
+    pbkdf2(hash: string, secret: Uint8Array, salt: Uint8Array, iterations: number, length: number): Promise<Uint8Array>
+    seal(algorithm: string, key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Uint8Array
+    open(
+      algorithm: string,
+      key: Uint8Array,
+      nonce: Uint8Array,
+      ciphertext: Uint8Array,
+      aad: Uint8Array
+    ): Uint8Array | undefined
+  }
+  readonly term: {
+    size(fd: 0 | 1 | 2): readonly [columns: number, rows: number] | undefined
+    setRawMode(enabled: boolean): boolean
+    resizes(): number
+  }
   readonly stream: {
     read(id: number): Promise<Uint8Array | undefined>
     write(id: number, chunk: Uint8Array): Promise<void>
@@ -97,6 +116,7 @@ export interface Natives {
     kill(pid: number, signal: string, group: boolean): void
   }
   readonly net: {
+    lookup(host: string): Promise<ReadonlyArray<string>>
     connect(
       options: { readonly host?: string | undefined; readonly port: number } | { readonly path: string }
     ): { readonly id: number; readonly ready: Promise<void> }
@@ -124,7 +144,72 @@ export interface Natives {
     backup(id: number, destination: string): Promise<{ readonly totalPages: number; readonly remainingPages: number }>
     close(id: number): void
   }
+  readonly server: {
+    listen(
+      options: { readonly host?: string | undefined; readonly port?: number | undefined } | { readonly path: string }
+    ): {
+      readonly id: number
+      readonly ready: Promise<{ readonly address: string; readonly port: number } | { readonly path: string }>
+    }
+    next(id: number): Promise<ServerRequestEvent | undefined>
+    read(id: number, request: number): Promise<Uint8Array | undefined>
+    respond(
+      id: number,
+      request: number,
+      status: number,
+      statusText: string | undefined,
+      headers: Pairs,
+      body: Uint8Array | undefined,
+      streaming: boolean
+    ): { readonly stream?: number; readonly done: Promise<void> }
+    discard(id: number, request: number): void
+    close(id: number): Promise<void>
+    destroy(id: number): void
+    drop(id: number): void
+  }
+  readonly worker: {
+    spawn(source: WorkerSource, label: string | undefined): number
+    post(id: number, data: string, buffers: ReadonlyArray<Uint8Array>): void
+    next(id: number): Promise<WorkerEvent | undefined>
+    terminate(id: number): void
+    drop(id: number): void
+  }
 }
+
+export interface ServerRequestEvent {
+  readonly id: number
+  readonly method: string
+  readonly url: string
+  readonly version: string
+  readonly headers: Pairs
+  readonly remote?: string | undefined
+  readonly body: boolean
+}
+
+export type WorkerSource =
+  | { readonly name: string }
+  | { readonly path: string }
+  | { readonly source: string }
+
+export interface WorkerMessage {
+  readonly data: string
+  readonly buffers: ReadonlyArray<Uint8Array>
+}
+
+export type WorkerEvent =
+  | { readonly type: "message"; readonly data: string; readonly buffers: ReadonlyArray<Uint8Array> }
+  | { readonly type: "error"; readonly message: string }
+  | { readonly type: "exit"; readonly code: number }
+
+/** What a worker engine installs as `globalThis.__rune_worker`. */
+export interface WorkerSelf {
+  readonly name: string
+  post(data: string, buffers: ReadonlyArray<Uint8Array>): void
+  next(): Promise<WorkerMessage | undefined>
+  close(): void
+}
+
+export const workerSelf = (): WorkerSelf | undefined => (globalThis as { __rune_worker?: WorkerSelf }).__rune_worker
 
 export type WsEvent =
   | { readonly type: "open"; readonly protocol: string }

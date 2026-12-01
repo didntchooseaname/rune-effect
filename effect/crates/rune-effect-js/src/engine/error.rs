@@ -7,6 +7,8 @@ pub enum EngineError {
     Js { message: String, stack: Option<String> },
     Timeout,
     Memory,
+    /// A [`crate::Stopper`] stopped the engine.
+    Stopped,
     Engine(String),
 }
 
@@ -34,6 +36,7 @@ impl fmt::Display for EngineError {
             Self::Js { message, stack: None } => f.write_str(message),
             Self::Timeout => f.write_str("script interrupted: entry budget exceeded"),
             Self::Memory => f.write_str("script stopped: out of memory"),
+            Self::Stopped => f.write_str("script stopped: the engine was stopped"),
             Self::Engine(e) => write!(f, "engine error: {e}"),
         }
     }
