@@ -1,0 +1,51 @@
+export interface Transport {
+  create(id: number, tag: number): void
+  createText(id: number, text: string): void
+  createContainer(id: number): void
+  releaseContainer(id: number): void
+  setText(id: number, text: string): void
+  prop(id: number, prop: number, value: unknown): void
+  propNamed(id: number, name: string, value: unknown): void
+  events(id: number, mask: number): void
+    insert(parent: number, id: number, before: number): void
+  remove(id: number): void
+  commit(): void
+    register(dispatch: (id: number, event: string, payload: unknown) => number): void
+  quit(): void
+  title(title: string): void
+}
+
+export const installed = (): Transport | undefined => (globalThis as { __rune?: Transport }).__rune
+
+export type Op = readonly [name: keyof Transport, ...args: ReadonlyArray<unknown>]
+
+export const recording = () => {
+  const ops: Array<Op> = []
+  let dispatch: ((id: number, event: string, payload: unknown) => number) | undefined
+  const record = (name: keyof Transport) => (...args: ReadonlyArray<unknown>) => {
+    ops.push([name, ...args])
+  }
+  const transport: Transport = {
+    create: record("create"),
+    createText: record("createText"),
+    createContainer: record("createContainer"),
+    releaseContainer: record("releaseContainer"),
+    setText: record("setText"),
+    prop: record("prop"),
+    propNamed: record("propNamed"),
+    events: record("events"),
+    insert: record("insert"),
+    remove: record("remove"),
+    commit: record("commit"),
+    register(f) {
+      dispatch = f
+    },
+    quit: record("quit"),
+    title: record("title")
+  }
+  return {
+    transport,
+    ops,
+    send: (id: number, event: string, payload: unknown = {}): number => dispatch?.(id, event, payload) ?? 0
+  }
+}
