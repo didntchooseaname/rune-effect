@@ -6,6 +6,7 @@ mod process;
 mod sqlite;
 mod streams;
 mod sys;
+mod worker;
 mod ws;
 
 use std::cell::{Cell, RefCell};
@@ -16,6 +17,8 @@ use std::sync::Arc;
 
 use rune_effect_js::rquickjs::{self, Ctx, Exception, Function, IntoJs, Object};
 use rune_effect_js::{AsyncHandle, Completer, Data, host_fn};
+
+pub use worker::register_worker;
 
 /// Installs the natives as `globalThis.__rune_platform`.
 pub fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Result<()> {
@@ -29,6 +32,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Result<()
     root.set("net", net::install(ctx, handle, &streams)?)?;
     root.set("ws", ws::install(ctx, handle)?)?;
     root.set("sql", sqlite::install(ctx, handle)?)?;
+    root.set("worker", worker::install(ctx, handle)?)?;
     ctx.globals().set("__rune_platform", root)
 }
 

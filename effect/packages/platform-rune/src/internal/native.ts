@@ -124,7 +124,39 @@ export interface Natives {
     backup(id: number, destination: string): Promise<{ readonly totalPages: number; readonly remainingPages: number }>
     close(id: number): void
   }
+  readonly worker: {
+    spawn(source: WorkerSource, label: string | undefined): number
+    post(id: number, data: string, buffers: ReadonlyArray<Uint8Array>): void
+    next(id: number): Promise<WorkerEvent | undefined>
+    terminate(id: number): void
+    drop(id: number): void
+  }
 }
+
+export type WorkerSource =
+  | { readonly name: string }
+  | { readonly path: string }
+  | { readonly source: string }
+
+export interface WorkerMessage {
+  readonly data: string
+  readonly buffers: ReadonlyArray<Uint8Array>
+}
+
+export type WorkerEvent =
+  | { readonly type: "message"; readonly data: string; readonly buffers: ReadonlyArray<Uint8Array> }
+  | { readonly type: "error"; readonly message: string }
+  | { readonly type: "exit"; readonly code: number }
+
+/** What a worker engine installs as `globalThis.__rune_worker`. */
+export interface WorkerSelf {
+  readonly name: string
+  post(data: string, buffers: ReadonlyArray<Uint8Array>): void
+  next(): Promise<WorkerMessage | undefined>
+  close(): void
+}
+
+export const workerSelf = (): WorkerSelf | undefined => (globalThis as { __rune_worker?: WorkerSelf }).__rune_worker
 
 export type WsEvent =
   | { readonly type: "open"; readonly protocol: string }
