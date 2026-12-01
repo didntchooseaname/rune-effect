@@ -92,3 +92,33 @@ describe("RuneCommand and RuneSubscription", () => {
       expect(log).toContain("pasted:hello")
     }).pipe(Effect.scoped))
 })
+
+const ScrollMsg = UiSchema.TaggedEnum({ Jump: {}, Jumped: { found: Schema.Boolean } })
+const list = Rune.ref("list")
+
+const Scroller = Rune.component({ name: "Scroller", model: Schema.Boolean, message: ScrollMsg }).make({
+  init: () => false,
+  update: {
+    Jump: ($) => $.run(RuneCommand.scrollTo(list, { x: 0, y: 40 }, (r) => ScrollMsg.Jumped({ found: r.found }))),
+    Jumped: (_, m) => m.found
+  },
+  view: (h, found) =>
+    h.col.children(
+      h.scroll.style({ id: "list" }).ref(list),
+      h.text.style({ id: "found" }).children(String(found))
+    )
+})
+
+describe("RuneCommand.scrollTo", () => {
+  it.live("asks the host to scroll the referenced viewport", () =>
+    Effect.gen(function*() {
+      const rec = recording()
+      const root = yield* RuneHost.mount(Scroller, {}, { transport: rec.transport })
+      yield* settle
+      const scroll = rec.ops.find((op) => op[0] === "create" && op[2] === 3)![1] as number
+      root.send(ScrollMsg.Jump())
+      yield* settle
+      expect(rec.ops).toContainEqual(["scrollTo", scroll, 0, 40, false])
+      expect(lastText(rec.ops)).toBe("true")
+    }).pipe(Effect.scoped))
+})
