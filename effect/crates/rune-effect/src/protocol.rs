@@ -229,7 +229,8 @@ mod tests {
             std::fs::write(&path, &want).unwrap();
             return;
         }
-        let got = std::fs::read_to_string(&path).unwrap_or_default();
+        // Checkouts may convert line endings (Windows).
+        let got = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
         assert!(got == want, "{} is stale: run `RUNE_EFFECT_BLESS=1 cargo test -p rune-effect protocol`", path.display());
     }
 }

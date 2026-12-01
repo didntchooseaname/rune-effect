@@ -53,7 +53,10 @@ jobs:
       - name: Open a pull request
         if: steps.update.outputs.changed == 'true'
         run: |
-          git push --force origin "${{ steps.update.outputs.branch }}"
-          gh pr create --base main --head "${{ steps.update.outputs.branch }}" \
-            --title "Sync ${{ matrix.upstream }} ($(date -u +%F))" \
-            --body-file "effect/target/sync/${{ matrix.upstream }}-changes.md" || true
+          branch="${{ steps.update.outputs.branch }}"
+          git push --force origin "$branch"
+          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base main --head "$branch" \
+              --title "Sync ${{ matrix.upstream }} ($(date -u +%F))" \
+              --body-file "effect/target/sync/${{ matrix.upstream }}-changes.md"
+          fi
