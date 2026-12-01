@@ -59,3 +59,11 @@ export const toggled = (value: ReadonlyArray<string>, item: string, on: boolean,
 export const idOf = (p: { readonly props: { readonly id?: string | undefined }; id(name: string, key?: string | number): string }) =>
 (name: string, key?: string): string =>
   p.props.id !== undefined ? `${p.props.id}-${name}${key === undefined ? "" : `-${key}`}` : p.id(name, key)
+
+/** A part for one item of a virtual list or grid, called as `part({ element, index })`. */
+export type Indexed<Tag extends string, R = never> =
+  & (<B extends View.PartTarget<Tag>>(options: { readonly element: B; readonly index: number }) => ReturnType<B["attr"]>)
+  & Pick<View.Part<Tag, [index: number], R>, "~R">
+
+export const indexed = <Tag extends string, R>(part: View.Part<Tag, [index: number], R>): Indexed<Tag, R> =>
+  ((options: { readonly element: any; readonly index: number }) => part(options.element, options.index)) as Indexed<Tag, R>

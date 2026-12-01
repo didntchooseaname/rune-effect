@@ -95,6 +95,43 @@ fn the_file_drop_takes_accepted_files_and_reports_the_rest() {
 }
 
 #[test]
+fn the_virtual_list_draws_only_rows_near_the_view() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-data");
+    let r = reveal(&mut rt, "list-viewport");
+    assert_eq!(text(&rt, "list-range").as_deref(), Some("Showing 1 to 6 of 10000"));
+    assert!(find(&rt, "list-0").is_some() && find(&rt, "list-40").is_none());
+    for _ in 0..10 {
+        rt.wheel(r[0] + 20.0, r[1] + 20.0, -100.0);
+        settle(&mut rt);
+    }
+    let range = text(&rt, "list-range").unwrap_or_default();
+    assert!(!range.starts_with("Showing 1 to"), "the window moved: {range}");
+    assert!(find(&rt, "list-0").is_none(), "rows far above are dropped");
+    tap(&mut rt, "list-jump");
+    settle(&mut rt);
+    assert_eq!(text(&rt, "list-range").as_deref(), Some("Showing 5001 to 5006 of 10000"));
+    assert!(find(&rt, "list-5000").is_some_and(|e| (e.rect[1] - r[1]).abs() < 2.0), "row 5001 sits at the top");
+}
+
+#[test]
+fn the_virtual_grid_windows_both_axes() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-data");
+    let r = reveal(&mut rt, "grid-viewport");
+    assert!(find(&rt, "cell-0-0").is_some());
+    assert!(find(&rt, "cell-0-20").is_none(), "far columns aren't drawn");
+    assert!(find(&rt, "cell-200-0").is_none(), "far rows aren't drawn");
+    for _ in 0..10 {
+        rt.wheel(r[0] + 20.0, r[1] + 20.0, -100.0);
+        settle(&mut rt);
+    }
+    assert!(find(&rt, "cell-0-0").is_none(), "rows scrolled past are dropped");
+    let shown = rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("cell-"))).count();
+    assert!(shown > 0 && shown < 200, "a window of cells: {shown}");
+}
+
+#[test]
 fn the_scroll_area_thumb_follows_the_wheel_and_drags_the_viewport() {
     let mut rt = runtime();
     tap(&mut rt, "tabs-tab-data");

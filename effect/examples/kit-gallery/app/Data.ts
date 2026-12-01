@@ -3,6 +3,7 @@ import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { ScrollArea } from "@effect/ui-rune-kit/ScrollArea"
 import { ToastProvider } from "@effect/ui-rune-kit/Toast"
+import { Lists } from "./Lists.ts"
 import { Media } from "./Media.ts"
 import { button, card } from "./ui.ts"
 
@@ -65,6 +66,7 @@ export const Data = Rune.component({ name: "Data", model: Schema.Struct({}), mes
           Notifier(h, {}),
           Inbox(h),
           Media(h, {}),
+          Lists(h, {}),
           provider.viewport(h.col.style({ id: "toasts", w: "full", h: "full", pad: 16, gap: 8, justify: "end", align: "end" })).children(
             ...provider.toasts.filter((toast) => !toast.limited).map((toast) =>
               provider.root({
