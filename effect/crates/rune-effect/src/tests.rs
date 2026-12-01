@@ -239,6 +239,30 @@ fn scroll_to_moves_a_viewport_instantly() {
 }
 
 #[test]
+fn a_layer_coming_in_keeps_a_scrolled_view_where_it_was() {
+    let mut rt = runtime(
+        r#"el(1, "scroll", 0, { id: "list", w: 200, h: 100 }, []);
+        el(2, "col", 1, { id: "content", w: 200, h: 400 }, []);
+        el(3, "row", 0, { id: "open", w: 50, h: 20 }, ["press"]);
+        r.register((id, event) => {
+          if (event === "press") { el(4, "view", 0, { id: "popup", layer: true, w: 40, h: 40 }, []); r.commit() }
+          return 1
+        });"#,
+    );
+    let (x, y) = rt.find("list").expect("list");
+    rt.wheel(x, y, -60.0);
+    settle(&mut rt);
+    let scrolled = rect(&rt, "content")[1];
+    assert!(scrolled < 0.0, "scrolled: {scrolled}");
+    let (x, y) = rt.find("open").expect("open");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(rt.find("popup").is_some(), "the layer came in");
+    assert_eq!(rect(&rt, "content")[1], scrolled);
+}
+
+#[test]
 fn tab_enters_a_focus_group_on_its_tab_stop() {
     let mut rt = runtime(
         r#"el(1, "row", 0, { id: "group", focusGroup: true, role: "grid" }, []);
