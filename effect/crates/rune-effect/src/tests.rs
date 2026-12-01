@@ -204,6 +204,20 @@ fn scroll_reports_coalesce_until_the_next_poll() {
 }
 
 #[test]
+fn a_scroll_with_scroll_x_scrolls_both_ways() {
+    let mut rt = runtime(
+        r#"el(1, "scroll", 0, { id: "grid", w: 200, h: 100, scrollX: true }, ["scroll"]);
+        el(2, "col", 1, { w: 400, h: 400 }, []);"#,
+    );
+    assert_eq!(js(&rt, &last("scroll", "contentWidth")), "400");
+    let (x, y) = rt.find("grid").expect("grid");
+    rt.wheel(x, y, -60.0);
+    settle(&mut rt);
+    let scrolled: f32 = js(&rt, &last("scroll", "y")).parse().expect("a number");
+    assert!(scrolled > 0.0, "the vertical axis scrolls too: {scrolled}");
+}
+
+#[test]
 fn scroll_to_moves_a_viewport_instantly() {
     let mut rt = runtime(&format!(
         "{SCROLLER}\nel(3, \"row\", 0, {{ id: \"jump\", w: 50, h: 20 }}, [\"press\"]);\n\

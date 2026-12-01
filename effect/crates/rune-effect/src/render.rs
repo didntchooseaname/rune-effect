@@ -59,6 +59,9 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         Tag::Image => ui.images.borrow_mut().element(id, n),
     };
     e = style::apply(e, &n.props, env, is_text);
+    if tag == Tag::Scroll && n.prop(Prop::ScrollX) == Some(&Data::Bool(true)) {
+        e = e.scroll_xy();
+    }
     if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) {
         for &child in &n.children {
             if !tree.is_layered(child) {

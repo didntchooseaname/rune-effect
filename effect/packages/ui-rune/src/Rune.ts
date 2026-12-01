@@ -147,6 +147,7 @@ export interface TextStyle extends Style {
 }
 
 export interface ScrollStyle extends Style {
+  /** Scrolls horizontally; on `scroll`, both ways. */
   readonly scrollX?: boolean | undefined
   readonly stickBottom?: boolean | undefined
 }
