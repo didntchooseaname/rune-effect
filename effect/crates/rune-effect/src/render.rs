@@ -18,13 +18,11 @@ pub fn key_of(n: &Node, id: NodeId) -> String {
 pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
     let tree = ui.bridge.tree.borrow();
     let body = node::<S>(&tree, ui, ROOT, env).w_full().h_full();
-    // Layered elements draw above the body, out of their ancestors' clipping.
-    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_shown(id)).collect();
-    if layers.is_empty() {
-        return body;
-    }
+    // Layered elements draw above the body, out of their ancestors' clipping. The body sits in
+    // the stack with or without layers, so its elements keep their identity (and hover) when
+    // the first layer opens.
     let mut stack = rune::el().w_full().h_full().child(body);
-    for id in layers {
+    for id in tree.layered().filter(|&id| tree.is_shown(id)) {
         let layer = node::<S>(&tree, ui, id, env);
         let placed = tree.get(id).is_some_and(|n| n.prop(Prop::Anchor).is_some() || n.prop(Prop::At).is_some());
         stack = stack.child(if placed { layer } else { layer.absolute(0.0, 0.0) });
