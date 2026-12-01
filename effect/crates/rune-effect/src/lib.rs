@@ -8,12 +8,13 @@ pub mod tree;
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::{AppSpec, Cx, El, TextEdit, Tx, Waker};
 pub use rune_effect_js::ClockMode;
-use rune_effect_js::{Engine, EngineError, EngineOptions, rquickjs::IntoJs};
+use rune_effect_js::rquickjs::{Ctx, IntoJs};
+pub use rune_effect_js::AsyncHandle;
+use rune_effect_js::{Engine, EngineError, EngineOptions};
 
 use crate::bridge::Bridge;
 pub use rune_effect_js::Data;
@@ -27,17 +28,27 @@ pub trait HostState: 'static {
     fn effect_ui_mut(&mut self) -> &mut EffectUi;
 }
 
+/// Installs host functions into a fresh engine before the app bundle runs.
+pub type Natives = Rc<dyn for<'js> Fn(&Ctx<'js>, &AsyncHandle) -> rune_effect_js::rquickjs::Result<()>>;
+
 #[derive(Clone)]
 pub struct Options {
     pub palette: Palette,
     pub text: rune::TextStyle,
     pub clock: ClockMode,
     pub locale: String,
+    pub natives: Vec<Natives>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { palette: default_palette(), text: rune::tok::type_::BODY, clock: ClockMode::Wall, locale: "en-US".into() }
+        Self {
+            palette: default_palette(),
+            text: rune::tok::type_::BODY,
+            clock: ClockMode::Wall,
+            locale: "en-US".into(),
+            natives: Vec::new(),
+        }
     }
 }
 
@@ -72,8 +83,13 @@ impl EffectUi {
         let engine = Engine::new(EngineOptions { clock: options.clock, locale: options.locale.clone(), ..Default::default() })
             .expect("the JavaScript engine starts");
         let bridge = Rc::new(Bridge::default());
+        let handle = engine.async_handle();
         let mut error = engine
-            .with(|ctx| bridge::install(&ctx, &bridge).map_err(|e| e.to_string()))
+            .with(|ctx| {
+                bridge::install(&ctx, &bridge)?;
+                options.natives.iter().try_for_each(|install| install(&ctx, &handle))
+            })
+            .map_err(|e| e.to_string())
             .err();
         if error.is_none() {
             error = engine.eval_module("app.js", bundle).err().map(|e| e.to_string());
@@ -248,30 +264,21 @@ impl App {
     pub fn new(title: &'static str, size: (f32, f32), bundle: &'static str) -> Self {
         Self { title, size, bundle, options: Options::default() }
     }
-}
 
-struct Started {
-    bundle: &'static str,
-    clock: ClockMode,
-    locale: String,
+    /// Adds host functions (a platform layer, app-specific natives).
+    pub fn natives(mut self, natives: Natives) -> Self {
+        self.options.natives.push(natives);
+        self
+    }
 }
-
-static STARTED: OnceLock<Started> = OnceLock::new();
 
 thread_local! {
-    static PALETTE: std::cell::RefCell<Option<(Palette, rune::TextStyle)>> = const { std::cell::RefCell::new(None) };
+    static STARTED: std::cell::RefCell<Option<(&'static str, Options)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn init() -> EffectUi {
-    let started = STARTED.get().expect("rune_effect::spec registers the bundle");
-    let mut options = Options { clock: started.clock, locale: started.locale.clone(), ..Options::default() };
-    PALETTE.with(|p| {
-        if let Some((palette, text)) = p.borrow().clone() {
-            options.palette = palette;
-            options.text = text;
-        }
-    });
-    EffectUi::new(started.bundle, options)
+    let (bundle, options) = STARTED.with(|s| s.borrow().clone()).expect("rune_effect::spec registers the bundle");
+    EffectUi::new(bundle, options)
 }
 
 fn view(s: &EffectUi, cx: &mut Cx<EffectUi>) -> El {
@@ -287,8 +294,7 @@ fn setup(s: &mut EffectUi, waker: Waker) {
 }
 
 pub fn spec(app: App) -> AppSpec<EffectUi> {
-    let _ = STARTED.set(Started { bundle: app.bundle, clock: app.options.clock, locale: app.options.locale.clone() });
-    PALETTE.with(|p| *p.borrow_mut() = Some((app.options.palette.clone(), app.options.text)));
+    STARTED.with(|s| *s.borrow_mut() = Some((app.bundle, app.options.clone())));
     AppSpec { setup: Some(setup), poll: Some(poll), ..AppSpec::new(app.title, app.size, init, view) }
 }
 
