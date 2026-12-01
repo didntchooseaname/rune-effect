@@ -63,6 +63,9 @@ fn the_number_field_steps_with_buttons_and_arrow_keys_and_clamps() {
     assert_eq!(text(&rt, "quantity-state").as_deref(), Some("Ordering 9"), "clamped at max");
     tap(&mut rt, "quantity-dec");
     assert_eq!(text(&rt, "quantity-state").as_deref(), Some("Ordering 8"));
+    tap(&mut rt, "quantity");
+    key(&mut rt, Key::Home);
+    assert_eq!(text(&rt, "quantity-state").as_deref(), Some("Ordering 1"), "Home goes to the minimum");
 }
 
 #[test]

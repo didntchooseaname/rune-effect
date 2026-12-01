@@ -228,7 +228,8 @@ export const NumberField = Rune.component({
               .on("submit", NumberFieldMessage.Left())
               .on("step", (s) => NumberFieldMessage.Stepped({ delta: s.delta }))
               .on("keydown", (k) =>
-                ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(k.key)
+                ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(k.key) ||
+                  (k.key === "Home" && Number.isFinite(r.min)) || (k.key === "End" && Number.isFinite(r.max))
                   ? NumberFieldMessage.Keyed({ key: k.key, shift: k.shift, alt: k.alt })
                   : undefined, { preventDefault: true })
             : el
