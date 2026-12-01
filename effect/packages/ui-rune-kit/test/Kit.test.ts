@@ -74,8 +74,8 @@ const Settings = Rune.component({
       Slider(h, {
         props: { value: model.volume, step: 10, id: "volume" },
         onEmit: {
-          Moved: ({ value }) => SettingsMessage.MovedVolumeSlider({ value }),
-          Committed: ({ value }) => SettingsMessage.CommittedVolumeSlider({ value })
+          Moved: ({ value }) => SettingsMessage.MovedVolumeSlider({ value: value as number }),
+          Committed: ({ value }) => SettingsMessage.CommittedVolumeSlider({ value: value as number })
         },
         view: (slider) =>
           slider.root(h.col).children(

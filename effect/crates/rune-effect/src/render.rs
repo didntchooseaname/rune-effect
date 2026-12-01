@@ -156,6 +156,13 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
         e = e.on_step(move |s: &mut S, delta: i32, tx: &mut Tx| {
             dispatch(s, id, Event::Step, Data::map([("delta", Data::Num(delta.into()))]), tx);
         });
+        // Home and End step a slider to its ends; a text field's editor keeps them.
+        if tag != Tag::Input {
+            e = e.on_step_limit(move |s: &mut S, max: bool, tx: &mut Tx| {
+                let delta = if max { f64::INFINITY } else { f64::NEG_INFINITY };
+                dispatch(s, id, Event::Step, Data::map([("delta", Data::Num(delta))]), tx);
+            });
+        }
     }
     if has(Event::SetValue) {
         e = e.on_set_value(move |s: &mut S, value: f64, tx: &mut Tx| {
@@ -177,6 +184,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
                 ("height", Data::Num(d.h.into())),
                 ("dx", Data::Num(d.dx.into())),
                 ("dy", Data::Num(d.dy.into())),
+                ("rtl", Data::Bool(d.direction() == rune::Direction::Rtl)),
             ]);
             dispatch(s, id, Event::Drag, payload, tx);
         });

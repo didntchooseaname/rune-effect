@@ -217,6 +217,7 @@ export interface ValuePayload {
 }
 
 export interface StepPayload {
+  /** Steps: ±1 for an arrow, ±10 for Page Up and Down, ±Infinity for a slider's Home and End. */
   readonly delta: number
 }
 
@@ -236,6 +237,8 @@ export interface DragPayload {
   readonly height: number
   readonly dx: number
   readonly dy: number
+  /** The dragged element lays out right to left, so its start is at its right. */
+  readonly rtl: boolean
 }
 
 /** A secondary press (right-click, Menu key, Shift+F10) at a window point. */

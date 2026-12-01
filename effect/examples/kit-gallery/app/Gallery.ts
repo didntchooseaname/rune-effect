@@ -15,6 +15,7 @@ const GalleryMessage = UiSchema.TaggedEnum({
   ToggledNotifySwitch: { checked: Schema.Boolean },
   ToggledAgreeCheckbox: { checked: Schema.Boolean },
   MovedVolumeSlider: { value: Schema.Number },
+  MovedBandSlider: { value: Schema.Array(Schema.Number) },
   PickedSizeRadioGroup: { value: Schema.String },
   SelectedPageTabs: { value: Schema.String },
   RequestedOpenSaveDialog: {},
@@ -40,6 +41,7 @@ export const Gallery = Rune.component({
     notify: Schema.Boolean,
     agree: Schema.Boolean,
     volume: Schema.Number,
+    band: Schema.Array(Schema.Number),
     size: Schema.NullOr(Schema.String),
     page: Schema.String,
     saving: Schema.Boolean,
@@ -50,11 +52,12 @@ export const Gallery = Rune.component({
   }),
   message: GalleryMessage
 }).make({
-  init: () => ({ notify: true, agree: false, volume: 40, size: "medium", page: "general", saving: false, info: false, tip: false, more: false, saved: 0 }),
+  init: () => ({ notify: true, agree: false, volume: 40, band: [200, 2000], size: "medium", page: "general", saving: false, info: false, tip: false, more: false, saved: 0 }),
   update: {
     ToggledNotifySwitch: ($, { checked }) => $.evolve({ notify: checked }),
     ToggledAgreeCheckbox: ($, { checked }) => $.evolve({ agree: checked }),
     MovedVolumeSlider: ($, { value }) => $.evolve({ volume: value }),
+    MovedBandSlider: ($, { value }) => $.evolve({ band: value }),
     PickedSizeRadioGroup: ($, { value }) => $.evolve({ size: value }),
     SelectedPageTabs: ($, { value }) => $.evolve({ page: value }),
     RequestedOpenSaveDialog: ($) => $.evolve({ saving: true }),
@@ -126,8 +129,9 @@ export const Gallery = Rune.component({
                 model.page === "audio" &&
                   card(h, "AUDIO").children(
                     Slider(h, {
+                      key: "volume",
                       props: { value: model.volume, step: 5, id: "volume" },
-                      onEmit: { Moved: ({ value }) => GalleryMessage.MovedVolumeSlider({ value }), Committed: () => undefined },
+                      onEmit: { Moved: ({ value }) => GalleryMessage.MovedVolumeSlider({ value: value as number }), Committed: () => undefined },
                       view: (slider) =>
                         slider.root(h.col.style({ gap: 6 })).children(
                           slider.value(h.text.style({ id: "volume-text" })).children(`Volume ${slider.values[0]}`),
@@ -135,6 +139,26 @@ export const Gallery = Rune.component({
                             slider.track(h.row.style({ h: 20, align: "center", w: "full" })).children(
                               slider.indicator(h.view.style({ h: 4, radius: 2, fill: "accent" })),
                               slider.thumb(h.view.style({ label: "Volume", w: 16, h: 16, radius: 8, fill: "white", border: "separator", ml: -8 }))
+                            )
+                          )
+                        )
+                    }),
+                    Slider(h, {
+                      key: "band",
+                      props: { value: model.band, min: 0, max: 5000, step: 100, minStepsBetweenValues: 5, id: "band" },
+                      onEmit: {
+                        Moved: ({ value }) => GalleryMessage.MovedBandSlider({ value: typeof value === "number" ? [value] : value }),
+                        Committed: () => undefined
+                      },
+                      view: (slider) =>
+                        slider.root(h.col.style({ gap: 6 })).children(
+                          slider.value(h.text.style({ id: "band-text" })).children(`Band ${slider.values.join(" to ")} Hz`),
+                          slider.control(h.row.style({ h: 20, align: "center", w: "full" })).children(
+                            slider.track(h.row.style({ h: 20, align: "center", w: "full" })).children(
+                              h.view.style({ w: `${slider.indicatorStart}%` }),
+                              slider.thumb({ element: h.view.style({ label: "Lowest", w: 16, h: 16, radius: 8, fill: "white", border: "separator", ml: -8, mr: -8 }), index: 0 }),
+                              slider.indicator(h.view.style({ h: 4, radius: 2, fill: "accent" })),
+                              slider.thumb({ element: h.view.style({ label: "Highest", w: 16, h: 16, radius: 8, fill: "white", border: "separator", ml: -8, mr: -8 }), index: 1 })
                             )
                           )
                         )

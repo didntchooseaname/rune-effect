@@ -73,7 +73,7 @@ export const Layout = Rune.component({
               }),
               Slider(h, {
                 props: { value: model.balance, step: 10, id: "balance" },
-                onEmit: { Moved: ({ value }) => LayoutMessage.MovedBalanceSlider({ value }), Committed: () => undefined },
+                onEmit: { Moved: ({ value }) => LayoutMessage.MovedBalanceSlider({ value: value as number }), Committed: () => undefined },
                 view: (slider) =>
                   slider.root(h.col.style({ gap: 6 })).children(
                     h.text.style({ id: "balance-text", size: 11, color: "text-secondary" }).children(`Balance ${slider.values[0]}`),
