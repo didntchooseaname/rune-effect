@@ -102,6 +102,8 @@ export interface Style {
   readonly controls?: string | undefined
   readonly labelledBy?: string | undefined
   readonly describedBy?: string | undefined
+  /** The id of the option a focused input or container is on (ARIA `aria-activedescendant`). */
+  readonly activeDescendant?: string | undefined
   /** A checkbox's mixed state. */
   readonly mixed?: boolean | undefined
   /** `[value, min, max]` of a slider, meter or progress bar. */
@@ -111,7 +113,10 @@ export interface Style {
   readonly orientation?: "horizontal" | "vertical" | undefined
   /** Arrow keys, Home, End and type-to-select move focus among the focusable children. */
   readonly focusGroup?: boolean | undefined
-  /** Traps focus and makes everything behind inert; `dismiss` reports Escape and outside presses. */
+  /**
+   * Traps focus and makes everything behind inert. `dismiss` reports Escape and outside presses,
+   * on a non-modal element too.
+   */
   readonly modal?: boolean | undefined
   /** Draws above everything, out of its ancestors' clipping. */
   readonly layer?: boolean | undefined
@@ -122,6 +127,8 @@ export interface Style {
   readonly anchorGap?: number | undefined
   readonly anchorFit?: boolean | undefined
   readonly raise?: boolean | undefined
+  /** Out of flow at this offset from the parent's top-left; a layered element's parent is the window. */
+  readonly at?: readonly [number, number] | undefined
 }
 
 export interface TextStyle extends Style {
@@ -140,6 +147,7 @@ export interface TextStyle extends Style {
 }
 
 export interface ScrollStyle extends Style {
+  /** Scrolls horizontally; on `scroll`, both ways. */
   readonly scrollX?: boolean | undefined
   readonly stickBottom?: boolean | undefined
 }
@@ -147,6 +155,13 @@ export interface ScrollStyle extends Style {
 export interface InputStyle extends TextStyle {
   readonly placeholder?: string | undefined
   readonly secure?: boolean | undefined
+}
+
+export interface ImageStyle extends Style {
+  /** A URL, a file path or the encoded bytes (PNG, JPEG, GIF, WebP, BMP, ICO or SVG). */
+  readonly src?: string | Uint8Array | undefined
+  /** `contain` letterboxes, `cover` crops, `fill` (the default) stretches. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
 }
 
 export interface TagStyleMap {
@@ -158,6 +173,7 @@ export interface TagStyleMap {
   readonly text: TextStyle
   readonly span: TextStyle
   readonly input: InputStyle
+  readonly image: ImageStyle
 }
 
 export interface PressPayload {}
@@ -205,6 +221,41 @@ export interface DragPayload {
   readonly dy: number
 }
 
+/** A secondary press (right-click, Menu key, Shift+F10) at a window point. */
+export interface ContextMenuPayload {
+  readonly x: number
+  readonly y: number
+}
+
+/** Where a scroll viewport is scrolled to, and its own and its content's size. */
+export interface ScrollPayload {
+  readonly x: number
+  readonly y: number
+  readonly viewportWidth: number
+  readonly viewportHeight: number
+  readonly contentWidth: number
+  readonly contentHeight: number
+}
+
+/** The element's laid-out rect in window points, after scrolling. */
+export interface LayoutPayload extends Rect {}
+
+/** An image settled. */
+export interface LoadPayload {
+  readonly status: "loaded" | "error"
+  readonly width: number
+  readonly height: number
+}
+
+/** Files dropped on the element from another app. */
+export interface DropPayload {
+  readonly paths: ReadonlyArray<string>
+}
+
+export interface DropHoverPayload {
+  readonly inside: boolean
+}
+
 export interface Events {
   readonly press: PressPayload
   readonly hover: HoverPayload
@@ -215,12 +266,18 @@ export interface Events {
   readonly setvalue: SetValuePayload
   readonly dismiss: DismissPayload
   readonly drag: DragPayload
+  readonly contextmenu: ContextMenuPayload
+  readonly scroll: ScrollPayload
+  readonly layout: LayoutPayload
+  readonly drop: DropPayload
+  readonly drophover: DropHoverPayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
     readonly input: ValuePayload
     readonly submit: ValuePayload
   }
+  : K extends "image" ? Events & { readonly load: LoadPayload }
   : K extends "span" ? {}
   : Events
 
@@ -242,6 +299,8 @@ export class Host extends Context.Service<Host, {
   readonly readClipboard: () => Promise<string | undefined>
   readonly openUrl: (url: string) => void
   readonly announce: (text: string, assertive: boolean) => void
+  /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
+  readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {
@@ -345,7 +404,7 @@ export class TextElement<
 
 export const layoutTags = ["view", "row", "col", "scroll"] as const
 export const textParents = ["text", "span"] as const
-export const voidTags = ["input", "spacer"] as const
+export const voidTags = ["input", "spacer", "image"] as const
 
 export type LayoutTag = typeof layoutTags[number]
 export type TextParentTag = typeof textParents[number]

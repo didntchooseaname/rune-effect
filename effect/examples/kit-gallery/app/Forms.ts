@@ -1,0 +1,125 @@
+import { Redacted, Schema } from "effect"
+import { UiSchema } from "effect/ui"
+import { Rune } from "@effect/ui-rune"
+import { Field, Fieldset, Form, Input, NumberField, OTPField, Switch } from "@effect/ui-rune-kit"
+import { button, card } from "./ui.ts"
+
+const Msg = UiSchema.TaggedEnum({
+  Email: { value: Schema.String },
+  Quantity: { value: Schema.NullOr(Schema.Number) },
+  Code: { value: Schema.String },
+  Verified: {},
+  Gift: { checked: Schema.Boolean },
+  Saved: { fields: Schema.Record(Schema.String, Schema.String) }
+})
+
+const inputStyle = { h: 30, px: 8, radius: 6, border: "separator", fill: "bg" } as const
+
+export const Forms = Rune.component({
+  name: "Forms",
+  model: Schema.Struct({
+    email: Schema.String,
+    quantity: Schema.NullOr(Schema.Number),
+    code: Schema.String,
+    verified: Schema.Boolean,
+    gift: Schema.Boolean,
+    saved: Schema.String
+  }),
+  message: Msg
+}).make({
+  init: () => ({ email: "", quantity: 1, code: "", verified: false, gift: false, saved: "" }),
+  update: {
+    Email: ($, m) => $.evolve({ email: () => m.value }),
+    Quantity: ($, m) => $.evolve({ quantity: () => m.value }),
+    Code: ($, m) => $.evolve({ code: () => m.value, verified: () => false }),
+    Verified: ($) => $.evolve({ verified: () => true }),
+    Gift: ($, m) => $.evolve({ gift: () => m.checked }),
+    Saved: ($, m) => $.evolve({ saved: () => Object.entries(m.fields).map(([k, v]) => `${k}=${v}`).join(" ") })
+  },
+  view: (h, model) =>
+    h.col.style({ gap: 14 }).children(
+      Form(h, {
+        onEmit: { Submitted: ({ fields }) => Msg.Saved({ fields }) },
+        view: (form) =>
+          card(h, "FIELD, FIELDSET AND FORM").children(
+            form.root(h.col.style({ gap: 10 })).children(
+              Field(h, {
+                props: { id: "email", invalid: model.email !== "" && !model.email.includes("@"), described: true },
+                view: (field) =>
+                  field.root(h.col.style({ gap: 4 })).children(
+                    field.label(h.text.style({ weight: "medium" })).children("Email"),
+                    form.input({
+                      element: Input(h, {
+                        element: field.control(h.input.style({ ...inputStyle, placeholder: "you@example.com" })),
+                        props: { value: model.email },
+                        onUpdate: ({ value }) => Msg.Email({ value })
+                      }),
+                      name: "email"
+                    }),
+                    field.description(h.text.style({ size: 11, color: "text-secondary" })).children("Receipts go here."),
+                    field.error(h.text.style({ size: 11, color: "#e5484d" }))?.children("An email address has an @.")
+                  )
+              }),
+              Switch(h, {
+                props: { checked: model.gift },
+                onToggle: ({ checked }) => Msg.Gift({ checked }),
+                view: (s) =>
+                  h.row.style({ gap: 8, align: "center" }).children(
+                    s.root(h.row.style({ id: "gift", label: "Ship as a gift", w: 34, h: 20, radius: 10, pad: 2, fill: s.checked ? "accent" : "control-off", justify: s.checked ? "end" : "start" }))
+                      .children(s.thumb(h.view.style({ w: 16, h: 16, radius: 8, fill: "white" }))),
+                    h.text("Ship as a gift")
+                  )
+              }),
+              Fieldset(h, {
+                props: { disabled: !model.gift },
+                view: (fieldset) =>
+                  fieldset.root(h.col.style({ gap: 6, pad: 10, radius: 8, border: "separator", opacity: fieldset.disabled ? 0.5 : 1 })).children(
+                    fieldset.legend(h.text.style({ weight: "medium" })).children("Gift note"),
+                    Field(h, {
+                      props: { id: "note" },
+                      view: (field) =>
+                        field.root(h.col.style({ gap: 4 })).children(
+                          field.label(h.text.style({ size: 11, color: "text-secondary" })).children("Note"),
+                          form.input({ element: field.control(h.input.style(inputStyle)).value(""), name: "note" }),
+                          h.text.style({ id: "note-state", size: 11, color: "text-secondary" }).children(field.disabled ? "Turn on gift shipping to add a note" : "Shown on the packing slip")
+                        )
+                    })
+                  )
+              }),
+              h.row.style({ gap: 8, align: "center" }).children(
+                form.submit(button(h, "save-form")).children(h.text("Save")),
+                h.text.style({ id: "saved", color: "text-secondary", size: 11 }).children(model.saved === "" ? "Not saved" : `Saved ${model.saved}`)
+              )
+            )
+          )
+      }),
+      card(h, "NUMBER FIELD").children(
+        NumberField(h, {
+          props: { value: model.quantity, min: 1, max: 9 },
+          onEmit: { Updated: ({ value }) => Msg.Quantity({ value }), Committed: () => undefined },
+          view: (n) =>
+            n.root(h.row.style({ gap: 8, align: "center" })).children(
+              n.scrubArea({ element: h.text.style({ weight: "medium" }), pixelSensitivity: 8 }).children("Quantity"),
+              n.group(h.row.style({ gap: 4, align: "center" })).children(
+                n.decrement({ element: button(h, "quantity-dec") }).children(h.text("-")),
+                n.input(h.input.style({ ...inputStyle, id: "quantity", w: 48, label: "Quantity" })),
+                n.increment({ element: button(h, "quantity-inc") }).children(h.text("+"))
+              ),
+              h.text.style({ id: "quantity-state", color: "text-secondary", size: 11 }).children(`Ordering ${n.value ?? "none"}`)
+            )
+        })
+      ),
+      card(h, "ONE-TIME CODE").children(
+        OTPField(h, {
+          props: { value: Redacted.make(model.code), length: 6, id: "code" },
+          onEmit: { Updated: ({ value }) => Msg.Code({ value: Redacted.value(value) }), Completed: () => Msg.Verified(), Rejected: () => undefined },
+          view: (otp) =>
+            otp.root(h.row.style({ gap: 6, label: "Verification code" })).children(
+              ...Array.from({ length: otp.length }, (_, index) =>
+                otp.input({ element: h.input.style({ ...inputStyle, w: 32, textAlign: "center" }), index }))
+            )
+        }),
+        h.text.style({ id: "code-state", color: "text-secondary", size: 11 }).children(model.verified ? "Code complete" : `${model.code.length} of 6`)
+      )
+    )
+})

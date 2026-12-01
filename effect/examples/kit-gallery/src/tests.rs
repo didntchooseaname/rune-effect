@@ -1,7 +1,7 @@
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use rune_effect::{ClockMode, EffectUi, Options};
 
-fn runtime() -> Runtime<EffectUi> {
+pub(crate) fn runtime() -> Runtime<EffectUi> {
     let mut app = super::app();
     app.options = Options { clock: ClockMode::Manual, ..Options::default() };
     let mut rt = App::new(rune_effect::spec(app)).headless_runtime((600.0, 520.0), Env::new(false, 1.0));
@@ -10,29 +10,29 @@ fn runtime() -> Runtime<EffectUi> {
     rt
 }
 
-fn settle(rt: &mut Runtime<EffectUi>) {
+pub(crate) fn settle(rt: &mut Runtime<EffectUi>) {
     rt.frame(0.0);
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
 }
 
-fn find(rt: &Runtime<EffectUi>, key: &str) -> Option<rune::ElementInfo> {
+pub(crate) fn find(rt: &Runtime<EffectUi>, key: &str) -> Option<rune::ElementInfo> {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
 }
 
-fn text(rt: &Runtime<EffectUi>, key: &str) -> Option<String> {
+pub(crate) fn text(rt: &Runtime<EffectUi>, key: &str) -> Option<String> {
     find(rt, key).and_then(|e| e.text)
 }
 
-fn tap(rt: &mut Runtime<EffectUi>, key: &str) {
+pub(crate) fn tap(rt: &mut Runtime<EffectUi>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element `{key}`"));
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     settle(rt);
 }
 
-fn key(rt: &mut Runtime<EffectUi>, key: Key) {
+pub(crate) fn key(rt: &mut Runtime<EffectUi>, key: Key) {
     rt.key(KeyEvent { key, mods: Mods::default() });
     settle(rt);
 }

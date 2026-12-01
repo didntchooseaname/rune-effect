@@ -33,6 +33,7 @@ vocabulary! {
         Span = "span",
         Input = "input",
         Spacer = "spacer",
+        Image = "image",
     }
 }
 
@@ -129,6 +130,10 @@ vocabulary! {
         AnchorGap = "anchorGap",
         AnchorFit = "anchorFit",
         Raise = "raise",
+        Src = "src",
+        Fit = "fit",
+        At = "at",
+        ActiveDescendant = "activeDescendant",
     }
 }
 
@@ -145,6 +150,12 @@ vocabulary! {
         SetValue = "setvalue",
         Dismiss = "dismiss",
         Drag = "drag",
+        ContextMenu = "contextmenu",
+        Scroll = "scroll",
+        Layout = "layout",
+        Load = "load",
+        Drop = "drop",
+        DropHover = "drophover",
     }
 }
 

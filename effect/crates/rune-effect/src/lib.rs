@@ -1,9 +1,11 @@
 mod bridge;
+mod images;
 mod keys;
 pub mod motion;
 pub mod protocol;
 mod render;
 mod requests;
+mod scrolls;
 pub mod style;
 pub mod tree;
 
@@ -61,6 +63,8 @@ pub struct EffectUi {
     pub(crate) bridge: Rc<Bridge>,
     pub(crate) edits: HashMap<NodeId, TextEdit>,
     pub(crate) scratch: TextEdit,
+    pub(crate) scrolls: scrolls::SharedScrolls,
+    pub(crate) images: RefCell<images::Images>,
     options: Options,
     error: Option<String>,
     waker: Option<Waker>,
@@ -123,6 +127,8 @@ impl EffectUi {
             bridge,
             edits: HashMap::new(),
             scratch: TextEdit::new(""),
+            scrolls: Rc::default(),
+            images: RefCell::default(),
             options,
             error,
             waker: None,
@@ -149,6 +155,8 @@ impl EffectUi {
 
     pub fn set_waker(&mut self, waker: Waker) {
         self.engine.set_waker(waker.clone());
+        self.scrolls.borrow_mut().set_waker(waker.clone());
+        self.images.borrow_mut().set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -222,6 +230,14 @@ impl EffectUi {
         for (event, payload) in self.globals.take() {
             self.emit(event, payload, tx);
         }
+        let scrolls = self.scrolls.borrow_mut().take();
+        let loads = self.images.borrow_mut().settled();
+        let observed = scrolls.into_iter().map(|(id, p)| (id, Event::Scroll, p)).chain(loads.into_iter().map(|(id, p)| (id, Event::Load, p)));
+        for (id, event, payload) in observed {
+            if self.wants(id, event) {
+                self.dispatch(id, event, payload, tx);
+            }
+        }
         self.bridge.tree.borrow_mut().take_dirty()
     }
 
@@ -280,6 +296,8 @@ impl EffectUi {
         }
         for id in changes.freed {
             self.edits.remove(&id);
+            self.scrolls.borrow_mut().forget(id);
+            self.images.borrow_mut().forget(id);
         }
         for id in changes.values {
             let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
@@ -399,3 +417,6 @@ macro_rules! bundled_app {
             .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc")))
     };
 }
+
+#[cfg(test)]
+mod tests;

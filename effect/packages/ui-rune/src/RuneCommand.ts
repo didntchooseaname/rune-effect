@@ -132,3 +132,19 @@ export const announce = (text: string, options?: { readonly assertive?: boolean 
 export const setTitle = (title: string) => SetTitle.make({ title })
 
 export const quit = () => Quit.make({})
+
+export const ScrollTo: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly x: number; readonly y: number; readonly smooth: boolean },
+  Found
+> = Command.make(
+  "RuneCommand.scrollTo",
+  { args: { ref: Renderer.Ref, x: Schema.Number, y: Schema.Number, smooth: Schema.Boolean } },
+  ({ ref, smooth, x, y }) => found(ref, (host, node) => host.scrollTo(node, x, y, smooth))
+)
+
+/** Scrolls the viewport `ref` names to `x`, `y`, clamped to its content; instant unless `smooth`. */
+export const scrollTo = <Msg>(
+  ref: Renderer.Ref<any>,
+  to: { readonly x: number; readonly y: number; readonly smooth?: boolean | undefined },
+  f: (result: Found) => Msg
+) => Command.map(ScrollTo.make({ ref, x: to.x, y: to.y, smooth: to.smooth ?? false }), f)
