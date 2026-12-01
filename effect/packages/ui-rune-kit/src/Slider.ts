@@ -1,7 +1,7 @@
 import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
-import { clamp, idOf, layout, percent, snap } from "./internal/parts.ts"
+import { clamp, idOf, layout, percent, snap, text } from "./internal/parts.ts"
 
 export const SliderProps = Schema.Struct({
   value: Schema.Number,
@@ -11,21 +11,20 @@ export const SliderProps = Schema.Struct({
   largeStep: Schema.optional(Schema.Number),
   disabled: Schema.optional(Schema.Boolean),
   orientation: Schema.optional(Schema.Literals(["horizontal", "vertical"])),
-  label: Schema.optional(Schema.String),
   id: Schema.optional(Schema.String)
 })
 export type SliderProps = typeof SliderProps.Type
 
 export const SliderEvents = UiSchema.TaggedEnum({
-  ValueChanged: { value: Schema.Number },
-  ValueCommitted: { value: Schema.Number }
+  Committed: { value: Schema.Number },
+  Moved: { value: Schema.Number }
 })
 export type SliderEvents = typeof SliderEvents.Type
 
 const SliderMessage = UiSchema.TaggedEnum({
-  Stepped: { delta: Schema.Number },
-  SetValue: { value: Schema.Number },
-  Dragged: { phase: Schema.String, x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }
+  SteppedThumb: { delta: Schema.Number },
+  RequestedThumbValue: { value: Schema.Number },
+  DraggedControl: { phase: Schema.String, x: Schema.Number, y: Schema.Number, width: Schema.Number, height: Schema.Number }
 })
 
 const resolve = (props: SliderProps) => {
@@ -37,50 +36,61 @@ const resolve = (props: SliderProps) => {
 
 /**
  * A slider whose value lives in the consumer's Model. Arrow keys step it, assistive technology
- * sets it, and dragging on the track moves it. Emits `ValueChanged` while it moves and
- * `ValueCommitted` when a drag ends.
+ * sets it, and dragging on the control moves it. `Moved` reports each value the user moves
+ * to; `Committed` reports the value once a drag ends and after each key. Name the slider by a
+ * `label` on the thumb.
  */
 export const Slider = Rune.component({
   name: "Slider",
   props: SliderProps,
-  model: Schema.Struct({}),
+  model: Schema.Struct({ dragging: Schema.Boolean }),
   message: SliderMessage,
   events: SliderEvents
 }).make({
-  init: () => ({}),
+  init: () => ({ dragging: false }),
   update: {
-    Stepped: ($, m) => {
+    SteppedThumb: ($, m) => {
       if ($.props.disabled === true) return $.model
       const r = resolve($.props)
       const by = Math.abs(m.delta) > 1 ? ($.props.largeStep ?? r.step * 10) * Math.sign(m.delta) : r.step * m.delta
       const value = snap(r.value + by, r.min, r.max, r.step)
-      return value === r.value ? $.model : $.emit(SliderEvents.ValueChanged({ value }))
+      return value === r.value ? $.model : $.emit(SliderEvents.Moved({ value })).emit(SliderEvents.Committed({ value }))
     },
-    SetValue: ($, m) => {
+    RequestedThumbValue: ($, m) => {
       if ($.props.disabled === true) return $.model
       const r = resolve($.props)
-      return $.emit(SliderEvents.ValueChanged({ value: snap(m.value, r.min, r.max, r.step) }))
+      const value = snap(m.value, r.min, r.max, r.step)
+      return $.emit(SliderEvents.Moved({ value })).emit(SliderEvents.Committed({ value }))
     },
-    Dragged: ($, m) => {
+    DraggedControl: ($, m) => {
       if ($.props.disabled === true) return $.model
       const r = resolve($.props)
       const t = r.vertical ? 1 - m.y / Math.max(1, m.height) : m.x / Math.max(1, m.width)
       const value = snap(r.min + clamp(t, 0, 1) * (r.max - r.min), r.min, r.max, r.step)
-      if (m.phase === "up") return $.emit(SliderEvents.ValueCommitted({ value }))
-      return value === r.value ? $.model : $.emit(SliderEvents.ValueChanged({ value }))
+      const dragging = $.set({ dragging: m.phase !== "up" })
+      const moved = value === r.value ? dragging : dragging.emit(SliderEvents.Moved({ value }))
+      return m.phase === "up" ? moved.emit(SliderEvents.Committed({ value })) : moved
     }
   },
-  parts: (p) => {
+  parts: (p, model) => {
     const r = resolve(p.props)
     const disabled = p.props.disabled === true
+    const orientation = r.vertical ? "vertical" : "horizontal"
     const pct = percent(r.value, r.min, r.max)
     return {
-      value: r.value,
-      percentage: pct,
+      values: [r.value],
+      dragging: model.dragging && !disabled,
       disabled,
-      root: p.part(layout, (b) => b.style({ disabled })),
-      track: p.part(layout, (b) =>
-        b.style({ id: idOf(p)("track") }).on("drag", (d) => SliderMessage.Dragged({ phase: d.phase, x: d.x, y: d.y, width: d.width, height: d.height }))),
+      orientation,
+      percentage: pct,
+      root: p.part(layout, (b) => b.style({ role: "group", disabled })),
+      value: p.part(text, (b) => b),
+      control: p.part(layout, (b) =>
+        b.style({ id: idOf(p)("control") }).on(
+          "drag",
+          (d) => SliderMessage.DraggedControl({ phase: d.phase, x: d.x, y: d.y, width: d.width, height: d.height })
+        )),
+      track: p.part(layout, (b) => b.style({ id: idOf(p)("track") })),
       indicator: p.part(layout, (b) => b.style(r.vertical ? { h: `${pct}%` } : { w: `${pct}%` })),
       thumb: p.part(layout, (b) =>
         b.style({
@@ -88,13 +98,12 @@ export const Slider = Rune.component({
           role: "slider",
           range: [r.value, r.min, r.max],
           step: r.step,
-          orientation: r.vertical ? "vertical" : "horizontal",
+          orientation,
           disabled,
-          focusable: !disabled,
-          ...(p.props.label === undefined ? {} : { label: p.props.label })
+          focusable: !disabled
         })
-          .on("step", (s) => SliderMessage.Stepped({ delta: s.delta }))
-          .on("setvalue", (s) => SliderMessage.SetValue({ value: s.value })))
+          .on("step", (s) => SliderMessage.SteppedThumb({ delta: s.delta }))
+          .on("setvalue", (s) => SliderMessage.RequestedThumbValue({ value: s.value })))
     }
   }
 })

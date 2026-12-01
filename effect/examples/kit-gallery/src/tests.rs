@@ -93,6 +93,18 @@ fn the_dialog_is_modal_and_escape_dismisses_it() {
 }
 
 #[test]
+fn a_press_outside_the_dialog_closes_it() {
+    let mut rt = runtime();
+    tap(&mut rt, "save");
+    let backdrop = find(&rt, "backdrop").expect("backdrop").rect;
+    assert!(backdrop[2] >= 599.5 && backdrop[3] >= 519.5, "the backdrop covers the window: {backdrop:?}");
+    rt.pointer_down(4.0, 4.0);
+    rt.pointer_up(4.0, 4.0);
+    settle(&mut rt);
+    assert!(find(&rt, "confirm-popup").is_none(), "a press on the backdrop closed it");
+}
+
+#[test]
 fn the_popover_anchors_below_its_trigger_and_closes() {
     let mut rt = runtime();
     tap(&mut rt, "info-trigger");
