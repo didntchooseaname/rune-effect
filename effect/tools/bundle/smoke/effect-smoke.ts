@@ -27,28 +27,27 @@ interface Row {
 const state = { results: [] as Array<Row>, done: false, fatal: undefined as string | undefined }
 ;(globalThis as any).__smoke = state
 
-const check = <A>(name: string, expected: A, effect: Effect.Effect<A, unknown>) =>
-  Effect.gen(function*() {
-    const start = performance.now()
-    const exit = yield* Effect.exit(effect)
-    const ms = performance.now() - start
-    if (Exit.isSuccess(exit)) {
-      const got = JSON.stringify(exit.value)
-      const want = JSON.stringify(expected)
-      state.results.push({ name, ok: got === want, detail: got === want ? got : `expected ${want}, got ${got}`, ms })
-    } else {
-      state.results.push({ name, ok: false, detail: String(exit.cause), ms })
-    }
-  })
+const check = Effect.fnUntraced(function*<A>(name: string, expected: A, effect: Effect.Effect<A, unknown>) {
+  const start = performance.now()
+  const exit = yield* Effect.exit(effect)
+  const ms = performance.now() - start
+  if (Exit.isSuccess(exit)) {
+    const got = JSON.stringify(exit.value)
+    const want = JSON.stringify(expected)
+    state.results.push({ name, ok: got === want, detail: got === want ? got : `expected ${want}, got ${got}`, ms })
+  } else {
+    state.results.push({ name, ok: false, detail: String(exit.cause), ms })
+  }
+})
 
 class Greeter extends Context.Service<Greeter, { readonly greet: (name: string) => string }>()("smoke/Greeter") {}
 const GreeterLive = Layer.succeed(Greeter, { greet: (name) => `hello ${name}` })
 
-const Msg = UiSchema.TaggedEnum({ ClickedIncrement: {} })
-const Counter = Component.define({ name: "Counter", model: Schema.Number, message: Msg }).make({
+const CounterMessage = UiSchema.TaggedEnum({ ClickedIncrement: {} })
+const Counter = Component.define({ name: "Counter", model: Schema.Number, message: CounterMessage }).make({
   init: () => 0,
   update: ($) => $.model + 1,
-  view: (h, count) => h.el("button").on("click", Msg.ClickedIncrement()).children(String(count))
+  view: (h, count) => h.el("button").on("click", CounterMessage.ClickedIncrement()).children(String(count))
 })
 
 const Person = Schema.Struct({ name: Schema.String, age: Schema.Finite })

@@ -30,18 +30,19 @@ export const makeNet = (options: NetOptions): Effect.Effect<Socket.Socket> =>
 
     const reader: Socket.Socket["reader"] = Effect.gen(function*() {
       const n = natives()
-      const { id, ready } = yield* Effect.try({
-        try: () => n.net.connect(target),
-        catch: (cause) => socketError(new Socket.SocketOpenError({ kind: "Unknown", cause }))
-      })
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => {
-          n.stream.close(id)
-          if (current === id) {
-            current = undefined
-            latch.closeUnsafe()
-          }
-        })
+      const { id, ready } = yield* Effect.acquireRelease(
+        Effect.try({
+          try: () => n.net.connect(target),
+          catch: (cause) => socketError(new Socket.SocketOpenError({ kind: "Unknown", cause }))
+        }),
+        ({ id }) =>
+          Effect.sync(() => {
+            n.stream.close(id)
+            if (current === id) {
+              current = undefined
+              latch.closeUnsafe()
+            }
+          })
       )
       const open = Effect.tryPromise({
         try: () => ready,
@@ -154,10 +155,11 @@ export class WebSocket implements Socket.WebSocketLike {
       let event: WsEvent | undefined
       try {
         event = await ws.next(this.#id)
-      } catch {
-        event = undefined
+      } catch (error) {
+        this.#dispatch("error", { type: "error", data: error })
       }
-      if (event === undefined) return
+      // The native socket ended without a close event: fail the connection as a browser does.
+      event ??= { type: "close", code: 1006, reason: "", wasClean: false }
       switch (event.type) {
         case "open":
           if (this.readyState === CONNECTING) this.readyState = OPEN

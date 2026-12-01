@@ -15,9 +15,9 @@ const photo = new Uint8Array([
   160, 161, 92, 156, 244, 16, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130
 ])
 
-const Msg = UiSchema.TaggedEnum({
-  Picked: { files: Schema.Array(Schema.String) },
-  Rejected: { files: Schema.Array(Schema.String), reason: Schema.String }
+const MediaMessage = UiSchema.TaggedEnum({
+  PickedFileDrop: { files: Schema.Array(Schema.String) },
+  RejectedFileDrop: { files: Schema.Array(Schema.String), reason: Schema.String }
 })
 
 const person = (h: Rune.H<any>, id: string, src: string | Uint8Array | undefined, initials: string) =>
@@ -36,12 +36,12 @@ const nameOf = (path: string) => path.slice(Math.max(path.lastIndexOf("/"), path
 export const Media = Rune.component({
   name: "Media",
   model: Schema.Struct({ files: Schema.Array(Schema.String), note: Schema.String }),
-  message: Msg
+  message: MediaMessage
 }).make({
   init: () => ({ files: [], note: "Drop images or Markdown files here" }),
   update: {
-    Picked: ($, m) => $.evolve({ files: (f) => [...f, ...m.files.map(nameOf)], note: () => `Added ${m.files.length}` }),
-    Rejected: ($, m) => $.evolve({ note: () => `Skipped ${m.files.map(nameOf).join(", ")} (${m.reason})` })
+    PickedFileDrop: ($, m) => $.evolve({ files: (f) => [...f, ...m.files.map(nameOf)], note: () => `Added ${m.files.length}` }),
+    RejectedFileDrop: ($, m) => $.evolve({ note: () => `Skipped ${m.files.map(nameOf).join(", ")} (${m.reason})` })
   },
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
@@ -55,7 +55,7 @@ export const Media = Rune.component({
       card(h, "FILE DROP").children(
         FileDrop(h, {
           props: { accept: ["image/*", ".md"], multiple: true },
-          onEmit: { Picked: ({ files }) => Msg.Picked({ files }), Rejected: ({ files, reason }) => Msg.Rejected({ files, reason }) },
+          onEmit: { Picked: ({ files }) => MediaMessage.PickedFileDrop({ files }), Rejected: ({ files, reason }) => MediaMessage.RejectedFileDrop({ files, reason }) },
           view: (drop) =>
             drop.root(
               h.col.style({

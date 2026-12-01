@@ -4,6 +4,7 @@ import { UiSchema } from "effect/ui"
 import { Rune } from "../src/index.ts"
 import { answer, tags } from "../src/internal/protocol.ts"
 import { installed } from "../src/internal/transport.ts"
+import { RuneTest } from "../src/testing/index.ts"
 import { RuneWeb } from "../src/web/index.ts"
 
 type Call = readonly [name: string, ...args: ReadonlyArray<unknown>]
@@ -41,7 +42,7 @@ describe("RuneWeb", () => {
     delete (globalThis as { __rune?: unknown }).__rune
   })
 
-  it.live("maps the transport onto the module's exports", () =>
+  it.effect("maps the transport onto the module's exports", () =>
     Effect.gen(function*() {
       const { calls, module } = fakeModule()
       const t = RuneWeb.transport(module)
@@ -78,11 +79,11 @@ describe("RuneWeb", () => {
     expect(installed()).toBe(t)
   })
 
-  it.live("run starts Rune, mounts and routes presses back through the exports", () =>
+  it.effect("run starts Rune, mounts and routes presses back through the exports", () =>
     Effect.gen(function*() {
       const { calls, module, send } = fakeModule()
       yield* Effect.forkScoped(RuneWeb.run(Counter, {}, { module }))
-      yield* Effect.sleep("1 millis")
+      yield* RuneTest.settle
       expect(calls[0]).toEqual(["start", undefined])
       const created = calls.filter((c) => c[0] === "effect_create").map((c) => c[2])
       expect(created).toEqual([tags.col, tags.text, tags.row, tags.text])
@@ -92,7 +93,7 @@ describe("RuneWeb", () => {
 
       calls.length = 0
       expect(send(row, "press")).toBe(answer.handled)
-      yield* Effect.sleep("1 millis")
+      yield* RuneTest.settle
       expect(calls).toContainEqual(["effect_set_text", count, "1"])
     }).pipe(Effect.scoped))
 })

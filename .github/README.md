@@ -46,9 +46,9 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 
-const Msg = UiSchema.TaggedEnum({ Clicked: {} })
+const AppMessage = UiSchema.TaggedEnum({ PressedButton: {} })
 
-export const App = Rune.component({ name: "App", model: Schema.Number, message: Msg }).make({
+export const App = Rune.component({ name: "App", model: Schema.Number, message: AppMessage }).make({
   init: () => 0,
   update: ($) => $.model + 1,
   view: (h, clicks) =>
@@ -56,7 +56,7 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
       h.text.style({ size: 24, weight: "semibold" }).children("My App"),
       h.row
         .style({ px: 16, py: 8, radius: 8, fill: "card", hover: "hover", role: "button" })
-        .on("press", Msg.Clicked())
+        .on("press", AppMessage.PressedButton())
         .children(h.text(`Clicked ${clicks} times`))
     )
 })

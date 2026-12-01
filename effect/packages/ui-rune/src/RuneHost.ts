@@ -28,6 +28,7 @@ export const makeHost = (transport: Transport): {
   const root = new RuneNode(ROOT, "view")
   const nodes = new Map<number, RuneNode>([[ROOT, root]])
   const removed = new Set<RuneNode>()
+  const containers = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
     nodes.set(n.id, n)
@@ -87,6 +88,7 @@ export const makeHost = (transport: Transport): {
     createContainer() {
       const n = new RuneNode(nextId++, undefined, "container")
       nodes.set(n.id, n)
+      containers.add(n)
       transport.createContainer(n.id)
       return n
     },
@@ -129,6 +131,14 @@ export const makeHost = (transport: Transport): {
     commit() {
       for (const n of removed) if (n.parent === undefined) forget(n)
       removed.clear()
+      // The renderer makes a new container for each park and never reuses one, so an empty
+      // container holds nothing it will ask for again.
+      for (const n of containers) {
+        if (n.first !== undefined) continue
+        containers.delete(n)
+        nodes.delete(n.id)
+        transport.releaseContainer(n.id)
+      }
       transport.commit()
     },
     head(head: { readonly title?: string | undefined } | undefined) {
@@ -203,7 +213,8 @@ export interface MountOptions<V extends View.Elements, RF, Events> {
 export const layer = (transport?: Transport | undefined): Layer.Layer<Renderer.Renderer | Rune.Host> =>
   Layer.effectContext(Effect.sync(() => makeContext(transport ?? defaultTransport()).context))
 
-export const mount = <
+/** Mounts `component` for the life of the current Scope and returns its root. */
+export const mountEffect = <
   Name extends string,
   Props,
   Model,
@@ -227,6 +238,24 @@ export const mount = <
     )
   }) as any
 
+/** A Layer that keeps `component` mounted while it is alive. */
+export const mount = <
+  Name extends string,
+  Props,
+  Model,
+  Msg,
+  Events,
+  R,
+  V extends View.Elements,
+  RF = never,
+  RP = never
+>(
+  component: Component.Members<Name, Props, Model, Msg, Events, R, V, any>,
+  props: Component.PropsInput<Props, never, RP>,
+  options?: MountOptions<V, RF, Events> | undefined
+): Layer.Layer<never, never, Exclude<R | RF | RP, Rune.Host>> =>
+  Layer.effectDiscard(mountEffect(component, props, options)) as any
+
 export const run = <
   Name extends string,
   Props,
@@ -242,4 +271,4 @@ export const run = <
   props: Component.PropsInput<Props, never, RP>,
   options?: MountOptions<V, RF, Events> | undefined
 ): Effect.Effect<never, never, Exclude<R | RF | RP, Rune.Host>> =>
-  Effect.scoped(Effect.andThen(mount(component, props, options), Effect.never)) as any
+  Effect.scoped(Effect.andThen(mountEffect(component, props, options), Effect.never)) as any

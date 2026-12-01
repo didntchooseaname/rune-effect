@@ -122,7 +122,17 @@ export const Drawer = Rune.component({
       b.style({ id, role: "button", hasPopup: "dialog", expanded: props.open, focusable: true, ...(props.open ? { controls: popupId } : {}) })
         .on("press", DrawerMessage.PressedTrigger({ trigger: id })))
     const popupPart = p.part(layout, (b, id: string) =>
-      b.style({ id, role: "dialog", labelledBy: titleId, describedBy: descriptionId, enter: edge.enter, exit: edge.exit, ...offset })
+      b.style({
+        id,
+        role: "dialog",
+        modal: props.modal !== false,
+        labelledBy: titleId,
+        describedBy: descriptionId,
+        enter: edge.enter,
+        exit: edge.exit,
+        ...offset
+      })
+        .on("dismiss", (d) => DrawerMessage.Dismissed({ reason: d.reason }))
         .on("drag", (d) => DrawerMessage.Swiped({ phase: d.phase, dx: d.dx, dy: d.dy, width: d.width, height: d.height })))
     const swipeAreaPart = p.part(layout, (b, d: DrawerSwipeDirection, off: boolean) =>
       off ? b : b.on("drag", (g) => DrawerMessage.SwipedArea({ phase: g.phase, dx: g.dx, dy: g.dy, direction: d })))
@@ -133,10 +143,8 @@ export const Drawer = Rune.component({
       swipeDirection: direction,
       swipeMovement: model.swipe,
       trigger: reading(triggerPart, (b) => (drawnTrigger = ownId(b) ?? drawnTrigger)),
-      backdrop: p.part(layout, (b) => {
-        const el = b.style({ layer: true, w: "full", h: "full", justify: edge.justify, align: edge.align, enter: "fade", exit: "fade" })
-        return (props.modal === false ? el : el.style({ modal: true })).on("dismiss", (d) => DrawerMessage.Dismissed({ reason: d.reason }))
-      }),
+      backdrop: p.part(layout, (b) =>
+        b.style({ layer: true, w: "full", h: "full", justify: edge.justify, align: edge.align, enter: "fade", exit: "fade" })),
       viewport: p.part(layout, (b) => b),
       popup: reading(popupPart, (b) => ownId(b) ?? popupId),
       content: p.part(layout, (b) => b),

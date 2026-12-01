@@ -4,8 +4,9 @@ import { UiSchema } from "effect/ui"
 import { Rune, RuneCommand, RuneHost, RuneSubscription } from "../src/index.ts"
 import { answer } from "../src/internal/protocol.ts"
 import { recording } from "../src/internal/transport.ts"
+import { RuneTest } from "../src/testing/index.ts"
 
-const settle = Effect.sleep("5 millis")
+const settle = RuneTest.settle
 
 const Msg = UiSchema.TaggedEnum({
   Saved: {},
@@ -60,10 +61,10 @@ const lastText = (ops: ReadonlyArray<ReadonlyArray<unknown>>) =>
   ops.filter((op) => op[0] === "setText" || op[0] === "createText").map((op) => op[2] as string).at(-1)
 
 describe("RuneCommand and RuneSubscription", () => {
-  it.live("routes window events to subscriptions and prevents matched shortcuts", () =>
+  it.effect("routes window events to subscriptions and prevents matched shortcuts", () =>
     Effect.gen(function*() {
       const rec = recording()
-      yield* RuneHost.mount(App, {}, { transport: rec.transport })
+      yield* RuneHost.mountEffect(App, {}, { transport: rec.transport })
       yield* settle
       const key = { key: "S", shift: false, ctrl: true, alt: false, meta: false, mod: true }
       expect(rec.emit("keydown", key)).toBe(answer.prevented)
@@ -74,10 +75,10 @@ describe("RuneCommand and RuneSubscription", () => {
       expect(lastText(rec.ops)).toBe("saved resized:640 dark:true")
     }).pipe(Effect.scoped))
 
-  it.live("runs host commands against refs and the clipboard", () =>
+  it.effect("runs host commands against refs and the clipboard", () =>
     Effect.gen(function*() {
       const rec = recording()
-      const root = yield* RuneHost.mount(App, {}, { transport: rec.transport })
+      const root = yield* RuneHost.mountEffect(App, {}, { transport: rec.transport })
       yield* settle
       const input = rec.ops.find((op) => op[0] === "create" && op[2] === 6)![1] as number
       rec.setRect(input, { x: 0, y: 0, width: 120, height: 24 })
@@ -110,10 +111,10 @@ const Scroller = Rune.component({ name: "Scroller", model: Schema.Boolean, messa
 })
 
 describe("RuneCommand.scrollTo", () => {
-  it.live("asks the host to scroll the referenced viewport", () =>
+  it.effect("asks the host to scroll the referenced viewport", () =>
     Effect.gen(function*() {
       const rec = recording()
-      const root = yield* RuneHost.mount(Scroller, {}, { transport: rec.transport })
+      const root = yield* RuneHost.mountEffect(Scroller, {}, { transport: rec.transport })
       yield* settle
       const scroll = rec.ops.find((op) => op[0] === "create" && op[2] === 3)![1] as number
       root.send(ScrollMsg.Jump())

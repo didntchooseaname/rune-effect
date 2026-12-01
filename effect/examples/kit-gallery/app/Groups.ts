@@ -4,11 +4,11 @@ import { Rune } from "@effect/ui-rune"
 import { Accordion, AccordionItem, Checkbox, CheckboxGroup, ToggleGroup, Toolbar } from "@effect/ui-rune-kit"
 import { card } from "./ui.ts"
 
-const Msg = UiSchema.TaggedEnum({
-  Faq: { value: Schema.Array(Schema.String) },
-  Align: { value: Schema.Array(Schema.String) },
-  Toppings: { value: Schema.Array(Schema.String) },
-  Format: { action: Schema.String }
+const GroupsMessage = UiSchema.TaggedEnum({
+  ToggledFaqAccordion: { value: Schema.Array(Schema.String) },
+  ToggledAlignToggleGroup: { value: Schema.Array(Schema.String) },
+  UpdatedToppingsCheckboxGroup: { value: Schema.Array(Schema.String) },
+  PressedFormatButton: { action: Schema.String }
 })
 
 const questions = [
@@ -33,21 +33,21 @@ export const Groups = Rune.component({
     toppings: Schema.Array(Schema.String),
     last: Schema.String
   }),
-  message: Msg
+  message: GroupsMessage
 }).make({
   init: () => ({ faq: ["shipping"], align: ["left"], toppings: ["cheese"], last: "" }),
   update: {
-    Faq: ($, m) => $.evolve({ faq: () => m.value }),
-    Align: ($, m) => $.evolve({ align: () => m.value }),
-    Toppings: ($, m) => $.evolve({ toppings: () => m.value }),
-    Format: ($, m) => $.evolve({ last: () => m.action })
+    ToggledFaqAccordion: ($, m) => $.evolve({ faq: () => m.value }),
+    ToggledAlignToggleGroup: ($, m) => $.evolve({ align: () => m.value }),
+    UpdatedToppingsCheckboxGroup: ($, m) => $.evolve({ toppings: () => m.value }),
+    PressedFormatButton: ($, m) => $.evolve({ last: () => m.action })
   },
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
       card(h, "ACCORDION").children(
         Accordion(h, {
           props: { value: model.faq },
-          onEmit: { Toggled: ({ value }) => Msg.Faq({ value }) },
+          onEmit: { Toggled: ({ value }) => GroupsMessage.ToggledFaqAccordion({ value }) },
           view: (accordion) =>
             accordion.root(h.col.style({ gap: 2 })).children(
               ...questions.map((q, index) =>
@@ -76,12 +76,12 @@ export const Groups = Rune.component({
             toolbar.root(h.row.style({ id: "format", gap: 4, align: "center", label: "Formatting" })).children(
               ...["bold", "italic", "strike"].map((v) => {
                 const b = toolbar.button({ element: segment(h, `format-${v}`, false), value: v }).children(h.text(v[0]!.toUpperCase() + v.slice(1)))
-                return toolbar.isDisabled(v) ? b.style({ opacity: 0.4 }) : b.on("press", Msg.Format({ action: v }))
+                return toolbar.isDisabled(v) ? b.style({ opacity: 0.4 }) : b.on("press", GroupsMessage.PressedFormatButton({ action: v }))
               }),
               toolbar.separator(h.view.style({ w: 1, h: 18, fill: "separator", mx: 4 })),
               ToggleGroup(h, {
                 props: { value: model.align, items: [{ value: "left" }, { value: "center" }, { value: "right" }] },
-                onEmit: { Toggled: ({ value }) => Msg.Align({ value }) },
+                onEmit: { Toggled: ({ value }) => GroupsMessage.ToggledAlignToggleGroup({ value }) },
                 view: (group) =>
                   group.root(h.row.style({ gap: 2, label: "Alignment" })).children(
                     ...["left", "center", "right"].map((v) =>
@@ -98,7 +98,7 @@ export const Groups = Rune.component({
       card(h, "CHECKBOX GROUP").children(
         CheckboxGroup(h, {
           props: { value: model.toppings, allValues: toppings },
-          onEmit: { Updated: ({ value }) => Msg.Toppings({ value }) },
+          onEmit: { Updated: ({ value }) => GroupsMessage.UpdatedToppingsCheckboxGroup({ value }) },
           view: (group) =>
             group.root(h.col.style({ gap: 8, label: "Toppings" })).children(
               Checkbox(h, {

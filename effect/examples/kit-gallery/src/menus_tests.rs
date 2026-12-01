@@ -119,6 +119,17 @@ fn the_preview_card_opens_after_the_pointer_rests_and_closes_when_it_leaves() {
 }
 
 #[test]
+fn a_press_above_the_drawer_closes_it() {
+    let mut rt = menus();
+    tap(&mut rt, "drawer-trigger");
+    assert!(find(&rt, "drawer-popup").is_some(), "the drawer opened");
+    rt.pointer_down(4.0, 4.0);
+    rt.pointer_up(4.0, 4.0);
+    settle(&mut rt);
+    assert!(find(&rt, "drawer-popup").is_none(), "a press on the backdrop closed it");
+}
+
+#[test]
 fn the_drawer_slides_up_from_the_bottom_and_a_swipe_down_closes_it() {
     let mut rt = menus();
     tap(&mut rt, "drawer-trigger");

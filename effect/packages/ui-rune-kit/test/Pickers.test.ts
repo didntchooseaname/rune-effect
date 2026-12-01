@@ -118,7 +118,7 @@ const Page = Rune.component({
 const state = (t: { text: (id: string) => string | undefined }) => JSON.parse(t.text("state")!) as Array<unknown>
 
 describe("Select", () => {
-  it.live("opens from the trigger, focuses the first item and picks one", () =>
+  it.effect("opens from the trigger, focuses the first item and picks one", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       expect(t.text("fruit-value")).toBe("Pick")
@@ -142,7 +142,7 @@ describe("Select", () => {
       expect(t.find("fruit-positioner")).toBeUndefined()
     }).pipe(Effect.scoped))
 
-  it.live("toggles values with multiple and stays open", () =>
+  it.effect("toggles values with multiple and stays open", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: true })
       yield* t.press("fruit")
@@ -156,7 +156,7 @@ describe("Select", () => {
 })
 
 describe("Combobox", () => {
-  it.live("filters as the user types, highlights with arrows and picks with Enter", () =>
+  it.effect("filters as the user types, highlights with arrows and picks with Enter", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       yield* t.input("combo", "an")
@@ -184,7 +184,7 @@ describe("Combobox", () => {
       expect(state(t)[5]).toBe(true)
     }).pipe(Effect.scoped))
 
-  it.live("collects values with multiple", () =>
+  it.effect("collects values with multiple", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: true })
       yield* t.press("combo-trigger")
@@ -195,7 +195,7 @@ describe("Combobox", () => {
 })
 
 describe("Autocomplete", () => {
-  it.live("suggests completions and puts the picked one in the input", () =>
+  it.effect("suggests completions and puts the picked one in the input", () =>
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(Page, { multiple: false })
       yield* t.input("auto", "da")
