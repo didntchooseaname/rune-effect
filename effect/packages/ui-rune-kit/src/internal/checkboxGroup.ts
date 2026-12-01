@@ -10,6 +10,7 @@ export const CheckboxGroupMessage = UiSchema.TaggedEnum({
 export const CheckboxGroupShared = Schema.Struct({
   value: Schema.Array(Schema.String),
   disabled: Schema.Boolean,
+  name: Schema.NullOr(Schema.String),
   parent: Schema.NullOr(Schema.Struct({ checked: Schema.Boolean, indeterminate: Schema.Boolean, controls: Schema.String }))
 })
 

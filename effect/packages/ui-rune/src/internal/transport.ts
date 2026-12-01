@@ -18,7 +18,8 @@ export interface Transport {
   scrollIntoView(id: number): void
   measure(id: number): Promise<Rect | undefined>
   copy(text: string): void
-  paste(): Promise<string | undefined>
+  /** The clipboard's text, `""` when it holds none; rejects when it can't be read. */
+  paste(): Promise<string>
   openUrl(url: string): void
   announce(text: string, assertive: boolean): void
   listen(listener: (event: string, payload: unknown) => number): void
@@ -46,7 +47,8 @@ export const recording = () => {
   let dispatch: ((id: number, event: string, payload: unknown) => number) | undefined
   let global: ((event: string, payload: unknown) => number) | undefined
   const rects = new Map<number, Rect>()
-  let clipboard: string | undefined
+  let clipboard = ""
+  let clipboardFailure: string | undefined
   const record = (name: keyof Transport) => (...args: ReadonlyArray<unknown>) => {
     ops.push([name, ...args])
   }
@@ -80,7 +82,7 @@ export const recording = () => {
     },
     paste() {
       ops.push(["paste"])
-      return Promise.resolve(clipboard)
+      return clipboardFailure === undefined ? Promise.resolve(clipboard) : Promise.reject(new Error(clipboardFailure))
     },
     openUrl: record("openUrl"),
     announce: record("announce"),
@@ -94,6 +96,13 @@ export const recording = () => {
     ops,
     send: (id: number, event: string, payload: unknown = {}): number => dispatch?.(id, event, payload) ?? 0,
     emit: (event: string, payload: unknown = {}): number => global?.(event, payload) ?? 0,
-    setRect: (id: number, rect: Rect) => void rects.set(id, rect)
+    setRect: (id: number, rect: Rect) => void rects.set(id, rect),
+    /** Sets what the clipboard holds, or with `{ failure }` makes reading it fail. */
+    setClipboard: (content: string | { readonly failure: string }) => {
+      if (typeof content === "string") {
+        clipboard = content
+        clipboardFailure = undefined
+      } else clipboardFailure = content.failure
+    }
   }
 }

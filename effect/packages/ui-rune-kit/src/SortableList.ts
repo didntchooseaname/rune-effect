@@ -2,6 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import * as View from "effect/ui/View"
+import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { clamp, heading, layout, targets } from "./internal/parts.ts"
 
 export const SortableListProps = Schema.Struct({
@@ -63,7 +64,8 @@ export const SortableList = Rune.component({
   props: SortableListProps,
   model: SortableListModel,
   message: SortableListMessage,
-  events: SortableListEvents
+  events: SortableListEvents,
+  reads: directionRead
 }).make({
   init: () => ({ moving: null, pointer: false, announcement: null }),
   update: ($, message) => {
@@ -95,7 +97,7 @@ export const SortableList = Rune.component({
         if (moving === null || $.model.pointer) return $.model
         const back = $.props.orientation === "horizontal" ? "ArrowLeft" : "ArrowUp"
         const forward = $.props.orientation === "horizontal" ? "ArrowRight" : "ArrowDown"
-        switch (message.key) {
+        switch (logicalKey(message.key, rightToLeft($.reads.provider))) {
           case back:
             return moveTo(moving, moving.to - 1, false)
           case forward:

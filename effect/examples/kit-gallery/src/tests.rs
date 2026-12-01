@@ -77,6 +77,34 @@ fn the_slider_follows_a_drag_on_its_track() {
 }
 
 #[test]
+fn a_range_slider_drags_the_nearest_thumb_and_keeps_its_thumbs_apart() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-audio");
+    assert_eq!(text(&rt, "band-text").as_deref(), Some("Band 200 to 2000 Hz"));
+    let (low, high) = (find(&rt, "band-thumb-0").expect("low").rect, find(&rt, "band-thumb-1").expect("high").rect);
+    assert!(low[0] < high[0], "the thumbs sit at their values: {low:?} {high:?}");
+    let track = find(&rt, "band-track").expect("track").rect;
+    let (y, x0) = (track[1] + track[3] / 2.0, track[0]);
+    rt.pointer_down(x0 + track[2] * 0.5, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x0 + track[2] * 0.8, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x0 + track[2] * 0.8, y);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "band-text").as_deref(), Some("Band 200 to 4000 Hz"), "the nearest thumb, the high one, moved");
+    rt.pointer_down(x0 + track[2] * 0.06, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x0 + track[2], y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x0 + track[2], y);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "band-text").as_deref(), Some("Band 4500 to 5000 Hz"), "the low one pushed the high one to the end");
+    tap(&mut rt, "band-thumb-0");
+    key(&mut rt, Key::Home);
+    assert_eq!(text(&rt, "band-text").as_deref(), Some("Band 0 to 5000 Hz"), "Home sends it to the start");
+}
+
+#[test]
 fn the_dialog_is_modal_and_escape_dismisses_it() {
     let mut rt = runtime();
     tap(&mut rt, "save");
@@ -113,6 +141,23 @@ fn the_popover_anchors_below_its_trigger_and_closes() {
     assert!(popup[1] >= trigger[1] + trigger[3] - 0.5 || popup[1] + popup[3] <= trigger[1] + 0.5, "anchored: {trigger:?} {popup:?}");
     tap(&mut rt, "info-close");
     assert!(find(&rt, "info-popup").is_none());
+}
+
+#[test]
+fn the_tooltip_opens_above_its_trigger_after_the_pointer_rests_and_closes_when_it_leaves() {
+    let mut rt = runtime();
+    let (x, y) = rt.find("info-trigger").expect("trigger");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert!(find(&rt, "info-tooltip-popup").is_none(), "not before the delay");
+    settle(&mut rt);
+    let trigger = find(&rt, "info-trigger").expect("trigger").rect;
+    let tip = find(&rt, "info-tooltip-popup").expect("the tooltip opened").rect;
+    assert!(tip[1] + tip[3] <= trigger[1] + 0.5, "above the trigger: {trigger:?} {tip:?}");
+    assert!(rt.accessibility_json().to_string().contains("What is this?"));
+    rt.pointer_move(20.0, 500.0);
+    settle(&mut rt);
+    assert!(find(&rt, "info-tooltip-popup").is_none(), "closed once the pointer left");
 }
 
 #[test]

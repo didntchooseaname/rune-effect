@@ -134,6 +134,17 @@ vocabulary! {
         Fit = "fit",
         At = "at",
         ActiveDescendant = "activeDescendant",
+        AnchorBoundary = "anchorBoundary",
+        TabStop = "tabStop",
+        ReadOnly = "readOnly",
+        Dir = "dir",
+        Hidden = "hidden",
+        Autofocus = "autofocus",
+        Current = "current",
+        DirectionalFocus = "directionalFocus",
+        Name = "name",
+        Form = "form",
+        FormValue = "formValue",
     }
 }
 
@@ -156,6 +167,7 @@ vocabulary! {
         Load = "load",
         Drop = "drop",
         DropHover = "drophover",
+        Place = "place",
     }
 }
 

@@ -3,7 +3,8 @@ import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { layout } from "./internal/parts.ts"
+import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
+import { formField, layout } from "./internal/parts.ts"
 
 export const OTPFieldValidationType = Schema.Literals(["numeric", "alpha", "alphanumeric", "none"])
 export type OTPFieldValidationType = typeof OTPFieldValidationType.Type
@@ -16,7 +17,9 @@ export const OTPFieldProps = Schema.Struct({
   mask: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
-  required: Schema.optional(Schema.Boolean)
+  required: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String),
+  form: Schema.optional(Schema.String)
 })
 export type OTPFieldProps = typeof OTPFieldProps.Type
 
@@ -49,14 +52,16 @@ const patterns: Record<OTPFieldValidationType, RegExp> = {
 /**
  * A one-time code entered one character per slot. Typing moves to the next slot, Backspace on
  * an empty slot clears the one before, and a paste fills the slots from the one it lands in.
- * Emits `Completed` once every slot holds a character.
+ * Emits `Completed` once every slot holds a character. Left and Right swap under a
+ * right-to-left `DirectionProvider`.
  */
 export const OTPField = Rune.component({
   name: "OTPField",
   props: OTPFieldProps,
   model: Schema.Struct({ focus: Schema.NullOr(Schema.Number) }),
   message: OTPFieldMessage,
-  events: OTPFieldEvents
+  events: OTPFieldEvents,
+  reads: directionRead
 }).make({
   init: () => ({ focus: null }),
   update: ($, message) => {
@@ -93,7 +98,7 @@ export const OTPField = Rune.component({
         return updated(next.slice(0, length), reason, at + accepted.length)
       },
       Keyed: ({ index, key }) => {
-        switch (key) {
+        switch (logicalKey(key, rightToLeft($.reads.provider))) {
           case "ArrowLeft":
             return $.set(focusAt(index - 1))
           case "ArrowRight":
@@ -141,7 +146,8 @@ export const OTPField = Rune.component({
       disabled,
       readOnly: p.props.readOnly === true,
       required: p.props.required === true,
-      root: p.part(layout, (b) => b.style({ role: "group", disabled })),
+      root: p.part(layout, (b) =>
+        b.style({ role: "group", disabled, ...formField(p.props.name, p.props.form, chars.join("")) })),
       input: <B extends View.PartTarget<"input">>(options: { readonly element: B; readonly index: number }): ReturnType<B["attr"]> =>
         slot(options.element, options.index)
     }

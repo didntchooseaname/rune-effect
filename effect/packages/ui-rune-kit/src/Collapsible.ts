@@ -1,11 +1,12 @@
 import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
-import { idOf, layout } from "./internal/parts.ts"
+import { idOf, layout, mounted } from "./internal/parts.ts"
 
 export const CollapsibleProps = Schema.Struct({
   open: Schema.Boolean,
   disabled: Schema.optional(Schema.Boolean),
+  keepMounted: Schema.optional(Schema.Boolean),
   id: Schema.optional(Schema.String)
 })
 export type CollapsibleProps = typeof CollapsibleProps.Type
@@ -17,7 +18,10 @@ export type CollapsibleEvents = typeof CollapsibleEvents.Type
 
 const CollapsibleMessage = UiSchema.TaggedEnum({ PressedTrigger: {} })
 
-/** A panel the trigger shows and hides. Render `collapsible.panel` only while `collapsible.open`. */
+/**
+ * A panel the trigger shows and hides. `collapsible.panel(builder)` is `undefined` while the
+ * collapsible is closed, unless `keepMounted`, which keeps the closed panel drawn and `hidden`.
+ */
 export const Collapsible = Rune.component({
   name: "Collapsible",
   props: CollapsibleProps,
@@ -42,7 +46,11 @@ export const Collapsible = Rune.component({
       trigger: p.part(layout, (b) =>
         b.style({ role: "button", expanded: p.props.open, controls: panelId, disabled, focusable: !disabled })
           .on("press", CollapsibleMessage.PressedTrigger())),
-      panel: p.part(layout, (b) => b.style({ id: panelId, enter: "fade slide-down:4", exit: "fade" }))
+      panel: mounted(
+        p.part(layout, (b, hidden: boolean) => b.style({ id: panelId, hidden, enter: "fade slide-down:4", exit: "fade" })),
+        p.props.open,
+        p.props.keepMounted === true
+      )
     }
   }
 })

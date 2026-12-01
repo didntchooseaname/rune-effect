@@ -7,7 +7,8 @@ import { layout, toggled } from "./internal/parts.ts"
 export const CheckboxGroupProps = Schema.Struct({
   value: Schema.Array(Schema.String),
   allValues: Schema.optional(Schema.Array(Schema.String)),
-  disabled: Schema.optional(Schema.Boolean)
+  disabled: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String)
 })
 export type CheckboxGroupProps = typeof CheckboxGroupProps.Type
 
@@ -59,7 +60,8 @@ const cycle = (remembered: ReadonlyArray<string>, props: CheckboxGroupProps, col
 /**
  * A group of checkboxes whose ticked values live in the consumer's Model. A `Checkbox` with a
  * `value` inside it is a member; one with `parent: true` ticks or clears them all (give the
- * group `allValues`).
+ * group `allValues`). Each ticked member submits its `value` under its own `name`, or the
+ * group's `name` when it has none.
  */
 export const CheckboxGroup = Rune.component({
   name: "CheckboxGroup",
@@ -72,6 +74,7 @@ export const CheckboxGroup = Rune.component({
     value: ({ collected, props }) => ({
       value: props.value,
       disabled: props.disabled === true,
+      name: props.name ?? null,
       parent: parentOf(collected, props)
     }),
     schema: CheckboxGroupShared,

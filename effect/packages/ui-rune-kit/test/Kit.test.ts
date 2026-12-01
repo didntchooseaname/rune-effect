@@ -74,8 +74,8 @@ const Settings = Rune.component({
       Slider(h, {
         props: { value: model.volume, step: 10, id: "volume" },
         onEmit: {
-          Moved: ({ value }) => SettingsMessage.MovedVolumeSlider({ value }),
-          Committed: ({ value }) => SettingsMessage.CommittedVolumeSlider({ value })
+          Moved: ({ value }) => SettingsMessage.MovedVolumeSlider({ value: value as number }),
+          Committed: ({ value }) => SettingsMessage.CommittedVolumeSlider({ value: value as number })
         },
         view: (slider) =>
           slider.root(h.col).children(
@@ -114,7 +114,7 @@ const Settings = Rune.component({
         view: (c) =>
           c.root(h.col).children(
             c.trigger(h.row.style({ id: "more-trigger" })).children(h.text("More")),
-            c.open && c.panel(h.col).children(h.text.style({ id: "more-text" }).children("Details"))
+            c.panel(h.col)?.children(h.text.style({ id: "more-text" }).children("Details"))
           )
       }),
       Dialog(h, {

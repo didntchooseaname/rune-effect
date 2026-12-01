@@ -7,8 +7,10 @@ import * as Renderer from "effect/ui/Renderer"
 import type * as View from "effect/ui/View"
 import { RuneNode } from "./internal/node.ts"
 import { answer, events as eventIds, props as propIds, tags as tagIds } from "./internal/protocol.ts"
+import { formEntries, formProps, type FormTree } from "./internal/formData.ts"
 import { installed, type Transport } from "./internal/transport.ts"
 import * as Rune from "./Rune.ts"
+import * as RuneCommand from "./RuneCommand.ts"
 import * as RuneSubscription from "./RuneSubscription.ts"
 
 export type { Transport } from "./internal/transport.ts"
@@ -63,6 +65,10 @@ export const makeHost = (transport: Transport): {
   })
 
   const setProp = (n: RuneNode, name: string, value: unknown) => {
+    if (formProps.has(name)) {
+      if (value === undefined) delete n.fields?.[name]
+      else (n.fields ??= {})[name] = value
+    }
     const id = (propIds as Record<string, number>)[name]
     if (id !== undefined) transport.prop(n.id, id, value)
     else transport.propNamed(n.id, name, value)
@@ -150,7 +156,9 @@ export const makeHost = (transport: Transport): {
 
 const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents => {
   const listeners = new Map<string, Set<(payload: any, preventDefault: () => void) => void>>()
+  const last = new Map<string, any>()
   transport.listen((event, payload) => {
+    if (event !== "keydown") last.set(event, { ...(payload as object), defaultPrevented: false })
     let prevented = false
     const preventDefault = () => {
       prevented = true
@@ -166,8 +174,18 @@ const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents =
       set.add(listener)
       listeners.set(event, set)
       return () => void set.delete(listener)
-    }
+    },
+    last: (event) => last.get(event)
   }
+}
+
+const runeTree: FormTree<RuneNode> = {
+  parent: (n) => n.parent,
+  *children(n) {
+    for (let c = n.first; c !== undefined; c = c.next) yield c
+  },
+  tag: (n) => n.tag,
+  prop: (n, name) => n.fields?.[name]
 }
 
 const makeContext = (transport: Transport): {
@@ -187,9 +205,11 @@ const makeContext = (transport: Transport): {
       readClipboard: () => transport.paste(),
       openUrl: (url) => transport.openUrl(url),
       announce: (text, assertive) => transport.announce(text, assertive),
-      scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth)
+      scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth),
+      formData: (node) => formEntries(runeTree, node)
     }),
-    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport))
+    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport)),
+    Context.add(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody)
   )
   return { context, root }
 }

@@ -72,19 +72,39 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         Prop::Fit => one_of(v, name, &["contain", "cover", "fill"]),
         Prop::HasPopup => one_of(v, name, &["menu", "listbox", "tree", "grid", "dialog"]),
         Prop::Orientation => one_of(v, name, &["horizontal", "vertical"]),
-        Prop::Side => one_of(v, name, &["top", "bottom", "left", "right"]),
+        Prop::Side => one_of(v, name, &["top", "bottom", "left", "right", "inline-start", "inline-end"]),
         Prop::AnchorAlign => one_of(v, name, &["start", "center", "end"]),
-        Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor | Prop::ActiveDescendant => match v {
+        Prop::Dir => one_of(v, name, &["ltr", "rtl", "auto"]),
+        Prop::Current => one_of(v, name, &["page", "step", "location", "date", "time", "true"]),
+        Prop::Anchor => match v {
+            Data::Str(_) => Ok(()),
+            _ if rect_of(v).is_some() => Ok(()),
+            _ => bad("an element id or a window rect [x, y, width, height]"),
+        },
+        Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::ActiveDescendant | Prop::AnchorBoundary => match v {
             Data::Str(_) => Ok(()),
             _ => bad("an element id"),
         },
-        Prop::Expanded | Prop::Mixed | Prop::FocusGroup | Prop::Modal | Prop::Layer | Prop::AnchorFit | Prop::Raise => {
+        Prop::Expanded
+        | Prop::Mixed
+        | Prop::FocusGroup
+        | Prop::Modal
+        | Prop::Layer
+        | Prop::AnchorFit
+        | Prop::Raise
+        | Prop::TabStop
+        | Prop::ReadOnly => {
             match v {
                 Data::Bool(_) => Ok(()),
                 _ => bad("a boolean"),
             }
         }
-        Prop::Id | Prop::Label | Prop::Help | Prop::Placeholder | Prop::Value => match v {
+        Prop::FormValue => match v {
+            Data::Str(_) | Data::Num(_) => Ok(()),
+            Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
+            _ => bad("a string or a list of strings"),
+        },
+        Prop::Id | Prop::Label | Prop::Help | Prop::Placeholder | Prop::Value | Prop::Name | Prop::Form => match v {
             Data::Str(_) | Data::Num(_) => Ok(()),
             _ => bad("a string"),
         },
@@ -132,7 +152,10 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         | Prop::StickBottom
         | Prop::Layout
         | Prop::Secure
-        | Prop::Focused => match v {
+        | Prop::Focused
+        | Prop::Hidden
+        | Prop::Autofocus
+        | Prop::DirectionalFocus => match v {
             Data::Bool(_) => Ok(()),
             _ => bad("a boolean"),
         },
@@ -242,6 +265,7 @@ struct Pending {
     anchor_align: Option<Align>,
     anchor_gap: Option<f32>,
     anchor_fit: bool,
+    anchor_boundary: Option<String>,
 }
 
 pub fn text_style(props: &[(Prop, Data)], env: &Env) -> TextStyle {
@@ -315,6 +339,9 @@ pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     if let Some(key) = p.anchor {
         let (side, align, gap) = (p.side.unwrap_or(rune::Side::Bottom), p.anchor_align.unwrap_or(Align::Start), p.anchor_gap.unwrap_or(4.0));
         e = if p.anchor_fit { e.anchored_fit(key, side, align, gap) } else { e.anchored(key, side, align, gap) };
+        if let Some(boundary) = p.anchor_boundary {
+            e = e.anchored_in(boundary);
+        }
     }
     if p.scroll_x {
         e = e.scroll_x();
@@ -506,16 +533,35 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
             _ => e,
         },
         Prop::FocusGroup if flag => e.focus_group(),
+        Prop::TabStop => e.focus_selected(flag),
+        Prop::ReadOnly => e.read_only(flag),
         Prop::Raise if flag => e.raise(),
+        Prop::Autofocus if flag => e.autofocus(),
+        Prop::DirectionalFocus if flag => e.directional_focus(),
+        Prop::Current => match v.as_str() {
+            Some("page") => e.current(rune::Current::Page),
+            Some("step") => e.current(rune::Current::Step),
+            Some("location") => e.current(rune::Current::Location),
+            Some("date") => e.current(rune::Current::Date),
+            Some("time") => e.current(rune::Current::Time),
+            Some("true") => e.current(rune::Current::True),
+            _ => e,
+        },
         Prop::Anchor => {
-            p.anchor = v.as_str().map(str::to_owned);
+            p.anchor = v.as_str().map(str::to_owned).or_else(|| rect_of(v).map(rect_anchor_key));
+            e
+        }
+        Prop::AnchorBoundary => {
+            p.anchor_boundary = v.as_str().map(str::to_owned);
             e
         }
         Prop::Side => {
+            // Layered overlays sit at the root, which lays out left to right: the inline sides are
+            // the physical ones.
             p.side = match v.as_str() {
                 Some("top") => Some(rune::Side::Top),
-                Some("left") => Some(rune::Side::Left),
-                Some("right") => Some(rune::Side::Right),
+                Some("left" | "inline-start") => Some(rune::Side::Left),
+                Some("right" | "inline-end") => Some(rune::Side::Right),
                 Some("bottom") => Some(rune::Side::Bottom),
                 _ => None,
             };
@@ -545,10 +591,31 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
             },
             _ => e,
         },
+        Prop::Dir => match v.as_str() {
+            Some("ltr") => e.dir(rune::Direction::Ltr),
+            Some("rtl") => e.dir(rune::Direction::Rtl),
+            Some("auto") => e.dir(rune::Direction::Auto),
+            _ => e,
+        },
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),
         Prop::Rotate => opt(e, num, |e, n| e.rotate(n.to_radians())),
         _ => e,
     }
+}
+
+/// `[x, y, width, height]` in window points, as the `anchor` prop takes a rect.
+pub fn rect_of(v: &Data) -> Option<[f32; 4]> {
+    let Data::List(l) = v else { return None };
+    let n: Vec<f32> = l.iter().filter_map(Data::as_f32).filter(|n| n.is_finite()).collect();
+    match n.as_slice() {
+        [x, y, w, h] if l.len() == 4 && *w >= 0.0 && *h >= 0.0 => Some([*x, *y, *w, *h]),
+        _ => None,
+    }
+}
+
+/// The key of the invisible element `render` places at an anchor rect for overlays to anchor to.
+pub fn rect_anchor_key([x, y, w, h]: [f32; 4]) -> String {
+    format!("rune-effect-anchor {x} {y} {w} {h}")
 }
 
 fn opt<T>(e: El, v: Option<T>, f: impl FnOnce(El, T) -> El) -> El {
