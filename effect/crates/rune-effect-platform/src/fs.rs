@@ -533,15 +533,17 @@ pub(crate) fn mkdtemp(prefix: &str) -> io::Result<String> {
 /// Entry names relative to `root`; `recursive` walks into subdirectories but not through symlinks.
 pub(crate) fn read_dir(root: &Path, recursive: bool) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
-    let mut pending = vec![PathBuf::new()];
+    // Names use `/` on every platform, as `RunePath` does.
+    let mut pending = vec![String::new()];
     while let Some(rel) = pending.pop() {
         for entry in fs::read_dir(root.join(&rel))? {
             let entry = entry?;
-            let name = rel.join(entry.file_name());
+            let file = entry.file_name();
+            let name = if rel.is_empty() { file.to_string_lossy().into_owned() } else { format!("{rel}/{}", file.to_string_lossy()) };
             if recursive && entry.file_type()?.is_dir() {
                 pending.push(name.clone());
             }
-            out.push(name.to_string_lossy().into_owned());
+            out.push(name);
         }
     }
     Ok(out)
@@ -629,7 +631,14 @@ fn utimes(path: &Path, atime: SystemTime, mtime: SystemTime) -> io::Result<()> {
             Err(io::Error::last_os_error())
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS so directories open too.
+        let file = OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(path)?;
+        file.set_times(fs::FileTimes::new().set_accessed(atime).set_modified(mtime))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_times(fs::FileTimes::new().set_accessed(atime).set_modified(mtime))
