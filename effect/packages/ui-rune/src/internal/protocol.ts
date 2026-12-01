@@ -112,6 +112,8 @@ export const props = {
   at: 93,
   activeDescendant: 94,
   anchorBoundary: 95,
+  tabStop: 96,
+  readOnly: 97,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */
