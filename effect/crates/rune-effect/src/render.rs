@@ -19,9 +19,10 @@ pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
     let tree = ui.bridge.tree.borrow();
     let body = node::<S>(&tree, ui, ROOT, env).w_full().h_full();
     // Layered elements draw above the body, out of their ancestors' clipping. The body stays in
-    // the stack without them too, so a layer coming in keeps its scroll views' offsets.
-    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_attached(id)).collect();
+    // the stack without them too, so a layer coming in keeps its scroll views' offsets and the
+    // body's elements keep their identity (and hover).
     let mut stack = rune::el().w_full().h_full().child(body);
+    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_shown(id)).collect();
     // Overlays anchored to a rect anchor to an empty element placed there.
     let mut proxies: Vec<String> = Vec::new();
     for rect in layers.iter().filter_map(|&id| tree.get(id)?.prop(Prop::Anchor).and_then(style::rect_of)) {
@@ -55,6 +56,10 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         Kind::Container => return spacer(),
         Kind::Element(tag) => *tag,
     };
+    // Kept in the mirror with its state, but not drawn: it takes no room, input or focus.
+    if n.prop(Prop::Hidden) == Some(&Data::Bool(true)) {
+        return rune::el().key(key_of(n, id));
+    }
     let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input);
     let mut e = match tag {
         Tag::View | Tag::Col => col(),
@@ -169,6 +174,13 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
         e = e.on_step(move |s: &mut S, delta: i32, tx: &mut Tx| {
             dispatch(s, id, Event::Step, Data::map([("delta", Data::Num(delta.into()))]), tx);
         });
+        // Home and End step a slider to its ends; a text field's editor keeps them.
+        if tag != Tag::Input {
+            e = e.on_step_limit(move |s: &mut S, max: bool, tx: &mut Tx| {
+                let delta = if max { f64::INFINITY } else { f64::NEG_INFINITY };
+                dispatch(s, id, Event::Step, Data::map([("delta", Data::Num(delta))]), tx);
+            });
+        }
     }
     if has(Event::SetValue) {
         e = e.on_set_value(move |s: &mut S, value: f64, tx: &mut Tx| {
@@ -190,6 +202,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
                 ("height", Data::Num(d.h.into())),
                 ("dx", Data::Num(d.dx.into())),
                 ("dy", Data::Num(d.dy.into())),
+                ("rtl", Data::Bool(d.direction() == rune::Direction::Rtl)),
             ]);
             dispatch(s, id, Event::Drag, payload, tx);
         });

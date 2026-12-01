@@ -129,7 +129,7 @@ export interface Style {
    * `[x, y, width, height]` (on a layered element), flipping when it doesn't fit.
    */
   readonly anchor?: string | readonly [number, number, number, number] | undefined
-  /** The inline sides are the left and right ones: the host lays out left to right. */
+  /** The inline sides are the left and right ones: layered elements sit at the root, which lays out left to right. */
   readonly side?: "top" | "bottom" | "left" | "right" | "inline-start" | "inline-end" | undefined
   readonly anchorAlign?: "start" | "center" | "end" | undefined
   readonly anchorGap?: number | undefined
@@ -139,6 +139,29 @@ export interface Style {
   readonly raise?: boolean | undefined
   /** Out of flow at this offset from the parent's top-left; a layered element's parent is the window. */
   readonly at?: readonly [number, number] | undefined
+  /**
+   * Lays this element and what it holds out in a direction, as HTML's `dir`: `rtl` mirrors rows,
+   * start and end, anchored sides and the keys of sliders and focus groups; `auto` follows the
+   * first strong character of its text. Unset, it takes its parent's.
+   */
+  readonly dir?: "ltr" | "rtl" | "auto" | undefined
+  /** Kept with its state but not drawn: it takes no room, no input and no focus, nor does what it holds. */
+  readonly hidden?: boolean | undefined
+  /** The control a `modal` element focuses when it opens, such as a dialog's Cancel. */
+  readonly autofocus?: boolean | undefined
+  /** The current item of a set (ARIA `aria-current`), such as the link to the page shown. */
+  readonly current?: "page" | "step" | "location" | "date" | "time" | "true" | undefined
+  /**
+   * Arrow keys move focus to the nearest focusable element inside in their direction, by
+   * where it sits; every one stays a Tab stop, and focus stops at the edges.
+   */
+  readonly directionalFocus?: boolean | undefined
+  /** The name a form submits this element's value under. */
+  readonly name?: string | undefined
+  /** The `id` of the form this element belongs to, when it isn't inside it. */
+  readonly form?: string | undefined
+  /** What a named element submits: a string, one entry per string of an array, nothing when unset. */
+  readonly formValue?: string | number | ReadonlyArray<string> | undefined
 }
 
 export interface TextStyle extends Style {
@@ -215,6 +238,7 @@ export interface ValuePayload {
 }
 
 export interface StepPayload {
+  /** Steps: ±1 for an arrow, ±10 for Page Up and Down, ±Infinity for a slider's Home and End. */
   readonly delta: number
 }
 
@@ -234,6 +258,8 @@ export interface DragPayload {
   readonly height: number
   readonly dx: number
   readonly dy: number
+  /** The dragged element lays out right to left, so its start is at its right. */
+  readonly rtl: boolean
 }
 
 /** A secondary press (right-click, Menu key, Shift+F10) at a window point. */
@@ -324,6 +350,8 @@ export class Host extends Context.Service<Host, {
   readonly announce: (text: string, assertive: boolean) => void
   /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
+  /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
+  readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {

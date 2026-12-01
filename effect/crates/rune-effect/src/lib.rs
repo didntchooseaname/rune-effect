@@ -103,6 +103,8 @@ struct Seen {
     size: [f32; 2],
     dark: bool,
     reduced_motion: bool,
+    /// Points a software keyboard covers at the bottom of the window.
+    keyboard: f32,
 }
 
 impl HostState for EffectUi {
@@ -185,7 +187,7 @@ impl EffectUi {
         }
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
-        self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion });
+        self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion, keyboard: cx.keyboard_inset() });
         render::root::<S>(self, &env)
     }
 
@@ -210,6 +212,11 @@ impl EffectUi {
         }
         if before.is_none_or(|b| b.reduced_motion != now.reduced_motion) {
             queue("reducedmotion", Data::map([("reduce", Data::Bool(now.reduced_motion))]));
+        }
+        if before.is_none_or(|b| b.keyboard != now.keyboard || b.size != now.size) {
+            let [w, h] = now.size;
+            let payload = [("inset", Data::Num(now.keyboard.into())), ("width", Data::Num(w.into())), ("height", Data::Num(h.into()))];
+            queue("keyboard", Data::map(payload));
         }
         if let Some(w) = &self.waker {
             w();

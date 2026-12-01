@@ -9,7 +9,9 @@ export const PropsFields = {
   locale: Schema.optional(CalendarLocale),
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
-  required: Schema.optional(Schema.Boolean)
+  required: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String),
+  form: Schema.optional(Schema.String)
 }
 
 export const Model = Schema.Struct({ draft: Schema.NullOr(Schema.String) })

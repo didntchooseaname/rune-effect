@@ -10,7 +10,8 @@ export const AccordionProps = Schema.Struct({
   value: Schema.Array(Schema.String),
   multiple: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
-  orientation: Schema.optional(AccordionOrientation)
+  orientation: Schema.optional(AccordionOrientation),
+  keepMounted: Schema.optional(Schema.Boolean)
 })
 export type AccordionProps = typeof AccordionProps.Type
 
@@ -28,13 +29,15 @@ const AccordionMessage = UiSchema.TaggedEnum({
 const AccordionShared = Schema.Struct({
   value: Schema.Array(Schema.String),
   disabled: Schema.Boolean,
-  orientation: AccordionOrientation
+  orientation: AccordionOrientation,
+  keepMounted: Schema.Boolean
 })
 
 const resolved = (props: AccordionProps) => ({
   value: props.value,
   disabled: props.disabled === true,
-  orientation: props.orientation ?? "vertical"
+  orientation: props.orientation ?? "vertical",
+  keepMounted: props.keepMounted === true
 })
 
 /**
@@ -70,7 +73,8 @@ export const Accordion = Rune.component({
 export const AccordionItemProps = Schema.Struct({
   value: Schema.String,
   index: Schema.optional(Schema.Number),
-  disabled: Schema.optional(Schema.Boolean)
+  disabled: Schema.optional(Schema.Boolean),
+  keepMounted: Schema.optional(Schema.Boolean)
 })
 export type AccordionItemProps = typeof AccordionItemProps.Type
 
@@ -82,8 +86,9 @@ export type AccordionItemEvents = typeof AccordionItemEvents.Type
 const AccordionItemMessage = UiSchema.TaggedEnum({ PressedTrigger: {} })
 
 /**
- * One item of an `Accordion`. `item.panel(builder)` is `undefined` while the item is closed;
- * the panel is a region named by the trigger.
+ * One item of an `Accordion`. `item.panel(builder)` is `undefined` while the item is closed,
+ * unless `keepMounted` (the item's, else the accordion's) keeps it drawn and `hidden`; the
+ * panel is a region named by the trigger.
  */
 export const AccordionItem = Rune.component({
   name: "AccordionItem",
@@ -109,9 +114,10 @@ export const AccordionItem = Rune.component({
     let triggerId = p.id("trigger")
     const panel = reading(
       p.part(layout, (b, id: string) =>
-        b.style({ id, role: "region", labelledBy: triggerId, enter: "fade slide-down:4", exit: "fade" })),
+        b.style({ id, role: "region", labelledBy: triggerId, hidden: !open, enter: "fade slide-down:4", exit: "fade" })),
       (b) => ownId(b) ?? `${triggerId}-panel`
     )
+    const keepMounted = p.props.keepMounted ?? accordion.keepMounted
     return {
       value: p.props.value,
       index: p.props.index,
@@ -129,7 +135,7 @@ export const AccordionItem = Rune.component({
             .on("press", AccordionItemMessage.PressedTrigger())),
         (b) => (triggerId = ownId(b) ?? triggerId)
       ),
-      panel: <B extends Parameters<typeof panel>[0]>(b: B) => (open ? panel(b) : undefined)
+      panel: <B extends Parameters<typeof panel>[0]>(b: B) => (open || keepMounted ? panel(b) : undefined)
     }
   }
 })

@@ -6,7 +6,9 @@ import { Data } from "./Data.ts"
 import { Dates } from "./Dates.ts"
 import { Forms } from "./Forms.ts"
 import { Groups } from "./Groups.ts"
+import { Layout } from "./Layout.ts"
 import { Menus } from "./Menus.ts"
+import { Overlays } from "./Overlays.ts"
 import { Pickers } from "./Pickers.ts"
 import { card } from "./ui.ts"
 
@@ -14,18 +16,21 @@ const GalleryMessage = UiSchema.TaggedEnum({
   ToggledNotifySwitch: { checked: Schema.Boolean },
   ToggledAgreeCheckbox: { checked: Schema.Boolean },
   MovedVolumeSlider: { value: Schema.Number },
+  MovedBandSlider: { value: Schema.Array(Schema.Number) },
   PickedSizeRadioGroup: { value: Schema.String },
   SelectedPageTabs: { value: Schema.String },
   RequestedOpenSaveDialog: {},
   RequestedCloseSaveDialog: {},
   RequestedOpenInfoPopover: {},
   RequestedCloseInfoPopover: {},
+  RequestedOpenInfoTooltip: {},
+  RequestedCloseInfoTooltip: {},
   ToggledMoreCollapsible: { open: Schema.Boolean },
   PressedConfirmSave: {}
 })
 type GalleryMessage = typeof GalleryMessage.Type
 
-const pages = ["general", "audio", "about", "groups", "forms", "pickers", "dates", "menus", "data"]
+const pages = ["general", "audio", "about", "groups", "forms", "pickers", "dates", "menus", "data", "layout", "overlays"]
 const tabs = pages.map((value) => ({ value }))
 const sizes = ["small", "medium", "large"].map((value) => ({ value }))
 
@@ -37,26 +42,31 @@ export const Gallery = Rune.component({
     notify: Schema.Boolean,
     agree: Schema.Boolean,
     volume: Schema.Number,
+    band: Schema.Array(Schema.Number),
     size: Schema.NullOr(Schema.String),
     page: Schema.String,
     saving: Schema.Boolean,
     info: Schema.Boolean,
+    tip: Schema.Boolean,
     more: Schema.Boolean,
     saved: Schema.Number
   }),
   message: GalleryMessage
 }).make({
-  init: () => ({ notify: true, agree: false, volume: 40, size: "medium", page: "general", saving: false, info: false, more: false, saved: 0 }),
+  init: () => ({ notify: true, agree: false, volume: 40, band: [200, 2000], size: "medium", page: "general", saving: false, info: false, tip: false, more: false, saved: 0 }),
   update: {
     ToggledNotifySwitch: ($, { checked }) => $.evolve({ notify: checked }),
     ToggledAgreeCheckbox: ($, { checked }) => $.evolve({ agree: checked }),
     MovedVolumeSlider: ($, { value }) => $.evolve({ volume: value }),
+    MovedBandSlider: ($, { value }) => $.evolve({ band: value }),
     PickedSizeRadioGroup: ($, { value }) => $.evolve({ size: value }),
     SelectedPageTabs: ($, { value }) => $.evolve({ page: value }),
     RequestedOpenSaveDialog: ($) => $.evolve({ saving: true }),
     RequestedCloseSaveDialog: ($) => $.evolve({ saving: false }),
     RequestedOpenInfoPopover: ($) => $.evolve({ info: true }),
     RequestedCloseInfoPopover: ($) => $.evolve({ info: false }),
+    RequestedOpenInfoTooltip: ($) => $.evolve({ tip: true }),
+    RequestedCloseInfoTooltip: ($) => $.evolve({ tip: false }),
     ToggledMoreCollapsible: ($, { open }) => $.evolve({ more: open }),
     PressedConfirmSave: ($) => $.evolve({ saved: (n) => n + 1, saving: false })
   },
@@ -120,8 +130,9 @@ export const Gallery = Rune.component({
                 model.page === "audio" &&
                   card(h, "AUDIO").children(
                     Slider(h, {
+                      key: "volume",
                       props: { value: model.volume, step: 5, id: "volume" },
-                      onEmit: { Moved: ({ value }) => GalleryMessage.MovedVolumeSlider({ value }), Committed: () => undefined },
+                      onEmit: { Moved: ({ value }) => GalleryMessage.MovedVolumeSlider({ value: value as number }), Committed: () => undefined },
                       view: (slider) =>
                         slider.root(h.col.style({ gap: 6 })).children(
                           slider.value(h.text.style({ id: "volume-text" })).children(`Volume ${slider.values[0]}`),
@@ -129,6 +140,26 @@ export const Gallery = Rune.component({
                             slider.track(h.row.style({ h: 20, align: "center", w: "full" })).children(
                               slider.indicator(h.view.style({ h: 4, radius: 2, fill: "accent" })),
                               slider.thumb(h.view.style({ label: "Volume", w: 16, h: 16, radius: 8, fill: "white", border: "separator", ml: -8 }))
+                            )
+                          )
+                        )
+                    }),
+                    Slider(h, {
+                      key: "band",
+                      props: { value: model.band, min: 0, max: 5000, step: 100, minStepsBetweenValues: 5, id: "band" },
+                      onEmit: {
+                        Moved: ({ value }) => GalleryMessage.MovedBandSlider({ value: typeof value === "number" ? [value] : value }),
+                        Committed: () => undefined
+                      },
+                      view: (slider) =>
+                        slider.root(h.col.style({ gap: 6 })).children(
+                          slider.value(h.text.style({ id: "band-text" })).children(`Band ${slider.values.join(" to ")} Hz`),
+                          slider.control(h.row.style({ h: 20, align: "center", w: "full" })).children(
+                            slider.track(h.row.style({ h: 20, align: "center", w: "full" })).children(
+                              h.view.style({ w: `${slider.indicatorStart}%` }),
+                              slider.thumb({ element: h.view.style({ label: "Lowest", w: 16, h: 16, radius: 8, fill: "white", border: "separator", ml: -8, mr: -8 }), index: 0 }),
+                              slider.indicator(h.view.style({ h: 4, radius: 2, fill: "accent" })),
+                              slider.thumb({ element: h.view.style({ label: "Highest", w: 16, h: 16, radius: 8, fill: "white", border: "separator", ml: -8, mr: -8 }), index: 1 })
                             )
                           )
                         )
@@ -155,15 +186,17 @@ export const Gallery = Rune.component({
                 model.page === "dates" && Dates(h, {}),
                 model.page === "menus" && Menus(h, {}),
                 model.page === "data" && Data(h, {}),
+                model.page === "layout" && Layout(h, {}),
+                model.page === "overlays" && Overlays(h, {}),
                 model.page === "about" &&
                   card(h, "ABOUT").children(
                     Collapsible(h, {
-                      props: { open: model.more, id: "more" },
+                      props: { open: model.more, id: "more", keepMounted: true },
                       onEmit: { Toggled: ({ open }) => GalleryMessage.ToggledMoreCollapsible({ open }) },
                       view: (collapsible) =>
                         collapsible.root(h.col.style({ gap: 6 })).children(
                           collapsible.trigger(h.row.style({ id: "more-trigger", gap: 6 })).children(h.text(collapsible.open ? "Hide details" : "Show details")),
-                          collapsible.open && collapsible.panel(h.col).children(h.text.style({ id: "more-text", color: "text-secondary" }).children("Rendered by Rune, driven by Effect."))
+                          collapsible.panel(h.col)?.children(h.text.style({ id: "more-text", color: "text-secondary" }).children("Rendered by Rune, driven by Effect."))
                         )
                     })
                   )
@@ -179,17 +212,32 @@ export const Gallery = Rune.component({
             },
             view: (popover) =>
               h.row.children(
-                Tooltip(popover.trigger({ element: h.row.style({ id: "info-trigger", px: 12, py: 6, radius: 6, fill: "card", border: "card-border", hover: "hover" }) }), "What is this?").children(h.text("Info")),
-                popover.open && popover.positioner(h.view).children(
-                  popover.popup(h.col.style({ pad: 12, gap: 6, radius: 8, fill: "card", border: "card-border", maxW: 240 })).children(
-                    popover.description(h.text.style({ id: "info-text" })).children("Settings save to this device."),
-                    popover.close(h.row.style({ id: "info-close" })).children(h.text.style({ color: "accent" }).children("Got it"))
+                Tooltip(h, {
+                  props: { open: model.tip, describesTrigger: true, id: "info-tooltip" },
+                  onEmit: {
+                    RequestedOpen: () => GalleryMessage.RequestedOpenInfoTooltip(),
+                    RequestedClose: () => GalleryMessage.RequestedCloseInfoTooltip()
+                  },
+                  view: (tooltip) =>
+                    h.row.children(
+                      tooltip.trigger(popover.trigger({ element: h.row.style({ id: "info-trigger", px: 12, py: 6, radius: 6, fill: "card", border: "card-border", hover: "hover" }) })).children(h.text("Info")),
+                      tooltip.positioner(h.view).children(
+                        tooltip.popup(h.view.style({ px: 8, py: 4, radius: 6, fill: "text" })).children(h.text.style({ color: "bg", size: 11 }).children("What is this?"))
+                      )
+                    )
+                }),
+                popover.portal(h.view)?.children(
+                  popover.positioner(h.view).children(
+                    popover.popup(h.col.style({ pad: 12, gap: 6, radius: 8, fill: "card", border: "card-border", maxW: 240 })).children(
+                      popover.description(h.text.style({ id: "info-text" })).children("Settings save to this device."),
+                      popover.close(h.row.style({ id: "info-close" })).children(h.text.style({ color: "accent" }).children("Got it"))
+                    )
                   )
                 )
               )
           }),
           Dialog(h, {
-            props: { open: model.saving, id: "confirm" },
+            props: { open: model.saving, id: "confirm", keepMounted: true },
             onEmit: {
               RequestedOpen: () => GalleryMessage.RequestedOpenSaveDialog(),
               RequestedClose: () => GalleryMessage.RequestedCloseSaveDialog()
@@ -197,7 +245,7 @@ export const Gallery = Rune.component({
             view: (dialog) =>
               h.row.children(
                 dialog.trigger(h.row.style({ id: "save", px: 12, py: 6, radius: 6, fill: "accent" })).children(h.text.style({ color: "white", weight: "medium" }).children(`Save${model.saved > 0 ? ` (${model.saved})` : ""}`)),
-                dialog.open &&
+                dialog.portal(h.view)?.children(
                   dialog.backdrop(h.view.style({ id: "backdrop", fill: "#00000066" })).children(
                     dialog.viewport(h.col).children(
                       dialog.popup(h.col.style({ pad: 18, gap: 12, radius: 12, fill: "card", border: "card-border", w: 300 })).children(
@@ -210,6 +258,7 @@ export const Gallery = Rune.component({
                       )
                     )
                   )
+                )
               )
           })
         )

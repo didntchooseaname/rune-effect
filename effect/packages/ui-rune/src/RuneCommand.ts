@@ -131,6 +131,17 @@ export const Quit: Command.Factory<{}, Component.Noop> = Command.make(
   () => fire((host) => host.quit())
 )
 
+/** The `[name, value]` entries the form `ref` names submits; none when it isn't drawn. */
+export const FormData: Command.Factory<{ readonly ref: Renderer.Ref<any> }, ReadonlyArray<readonly [string, string]>> = Command
+  .make(
+    "RuneCommand.formData",
+    { args: { ref: Renderer.Ref } },
+    ({ ref }) => Effect.map(withNode(ref, (host, node) => host.formData(node)), Option.getOrElse(() => []))
+  )
+
+export const formData = <Msg>(ref: Renderer.Ref<any>, f: (entries: ReadonlyArray<readonly [string, string]>) => Msg) =>
+  Command.map(FormData.make({ ref }), f)
+
 export const focus = <Msg>(ref: Renderer.Ref<any>, f: (result: Found) => Msg) => Command.map(Focus.make({ ref }), f)
 
 export const blur = () => Blur.make({})

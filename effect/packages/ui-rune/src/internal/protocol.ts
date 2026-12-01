@@ -114,6 +114,14 @@ export const props = {
   anchorBoundary: 95,
   tabStop: 96,
   readOnly: 97,
+  dir: 98,
+  hidden: 99,
+  autofocus: 100,
+  current: 101,
+  directionalFocus: 102,
+  name: 103,
+  form: 104,
+  formValue: 105,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */

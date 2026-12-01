@@ -22,6 +22,7 @@ const propsSchema = <S extends Schema.Codec<string, string>>(value: S) =>
     tabs: Schema.Array(tabSchema(value)),
     orientation: Schema.optional(TabsOrientation),
     activateOnFocus: Schema.optional(Schema.Boolean),
+    keepMounted: Schema.optional(Schema.Boolean),
     id: Schema.optional(Schema.String)
   })
 
@@ -55,7 +56,8 @@ const requested = <V extends string>(props: Resolved<V>, to: V): TabsActivationD
  * Model: `Selected` asks for the tab the user activated, by a press or, with
  * `activateOnFocus`, by moving focus to it. Draw `tabs.tab({ element, value })` for each entry
  * of `tabs`, and `tabs.panel({ element, value })`, which is `undefined` while its tab isn't
- * active. Arrow keys, Home and End move focus between the tabs.
+ * active unless `keepMounted` (the panel's, else the tabs') keeps it drawn and `hidden`. Arrow
+ * keys, Home and End move focus between the tabs.
  */
 export const makeTabs = <V extends string>(options: { readonly value: Schema.Codec<V, string> }) => {
   const Events = eventsSchema(options.value)
@@ -87,8 +89,8 @@ export const makeTabs = <V extends string>(options: { readonly value: Schema.Cod
         if (tab === undefined) throw new Error(`Tabs: a ${part} for "${value}", which is not in tabs`)
         return tab
       }
-      const panelPart = p.part(layout, (b, value: V) =>
-        b.style({ id: panelId(value), role: "tabpanel", labelledBy: tabId(value), enter: "fade" }))
+      const panelPart = p.part(layout, (b, value: V, hidden: boolean) =>
+        b.style({ id: panelId(value), role: "tabpanel", labelledBy: tabId(value), hidden, enter: "fade" }))
       return {
         value: p.props.value,
         orientation,
@@ -108,10 +110,13 @@ export const makeTabs = <V extends string>(options: { readonly value: Schema.Cod
           return off ? el : el.on("press", Message.PressedTab({ value })).on("focus", Message.FocusedTab({ value }))
         })),
         panel: <B extends View.PartTarget<"view" | "row" | "col" | "scroll">>(
-          o: { readonly element: B; readonly value: V }
+          o: { readonly element: B; readonly value: V; readonly keepMounted?: boolean | undefined }
         ): ReturnType<B["attr"]> | undefined => {
           known("panel", o.value)
-          return p.props.value === o.value ? panelPart(o.element as any, o.value) as ReturnType<B["attr"]> : undefined
+          const active = p.props.value === o.value
+          return active || (o.keepMounted ?? p.props.keepMounted) === true
+            ? panelPart(o.element as any, o.value, !active) as ReturnType<B["attr"]>
+            : undefined
         }
       }
     }

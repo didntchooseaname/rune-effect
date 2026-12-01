@@ -27,6 +27,7 @@ import * as Locator from "effect/ui/testing/Locator"
 import * as Play from "effect/ui/testing/Play"
 import * as TestHost from "effect/ui/testing/TestHost"
 import type * as View from "effect/ui/View"
+import { formEntries, type FormTree } from "../internal/formData.ts"
 import { observe } from "../internal/heard.ts"
 import { type Assertions, type KeyDetails, keyPayload, matchers, single } from "../internal/testing.ts"
 import * as Rune from "../Rune.ts"
@@ -221,6 +222,15 @@ const runeHost = (base: Renderer.Host<TestHost.TestNode>, focus: Focus): Rendere
   }
 })
 
+const testTree: FormTree<TestHost.TestElement> = {
+  parent: (n) => n.parent,
+  *children(n) {
+    for (const c of n.children) if (c._tag === "Element") yield c
+  },
+  tag: (n) => n.tag,
+  prop: (n, name) => n.props[name]
+}
+
 const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Host> => {
   const id = (node: unknown) => RuneLocator.idOf(node as TestHost.TestElement)
   const call = (name: string, ...args: ReadonlyArray<unknown>) => void recorder.calls.push([name, ...args])
@@ -245,7 +255,8 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
       recorder.failure === undefined ? Promise.resolve(recorder.clipboard) : Promise.reject(new Error(recorder.failure)),
     openUrl: (url) => call("openUrl", url),
     announce: (text, assertive) => call("announce", text, assertive),
-    scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth)
+    scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth),
+    formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement)
   }
 }
 

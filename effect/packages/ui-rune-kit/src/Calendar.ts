@@ -33,6 +33,7 @@ import {
   weeksOfMonth
 } from "./internal/calendar.ts"
 import type { CalendarWeekdayName } from "./internal/calendar.ts"
+import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { heading, type HeadingTag, idOf, layout, type LayoutTag, reading } from "./internal/parts.ts"
 
 /** Short and long localized names for a day of the week in `Calendar`. */
@@ -135,7 +136,8 @@ export const Calendar = Rune.component({
   props: CalendarProps,
   model: CalendarModel,
   message: CalendarMessage,
-  events: CalendarEvents
+  events: CalendarEvents,
+  reads: directionRead
 }).make({
   init: ({ props }) => ({
     focusedDay: null,
@@ -247,7 +249,7 @@ export const Calendar = Rune.component({
         .on("blur", CalendarMessage.BlurredDay())
         .on("keydown", (k) => {
           if (k.alt || k.ctrl || k.meta) return undefined
-          const move = gridKeyOf(k.key, k.shift)
+          const move = gridKeyOf(logicalKey(k.key, rightToLeft(p.reads.provider)), k.shift)
           return move === undefined ? undefined : CalendarMessage.PressedKey({ move })
         }, { preventDefault: true })
     })

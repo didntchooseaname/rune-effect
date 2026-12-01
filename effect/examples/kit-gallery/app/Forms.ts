@@ -42,7 +42,7 @@ export const Forms = Rune.component({
         onEmit: { Submitted: ({ fields }) => FormsMessage.SubmittedOrderForm({ fields }) },
         view: (form) =>
           card(h, "FIELD, FIELDSET AND FORM").children(
-            form.root(h.col.style({ gap: 10 })).children(
+            form.root(h.col.style({ id: "order-form", gap: 10 })).children(
               Field(h, {
                 props: { id: "email", invalid: model.email !== "" && !model.email.includes("@"), described: true },
                 view: (field) =>
@@ -61,7 +61,7 @@ export const Forms = Rune.component({
                   )
               }),
               Switch(h, {
-                props: { checked: model.gift },
+                props: { checked: model.gift, name: "gift" },
                 onToggle: ({ checked }) => FormsMessage.ToggledGiftSwitch({ checked }),
                 view: (s) =>
                   h.row.style({ gap: 8, align: "center" }).children(
@@ -95,7 +95,7 @@ export const Forms = Rune.component({
       }),
       card(h, "NUMBER FIELD").children(
         NumberField(h, {
-          props: { value: model.quantity, min: 1, max: 9 },
+          props: { value: model.quantity, min: 1, max: 9, name: "quantity", form: "order-form" },
           onEmit: { Updated: ({ value }) => FormsMessage.UpdatedQuantityField({ value }), Committed: () => undefined },
           view: (n) =>
             n.root(h.row.style({ gap: 8, align: "center" })).children(

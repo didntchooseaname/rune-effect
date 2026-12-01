@@ -74,6 +74,8 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         Prop::Orientation => one_of(v, name, &["horizontal", "vertical"]),
         Prop::Side => one_of(v, name, &["top", "bottom", "left", "right", "inline-start", "inline-end"]),
         Prop::AnchorAlign => one_of(v, name, &["start", "center", "end"]),
+        Prop::Dir => one_of(v, name, &["ltr", "rtl", "auto"]),
+        Prop::Current => one_of(v, name, &["page", "step", "location", "date", "time", "true"]),
         Prop::Anchor => match v {
             Data::Str(_) => Ok(()),
             _ if rect_of(v).is_some() => Ok(()),
@@ -97,7 +99,12 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
                 _ => bad("a boolean"),
             }
         }
-        Prop::Id | Prop::Label | Prop::Help | Prop::Placeholder | Prop::Value => match v {
+        Prop::FormValue => match v {
+            Data::Str(_) | Data::Num(_) => Ok(()),
+            Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
+            _ => bad("a string or a list of strings"),
+        },
+        Prop::Id | Prop::Label | Prop::Help | Prop::Placeholder | Prop::Value | Prop::Name | Prop::Form => match v {
             Data::Str(_) | Data::Num(_) => Ok(()),
             _ => bad("a string"),
         },
@@ -145,7 +152,10 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         | Prop::StickBottom
         | Prop::Layout
         | Prop::Secure
-        | Prop::Focused => match v {
+        | Prop::Focused
+        | Prop::Hidden
+        | Prop::Autofocus
+        | Prop::DirectionalFocus => match v {
             Data::Bool(_) => Ok(()),
             _ => bad("a boolean"),
         },
@@ -526,6 +536,17 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
         Prop::TabStop => e.focus_selected(flag),
         Prop::ReadOnly => e.read_only(flag),
         Prop::Raise if flag => e.raise(),
+        Prop::Autofocus if flag => e.autofocus(),
+        Prop::DirectionalFocus if flag => e.directional_focus(),
+        Prop::Current => match v.as_str() {
+            Some("page") => e.current(rune::Current::Page),
+            Some("step") => e.current(rune::Current::Step),
+            Some("location") => e.current(rune::Current::Location),
+            Some("date") => e.current(rune::Current::Date),
+            Some("time") => e.current(rune::Current::Time),
+            Some("true") => e.current(rune::Current::True),
+            _ => e,
+        },
         Prop::Anchor => {
             p.anchor = v.as_str().map(str::to_owned).or_else(|| rect_of(v).map(rect_anchor_key));
             e
@@ -535,7 +556,8 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
             e
         }
         Prop::Side => {
-            // The host lays out left to right, so the inline sides are the physical ones.
+            // Layered overlays sit at the root, which lays out left to right: the inline sides are
+            // the physical ones.
             p.side = match v.as_str() {
                 Some("top") => Some(rune::Side::Top),
                 Some("left" | "inline-start") => Some(rune::Side::Left),
@@ -567,6 +589,12 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
                 (Some(x), Some(y)) => e.absolute(x, y),
                 _ => e,
             },
+            _ => e,
+        },
+        Prop::Dir => match v.as_str() {
+            Some("ltr") => e.dir(rune::Direction::Ltr),
+            Some("rtl") => e.dir(rune::Direction::Rtl),
+            Some("auto") => e.dir(rune::Direction::Auto),
             _ => e,
         },
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),

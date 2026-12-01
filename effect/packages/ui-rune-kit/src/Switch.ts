@@ -5,6 +5,10 @@ export interface SwitchProps {
   readonly disabled?: boolean | undefined
   readonly readOnly?: boolean | undefined
   readonly required?: boolean | undefined
+  /** The name a `Form` gets the switch's value under: `value` (`"on"` by default) while on, `uncheckedValue` while off. */
+  readonly name?: string | undefined
+  readonly value?: string | undefined
+  readonly uncheckedValue?: string | undefined
 }
 
 type Builder = { style(options: Rune.Style): any; on(event: "press", handler: any): any }
@@ -37,7 +41,10 @@ export const Switch = <Msg, A>(
     disabled,
     readOnly,
     root: (b) => {
-      const el = b.style({ role: "switch", checked: props.checked, disabled, focusable: !disabled })
+      const field = props.name === undefined
+        ? {}
+        : { name: props.name, formValue: props.checked ? props.value ?? "on" : props.uncheckedValue }
+      const el = b.style({ role: "switch", checked: props.checked, disabled, focusable: !disabled, ...field })
       return interactive ? el.on("press", () => onToggle({ checked: !props.checked })) : el
     },
     thumb: (b) => b.style({ layout: true })

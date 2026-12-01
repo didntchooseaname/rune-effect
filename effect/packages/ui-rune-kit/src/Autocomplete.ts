@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug } from "./internal/listbox.ts"
-import { heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
+import { formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
 
 export const AutocompleteFilterMode = FilterMode
 export type AutocompleteFilterMode = FilterMode
@@ -50,6 +50,8 @@ export const AutocompleteProps = Schema.Struct({
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String),
+  form: Schema.optional(Schema.String),
   id: Schema.optional(Schema.String)
 })
 export type AutocompleteProps = typeof AutocompleteProps.Type
@@ -189,6 +191,7 @@ export const Autocomplete = Rune.component({
             controls: listId,
             labelledBy: labelId,
             disabled,
+            ...formField(props.name, props.form, props.value),
             ...(highlighted === null ? {} : { activeDescendant: itemId(highlighted) }),
             ...(props.placeholder === undefined ? {} : { placeholder: props.placeholder })
           }).value(props.value)
