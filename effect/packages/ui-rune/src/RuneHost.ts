@@ -9,6 +9,7 @@ import { RuneNode } from "./internal/node.ts"
 import { answer, events as eventIds, props as propIds, tags as tagIds } from "./internal/protocol.ts"
 import { installed, type Transport } from "./internal/transport.ts"
 import * as Rune from "./Rune.ts"
+import * as RuneSubscription from "./RuneSubscription.ts"
 
 export type { Transport } from "./internal/transport.ts"
 
@@ -26,7 +27,7 @@ export const makeHost = (transport: Transport): {
   let nextId = ROOT + 1
   const root = new RuneNode(ROOT, "view")
   const nodes = new Map<number, RuneNode>([[ROOT, root]])
-    const removed = new Set<RuneNode>()
+  const removed = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
     nodes.set(n.id, n)
@@ -137,6 +138,28 @@ export const makeHost = (transport: Transport): {
   return { host, root }
 }
 
+const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents => {
+  const listeners = new Map<string, Set<(payload: any, preventDefault: () => void) => void>>()
+  transport.listen((event, payload) => {
+    let prevented = false
+    const preventDefault = () => {
+      prevented = true
+    }
+    for (const f of [...(listeners.get(event) ?? [])]) {
+      f({ ...(payload as object), defaultPrevented: prevented }, preventDefault)
+    }
+    return answerOf(false, prevented)
+  })
+  return {
+    listen(event, listener) {
+      const set = listeners.get(event) ?? new Set()
+      set.add(listener)
+      listeners.set(event, set)
+      return () => void set.delete(listener)
+    }
+  }
+}
+
 const makeContext = (transport: Transport): {
   readonly context: Context.Context<Renderer.Renderer | Rune.Host>
   readonly root: RuneNode
@@ -145,8 +168,18 @@ const makeContext = (transport: Transport): {
   const context = Context.make(Renderer.Renderer, { host }).pipe(
     Context.add(Rune.Host, {
       quit: () => transport.quit(),
-      setTitle: (title) => transport.title(title)
-    })
+      setTitle: (title) => transport.title(title),
+      focus: (node) => transport.focus(node.id),
+      blur: () => transport.blur(),
+      scrollIntoView: (node) => transport.scrollIntoView(node.id),
+      measure: (node) => transport.measure(node.id),
+      writeClipboard: (text) => transport.copy(text),
+      readClipboard: () => transport.paste(),
+      openUrl: (url) => transport.openUrl(url),
+      announce: (text, assertive) => transport.announce(text, assertive),
+      scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth)
+    }),
+    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport))
   )
   return { context, root }
 }
@@ -162,7 +195,7 @@ const defaultTransport = (): Transport => {
 export interface MountOptions<V extends View.Elements, RF, Events> {
   readonly transport?: Transport | undefined
   readonly key?: string | undefined
-    readonly fallback?: ((failure: any, h: View.WithTags<never, {}, V>) => View.Content<never, RF>) | undefined
+  readonly fallback?: ((failure: any, h: View.WithTags<never, {}, V>) => View.Content<never, RF>) | undefined
   readonly query?: Renderer.QueryOptions | undefined
   readonly onEmit?: ((event: Events) => void) | undefined
 }

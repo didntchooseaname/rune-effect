@@ -1,0 +1,78 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use rune::{ScrollPos, Waker};
+use rune_effect_js::Data;
+
+use crate::tree::NodeId;
+
+/// Offset, max and viewport: what must change before a viewport reports again.
+type Snapshot = [f32; 6];
+
+fn snapshot(pos: &ScrollPos) -> Snapshot {
+    [pos.offset[0], pos.offset[1], pos.max[0], pos.max[1], pos.viewport[0], pos.viewport[1]]
+}
+
+/// Scroll positions Rune reports mid-frame, where no state is reachable: coalesced per
+/// viewport and delivered as `scroll` events on the next poll.
+#[derive(Default)]
+pub(crate) struct Scrolls {
+    pending: Vec<(NodeId, Snapshot)>,
+    last: HashMap<NodeId, Snapshot>,
+    waker: Option<Waker>,
+}
+
+pub(crate) type SharedScrolls = Rc<RefCell<Scrolls>>;
+
+impl Scrolls {
+    pub(crate) fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    pub(crate) fn queue(&mut self, id: NodeId, pos: &ScrollPos) {
+        let snap = snapshot(pos);
+        if self.last.get(&id) == Some(&snap) {
+            self.pending.retain(|(n, _)| *n != id);
+            return;
+        }
+        match self.pending.iter_mut().find(|(n, _)| *n == id) {
+            Some(slot) if slot.1 == snap => return,
+            Some(slot) => slot.1 = snap,
+            None => self.pending.push((id, snap)),
+        }
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    /// The newest position of every viewport that moved since the last delivery, in the order
+    /// they first moved.
+    pub(crate) fn take(&mut self) -> Vec<(NodeId, Data)> {
+        let pending = std::mem::take(&mut self.pending);
+        pending
+            .into_iter()
+            .map(|(id, snap)| {
+                self.last.insert(id, snap);
+                (id, payload(snap))
+            })
+            .collect()
+    }
+
+    pub(crate) fn forget(&mut self, id: NodeId) {
+        self.last.remove(&id);
+        self.pending.retain(|(n, _)| *n != id);
+    }
+}
+
+fn payload([x, y, max_x, max_y, w, h]: Snapshot) -> Data {
+    let num = |n: f32| Data::Num(n.into());
+    Data::map([
+        ("x", num(x)),
+        ("y", num(y)),
+        ("viewportWidth", num(w)),
+        ("viewportHeight", num(h)),
+        ("contentWidth", num(w + max_x)),
+        ("contentHeight", num(h + max_y)),
+    ])
+}

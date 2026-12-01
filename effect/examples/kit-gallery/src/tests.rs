@@ -1,0 +1,113 @@
+use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+use rune_effect::{ClockMode, EffectUi, Options};
+
+pub(crate) fn runtime() -> Runtime<EffectUi> {
+    let mut app = super::app();
+    app.options = Options { clock: ClockMode::Manual, ..Options::default() };
+    let mut rt = App::new(rune_effect::spec(app)).headless_runtime((600.0, 520.0), Env::new(false, 1.0));
+    settle(&mut rt);
+    assert_eq!(rt.state.error(), None);
+    rt
+}
+
+pub(crate) fn settle(rt: &mut Runtime<EffectUi>) {
+    rt.frame(0.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+pub(crate) fn find(rt: &Runtime<EffectUi>, key: &str) -> Option<rune::ElementInfo> {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+}
+
+pub(crate) fn text(rt: &Runtime<EffectUi>, key: &str) -> Option<String> {
+    find(rt, key).and_then(|e| e.text)
+}
+
+pub(crate) fn tap(rt: &mut Runtime<EffectUi>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element `{key}`"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(rt);
+}
+
+pub(crate) fn key(rt: &mut Runtime<EffectUi>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    settle(rt);
+}
+
+#[test]
+fn switches_checkboxes_and_radios_toggle_through_the_model() {
+    let mut rt = runtime();
+    let a11y = rt.accessibility_json().to_string();
+    assert!(a11y.contains("Notifications") && a11y.contains("Share usage data"), "{a11y}");
+    tap(&mut rt, "notify");
+    tap(&mut rt, "agree");
+    tap(&mut rt, "size-large");
+    let a11y = rt.accessibility_json().to_string();
+    assert!(a11y.contains("\"large\""), "{a11y}");
+    assert!(find(&rt, "agree").is_some_and(|e| e.role == "checkbox"));
+}
+
+#[test]
+fn tabs_switch_panels_and_the_slider_steps_with_arrow_keys() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-audio");
+    assert_eq!(text(&rt, "volume-text").as_deref(), Some("Volume 40"));
+    tap(&mut rt, "volume-thumb");
+    key(&mut rt, Key::Right);
+    key(&mut rt, Key::Right);
+    assert_eq!(text(&rt, "volume-text").as_deref(), Some("Volume 50"));
+}
+
+#[test]
+fn the_slider_follows_a_drag_on_its_track() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-audio");
+    let track = find(&rt, "volume-track").expect("track").rect;
+    let (y, x0) = (track[1] + track[3] / 2.0, track[0]);
+    rt.pointer_down(x0 + track[2] * 0.1, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x0 + track[2] * 0.8, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x0 + track[2] * 0.8, y);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "volume-text").as_deref(), Some("Volume 80"));
+}
+
+#[test]
+fn the_dialog_is_modal_and_escape_dismisses_it() {
+    let mut rt = runtime();
+    tap(&mut rt, "save");
+    assert!(find(&rt, "confirm-popup").is_some(), "the dialog opened");
+    key(&mut rt, Key::Escape);
+    assert!(find(&rt, "confirm-popup").is_none(), "escape closed it");
+    tap(&mut rt, "save");
+    let popup = find(&rt, "confirm-popup").expect("reopened").rect;
+    assert!(popup[0] >= 0.0 && popup[0] + popup[2] <= 600.0, "centered in the window: {popup:?}");
+    tap(&mut rt, "confirm-save");
+    assert!(find(&rt, "confirm-popup").is_none());
+    let save = find(&rt, "save").and_then(|e| e.label.or(e.text));
+    assert!(rt.accessibility_json().to_string().contains("Save (1)"), "{save:?}");
+}
+
+#[test]
+fn the_popover_anchors_below_its_trigger_and_closes() {
+    let mut rt = runtime();
+    tap(&mut rt, "info-trigger");
+    let trigger = find(&rt, "info-trigger").expect("trigger").rect;
+    let popup = find(&rt, "info-popup").expect("popup").rect;
+    assert!(popup[1] >= trigger[1] + trigger[3] - 0.5 || popup[1] + popup[3] <= trigger[1] + 0.5, "anchored: {trigger:?} {popup:?}");
+    tap(&mut rt, "info-close");
+    assert!(find(&rt, "info-popup").is_none());
+}
+
+#[test]
+fn the_collapsible_shows_its_panel() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-about");
+    assert!(find(&rt, "more-text").is_none());
+    tap(&mut rt, "more-trigger");
+    assert_eq!(text(&rt, "more-text").as_deref(), Some("Rendered by Rune, driven by Effect."));
+}

@@ -2,7 +2,7 @@ import type * as Renderer from "effect/ui/Renderer"
 
 export class RuneNode {
   readonly id: number
-    readonly tag: string | undefined
+  readonly tag: string | undefined
   readonly kind: "element" | "text" | "container"
   parent: RuneNode | undefined = undefined
   prev: RuneNode | undefined = undefined

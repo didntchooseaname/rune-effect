@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rune_effect_js::Data;
 use crate::protocol::{Prop, Tag};
@@ -55,6 +55,7 @@ pub struct Tree {
     clock: u64,
     detached: HashSet<NodeId>,
     containers: HashSet<NodeId>,
+    layered: BTreeSet<NodeId>,
     dirty: bool,
     changes: Changes,
     pub warnings: Vec<String>,
@@ -69,6 +70,7 @@ impl Default for Tree {
             clock: 1,
             detached: HashSet::new(),
             containers: HashSet::new(),
+            layered: BTreeSet::new(),
             dirty: true,
             changes: Changes::default(),
             warnings: Vec::new(),
@@ -163,6 +165,13 @@ impl Tree {
                 true
             }
         };
+        if prop == Prop::Layer {
+            if value == Data::Bool(true) {
+                self.layered.insert(id);
+            } else {
+                self.layered.remove(&id);
+            }
+        }
         match prop {
             // Controlled props are re-sent after every patch.
             Prop::Value => self.changes.values.push(id),
@@ -239,6 +248,7 @@ impl Tree {
                 stack.extend(n.children);
                 self.changes.freed.push(id);
                 self.containers.remove(&id);
+                self.layered.remove(&id);
             }
         }
     }
@@ -246,6 +256,27 @@ impl Tree {
     pub fn release_container(&mut self, id: NodeId) {
         if self.containers.remove(&id) {
             self.free(id);
+        }
+    }
+
+    pub fn layered(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.layered.iter().copied()
+    }
+
+    pub fn is_layered(&self, id: NodeId) -> bool {
+        self.layered.contains(&id)
+    }
+
+    /// Whether `id` hangs from the root (not parked in a container or removed).
+    pub fn is_attached(&self, mut id: NodeId) -> bool {
+        loop {
+            if id == ROOT {
+                return true;
+            }
+            match self.nodes.get(&id).and_then(|n| n.parent) {
+                Some(p) => id = p,
+                None => return false,
+            }
         }
     }
 

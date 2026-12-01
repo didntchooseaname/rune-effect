@@ -972,6 +972,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-kit-gallery"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "rune-effect",
+ "rune-effect-build",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3351,6 +3360,9 @@ dependencies = [
 [[package]]
 name = "rune-effect-build"
 version = "0.0.1"
+dependencies = [
+ "rune-effect-js",
+]
 
 [[package]]
 name = "rune-effect-js"

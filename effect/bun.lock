@@ -21,6 +21,13 @@
         "@effect/ui-rune": "workspace:*",
       },
     },
+    "examples/kit-gallery/app": {
+      "name": "@rune-effect/example-kit-gallery",
+      "dependencies": {
+        "@effect/ui-rune": "workspace:*",
+        "@effect/ui-rune-kit": "workspace:*",
+      },
+    },
     "packages/platform-rune": {
       "name": "@effect/platform-rune",
       "version": "0.0.0",
@@ -31,6 +38,16 @@
     "packages/ui-rune": {
       "name": "@effect/ui-rune",
       "version": "0.0.0",
+      "peerDependencies": {
+        "effect": "*",
+      },
+    },
+    "packages/ui-rune-kit": {
+      "name": "@effect/ui-rune-kit",
+      "version": "0.0.0",
+      "dependencies": {
+        "@effect/ui-rune": "workspace:*",
+      },
       "peerDependencies": {
         "effect": "*",
       },
@@ -49,6 +66,8 @@
     "@effect/platform-rune": ["@effect/platform-rune@workspace:packages/platform-rune"],
 
     "@effect/ui-rune": ["@effect/ui-rune@workspace:packages/ui-rune"],
+
+    "@effect/ui-rune-kit": ["@effect/ui-rune-kit@workspace:packages/ui-rune-kit"],
 
     "@effect/vitest": ["@effect/vitest@https://pkg.pr.new/Effect-TS/effect/@effect/vitest@4641c9c7f75cd101f291dffca586c552c4a8aeeb", { "peerDependencies": { "effect": "^4.1.7", "vitest": ">=5.0.0 <6.0.0" } }, "sha512-JM9srinrCpiVrBFc9p3vdkFZmdylJISIAh63/PcjM18OAKa6RZd8jsZSJMWw9fjgJ5a4U2CcwdmYHjFNiVlzsg=="],
 
@@ -149,6 +168,8 @@
     "@rune-effect/bundle": ["@rune-effect/bundle@workspace:tools/bundle"],
 
     "@rune-effect/example-counter": ["@rune-effect/example-counter@workspace:examples/counter/app"],
+
+    "@rune-effect/example-kit-gallery": ["@rune-effect/example-kit-gallery@workspace:examples/kit-gallery/app"],
 
     "@types/chai": ["@types/chai@5.2.3", "", { "dependencies": { "@types/deep-eql": "*", "assertion-error": "^2.0.1" } }, "sha512-Mw558oeA9fFbv65/y4mHtXDs9bPnFMZAL/jxdPFUpOHHIXX91mcgEHbS5Lahr+pwZFR8A7GQleRWeI6cGFC2UA=="],
 

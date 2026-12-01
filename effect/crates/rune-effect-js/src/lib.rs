@@ -20,6 +20,7 @@ use crate::pending::Pending;
 use crate::timers::Timers;
 
 const PRELUDE: &str = include_str!("prelude.js");
+const MAGIC: &[u8; 4] = b"RQBC";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -259,9 +260,61 @@ impl Engine {
     }
 
     pub fn compile_module(&self, name: &str, source: &str) -> Result<Vec<u8>, EngineError> {
+        self.compile_module_with(name, source, false)
+    }
+
+    /// `strip` drops the source text (`Function.prototype.toString` returns no body).
+    pub fn compile_module_with(&self, name: &str, source: &str, strip: bool) -> Result<Vec<u8>, EngineError> {
+        let body = self.write_module(name, source, strip)?;
+        let mut out = Vec::with_capacity(body.len() + 12);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&self.fingerprint()?.to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    fn write_module(&self, name: &str, source: &str, strip: bool) -> Result<Vec<u8>, EngineError> {
         self.ctx.with(|ctx| {
             let module = Module::declare(ctx.clone(), name, source).map_err(|e| EngineError::from_js(&ctx, e))?;
-            module.write(Default::default()).map_err(|e| EngineError::from_js(&ctx, e))
+            let options = rquickjs::WriteOptions { strip_source: strip, ..Default::default() };
+            module.write(options).map_err(|e| EngineError::from_js(&ctx, e))
+        })
+    }
+
+    /// Identifies this build's bytecode format, so stale bytecode is refused instead of loaded.
+    fn fingerprint(&self) -> Result<u64, EngineError> {
+        static FINGERPRINT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        if let Some(f) = FINGERPRINT.get() {
+            return Ok(*f);
+        }
+        let probe = self.write_module("fingerprint", "export const a = [1, 'b', { c: 2n }];", false)?;
+        let mut hash = 0xcbf29ce484222325u64;
+        for b in probe.iter().chain(&(usize::BITS as u8).to_le_bytes()) {
+            hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+        }
+        Ok(*FINGERPRINT.get_or_init(|| hash))
+    }
+
+    /// Evaluates a module compiled by [`Engine::compile_module`] in a build of the same engine.
+    pub fn eval_module_bytecode(&self, bytes: &[u8]) -> Result<(), EngineError> {
+        let fingerprint = self.fingerprint()?;
+        let body = match bytes.strip_prefix(MAGIC.as_slice()) {
+            Some(rest) if rest.len() >= 8 && rest[..8] == fingerprint.to_le_bytes() => &rest[8..],
+            _ => return Err(EngineError::Engine("bytecode from another engine build".into())),
+        };
+        let body = body.to_vec();
+        let promise = self.enter_with(self.module_budget, move |ctx| {
+            // SAFETY: the header shows these bytes were written by this engine build.
+            let module = unsafe { Module::load(ctx.clone(), &body)? };
+            let (_, promise) = module.eval()?;
+            Ok(Persistent::save(ctx, promise))
+        })?;
+        self.ctx.with(|ctx| {
+            let promise = promise.restore(&ctx).map_err(|e| EngineError::from_js(&ctx, e))?;
+            match promise.result::<rquickjs::Value>() {
+                Some(Err(e)) => Err(EngineError::from_js(&ctx, e)),
+                _ => Ok(()),
+            }
         })
     }
 

@@ -57,6 +57,33 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         return Ok(());
     }
     match prop {
+        Prop::Range => match v {
+            Data::List(l) if l.len() == 3 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
+            _ => bad("[value, min, max]"),
+        },
+        Prop::At => match v {
+            Data::List(l) if l.len() == 2 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
+            _ => bad("[x, y]"),
+        },
+        Prop::Src => match v {
+            Data::Str(_) | Data::Bytes(_) => Ok(()),
+            _ => bad("a URL, a file path or bytes"),
+        },
+        Prop::Fit => one_of(v, name, &["contain", "cover", "fill"]),
+        Prop::HasPopup => one_of(v, name, &["menu", "listbox", "tree", "grid", "dialog"]),
+        Prop::Orientation => one_of(v, name, &["horizontal", "vertical"]),
+        Prop::Side => one_of(v, name, &["top", "bottom", "left", "right"]),
+        Prop::AnchorAlign => one_of(v, name, &["start", "center", "end"]),
+        Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor | Prop::ActiveDescendant => match v {
+            Data::Str(_) => Ok(()),
+            _ => bad("an element id"),
+        },
+        Prop::Expanded | Prop::Mixed | Prop::FocusGroup | Prop::Modal | Prop::Layer | Prop::AnchorFit | Prop::Raise => {
+            match v {
+                Data::Bool(_) => Ok(()),
+                _ => bad("a boolean"),
+            }
+        }
         Prop::Id | Prop::Label | Prop::Help | Prop::Placeholder | Prop::Value => match v {
             Data::Str(_) | Data::Num(_) => Ok(()),
             _ => bad("a string"),
@@ -210,6 +237,11 @@ struct Pending {
     stick_bottom: bool,
     enter: Option<crate::motion::Presence>,
     exit: Option<crate::motion::Presence>,
+    anchor: Option<String>,
+    side: Option<rune::Side>,
+    anchor_align: Option<Align>,
+    anchor_gap: Option<f32>,
+    anchor_fit: bool,
 }
 
 pub fn text_style(props: &[(Prop, Data)], env: &Env) -> TextStyle {
@@ -232,7 +264,7 @@ pub fn text_style(props: &[(Prop, Data)], env: &Env) -> TextStyle {
 pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     let mut p = Pending::default();
     for (prop, v) in props {
-        e = apply_one(e, &mut p, *prop, v, env, text);
+        e = apply_one(e, &mut p, props, (*prop, v), env, text);
     }
     match (p.pad, p.sides) {
         (Some(v), 0) => e = e.padding(v),
@@ -280,6 +312,10 @@ pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
         _ => {}
     }
     e = crate::motion::apply(e, p.enter, p.exit, env.reduced_motion);
+    if let Some(key) = p.anchor {
+        let (side, align, gap) = (p.side.unwrap_or(rune::Side::Bottom), p.anchor_align.unwrap_or(Align::Start), p.anchor_gap.unwrap_or(4.0));
+        e = if p.anchor_fit { e.anchored_fit(key, side, align, gap) } else { e.anchored(key, side, align, gap) };
+    }
     if p.scroll_x {
         e = e.scroll_x();
     } else if p.stick_bottom {
@@ -288,7 +324,7 @@ pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     e
 }
 
-fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool) -> El {
+fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &Data), env: &Env, text: bool) -> El {
     let num = v.as_f32();
     let flag = v.as_bool().unwrap_or(false);
     let color = || v.as_str().and_then(|s| env.color(s));
@@ -413,6 +449,8 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
         Prop::Label => opt(e, label(v), |e, s| e.label(s)),
         Prop::Help => opt(e, label(v), |e, s| e.help(s)),
         Prop::Checked => e.checked(flag),
+        // A disabled element that stays focusable is only announced as disabled.
+        Prop::Disabled if flag && props.iter().any(|(k, v)| *k == Prop::Focusable && *v == Data::Bool(true)) => e.aria_disabled(true),
         Prop::Disabled => e.disabled(flag),
         Prop::Selected => {
             p.selected = flag;
@@ -438,6 +476,75 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
             p.exit = v.as_str().and_then(|s| crate::motion::parse(s, true).ok());
             e
         }
+        Prop::Expanded => e.expanded(flag),
+        Prop::HasPopup => match v.as_str() {
+            Some("menu") => e.has_popup(rune::HasPopup::Menu),
+            Some("listbox") => e.has_popup(rune::HasPopup::Listbox),
+            Some("tree") => e.has_popup(rune::HasPopup::Tree),
+            Some("grid") => e.has_popup(rune::HasPopup::Grid),
+            Some("dialog") => e.has_popup(rune::HasPopup::Dialog),
+            _ => e,
+        },
+        // Rune names one controlled element: the first of an ARIA id list.
+        Prop::Controls => opt(e, v.as_str().and_then(|s| s.split_whitespace().next()), |e, k| e.controls(k)),
+        Prop::LabelledBy => opt(e, v.as_str(), |e, k| e.labelled_by(k)),
+        Prop::ActiveDescendant => opt(e, v.as_str(), |e, k| e.active_descendant(k)),
+        Prop::DescribedBy => opt(e, v.as_str(), |e, k| e.described_by(k)),
+        Prop::Mixed if flag => e.checked_mixed(),
+        Prop::Range => match v {
+            Data::List(l) => match (l.first(), l.get(1), l.get(2)) {
+                (Some(Data::Num(x)), Some(Data::Num(lo)), Some(Data::Num(hi))) => e.range_value(*x, *lo, *hi),
+                _ => e,
+            },
+            _ => e,
+        },
+        Prop::Step => opt(e, num, |e, n| e.range_step(n.into())),
+        Prop::Level => opt(e, num.filter(|n| *n >= 1.0), |e, n| e.level(n as u32)),
+        Prop::Orientation => match v.as_str() {
+            Some("horizontal") => e.orientation(rune::Orientation::Horizontal),
+            Some("vertical") => e.orientation(rune::Orientation::Vertical),
+            _ => e,
+        },
+        Prop::FocusGroup if flag => e.focus_group(),
+        Prop::Raise if flag => e.raise(),
+        Prop::Anchor => {
+            p.anchor = v.as_str().map(str::to_owned);
+            e
+        }
+        Prop::Side => {
+            p.side = match v.as_str() {
+                Some("top") => Some(rune::Side::Top),
+                Some("left") => Some(rune::Side::Left),
+                Some("right") => Some(rune::Side::Right),
+                Some("bottom") => Some(rune::Side::Bottom),
+                _ => None,
+            };
+            e
+        }
+        Prop::AnchorAlign => {
+            p.anchor_align = match v.as_str() {
+                Some("center") => Some(Align::Center),
+                Some("end") => Some(Align::End),
+                Some("start") => Some(Align::Start),
+                _ => None,
+            };
+            e
+        }
+        Prop::AnchorGap => {
+            p.anchor_gap = num;
+            e
+        }
+        Prop::AnchorFit => {
+            p.anchor_fit = flag;
+            e
+        }
+        Prop::At => match v {
+            Data::List(l) => match (l.first().and_then(Data::as_f32), l.get(1).and_then(Data::as_f32)) {
+                (Some(x), Some(y)) => e.absolute(x, y),
+                _ => e,
+            },
+            _ => e,
+        },
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),
         Prop::Rotate => opt(e, num, |e, n| e.rotate(n.to_radians())),
         _ => e,
