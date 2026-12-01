@@ -1,0 +1,59 @@
+name: effect-sync
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        upstream: [rune, effect]
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Mirror upstream dev
+        if: matrix.upstream == 'rune'
+        run: gh repo sync "${{ github.repository }}" --branch dev
+      - name: Update
+        id: update
+        run: |
+          branch="sync/${{ matrix.upstream }}-$(date -u +%Y%m%d)"
+          git checkout -b "$branch"
+          set +e
+          if [ "${{ matrix.upstream }}" = rune ]; then
+            python3 effect/tools/sync/sync_rune.py --commit
+          else
+            python3 effect/tools/sync/bump_effect.py && git add -A effect && git commit -m "chore(sync): bump effect"
+          fi
+          code=$?
+          set -e
+          if [ $code -eq 3 ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          [ $code -eq 0 ] || exit $code
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+      - name: Open a pull request
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          git push --force origin "${{ steps.update.outputs.branch }}"
+          gh pr create --base main --head "${{ steps.update.outputs.branch }}" \
+            --title "Sync ${{ matrix.upstream }} ($(date -u +%F))" \
+            --body-file "effect/target/sync/${{ matrix.upstream }}-changes.md" || true
