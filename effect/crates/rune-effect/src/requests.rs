@@ -40,12 +40,15 @@ pub(crate) fn attach<S: HostState>() -> &'static Attach {
                 })
             })
         },
+        // Rune hands a read that failed over as empty content, so it resolves as an empty clipboard.
         paste: |tx, done| tx.read_clipboard(move |_: &mut S, content, _| done.resolve(Data::str(content.text()))),
     }
 }
 
-pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static Attach>, tx: &mut Tx) {
+/// Runs `requests`, and returns those that wait for the first view to pick `attach`.
+pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static Attach>, tx: &mut Tx) -> Vec<Request> {
     let key = |id: NodeId| tree.get(id).map(|n| crate::key_of(n, id));
+    let mut waiting = Vec::new();
     for r in requests {
         match r {
             Request::Focus(id) => {
@@ -61,12 +64,13 @@ pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static A
             }
             Request::Measure(id, done) => match (key(id), attach) {
                 (Some(k), Some(a)) => (a.measure)(tx, k, done),
-                _ => done.resolve(Data::Nil),
+                (Some(_), None) => waiting.push(Request::Measure(id, done)),
+                (None, _) => done.resolve(Data::Nil),
             },
             Request::Copy(text) => tx.copy(text),
             Request::Paste(done) => match attach {
                 Some(a) => (a.paste)(tx, done),
-                None => done.resolve(Data::Nil),
+                None => waiting.push(Request::Paste(done)),
             },
             Request::OpenUrl(url) => {
                 let _ = tx.open_url(&url);
@@ -83,4 +87,9 @@ pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static A
             }
         }
     }
+    waiting
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "requests_tests.rs"]
+mod tests;

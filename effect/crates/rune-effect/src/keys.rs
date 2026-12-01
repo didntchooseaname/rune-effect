@@ -28,7 +28,8 @@ pub fn key_name(key: &Key) -> String {
     }
 }
 
-pub fn key_payload(ev: &KeyEvent) -> Data {
+/// `repeat`: the OS auto-repeat of a held key. `editable`: a text field has focus.
+pub fn key_payload(ev: &KeyEvent, repeat: bool, editable: bool) -> Data {
     Data::map([
         ("key", Data::str(&key_name(&ev.key))),
         ("shift", Data::Bool(ev.mods.shift)),
@@ -36,5 +37,11 @@ pub fn key_payload(ev: &KeyEvent) -> Data {
         ("alt", Data::Bool(ev.mods.alt)),
         ("meta", Data::Bool(ev.mods.logo)),
         ("mod", Data::Bool(ev.mods.cmd)),
+        ("repeat", Data::Bool(repeat)),
+        ("editable", Data::Bool(editable)),
     ])
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "keys_tests.rs"]
+mod tests;
