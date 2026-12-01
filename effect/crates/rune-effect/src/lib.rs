@@ -37,6 +37,8 @@ pub struct Options {
     pub text: rune::TextStyle,
     pub clock: ClockMode,
     pub locale: String,
+    /// IANA zone for `Intl`; `None` uses the host's (mobile hosts should pass theirs).
+    pub time_zone: Option<String>,
     pub natives: Vec<Natives>,
 }
 
@@ -47,6 +49,7 @@ impl Default for Options {
             text: rune::tok::type_::BODY,
             clock: ClockMode::Wall,
             locale: "en-US".into(),
+            time_zone: None,
             natives: Vec::new(),
         }
     }
@@ -80,8 +83,13 @@ impl Drop for EffectUi {
 
 impl EffectUi {
     pub fn new(bundle: &str, options: Options) -> Self {
-        let engine = Engine::new(EngineOptions { clock: options.clock, locale: options.locale.clone(), ..Default::default() })
-            .expect("the JavaScript engine starts");
+        let engine = Engine::new(EngineOptions {
+            clock: options.clock,
+            locale: options.locale.clone(),
+            time_zone: options.time_zone.clone(),
+            ..Default::default()
+        })
+        .expect("the JavaScript engine starts");
         let bridge = Rc::new(Bridge::default());
         let handle = engine.async_handle();
         let mut error = engine
