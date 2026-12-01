@@ -62,4 +62,38 @@ describe("RuneHost", () => {
       expect(rec.ops).toContainEqual(["prop", input, props.value, "hi"])
       expect(rec.send(999, "press")).toBe(0)
     }).pipe(Effect.scoped))
+
+  it.live("releases each keep-alive container once it is emptied", () =>
+    Effect.gen(function*() {
+      const rec = recording()
+      yield* RuneHost.mount(Shelf, {}, { transport: rec.transport })
+      yield* settle
+      const toggle = rec.ops.find((op) => op[0] === "create" && op[2] === tags.row)![1] as number
+      for (let i = 0; i < 3; i++) {
+        rec.send(toggle, "press")
+        yield* settle
+      }
+      const made = rec.ops.filter((op) => op[0] === "createContainer").map((op) => op[1])
+      const released = rec.ops.filter((op) => op[0] === "releaseContainer").map((op) => op[1])
+      expect(made).toHaveLength(2)
+      expect(released).toEqual([made[0]])
+    }).pipe(Effect.scoped))
+})
+
+const Kept = Rune.component({ name: "Kept", model: Schema.Null, message: Schema.Never }).make({
+  init: () => null,
+  update: ($) => $.model,
+  view: (h) => h.text("kept")
+})
+
+const ShelfMessage = UiSchema.TaggedEnum({ PressedToggle: {} })
+
+const Shelf = Rune.component({ name: "Shelf", model: Schema.Boolean, message: ShelfMessage }).make({
+  init: () => true,
+  update: ($) => !$.model,
+  view: (h, shown) =>
+    h.col.children(
+      h.row.on("press", ShelfMessage.PressedToggle()).children(h.text("Toggle")),
+      h.keepAlive((s) => shown && Kept(s, { key: "kept" }))
+    )
 })

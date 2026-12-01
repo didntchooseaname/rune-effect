@@ -28,6 +28,7 @@ export const makeHost = (transport: Transport): {
   const root = new RuneNode(ROOT, "view")
   const nodes = new Map<number, RuneNode>([[ROOT, root]])
   const removed = new Set<RuneNode>()
+  const containers = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
     nodes.set(n.id, n)
@@ -87,6 +88,7 @@ export const makeHost = (transport: Transport): {
     createContainer() {
       const n = new RuneNode(nextId++, undefined, "container")
       nodes.set(n.id, n)
+      containers.add(n)
       transport.createContainer(n.id)
       return n
     },
@@ -129,6 +131,14 @@ export const makeHost = (transport: Transport): {
     commit() {
       for (const n of removed) if (n.parent === undefined) forget(n)
       removed.clear()
+      // The renderer makes a new container for each park and never reuses one, so an empty
+      // container holds nothing it will ask for again.
+      for (const n of containers) {
+        if (n.first !== undefined) continue
+        containers.delete(n)
+        nodes.delete(n.id)
+        transport.releaseContainer(n.id)
+      }
       transport.commit()
     },
     head(head: { readonly title?: string | undefined } | undefined) {
