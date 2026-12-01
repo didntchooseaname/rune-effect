@@ -72,6 +72,30 @@ fn the_number_field_steps_with_buttons_and_arrow_keys_and_clamps() {
 }
 
 #[test]
+fn the_price_field_writes_and_reads_euros_as_german_does() {
+    let mut rt = forms();
+    reveal(&mut rt, "price-state");
+    assert_eq!(text(&rt, "price").as_deref(), Some("1.234,50\u{a0}€"));
+    tap(&mut rt, "price-inc");
+    assert_eq!(text(&rt, "price-state").as_deref(), Some("Stored as 1235"));
+    assert_eq!(text(&rt, "price").as_deref(), Some("1.235,00\u{a0}€"));
+    tap(&mut rt, "price");
+    rt.key(KeyEvent { key: Key::Command('a'), mods: Mods { cmd: true, ..Mods::default() } });
+    settle(&mut rt);
+    for c in ["1", "2", ",", "5"] {
+        typed(&mut rt, c);
+    }
+    assert_eq!(text(&rt, "price-state").as_deref(), Some("Stored as 12.5"), "the comma is the decimal separator");
+    typed(&mut rt, "x");
+    assert_eq!(text(&rt, "price").as_deref(), Some("12,5"), "a letter is refused");
+    typed(&mut rt, ",");
+    assert_eq!(text(&rt, "price").as_deref(), Some("12,5"), "so is a second decimal separator");
+    key(&mut rt, Key::Up);
+    assert_eq!(text(&rt, "price-state").as_deref(), Some("Stored as 13"));
+    assert_eq!(text(&rt, "price").as_deref(), Some("13,00\u{a0}€"), "a step shows the value in the format");
+}
+
+#[test]
 fn the_code_field_moves_to_the_next_slot_as_digits_arrive() {
     let mut rt = forms();
     reveal(&mut rt, "code-state");

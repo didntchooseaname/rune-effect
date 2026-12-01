@@ -7,6 +7,7 @@ import { button, card } from "./ui.ts"
 const FormsMessage = UiSchema.TaggedEnum({
   UpdatedEmailInput: { value: Schema.String },
   UpdatedQuantityField: { value: Schema.NullOr(Schema.Number) },
+  UpdatedPriceField: { value: Schema.NullOr(Schema.Number) },
   UpdatedCodeField: { value: Schema.String },
   CompletedCodeField: {},
   ToggledGiftSwitch: { checked: Schema.Boolean },
@@ -20,6 +21,7 @@ export const Forms = Rune.component({
   model: Schema.Struct({
     email: Schema.String,
     quantity: Schema.NullOr(Schema.Number),
+    price: Schema.NullOr(Schema.Number),
     code: Schema.String,
     verified: Schema.Boolean,
     gift: Schema.Boolean,
@@ -27,10 +29,11 @@ export const Forms = Rune.component({
   }),
   message: FormsMessage
 }).make({
-  init: () => ({ email: "", quantity: 1, code: "", verified: false, gift: false, saved: "" }),
+  init: () => ({ email: "", quantity: 1, price: 1234.5, code: "", verified: false, gift: false, saved: "" }),
   update: {
     UpdatedEmailInput: ($, m) => $.evolve({ email: () => m.value }),
     UpdatedQuantityField: ($, m) => $.evolve({ quantity: () => m.value }),
+    UpdatedPriceField: ($, m) => $.evolve({ price: () => m.value }),
     UpdatedCodeField: ($, m) => $.evolve({ code: () => m.value, verified: () => false }),
     CompletedCodeField: ($) => $.evolve({ verified: () => true }),
     ToggledGiftSwitch: ($, m) => $.evolve({ gift: () => m.checked }),
@@ -95,6 +98,7 @@ export const Forms = Rune.component({
       }),
       card(h, "NUMBER FIELD").children(
         NumberField(h, {
+          key: "quantity",
           props: { value: model.quantity, min: 1, max: 9, name: "quantity", form: "order-form" },
           onEmit: { Updated: ({ value }) => FormsMessage.UpdatedQuantityField({ value }), Committed: () => undefined },
           view: (n) =>
@@ -106,6 +110,21 @@ export const Forms = Rune.component({
                 n.increment({ element: button(h, "quantity-inc") }).children(h.text("+"))
               ),
               h.text.style({ id: "quantity-state", color: "text-secondary", size: 11 }).children(`Ordering ${n.value ?? "none"}`)
+            )
+        }),
+        NumberField(h, {
+          key: "price",
+          props: { value: model.price, min: 0, step: 0.5, locale: "de-DE", format: { style: "currency", currency: "EUR" } },
+          onEmit: { Updated: ({ value }) => FormsMessage.UpdatedPriceField({ value }), Committed: () => undefined },
+          view: (n) =>
+            n.root(h.row.style({ gap: 8, align: "center" })).children(
+              n.scrubArea({ element: h.text.style({ weight: "medium" }), pixelSensitivity: 8 }).children("Price"),
+              n.group(h.row.style({ gap: 4, align: "center" })).children(
+                n.decrement({ element: button(h, "price-dec") }).children(h.text("-")),
+                n.input(h.input.style({ ...inputStyle, id: "price", w: 110, label: "Price" })),
+                n.increment({ element: button(h, "price-inc") }).children(h.text("+"))
+              ),
+              h.text.style({ id: "price-state", color: "text-secondary", size: 11 }).children(`Stored as ${n.value ?? "none"}`)
             )
         })
       ),
