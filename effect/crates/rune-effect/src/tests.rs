@@ -155,6 +155,19 @@ fn at_places_a_layered_element_at_a_window_point() {
 }
 
 #[test]
+fn an_input_with_focus_handlers_still_takes_typing() {
+    let mut rt = runtime(r#"el(1, "input", 0, { id: "field", w: 200, h: 30 }, ["input", "focus", "blur"]);"#);
+    let (x, y) = rt.find("field").expect("field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'focus').length"), "1");
+    rt.key(rune::KeyEvent { key: rune::Key::Text("ab".into()), mods: rune::Mods::default() });
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("input", "value")), "ab");
+}
+
+#[test]
 fn scroll_reports_coalesce_until_the_next_poll() {
     let mut s = crate::scrolls::Scrolls::default();
     let pos = |y: f32| {
