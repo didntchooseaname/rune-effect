@@ -27,6 +27,7 @@ publish = false
 
 [dependencies]
 rune-effect.workspace = true
+rune-effect-platform.workspace = true
 
 [build-dependencies]
 rune-effect-build = { path = "../../crates/rune-effect-build" }
@@ -36,16 +37,19 @@ rune-effect-build = { path = "../../crates/rune-effect-build" }
 }
 `,
   "src/main.rs": `fn main() {
-    rune_effect::run(rune_effect::bundled_app!("${title}", (480.0, 360.0)));
+    rune_effect::run(
+        rune_effect::bundled_app!("${title}", (480.0, 360.0)).natives(std::rc::Rc::new(rune_effect_platform::install)),
+    );
 }
 `,
-  "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/ui-rune": "workspace:*" } }, null, 2)}
+  "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/platform-rune": "workspace:*", "@effect/ui-rune": "workspace:*" } }, null, 2)}
 `,
   "app/main.ts": `import { Effect } from "effect"
+import { RuneDevTools } from "@effect/platform-rune"
 import { RuneHost } from "@effect/ui-rune"
 import { App } from "./App.ts"
 
-RuneHost.run(App, {}).pipe(Effect.runFork)
+RuneHost.run(App, {}).pipe(Effect.provide(RuneDevTools.layerDev()), Effect.runFork)
 `,
   "app/App.ts": `import { Schema } from "effect"
 import { UiSchema } from "effect/ui"

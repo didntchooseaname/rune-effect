@@ -22,9 +22,11 @@ pub fn bundle(entry: &str, out: &str) {
     let mut cmd = Command::new(&bun);
     cmd.current_dir(&workspace).arg(workspace.join("tools/bundle/build.ts")).arg(&entry_path).arg(&target);
     let release = std::env::var("PROFILE").is_ok_and(|p| p == "release");
-    if std::env::var_os("RUNE_EFFECT_DEV").is_some() {
+    // Debug builds get development bundles (Effect UI's checks, DevTools); RUNE_EFFECT_DEV=0/1 overrides.
+    let dev = std::env::var("RUNE_EFFECT_DEV").map_or(!release, |v| v != "0");
+    if dev {
         cmd.arg("--dev");
-    } else if release {
+    } else {
         cmd.arg("--minify");
     }
     match cmd.status() {

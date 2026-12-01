@@ -1,9 +1,9 @@
 use rune::{App, Env, Key, KeyEvent, Mods};
-use rune_effect::{ClockMode, Options};
+use rune_effect::ClockMode;
 
 fn runtime() -> rune::Runtime<rune_effect::EffectUi> {
     let mut app = super::app();
-    app.options = Options { clock: ClockMode::Manual, ..Options::default() };
+    app.options.clock = ClockMode::Manual;
     let mut rt = App::new(rune_effect::spec(app)).headless_runtime((420.0, 320.0), Env::new(false, 1.0));
     rt.frame(0.0);
     assert_eq!(rt.state.error(), None);

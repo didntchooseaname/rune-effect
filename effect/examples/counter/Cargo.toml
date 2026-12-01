@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 rune.workspace = true
 rune-effect.workspace = true
+rune-effect-platform.workspace = true
 
 [build-dependencies]
 rune-effect-build = { path = "../../crates/rune-effect-build" }

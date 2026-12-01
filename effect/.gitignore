@@ -45,3 +45,4 @@ Thumbs.db
 *.log
 coverage/
 .cache/
+.mcp.json

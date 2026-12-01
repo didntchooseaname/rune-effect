@@ -944,6 +944,7 @@ dependencies = [
  "rune",
  "rune-effect",
  "rune-effect-build",
+ "rune-effect-platform",
 ]
 
 [[package]]
@@ -953,6 +954,7 @@ dependencies = [
  "rune",
  "rune-effect",
  "rune-effect-build",
+ "rune-effect-platform",
 ]
 
 [[package]]

@@ -14,5 +14,8 @@
   },
   "peerDependencies": {
     "effect": "*"
+  },
+  "devDependencies": {
+    "@effect/ui-rune": "workspace:*"
   }
 }
