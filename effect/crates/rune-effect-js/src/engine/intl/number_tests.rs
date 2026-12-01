@@ -107,7 +107,9 @@ fn styles_format_with_locale_affixes() {
     assert_eq!(fmt("en-US", &[("signDisplay", "exceptZero")], -0.0), "0");
     assert_eq!(fmt("en-US", &[("signDisplay", "always")], f64::NAN), "+NaN");
     assert_eq!(fmt("ar-EG", &[], -1.5), "\u{61c}-\u{661}\u{66b}\u{665}");
-    assert!(matches!(NumberFormat::new("en-US", &Data::map([("style", Data::str("unit"))])), Err(Error::Range(_))));
+    assert!(matches!(NumberFormat::new("en-US", &Data::map([("style", Data::str("unit"))])), Err(Error::Type(_))));
+    let parsec = Data::map([("style", Data::str("unit")), ("unit", Data::str("parsec"))]);
+    assert!(matches!(NumberFormat::new("en-US", &parsec), Err(Error::Range(_))));
 }
 
 #[test]

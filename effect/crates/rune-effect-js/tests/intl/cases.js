@@ -171,6 +171,25 @@ globalThis.intlCases = () => {
     run(`toLocaleString ${locale}`, () => (1234.5).toLocaleString(locale, { style: "currency", currency: "EUR" }))
   }
   run("nf unit", () => new Intl.NumberFormat("en-US", { style: "unit", unit: "meter" }).format(1))
+  const unitNames = ["meter", "kilometer", "foot", "mile", "kilogram", "pound", "liter", "gallon", "hectare", "hour", "week", "year", "percent"]
+  for (const locale of locales) {
+    for (const unitDisplay of ["short", "narrow", "long"]) {
+      // ICU4X has percent symbols but no percent names.
+      const shown = unitDisplay === "long" ? unitNames.filter((unit) => unit !== "percent") : unitNames
+      run(`nf unit ${locale} ${unitDisplay}`, () =>
+        shown.map((unit) => {
+          const nf = new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay })
+          return [1, 2, -1234.5].map((v) => nf.format(v))
+        }))
+    }
+    run(`nf unit parts ${locale}`, () => new Intl.NumberFormat(locale, { style: "unit", unit: "kilogram", unitDisplay: "long" }).formatToParts(-1234.5))
+    run(`nf unit resolved ${locale}`, () => new Intl.NumberFormat(locale, { style: "unit", unit: "liter" }).resolvedOptions())
+  }
+  run("nf unit unsupported", () => new Intl.NumberFormat("en-US", { style: "unit", unit: "celsius" }).format(1))
+  run("nf unit compound", () => new Intl.NumberFormat("en-US", { style: "unit", unit: "kilometer-per-hour" }).format(1))
+  run("nf unit percent long", () => new Intl.NumberFormat("en-US", { style: "unit", unit: "percent", unitDisplay: "long" }).format(1))
+  run("nf unit invalid", () => new Intl.NumberFormat("en-US", { style: "unit", unit: "parsec" }))
+  run("nf unit missing", () => new Intl.NumberFormat("en-US", { style: "unit" }))
   run("nf missing currency", () => new Intl.NumberFormat("en-US", { style: "currency" }))
   run("nf bad currency", () => new Intl.NumberFormat("en-US", { style: "currency", currency: "US" }))
   run("nf numbering", () => new Intl.NumberFormat("en-US-u-nu-arab").format(123.5))
@@ -262,5 +281,51 @@ globalThis.intlCases = () => {
   }
   run("kit week start", () =>
     ["en-US-u-fw-mon", "fr-FR-u-fw-sun"].map((t) => new Intl.Locale(Intl.DateTimeFormat.supportedLocalesOf(t)[0]).getWeekInfo().firstDay))
+
+  // What NumberField reads to show, read and type a format: the parts of the numbers it samples
+  // for separators and labels, the locale's digits and its decimal separator.
+  const kitNumbers = [1111111.1, 11111.1, 0, 1, 2, 3, 5, 6, 7, 11, 21, 100, 0.02, 1.01, 1.5, 1.49, 1e6, -1234.5]
+  const kitFormats = {
+    plain: {},
+    eur: { style: "currency", currency: "EUR" },
+    usdAccounting: { style: "currency", currency: "USD", currencySign: "accounting" },
+    percent: { style: "percent", maximumFractionDigits: 1 },
+    always: { signDisplay: "always", minimumFractionDigits: 2 },
+    noGrouping: { useGrouping: false, maximumFractionDigits: 2 },
+    kilogram: { style: "unit", unit: "kilogram" },
+    literLong: { style: "unit", unit: "liter", unitDisplay: "long" },
+    meterNarrow: { style: "unit", unit: "meter", unitDisplay: "narrow" },
+    hourLong: { style: "unit", unit: "hour", unitDisplay: "long" },
+    percentUnit: { style: "unit", unit: "percent" }
+  }
+  for (const locale of [...locales, "fa-IR", "de-CH", "hi-IN"]) {
+    for (const [key, options] of Object.entries(kitFormats)) {
+      const nf = new Intl.NumberFormat(locale, options)
+      run(`kit nf parts ${locale} ${key}`, () => kitNumbers.map((v) => nf.formatToParts(v)))
+      run(`kit nf resolved ${locale} ${key}`, () => nf.resolvedOptions())
+    }
+    run(`kit nf digits ${locale}`, () => new Intl.NumberFormat(locale, { useGrouping: false }).format(9876543210))
+    run(`kit nf decimal ${locale}`, () => new Intl.NumberFormat(locale, { useGrouping: false }).formatToParts(0.1))
+  }
+  run("kit nf rounded", () =>
+    new Intl.NumberFormat("en-US", { style: "currency", currency: "EUR", useGrouping: false, signDisplay: "auto" }).format(12.345))
+
+  // What the pickers' filters compare: search collation at base strength without punctuation.
+  const searchPairs = [
+    ["Crème", "creme"], ["É", "e"], ["ö", "o"], ["å", "a"], ["ä", "a"], ["ß", "ss"], ["ñ", "n"], ["ø", "o"],
+    ["æ", "ae"], ["ł", "l"], ["ı", "i"], ["İ", "i"], ["ch", "c"], ["-", ""], [".", ""], [" ", ""], ["co-op", "coop"],
+    ["é", "é"], ["か", "カ"], ["ｶ", "カ"], ["Ａ", "a"], ["ü", "u"], ["ü", "y"], ["œ", "oe"], ["Ö", "ö"]
+  ]
+  const searchOptions = {
+    base: { usage: "search", sensitivity: "base", ignorePunctuation: true },
+    accent: { usage: "search", sensitivity: "accent", ignorePunctuation: true }
+  }
+  for (const locale of [...locales, "sv-SE", "da-DK", "es-ES", "tr-TR", "fi-FI"]) {
+    for (const [key, options] of Object.entries(searchOptions)) {
+      const c = new Intl.Collator(locale, options)
+      run(`kit col ${locale} ${key}`, () => searchPairs.map(([x, y]) => c.compare(x, y) === 0))
+      run(`kit col resolved ${locale} ${key}`, () => c.resolvedOptions())
+    }
+  }
   return out
 }
