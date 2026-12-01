@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -22,15 +23,44 @@ pub(crate) struct Inbox {
     queue: Mutex<Vec<(u64, Outcome)>>,
     ready: Condvar,
     waker: Mutex<Option<Waker>>,
+    pub(crate) stopped: AtomicBool,
 }
 
 impl Inbox {
     fn push(&self, id: u64, outcome: Outcome) {
         self.queue.lock().unwrap().push((id, outcome));
         self.ready.notify_all();
+        self.wake_host();
+    }
+
+    fn wake_host(&self) {
         if let Some(w) = self.waker.lock().unwrap().as_ref() {
             w();
         }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// Stops an engine from another thread: a running script throws at its next interrupt check,
+/// later entries fail with `EngineError::Stopped`, and `wait_async` returns.
+#[derive(Clone)]
+pub struct Stopper(pub(crate) Arc<Inbox>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        self.0.stopped.store(true, Ordering::SeqCst);
+        // Under the queue lock, so a `wait` that has not started waiting yet sees the flag.
+        let queue = self.0.queue.lock().unwrap();
+        self.0.ready.notify_all();
+        drop(queue);
+        self.0.wake_host();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.is_stopped()
     }
 }
 
@@ -93,6 +123,9 @@ impl Pending {
         let queue = self.inbox.queue.lock().unwrap();
         if !queue.is_empty() {
             return true;
+        }
+        if self.inbox.is_stopped() {
+            return false;
         }
         let (queue, _) = self.inbox.ready.wait_timeout(queue, timeout).unwrap();
         !queue.is_empty()

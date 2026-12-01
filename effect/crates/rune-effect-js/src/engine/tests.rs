@@ -173,3 +173,35 @@ fn a_dropped_completer_rejects_its_promise() {
     let why: String = e.enter(|ctx| ctx.eval("why")).unwrap();
     assert_eq!(why, "operation dropped");
 }
+
+#[test]
+fn a_stopper_interrupts_a_running_script_and_wakes_a_waiting_loop() {
+    let e = Engine::new(EngineOptions {
+        clock: ClockMode::Manual,
+        entry_budget: Duration::from_secs(3600),
+        ..Default::default()
+    })
+    .unwrap();
+    let stopper = e.stopper();
+    let later = stopper.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        later.stop();
+    });
+    let err = e.enter(|ctx| ctx.eval::<(), _>("for (;;) {}")).unwrap_err();
+    assert_eq!(err, EngineError::Stopped);
+    t.join().unwrap();
+    assert!(e.is_stopped() && stopper.is_stopped());
+    assert_eq!(e.enter(|ctx| ctx.eval::<i32, _>("1")).unwrap_err(), EngineError::Stopped);
+
+    let idle = engine();
+    let stopper = idle.stopper();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        stopper.stop();
+    });
+    let started = std::time::Instant::now();
+    assert!(!idle.wait_async(Duration::from_secs(30)));
+    assert!(started.elapsed() < Duration::from_secs(10), "wait_async returned when stopped");
+    t.join().unwrap();
+}
