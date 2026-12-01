@@ -6,6 +6,7 @@ import { TestClock } from "effect/testing"
 import { UiSchema } from "effect/ui"
 import { AlertDialog } from "../src/AlertDialog.ts"
 import { DirectionProvider } from "../src/DirectionProvider.ts"
+import { Popover } from "../src/Popover.ts"
 import { Tooltip } from "../src/Tooltip.ts"
 
 const wait = (ms: number) => Effect.andThen(TestClock.adjust(`${ms} millis`), RuneTest.settle)
@@ -158,5 +159,101 @@ describe("Tooltip", () => {
       yield* t.emitTo(trigger, "blur")
       yield* t.emitTo(trigger, "focus")
       expect(t.text("requests")).toBe("open close 0")
+    }).pipe(Effect.scoped))
+})
+
+const HoverMessage = UiSchema.TaggedEnum({
+  RequestedOpenPopover: { triggerId: Schema.NullOr(Schema.String), reason: Schema.String },
+  RequestedClosePopover: { reason: Schema.String }
+})
+
+const Hover = Rune.component({
+  name: "Hover",
+  model: Schema.Struct({ open: Schema.Boolean, trigger: Schema.NullOr(Schema.String), log: Schema.Array(Schema.String) }),
+  message: HoverMessage
+}).make({
+  init: () => ({ open: false, trigger: null, log: [] }),
+  update: {
+    RequestedOpenPopover: ($, { reason, triggerId }) =>
+      $.evolve({ open: true, trigger: triggerId, log: (l) => [...l, `open:${triggerId}:${reason}`] }),
+    RequestedClosePopover: ($, { reason }) => $.evolve({ open: false, log: (l) => [...l, `close:${reason}`] })
+  },
+  view: (h, model) =>
+    Popover(h, {
+      props: { open: model.open, triggerId: model.trigger, modal: true, id: "card" },
+      onEmit: {
+        RequestedOpen: ({ reason, triggerId }) => HoverMessage.RequestedOpenPopover({ triggerId, reason }),
+        RequestedClose: ({ reason }) => HoverMessage.RequestedClosePopover({ reason })
+      },
+      view: (popover) =>
+        h.col.children(
+          popover.trigger({ element: h.row.style({ id: "a" }), openOnHover: true }),
+          popover.trigger({ element: h.row.style({ id: "b" }), openOnHover: true, closeDelay: 100 }),
+          popover.trigger({ element: h.row.style({ id: "c" }) }),
+          popover.portal(h.view)?.children(popover.positioner(h.view.style({ id: "positioner" })).children(popover.popup(h.col))),
+          h.text.style({ id: "log" }).children(`${popover.openReason} ${model.log.join(" ")}`)
+        )
+    })
+})
+
+describe("Popover hover", () => {
+  it.effect("opens after the delay, never modal, and closes when the pointer leaves", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Hover, {})
+      yield* t.emitTo(t.find("a")!, "hover", { inside: true })
+      yield* wait(200)
+      expect(t.find("positioner")).toBeUndefined()
+      yield* wait(100)
+      expect(t.prop("positioner", "modal")).toBe(false)
+      expect(t.prop("positioner", "anchor")).toBe("a")
+      yield* t.emitTo(t.find("a")!, "hover", { inside: false })
+      expect(t.find("positioner")).toBeUndefined()
+      yield* t.emitTo(t.find("c")!, "hover", { inside: true })
+      yield* wait(400)
+      expect(t.find("positioner")).toBeUndefined()
+      expect(t.text("log")).toBe("null open:a:trigger-hover close:trigger-hover")
+    }).pipe(Effect.scoped))
+
+  it.effect("moves to another hovered trigger and holds open while the pointer is on the popup", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Hover, {})
+      yield* t.emitTo(t.find("b")!, "hover", { inside: true })
+      yield* wait(300)
+      yield* t.emitTo(t.find("b")!, "hover", { inside: false })
+      yield* t.emitTo(t.find("a")!, "hover", { inside: true })
+      expect(t.prop("positioner", "anchor")).toBe("a")
+      yield* t.emitTo(t.find("a")!, "hover", { inside: false })
+      expect(t.find("positioner")).toBeUndefined()
+      yield* t.emitTo(t.find("b")!, "hover", { inside: true })
+      yield* wait(300)
+      yield* t.emitTo(t.find("b")!, "hover", { inside: false })
+      yield* t.emitTo(t.find("positioner")!, "hover", { inside: true })
+      yield* wait(200)
+      expect(t.find("positioner")).toBeDefined()
+      yield* t.emitTo(t.find("positioner")!, "hover", { inside: false })
+      yield* wait(100)
+      expect(t.find("positioner")).toBeUndefined()
+      expect(t.text("log")).toBe(
+        "null open:b:trigger-hover open:a:trigger-hover close:trigger-hover open:b:trigger-hover close:trigger-hover"
+      )
+    }).pipe(Effect.scoped))
+
+  it.effect("keeps a popover a press reaches during the grace period open, as a press would", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Hover, {})
+      yield* t.emitTo(t.find("a")!, "hover", { inside: true })
+      yield* wait(300)
+      yield* t.press("a")
+      expect(t.text("log")).toBe("trigger-press open:a:trigger-hover")
+      expect(t.prop("positioner", "modal")).toBe(true)
+      yield* t.emitTo(t.find("a")!, "hover", { inside: false })
+      expect(t.find("positioner")).toBeDefined()
+      yield* t.press("a")
+      expect(t.find("positioner")).toBeUndefined()
+      yield* t.emitTo(t.find("a")!, "hover", { inside: true })
+      yield* wait(300)
+      yield* wait(500)
+      yield* t.press("a")
+      expect(t.find("positioner")).toBeUndefined()
     }).pipe(Effect.scoped))
 })

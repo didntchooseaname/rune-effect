@@ -27,3 +27,20 @@ fn the_alert_dialog_focuses_cancel_and_ignores_a_press_outside() {
     tap(&mut rt, "discard-confirm");
     assert_eq!(text(&rt, "draft-state").as_deref(), Some("Draft discarded"));
 }
+
+#[test]
+fn the_popover_opens_on_hover_and_stays_open_while_the_pointer_is_on_it() {
+    let mut rt = overlays();
+    let (x, y) = rt.find("shortcuts-trigger").expect("trigger");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    let trigger = find(&rt, "shortcuts-trigger").expect("trigger").rect;
+    let popup = find(&rt, "shortcuts-popup").expect("the popover opened on hover").rect;
+    assert!(popup[1] >= trigger[1] + trigger[3] - 0.5, "below the trigger: {trigger:?} {popup:?}");
+    rt.pointer_move(popup[0] + 20.0, popup[1] + 20.0);
+    settle(&mut rt);
+    assert!(find(&rt, "shortcuts-popup").is_some(), "the pointer on the popup holds it open");
+    rt.pointer_move(580.0, 500.0);
+    settle(&mut rt);
+    assert!(find(&rt, "shortcuts-popup").is_none(), "closed once the pointer left both");
+}
