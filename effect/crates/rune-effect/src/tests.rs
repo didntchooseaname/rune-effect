@@ -266,6 +266,6 @@ mod window_events {
         for _ in 0..4 {
             rt.frame(0.05);
         }
-        assert_eq!(seen(&rt), "resize appearance reducedmotion");
+        assert_eq!(seen(&rt), "resize appearance reducedmotion keyboard");
     }
 }

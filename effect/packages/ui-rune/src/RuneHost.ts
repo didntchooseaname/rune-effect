@@ -150,7 +150,9 @@ export const makeHost = (transport: Transport): {
 
 const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents => {
   const listeners = new Map<string, Set<(payload: any, preventDefault: () => void) => void>>()
+  const last = new Map<string, any>()
   transport.listen((event, payload) => {
+    if (event !== "keydown") last.set(event, { ...(payload as object), defaultPrevented: false })
     let prevented = false
     const preventDefault = () => {
       prevented = true
@@ -166,7 +168,8 @@ const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents =
       set.add(listener)
       listeners.set(event, set)
       return () => void set.delete(listener)
-    }
+    },
+    last: (event) => last.get(event)
   }
 }
 

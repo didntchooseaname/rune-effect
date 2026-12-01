@@ -1,14 +1,15 @@
 import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
-import { DirectionProvider, NavigationLinks, RadioGroup, Slider } from "@effect/ui-rune-kit"
+import { DirectionProvider, NavigationLinks, RadioGroup, Slider, VirtualKeyboard } from "@effect/ui-rune-kit"
 import { button, card } from "./ui.ts"
 
 const LayoutMessage = UiSchema.TaggedEnum({
   ToggledDirection: {},
   PickedAlignRadioGroup: { value: Schema.String },
   MovedBalanceSlider: { value: Schema.Number },
-  PressedSectionLink: { section: Schema.String }
+  PressedSectionLink: { section: Schema.String },
+  MovedKeyboard: { inset: Schema.Number }
 })
 
 const sections = ["overview", "guides", "reference"]
@@ -17,16 +18,18 @@ const aligns = ["start", "middle", "end"].map((value) => ({ value }))
 
 export const Layout = Rune.component({
   name: "Layout",
-  model: Schema.Struct({ rtl: Schema.Boolean, align: Schema.String, balance: Schema.Number, section: Schema.String }),
+  model: Schema.Struct({ rtl: Schema.Boolean, align: Schema.String, balance: Schema.Number, section: Schema.String, keyboard: Schema.Number }),
   message: LayoutMessage
 }).make({
-  init: () => ({ rtl: true, align: "start", balance: 50, section: "overview" }),
+  init: () => ({ rtl: true, align: "start", balance: 50, section: "overview", keyboard: 0 }),
   update: {
     ToggledDirection: ($) => $.evolve({ rtl: (rtl) => !rtl }),
     PickedAlignRadioGroup: ($, { value }) => $.evolve({ align: value }),
     MovedBalanceSlider: ($, { value }) => $.evolve({ balance: value }),
-    PressedSectionLink: ($, { section }) => $.evolve({ section })
+    PressedSectionLink: ($, { section }) => $.evolve({ section }),
+    MovedKeyboard: ($, { inset }) => $.evolve({ keyboard: inset })
   },
+  subscriptions: () => [VirtualKeyboard.TrackKeyboard((band) => LayoutMessage.MovedKeyboard({ inset: band?.inset ?? 0 }))],
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
       card(h, "NAVIGATION LINKS").children(
@@ -46,6 +49,12 @@ export const Layout = Rune.component({
             )
         }),
         h.text.style({ id: "section-state", size: 11, color: "text-secondary" }).children(`Showing ${model.section}`)
+      ),
+      card(h, "VIRTUAL KEYBOARD").children(
+        h.text.style({ id: "keyboard-state", color: "text-secondary" }).children(
+          model.keyboard === 0 ? "No software keyboard" : `The keyboard covers ${model.keyboard} points`
+        ),
+        h.view.style({ id: "keyboard-room", h: model.keyboard })
       ),
       card(h, "DIRECTION PROVIDER").children(
         button(h, "direction-toggle").on("press", LayoutMessage.ToggledDirection()).children(

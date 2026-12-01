@@ -46,3 +46,16 @@ fn arrow_keys_move_between_navigation_links_and_stop_at_the_ends() {
     key(&mut rt, Key::Down);
     assert!(find(&rt, "section-guides").is_some_and(|e| e.focused), "a horizontal list keeps Down to itself");
 }
+
+#[test]
+fn the_keyboard_band_follows_the_software_keyboard() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-layout");
+    assert_eq!(text(&rt, "keyboard-state").as_deref(), Some("No software keyboard"));
+    rt.set_keyboard_inset(280.0);
+    crate::tests::settle(&mut rt);
+    assert_eq!(text(&rt, "keyboard-state").as_deref(), Some("The keyboard covers 280 points"));
+    rt.set_keyboard_inset(0.0);
+    crate::tests::settle(&mut rt);
+    assert_eq!(text(&rt, "keyboard-state").as_deref(), Some("No software keyboard"));
+}

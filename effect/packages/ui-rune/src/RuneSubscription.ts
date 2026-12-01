@@ -18,11 +18,19 @@ export interface ReducedMotionPayload {
   readonly reduce: boolean
 }
 
+/** The window's content size and the points a software keyboard covers at its bottom (0 without one). */
+export interface KeyboardPayload {
+  readonly inset: number
+  readonly width: number
+  readonly height: number
+}
+
 export interface WindowEvents {
   readonly keydown: Rune.KeyPayload
   readonly resize: ResizePayload
   readonly appearance: AppearancePayload
   readonly reducedmotion: ReducedMotionPayload
+  readonly keyboard: KeyboardPayload
 }
 
 export type GlobalPayload<P> = P & { readonly defaultPrevented: boolean }
@@ -32,6 +40,8 @@ export interface GlobalEvents {
     event: K,
     listener: (payload: GlobalPayload<WindowEvents[K]>, preventDefault: () => void) => void
   ) => () => void
+  /** The last payload of a window event that carries a state (all but `keydown`), if one came. */
+  readonly last?: <K extends keyof WindowEvents>(event: K) => GlobalPayload<WindowEvents[K]> | undefined
 }
 
 const silent: GlobalEvents = { listen: () => () => {} }
@@ -59,8 +69,9 @@ const listenFor = <K extends keyof WindowEvents, Msg>(
     "@effect/ui-rune/window",
     event,
     { handler, preventDefault: options?.preventDefault },
-    (context, { drawn, emit, enter, fail }) =>
-      Context.get(context, GlobalEvents).listen(event, (payload, preventDefault) =>
+    (context, { drawn, emit, enter, fail }) => {
+      const events = Context.get(context, GlobalEvents)
+      const deliver = (payload: GlobalPayload<WindowEvents[K]>, preventDefault: () => void) =>
         enter((latest) => {
           if (input && !drawn()) return
           try {
@@ -72,7 +83,17 @@ const listenFor = <K extends keyof WindowEvents, Msg>(
           } catch (error) {
             fail(Cause.die(error))
           }
-        }))
+        })
+      const close = events.listen(event, deliver)
+      return {
+        close,
+        // A state event sends the current state to a listener that starts after it came.
+        start: () => {
+          const last = input ? undefined : events.last?.(event)
+          if (last !== undefined) deliver(last, () => {})
+        }
+      }
+    }
   )
 }
 
@@ -96,6 +117,11 @@ export const onAppearance = <Msg>(
 export const onReducedMotion = <Msg>(
   handler: View.Handler<Msg, GlobalPayload<ReducedMotionPayload>>
 ): Subscription.Subscription<Msg> => listenFor("reducedmotion", handler)
+
+/** The window's size and the software keyboard's inset, on start and whenever either changes. */
+export const onKeyboard = <Msg>(
+  handler: View.Handler<Msg, GlobalPayload<KeyboardPayload>>
+): Subscription.Subscription<Msg> => listenFor("keyboard", handler)
 
 /** Keyboard shortcuts; matching keys are prevented by default. */
 export const shortcuts = <const Rows extends ReadonlyArray<RuneKeyboard.Shortcut<unknown>>>(
