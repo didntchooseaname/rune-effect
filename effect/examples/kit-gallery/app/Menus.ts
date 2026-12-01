@@ -9,23 +9,28 @@ import { NavigationMenu } from "@effect/ui-rune-kit/NavigationMenu"
 import { PreviewCard } from "@effect/ui-rune-kit/PreviewCard"
 import { button, card } from "./ui.ts"
 
-const Msg = UiSchema.TaggedEnum({
-  Open: { menu: Schema.String, open: Schema.Boolean },
-  Picked: { value: Schema.String, checked: Schema.NullOr(Schema.Boolean) },
-  Navigate: { value: Schema.NullOr(Schema.String) }
+// The page draws several menus and overlays, so a message names which one with `menu`.
+const MenusMessage = UiSchema.TaggedEnum({
+  RequestedOpenMenu: { menu: Schema.String },
+  RequestedCloseMenu: { menu: Schema.String },
+  PickedMenuItem: { value: Schema.String, checked: Schema.NullOr(Schema.Boolean) },
+  RequestedOpenNavigationMenu: { value: Schema.String },
+  RequestedCloseNavigationMenu: {}
 })
 
 const on = (menu: string) => (e: MenuEvents) =>
   e._tag === "RequestedOpen"
-    ? Msg.Open({ menu, open: true })
+    ? MenusMessage.RequestedOpenMenu({ menu })
     : e._tag === "RequestedClose"
-    ? Msg.Open({ menu, open: false })
+    ? MenusMessage.RequestedCloseMenu({ menu })
     : e._tag === "Picked"
-    ? Msg.Picked({ value: e.value, checked: e.checked ?? null })
+    ? MenusMessage.PickedMenuItem({ value: e.value, checked: e.checked ?? null })
     : undefined
 
-const opened = (what: string) => (e: { readonly _tag: "RequestedOpen" | "RequestedClose" }) =>
-  Msg.Open({ menu: what, open: e._tag === "RequestedOpen" })
+const opened = (menu: string) => ({
+  RequestedOpen: () => MenusMessage.RequestedOpenMenu({ menu }),
+  RequestedClose: () => MenusMessage.RequestedCloseMenu({ menu })
+})
 
 const popup = (h: Rune.H<any>, id: string) =>
   h.col.style({ id, pad: 4, gap: 1, radius: 8, fill: "card", border: "card-border", minW: 160 })
@@ -43,19 +48,16 @@ const panels: Record<string, ReadonlyArray<string>> = { products: ["Editor", "Ru
 export const Menus = Rune.component({
   name: "Menus",
   model: Schema.Struct({ open: Schema.Array(Schema.String), pinned: Schema.Boolean, last: Schema.String, nav: Schema.NullOr(Schema.String) }),
-  message: Msg
+  message: MenusMessage
 }).make({
   init: () => ({ open: [], pinned: false, last: "", nav: null }),
   update: {
-    Open: ($, m) =>
-      $.evolve({
-        open: (o) =>
-          m.open
-            ? [...o.filter((x) => x !== m.menu), m.menu]
-            : o.filter((x) => x !== m.menu && !(m.menu === "actions" && x === "share"))
-      }),
-    Picked: ($, m) => $.evolve({ pinned: (p) => (m.value === "pin" ? m.checked === true : p), last: () => m.value }),
-    Navigate: ($, m) => $.evolve({ nav: () => m.value })
+    RequestedOpenMenu: ($, { menu }) => $.evolve({ open: (o) => [...o.filter((x) => x !== menu), menu] }),
+    RequestedCloseMenu: ($, { menu }) =>
+      $.evolve({ open: (o) => o.filter((x) => x !== menu && !(menu === "actions" && x === "share")) }),
+    PickedMenuItem: ($, { checked, value }) => $.evolve({ pinned: (p) => (value === "pin" ? checked === true : p), last: value }),
+    RequestedOpenNavigationMenu: ($, { value }) => $.evolve({ nav: value }),
+    RequestedCloseNavigationMenu: ($) => $.evolve({ nav: null })
   },
   view: (h, model) => {
     const isOpen = (m: string) => model.open.includes(m)
@@ -64,7 +66,10 @@ export const Menus = Rune.component({
         h.row.style({ gap: 8, align: "center" }).children(
           NavigationMenu(h, {
             props: { value: model.nav },
-            onEmit: (e) => Msg.Navigate({ value: e._tag === "RequestedOpen" ? e.value : null }),
+            onEmit: {
+              RequestedOpen: ({ value }) => MenusMessage.RequestedOpenNavigationMenu({ value }),
+              RequestedClose: () => MenusMessage.RequestedCloseNavigationMenu()
+            },
             view: (nav) =>
               nav.root(h.row.style({ label: "Site" })).children(
                 nav.list(h.row.style({ gap: 2 })).children(

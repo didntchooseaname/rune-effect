@@ -7,17 +7,17 @@ import { Lists } from "./Lists.ts"
 import { Media } from "./Media.ts"
 import { button, card } from "./ui.ts"
 
-const NotifierMsg = UiSchema.TaggedEnum({ Saved: {}, Failed: {} })
+const NotifierMessage = UiSchema.TaggedEnum({ PressedSaveDraft: {}, PressedSync: {} })
 
-const Notifier = Rune.component({ name: "Notifier", model: Schema.Number, message: NotifierMsg }).make({
+const Notifier = Rune.component({ name: "Notifier", model: Schema.Number, message: NotifierMessage }).make({
   init: () => 0,
   update: {
-    Saved: ($) =>
+    PressedSaveDraft: ($) =>
       $.set($.model + 1).send(ToastProvider, {
         _tag: "RequestedAdd",
         toast: { id: `saved-${$.model}`, title: "Saved", description: `Draft ${$.model + 1} is on this device.`, timeout: 2000 }
       }),
-    Failed: ($) =>
+    PressedSync: ($) =>
       $.send(ToastProvider, {
         _tag: "RequestedAdd",
         toast: { id: "failed", title: "Couldn't sync", description: "Try again when you're online.", type: "error", priority: "high", timeout: 0 }
@@ -26,8 +26,8 @@ const Notifier = Rune.component({ name: "Notifier", model: Schema.Number, messag
   view: (h) =>
     card(h, "TOASTS").children(
       h.row.style({ gap: 8 }).children(
-        button(h, "toast-save").on("press", NotifierMsg.Saved()).children(h.text("Save draft")),
-        button(h, "toast-fail").on("press", NotifierMsg.Failed()).children(h.text("Sync"))
+        button(h, "toast-save").on("press", NotifierMessage.PressedSaveDraft()).children(h.text("Save draft")),
+        button(h, "toast-fail").on("press", NotifierMessage.PressedSync()).children(h.text("Sync"))
       ),
       h.text.style({ color: "text-secondary", size: 11 }).children("Hover a toast to keep it; Escape or a swipe right closes it.")
     )
