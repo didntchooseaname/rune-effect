@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use rquickjs::{Ctx, Exception, Function, Object, TypedArray};
 
-use crate::{Level, Shared};
+use super::{Level, Shared};
 
 pub(crate) fn install(ctx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
     let rq = Object::new(ctx.clone())?;
