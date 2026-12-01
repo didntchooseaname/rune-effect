@@ -137,6 +137,8 @@ vocabulary! {
         Dir = "dir",
         Hidden = "hidden",
         Autofocus = "autofocus",
+        Current = "current",
+        DirectionalFocus = "directionalFocus",
     }
 }
 

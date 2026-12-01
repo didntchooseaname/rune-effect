@@ -27,3 +27,22 @@ fn a_right_to_left_slider_rises_with_the_left_arrow() {
     key(&mut rt, Key::Right);
     assert_eq!(text(&rt, "balance-text").as_deref(), Some("Balance 40"));
 }
+
+#[test]
+fn arrow_keys_move_between_navigation_links_and_stop_at_the_ends() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-layout");
+    tap(&mut rt, "section-overview");
+    assert_eq!(text(&rt, "section-state").as_deref(), Some("Showing overview"));
+    assert_eq!(find(&rt, "section-overview").map(|e| e.role), Some("link"));
+    assert!(rt.accessibility_json().to_string().contains("\"page\""), "the current link is announced");
+    key(&mut rt, Key::Right);
+    assert!(find(&rt, "section-guides").is_some_and(|e| e.focused));
+    key(&mut rt, Key::Right);
+    key(&mut rt, Key::Right);
+    assert!(find(&rt, "section-reference").is_some_and(|e| e.focused), "focus stops at the last link");
+    key(&mut rt, Key::Left);
+    assert!(find(&rt, "section-guides").is_some_and(|e| e.focused));
+    key(&mut rt, Key::Down);
+    assert!(find(&rt, "section-guides").is_some_and(|e| e.focused), "a horizontal list keeps Down to itself");
+}

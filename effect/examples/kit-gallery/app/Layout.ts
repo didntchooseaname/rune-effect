@@ -1,30 +1,52 @@
 import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
-import { DirectionProvider, RadioGroup, Slider } from "@effect/ui-rune-kit"
+import { DirectionProvider, NavigationLinks, RadioGroup, Slider } from "@effect/ui-rune-kit"
 import { button, card } from "./ui.ts"
 
 const LayoutMessage = UiSchema.TaggedEnum({
   ToggledDirection: {},
   PickedAlignRadioGroup: { value: Schema.String },
-  MovedBalanceSlider: { value: Schema.Number }
+  MovedBalanceSlider: { value: Schema.Number },
+  PressedSectionLink: { section: Schema.String }
 })
+
+const sections = ["overview", "guides", "reference"]
 
 const aligns = ["start", "middle", "end"].map((value) => ({ value }))
 
 export const Layout = Rune.component({
   name: "Layout",
-  model: Schema.Struct({ rtl: Schema.Boolean, align: Schema.String, balance: Schema.Number }),
+  model: Schema.Struct({ rtl: Schema.Boolean, align: Schema.String, balance: Schema.Number, section: Schema.String }),
   message: LayoutMessage
 }).make({
-  init: () => ({ rtl: true, align: "start", balance: 50 }),
+  init: () => ({ rtl: true, align: "start", balance: 50, section: "overview" }),
   update: {
     ToggledDirection: ($) => $.evolve({ rtl: (rtl) => !rtl }),
     PickedAlignRadioGroup: ($, { value }) => $.evolve({ align: value }),
-    MovedBalanceSlider: ($, { value }) => $.evolve({ balance: value })
+    MovedBalanceSlider: ($, { value }) => $.evolve({ balance: value }),
+    PressedSectionLink: ($, { section }) => $.evolve({ section })
   },
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
+      card(h, "NAVIGATION LINKS").children(
+        NavigationLinks(h, {
+          view: (navigationLinks) =>
+            navigationLinks.root(h.row.style({ label: "Sections" })).children(
+              navigationLinks.list(h.row.style({ gap: 4 })).children(
+                sections.map((section) =>
+                  navigationLinks.item(h.row).children(
+                    navigationLinks.link({
+                      element: h.row.style({ id: `section-${section}`, px: 10, py: 5, radius: 6, hover: "hover", ...(section === model.section ? { fill: "press" } : {}) })
+                        .on("press", LayoutMessage.PressedSectionLink({ section })),
+                      active: section === model.section
+                    }).children(h.text(section[0]!.toUpperCase() + section.slice(1)))
+                  ))
+              )
+            )
+        }),
+        h.text.style({ id: "section-state", size: 11, color: "text-secondary" }).children(`Showing ${model.section}`)
+      ),
       card(h, "DIRECTION PROVIDER").children(
         button(h, "direction-toggle").on("press", LayoutMessage.ToggledDirection()).children(
           h.text(model.rtl ? "Right to left" : "Left to right")

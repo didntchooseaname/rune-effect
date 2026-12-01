@@ -139,6 +139,13 @@ export interface Style {
   readonly hidden?: boolean | undefined
   /** The control a `modal` element focuses when it opens, such as a dialog's Cancel. */
   readonly autofocus?: boolean | undefined
+  /** The current item of a set (ARIA `aria-current`), such as the link to the page shown. */
+  readonly current?: "page" | "step" | "location" | "date" | "time" | "true" | undefined
+  /**
+   * Arrow keys move focus to the nearest focusable element inside in their direction, by
+   * where it sits; every one stays a Tab stop, and focus stops at the edges.
+   */
+  readonly directionalFocus?: boolean | undefined
 }
 
 export interface TextStyle extends Style {

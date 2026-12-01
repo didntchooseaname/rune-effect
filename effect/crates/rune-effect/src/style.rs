@@ -75,6 +75,7 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         Prop::Side => one_of(v, name, &["top", "bottom", "left", "right"]),
         Prop::AnchorAlign => one_of(v, name, &["start", "center", "end"]),
         Prop::Dir => one_of(v, name, &["ltr", "rtl", "auto"]),
+        Prop::Current => one_of(v, name, &["page", "step", "location", "date", "time", "true"]),
         Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor | Prop::ActiveDescendant => match v {
             Data::Str(_) => Ok(()),
             _ => bad("an element id"),
@@ -135,7 +136,8 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         | Prop::Secure
         | Prop::Focused
         | Prop::Hidden
-        | Prop::Autofocus => match v {
+        | Prop::Autofocus
+        | Prop::DirectionalFocus => match v {
             Data::Bool(_) => Ok(()),
             _ => bad("a boolean"),
         },
@@ -511,6 +513,16 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
         Prop::FocusGroup if flag => e.focus_group(),
         Prop::Raise if flag => e.raise(),
         Prop::Autofocus if flag => e.autofocus(),
+        Prop::DirectionalFocus if flag => e.directional_focus(),
+        Prop::Current => match v.as_str() {
+            Some("page") => e.current(rune::Current::Page),
+            Some("step") => e.current(rune::Current::Step),
+            Some("location") => e.current(rune::Current::Location),
+            Some("date") => e.current(rune::Current::Date),
+            Some("time") => e.current(rune::Current::Time),
+            Some("true") => e.current(rune::Current::True),
+            _ => e,
+        },
         Prop::Anchor => {
             p.anchor = v.as_str().map(str::to_owned);
             e
