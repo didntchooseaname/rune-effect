@@ -2,12 +2,49 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { clamp, formField, layout, type LayoutTag, ownId, reading, targets } from "./internal/parts.ts"
+import {
+  allowedIn,
+  allowsEdit,
+  allowsText,
+  formatNumber,
+  highest,
+  lowest,
+  parseNumber,
+  rounded,
+  typingOf,
+  validated
+} from "./internal/number.ts"
+import { formField, layout, type LayoutTag, ownId, reading, targets } from "./internal/parts.ts"
 
-/** The formatting options the embedded engine can honor without `Intl`. */
+/**
+ * How a `NumberField` writes its number: the options of `Intl.NumberFormat`, such as
+ * `{ style: "currency", currency: "EUR" }`. The input shows the value in this format and reads
+ * what is typed by it.
+ */
 export const NumberFieldFormat = Schema.Struct({
+  localeMatcher: Schema.optional(Schema.Literals(["lookup", "best fit"])),
+  numberingSystem: Schema.optional(Schema.String),
+  style: Schema.optional(Schema.Literals(["decimal", "percent", "currency", "unit"])),
+  currency: Schema.optional(Schema.String),
+  currencyDisplay: Schema.optional(Schema.Literals(["code", "symbol", "narrowSymbol", "name"])),
+  currencySign: Schema.optional(Schema.Literals(["standard", "accounting"])),
+  unit: Schema.optional(Schema.String),
+  unitDisplay: Schema.optional(Schema.Literals(["short", "long", "narrow"])),
+  notation: Schema.optional(Schema.Literals(["standard", "scientific", "engineering", "compact"])),
+  compactDisplay: Schema.optional(Schema.Literals(["short", "long"])),
+  signDisplay: Schema.optional(Schema.Literals(["auto", "never", "always", "exceptZero", "negative"])),
+  useGrouping: Schema.optional(Schema.Union([Schema.Boolean, Schema.Literals(["always", "auto", "min2", "true", "false"])])),
+  minimumIntegerDigits: Schema.optional(Schema.Number),
   minimumFractionDigits: Schema.optional(Schema.Number),
-  maximumFractionDigits: Schema.optional(Schema.Number)
+  maximumFractionDigits: Schema.optional(Schema.Number),
+  minimumSignificantDigits: Schema.optional(Schema.Number),
+  maximumSignificantDigits: Schema.optional(Schema.Number),
+  roundingPriority: Schema.optional(Schema.Literals(["auto", "morePrecision", "lessPrecision"])),
+  roundingIncrement: Schema.optional(Schema.Number),
+  roundingMode: Schema.optional(
+    Schema.Literals(["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"])
+  ),
+  trailingZeroDisplay: Schema.optional(Schema.Literals(["auto", "stripIfInteger"]))
 })
 export type NumberFieldFormat = typeof NumberFieldFormat.Type
 
@@ -21,6 +58,7 @@ export const NumberFieldProps = Schema.Struct({
   snapOnStep: Schema.optional(Schema.Boolean),
   allowOutOfRange: Schema.optional(Schema.Boolean),
   format: Schema.optional(NumberFieldFormat),
+  locale: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
@@ -32,21 +70,33 @@ export type NumberFieldProps = typeof NumberFieldProps.Type
 export const NumberFieldChangeReason = Schema.Literals([
   "input-change",
   "input-clear",
+  "input-paste",
   "input-blur",
   "keyboard",
   "increment-press",
   "decrement-press",
+  "wheel",
   "scrub",
   "none"
 ])
 export type NumberFieldChangeReason = typeof NumberFieldChangeReason.Type
 
-export const NumberFieldCommitReason = Schema.Literals(["input-blur", "input-clear", "keyboard", "increment-press", "decrement-press", "scrub"])
+export const NumberFieldCommitReason = Schema.Literals([
+  "input-blur",
+  "input-clear",
+  "keyboard",
+  "increment-press",
+  "decrement-press",
+  "wheel",
+  "scrub"
+])
 export type NumberFieldCommitReason = typeof NumberFieldCommitReason.Type
+
+const Direction = Schema.Literals([-1, 1])
 
 export const NumberFieldEvents = UiSchema.TaggedEnum({
   Committed: { value: Schema.NullOr(Schema.Number), reason: NumberFieldCommitReason },
-  Updated: { value: Schema.NullOr(Schema.Number), reason: NumberFieldChangeReason, direction: Schema.optional(Schema.Literals([-1, 1])) }
+  Updated: { value: Schema.NullOr(Schema.Number), reason: NumberFieldChangeReason, direction: Schema.optional(Direction) }
 })
 export type NumberFieldEvents = typeof NumberFieldEvents.Type
 
@@ -55,66 +105,113 @@ const NumberFieldMessage = UiSchema.TaggedEnum({
   Left: {},
   Keyed: { key: Schema.String, shift: Schema.Boolean, alt: Schema.Boolean },
   Stepped: { delta: Schema.Number },
-  Pressed: { direction: Schema.Literals([-1, 1]) },
+  Pressed: { direction: Direction },
   Scrubbed: { phase: Schema.String, distance: Schema.Number, sensitivity: Schema.Number }
 })
 
-const NumberFieldModel = Schema.Struct({ draft: Schema.NullOr(Schema.String), scrubFrom: Schema.NullOr(Schema.Number) })
+const NumberFieldModel = Schema.Struct({
+  text: Schema.NullOr(Schema.String),
+  pending: Schema.Boolean,
+  scrubFrom: Schema.NullOr(Schema.Number)
+})
+type NumberFieldModel = typeof NumberFieldModel.Type
 
-const decimals = (n: number) => {
-  const s = String(n)
-  const e = s.indexOf("e-")
-  if (e >= 0) return Number(s.slice(e + 2))
-  const dot = s.indexOf(".")
-  return dot < 0 ? 0 : s.length - dot - 1
+const settingsOf = (props: NumberFieldProps) => ({
+  value: props.value,
+  min: props.min,
+  max: props.max,
+  format: props.format,
+  locale: props.locale,
+  snapOnStep: props.snapOnStep === true,
+  step: props.step === undefined || props.step === "any" ? 1 : props.step,
+  smallStep: props.smallStep ?? 0.1,
+  largeStep: props.largeStep ?? 10,
+  allowOutOfRange: props.allowOutOfRange === true,
+  disabled: props.disabled === true,
+  readOnly: props.readOnly === true,
+  locked: props.disabled === true || props.readOnly === true
+})
+type Settings = ReturnType<typeof settingsOf>
+
+interface Modifiers {
+  readonly shift: boolean
+  readonly alt: boolean
 }
 
-const resolve = (props: NumberFieldProps) => {
-  const step = typeof props.step === "number" && props.step > 0 ? props.step : 1
-  const min = props.min ?? -Infinity
-  const max = props.max ?? Infinity
-  return { step, min, max, disabled: props.disabled === true, readOnly: props.readOnly === true }
+interface Change {
+  readonly model: NumberFieldModel
+  readonly events: ReadonlyArray<NumberFieldEvents>
+  readonly value: number | null
+  readonly fired: boolean
 }
 
-/** `value` as the input shows it: the format's fraction digits, or as JavaScript prints it. */
-export const formatNumber = (value: number | null, format: NumberFieldFormat | undefined): string => {
-  if (value === null) return ""
-  const most = format?.maximumFractionDigits
-  const least = format?.minimumFractionDigits ?? 0
-  let s = most === undefined ? String(value) : String(Number(value.toFixed(most)))
-  if (decimals(Number(s)) < least) s = Number(s).toFixed(least)
-  return s
+const parse = (s: Settings, text: string) => parseNumber(text, s.locale, s.format)
+const typingFor = (s: Settings) => typingOf(s.locale, s.format, lowest(s) < 0 || s.allowOutOfRange)
+const textOf = (s: Settings, model: NumberFieldModel) => model.text ?? formatNumber(s.value, s.locale, s.format)
+const atBound = (s: Settings, direction: -1 | 1) =>
+  s.value !== null && (direction === 1 ? s.value >= highest(s) : s.value <= lowest(s))
+const reasonOf = (direction: -1 | 1) => (direction === 1 ? "increment-press" : "decrement-press")
+const enteredBy = (reason: NumberFieldChangeReason) => reason.startsWith("input-") || reason === "none"
+const amountOf = (s: Settings, { alt, shift }: Modifiers) => (alt ? s.smallStep : shift ? s.largeStep : s.step)
+
+const settled = (
+  s: Settings,
+  asked: number | null,
+  entered: boolean,
+  options: { readonly step?: number | undefined; readonly small?: boolean | undefined } = {}
+) => asked === null ? null : validated(asked, s, { step: options.step, small: options.small === true, clamp: !s.allowOutOfRange || !entered })
+
+const setValue = (
+  model: NumberFieldModel,
+  s: Settings,
+  asked: number | null,
+  reason: NumberFieldChangeReason,
+  options: { readonly step?: number; readonly small?: boolean; readonly typed?: boolean } = {}
+): Change => {
+  const entered = enteredBy(reason)
+  const value = settled(s, asked, entered, options)
+  const fired = value !== s.value || (entered && (asked !== s.value || options.typed === true))
+  const direction = options.step === undefined ? undefined : options.step < 0 ? -1 as const : 1 as const
+  return {
+    model: { ...model, pending: model.pending || fired },
+    events: fired ? [NumberFieldEvents.Updated(direction === undefined ? { value, reason } : { value, reason, direction })] : [],
+    value,
+    fired
+  }
 }
 
-/** What the user typed, as a number, `null` for empty text, `undefined` for anything else. */
-export const parseNumber = (text: string): number | null | undefined => {
-  const t = text.trim().replace(",", ".")
-  if (t === "") return null
-  if (t === "-" || t === "." || t === "-.") return undefined
-  const n = Number(t)
-  return Number.isFinite(n) ? n : undefined
+const stepBy = (
+  model: NumberFieldModel,
+  s: Settings,
+  amount: number,
+  modifiers: Modifiers,
+  reason: NumberFieldChangeReason,
+  from: number | null = s.value
+): Change => {
+  if (from === null) return setValue(model, s, 0, reason)
+  const size = amountOf(s, modifiers)
+  return setValue(model, s, from + amount * size, reason, { step: size * Math.sign(amount), small: modifiers.alt })
 }
 
-const stepped = (props: NumberFieldProps, from: number | null, by: number) => {
-  const r = resolve(props)
-  const base = from ?? (by > 0 ? (Number.isFinite(r.min) ? r.min - by : 0) : Number.isFinite(r.max) ? r.max - by : 0)
-  let next = base + by
-  if (props.snapOnStep === true) next = Math.round(next / Math.abs(by)) * Math.abs(by)
-  const digits = Math.max(decimals(base), decimals(by))
-  next = Number(next.toFixed(Math.min(digits, 12)))
-  return clamp(next, r.min, r.max)
-}
+const shown = (model: NumberFieldModel, s: Settings) => (model.text === null ? null : parse(s, model.text)) ?? s.value
 
-const committed = (props: NumberFieldProps, value: number | null) => {
-  if (value === null || props.allowOutOfRange === true) return value
-  const r = resolve(props)
-  return clamp(value, r.min, r.max)
-}
+const press = (
+  model: NumberFieldModel,
+  s: Settings,
+  direction: number,
+  modifiers: Modifiers,
+  reason: NumberFieldChangeReason,
+  from = shown(model, s)
+) => stepBy({ ...model, text: null }, s, direction, modifiers, reason, from)
+
+const plain = { shift: false, alt: false }
 
 /**
- * A number input whose value lives in the consumer's Model. Typing emits `Updated`; leaving the
- * input, Enter, the arrow keys, the step buttons and the scrub area emit `Committed` too.
- * Without `Intl`, formatting covers fraction digits only.
+ * A number input whose value lives in the consumer's Model. The input shows the value in the
+ * `locale` and the `format`, and reads what is typed by them: the locale's digits and
+ * separators, the currency, the percent sign and the unit. Only what the format can show may
+ * be typed, and a second sign or decimal separator is refused. Typing emits `Updated`; leaving
+ * the input, Enter, the arrow keys, the step buttons and the scrub area emit `Committed` too.
  */
 export const NumberField = Rune.component({
   name: "NumberField",
@@ -123,81 +220,105 @@ export const NumberField = Rune.component({
   message: NumberFieldMessage,
   events: NumberFieldEvents
 }).make({
-  init: () => ({ draft: null, scrubFrom: null }),
+  init: () => ({ text: null, pending: false, scrubFrom: null }),
   update: (($, message) => {
-    const r = resolve($.props)
-    if (r.disabled || r.readOnly) return $.model
-    const change = (value: number | null, reason: NumberFieldCommitReason, direction?: -1 | 1) =>
-      $.set({ draft: null, scrubFrom: $.model.scrubFrom })
-        .emit(NumberFieldEvents.Updated({ value, reason, ...(direction === undefined ? {} : { direction }) }))
-        .emit(NumberFieldEvents.Committed({ value, reason }))
-    const step = (by: number, reason: NumberFieldCommitReason) => {
-      const from = parseNumber($.model.draft ?? "") ?? $.props.value
-      return change(stepped($.props, from, by), reason, by > 0 ? 1 : -1)
-    }
+    const s = settingsOf($.props)
+    if (s.locked) return $.model
+    const apply = (change: Change) => change.events.reduce((next, event) => next.emit(event), $.set(change.model))
+    const commit = (change: Change, reason: NumberFieldCommitReason) =>
+      apply({ ...change, model: { ...change.model, pending: false } }).emit(
+        NumberFieldEvents.Committed({ value: change.value, reason })
+      )
+    const settle = (change: Change, reason: NumberFieldCommitReason) => (change.fired ? commit(change, reason) : $.set(change.model))
     return NumberFieldMessage.match(message, {
-      Typed: ({ text }) => {
-        const value = parseNumber(text)
-        const next = $.set({ draft: text, scrubFrom: null })
-        return value === undefined ? next : next.emit(NumberFieldEvents.Updated({ value, reason: value === null ? "input-clear" : "input-change" }))
+      Typed: ({ text: value }) => {
+        if (value.trim() === "") {
+          return apply(setValue({ ...$.model, text: value }, s, null, "input-clear", { typed: true }))
+        }
+        const typing = typingFor(s)
+        const before = textOf(s, $.model)
+        // Text that arrives several characters at once is a paste.
+        const pasted = Array.from(value).length - Array.from(before).length > 1
+        let text = value
+        // A character the format can't show is refused. A paste keeps what can be typed of it,
+        // when that reads as a number.
+        if (!allowsText(text, typing)) {
+          if (!pasted) return $.model
+          text = allowedIn(text, typing)
+          if (parse(s, text) === null) return $.model
+        }
+        if (!allowsEdit(before, text, typing)) return $.model
+        const typed = { ...$.model, text }
+        const parsed = parse(s, text)
+        return parsed === null
+          ? $.set(typed)
+          : apply(setValue(typed, s, parsed, pasted ? "input-paste" : "input-change", { typed: true }))
       },
       Left: () => {
-        if ($.model.draft === null) return $.model
-        const typed = parseNumber($.model.draft)
-        const value = committed($.props, typed === undefined ? $.props.value : typed)
-        const reason = value === null ? "input-clear" : "input-blur"
-        return value === $.props.value
-          ? $.set({ draft: null, scrubFrom: null }).emit(NumberFieldEvents.Committed({ value, reason }))
-          : change(value, reason)
+        const typed = $.model.text !== null
+        const text = textOf(s, $.model)
+        const synced = typed ? { ...$.model, text: null } : $.model
+        const empty = text.trim() === ""
+        const read = empty ? null : typed ? parse(s, text) : s.value
+        if (read === null && !empty) return $.set(synced)
+        const reason = empty ? "input-clear" : "input-blur"
+        const value = read === null ? null : rounded(read, s.format)
+        const change: Change = value === s.value
+          ? { model: synced, events: [], value, fired: false }
+          : setValue(synced, s, value, reason)
+        // The parent was asked for the typed value as it was typed. One that didn't store it
+        // is asked once more, with no commit of a value it may decline again.
+        const declined = typed && change.fired && s.value !== settled(s, read, true)
+        if (declined) return apply({ ...change, model: { ...change.model, pending: false } })
+        return typed || $.model.pending || change.fired ? commit(change, reason) : $.set(change.model)
       },
       Keyed: ({ alt, key, shift }) => {
-        const by = shift ? $.props.largeStep ?? r.step * 10 : alt ? $.props.smallStep ?? r.step / 10 : r.step
         switch (key) {
           case "ArrowUp":
-            return step(by, "keyboard")
           case "ArrowDown":
-            return step(-by, "keyboard")
+            return settle(press($.model, s, key === "ArrowUp" ? 1 : -1, { shift, alt }, "keyboard"), "keyboard")
           case "PageUp":
-            return step($.props.largeStep ?? r.step * 10, "keyboard")
           case "PageDown":
-            return step(-($.props.largeStep ?? r.step * 10), "keyboard")
+            return settle(press($.model, s, key === "PageUp" ? 1 : -1, { shift: true, alt: false }, "keyboard"), "keyboard")
           case "Home":
-            return Number.isFinite(r.min) ? change(r.min, "keyboard", -1) : $.model
-          case "End":
-            return Number.isFinite(r.max) ? change(r.max, "keyboard", 1) : $.model
+          case "End": {
+            const bound = key === "Home" ? s.min : s.max
+            return bound === undefined ? $.model : settle(setValue({ ...$.model, text: null }, s, bound, "keyboard"), "keyboard")
+          }
           default:
             return $.model
         }
       },
-      Stepped: ({ delta }) => step(delta * r.step, "keyboard"),
-      Pressed: ({ direction }) => step(direction * r.step, direction > 0 ? "increment-press" : "decrement-press"),
+      Stepped: ({ delta }) =>
+        delta === 0 ? $.model : settle(press($.model, s, Math.sign(delta), { shift: Math.abs(delta) > 1, alt: false }, "keyboard"), "keyboard"),
+      Pressed: ({ direction }) => {
+        if (atBound(s, direction)) return $.model
+        const from = shown($.model, s)
+        const change = press($.model, s, direction, plain, reasonOf(direction), from)
+        return change.value === from ? apply(change) : commit(change, reasonOf(direction))
+      },
       Scrubbed: ({ distance, phase, sensitivity }) => {
-        if (phase === "down") return $.set({ draft: null, scrubFrom: $.props.value ?? 0 })
+        if (phase === "down") return $.set({ ...$.model, text: null, scrubFrom: s.value ?? 0 })
         const from = $.model.scrubFrom
         if (from === null) return $.model
-        const value = committed($.props, stepped($.props, from, Math.trunc(distance / sensitivity) * r.step))
-        if (phase === "up") return $.set({ draft: null, scrubFrom: null }).emit(NumberFieldEvents.Committed({ value, reason: "scrub" }))
-        return value === $.props.value
-          ? $.model
-          : $.emit(NumberFieldEvents.Updated({ value, reason: "scrub", ...(value! > ($.props.value ?? 0) ? { direction: 1 as const } : { direction: -1 as const }) }))
+        const change = stepBy({ ...$.model, scrubFrom: phase === "up" ? null : from }, s, Math.trunc(distance / sensitivity), plain, "scrub", from)
+        return phase === "up" ? commit(change, "scrub") : apply(change)
       }
     })
   }),
   parts: (p, model) => {
-    const r = resolve(p.props)
-    const value = p.props.value
-    const inputValue = model.draft ?? formatNumber(value, p.props.format)
-    const interactive = !r.disabled && !r.readOnly
+    const s = settingsOf(p.props)
+    const value = s.value
+    const inputValue = textOf(s, model)
+    const interactive = !s.locked
     let inputId = p.id("input")
     const button = (direction: -1 | 1) => {
       const part = p.part(layout, (b, off: boolean) => {
         const el = b.style({ role: "button", disabled: off, focusable: false, controls: inputId, label: direction > 0 ? "Increase" : "Decrease" })
         return off ? el : el.on("press", NumberFieldMessage.Pressed({ direction }))
       })
-      return <B extends View.PartTarget<LayoutTag>>(options: { readonly element: B; readonly disabled?: boolean | undefined }) => {
-        const atEnd = value !== null && (direction > 0 ? value >= r.max : value <= r.min)
-        return part(options.element, options.disabled === true || !interactive || atEnd)
-      }
+      return <B extends View.PartTarget<LayoutTag>>(options: { readonly element: B; readonly disabled?: boolean | undefined }) =>
+        part(options.element, options.disabled === true || !interactive || atBound(s, direction))
     }
     const scrub = p.part(targets, (b, vertical: boolean, sensitivity: number) =>
       interactive
@@ -208,29 +329,29 @@ export const NumberField = Rune.component({
     return {
       value,
       inputValue,
-      disabled: r.disabled,
-      readOnly: r.readOnly,
+      disabled: s.disabled,
+      readOnly: s.readOnly,
       required: p.props.required === true,
       scrubbing: model.scrubFrom !== null,
-      root: p.part(layout, (b) => b.style({ disabled: r.disabled })),
-      group: p.part(layout, (b) => b.style({ role: "group", disabled: r.disabled })),
+      root: p.part(layout, (b) => b.style({ disabled: s.disabled })),
+      group: p.part(layout, (b) => b.style({ role: "group", disabled: s.disabled })),
       input: reading(
         p.part(["input"], (b, id: string) => {
           const el = b.style({
             id,
             role: "spinbutton",
-            disabled: r.disabled,
+            disabled: s.disabled,
             ...formField(p.props.name, p.props.form, value === null ? "" : String(value)),
-            ...(value !== null && Number.isFinite(r.min) && Number.isFinite(r.max) ? { range: [value, r.min, r.max] as const, step: r.step } : {})
+            ...(value !== null && s.min !== undefined && s.max !== undefined ? { range: [value, s.min, s.max] as const, step: s.step } : {})
           }).value(inputValue)
           return interactive
             ? el.on("input", (e) => NumberFieldMessage.Typed({ text: e.value }))
               .on("blur", NumberFieldMessage.Left())
               .on("submit", NumberFieldMessage.Left())
-              .on("step", (s) => NumberFieldMessage.Stepped({ delta: s.delta }))
+              .on("step", (step) => NumberFieldMessage.Stepped({ delta: step.delta }))
               .on("keydown", (k) =>
                 ["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(k.key) ||
-                  (k.key === "Home" && Number.isFinite(r.min)) || (k.key === "End" && Number.isFinite(r.max))
+                  (!k.alt && ((k.key === "Home" && s.min !== undefined) || (k.key === "End" && s.max !== undefined)))
                   ? NumberFieldMessage.Keyed({ key: k.key, shift: k.shift, alt: k.alt })
                   : undefined, { preventDefault: true })
             : el
