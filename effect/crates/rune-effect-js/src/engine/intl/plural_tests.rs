@@ -1,5 +1,5 @@
 use super::*;
-use crate::intl::number::from_f64;
+use crate::engine::intl::number::from_f64;
 
 fn select(tag: &str, kind: &str, options: &Data, values: &[f64]) -> Vec<&'static str> {
     let rules = Rules::new(tag, kind, options).unwrap();

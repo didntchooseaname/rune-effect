@@ -1,5 +1,5 @@
 use super::*;
-use crate::intl::number::from_f64;
+use crate::engine::intl::number::from_f64;
 
 fn rtf(tag: &str, style: &str, numeric: &str) -> RelativeFormat {
     RelativeFormat::new(tag, &Data::map([("style", Data::str(style)), ("numeric", Data::str(numeric))])).unwrap()

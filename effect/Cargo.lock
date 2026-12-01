@@ -969,6 +969,7 @@ dependencies = [
  "rune",
  "rune-effect",
  "rune-effect-build",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3353,8 +3354,10 @@ dependencies = [
 name = "rune-effect"
 version = "0.0.1"
 dependencies = [
+ "js-sys",
  "rune",
  "rune-effect-js",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -1,7 +1,8 @@
 use rune::{LiveRegion, Tx};
-use rune_effect_js::{Completer, Data};
+use rune_effect_js::Data;
 
 use crate::HostState;
+use crate::js::Completer;
 use crate::tree::{NodeId, Tree};
 
 pub(crate) enum Request {

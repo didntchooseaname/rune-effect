@@ -18,7 +18,7 @@ use rquickjs::function::Rest;
 use rquickjs::{Array, Ctx, Exception, Function, IntoJs, Object, Value};
 
 use crate::Data;
-use crate::pending::host_fn;
+use crate::host_fn;
 
 pub(crate) const SCRIPT: &str = include_str!("intl.js");
 

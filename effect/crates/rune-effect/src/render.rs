@@ -203,14 +203,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
         e = if tag == Tag::Input { e.on_input_key(key) } else { e.on_key(key) };
     }
     if tag == Tag::Input {
-        e = e.on_input_change(move |s: &mut S, tx: &mut Tx| {
-            let value = s.effect_ui().edit_text(id);
-            let ui = s.effect_ui_mut();
-            if ui.wants(id, Event::Input) {
-                ui.dispatch(id, Event::Input, Data::map([("value", Data::str(&value))]), tx);
-            }
-            ui.restore_value(id);
-        });
+        e = e.on_input_change(move |s: &mut S, tx: &mut Tx| s.effect_ui_mut().input_changed(id, tx));
         if has(Event::Submit) {
             e = e.on_submit(move |s: &mut S, tx: &mut Tx| {
                 let value = s.effect_ui().edit_text(id);

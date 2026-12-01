@@ -34,6 +34,11 @@ export interface Rect {
 
 export const installed = (): Transport | undefined => (globalThis as { __rune?: Transport }).__rune
 
+/** Makes `transport` the one `installed` returns, as rune-effect's QuickJS host does natively. */
+export const install = (transport: Transport): void => {
+  ;(globalThis as { __rune?: Transport }).__rune = transport
+}
+
 export type Op = readonly [name: keyof Transport, ...args: ReadonlyArray<unknown>]
 
 export const recording = () => {

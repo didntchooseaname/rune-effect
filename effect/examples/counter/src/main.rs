@@ -1,5 +1,6 @@
 fn app() -> rune_effect::App {
-    rune_effect::bundled_app!("Effect Counter", (420.0, 320.0))
+    example_counter::app(include_str!(concat!(env!("OUT_DIR"), "/app.js")))
+        .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc")))
 }
 
 fn main() {

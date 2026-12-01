@@ -3,24 +3,32 @@ mod images;
 mod keys;
 pub mod motion;
 pub mod protocol;
+#[cfg(not(target_arch = "wasm32"))]
+mod quickjs;
 mod render;
 mod requests;
 mod scrolls;
 pub mod style;
 pub mod tree;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
 
 use rune::{AppSpec, Cx, El, TextEdit, Tx, Waker};
-pub use rune_effect_js::ClockMode;
-use rune_effect_js::rquickjs::{Ctx, IntoJs};
-pub use rune_effect_js::AsyncHandle;
-use rune_effect_js::{Engine, EngineError, EngineOptions};
+#[cfg(not(target_arch = "wasm32"))]
+pub use rune_effect_js::{AsyncHandle, ClockMode};
+#[cfg(not(target_arch = "wasm32"))]
+use rune_effect_js::{Engine, rquickjs::Ctx};
 
 use crate::bridge::Bridge;
+// The engine that runs the app: QuickJS on native targets, the page's own on the web.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::quickjs as js;
+#[cfg(target_arch = "wasm32")]
+use crate::web as js;
 pub use rune_effect_js::Data;
 pub use crate::protocol::{Event, Prop, Tag};
 pub use crate::render::key_of;
@@ -33,18 +41,24 @@ pub trait HostState: 'static {
 }
 
 /// Installs host functions into a fresh engine before the app bundle runs.
+#[cfg(not(target_arch = "wasm32"))]
 pub type Natives = Rc<dyn for<'js> Fn(&Ctx<'js>, &AsyncHandle) -> rune_effect_js::rquickjs::Result<()>>;
 
 #[derive(Clone)]
 pub struct Options {
     pub palette: Palette,
     pub text: rune::TextStyle,
+    #[cfg(not(target_arch = "wasm32"))]
     pub clock: ClockMode,
+    #[cfg(not(target_arch = "wasm32"))]
     pub locale: String,
     /// IANA zone for `Intl`; `None` uses the host's (mobile hosts should pass theirs).
+    #[cfg(not(target_arch = "wasm32"))]
     pub time_zone: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub natives: Vec<Natives>,
     /// The bundle compiled by `rune-effect-build`; empty or stale bytecode falls back to the source.
+    #[cfg(not(target_arch = "wasm32"))]
     pub bytecode: &'static [u8],
 }
 
@@ -53,10 +67,15 @@ impl Default for Options {
         Self {
             palette: default_palette(),
             text: rune::tok::type_::BODY,
+            #[cfg(not(target_arch = "wasm32"))]
             clock: ClockMode::Wall,
+            #[cfg(not(target_arch = "wasm32"))]
             locale: "en-US".into(),
+            #[cfg(not(target_arch = "wasm32"))]
             time_zone: None,
+            #[cfg(not(target_arch = "wasm32"))]
             natives: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             bytecode: &[],
         }
     }
@@ -74,7 +93,7 @@ pub struct EffectUi {
     attach: Cell<Option<&'static requests::Attach>>,
     seen: Cell<Option<Seen>>,
     globals: RefCell<Vec<(&'static str, Data)>>,
-    engine: Engine,
+    js: js::Js,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,36 +120,10 @@ impl Drop for EffectUi {
 }
 
 impl EffectUi {
+    /// Starts the app. Natively `bundle` runs in QuickJS; on the web the page runs the app's
+    /// JavaScript itself and `bundle` is unused.
     pub fn new(bundle: &str, options: Options) -> Self {
-        let engine = Engine::new(EngineOptions {
-            clock: options.clock,
-            locale: options.locale.clone(),
-            time_zone: options.time_zone.clone(),
-            ..Default::default()
-        })
-        .expect("the JavaScript engine starts");
-        let bridge = Rc::new(Bridge::default());
-        let handle = engine.async_handle();
-        let mut error = engine
-            .with(|ctx| {
-                bridge::install(&ctx, &bridge, &handle)?;
-                options.natives.iter().try_for_each(|install| install(&ctx, &handle))
-            })
-            .map_err(|e| e.to_string())
-            .err();
-        if error.is_none() {
-            let loaded = match options.bytecode {
-                [] => engine.eval_module("app.js", bundle),
-                bytes => match engine.eval_module_bytecode(bytes) {
-                    Err(EngineError::Engine(why)) => {
-                        log::warn(&format!("{why}; loading the source"));
-                        engine.eval_module("app.js", bundle)
-                    }
-                    other => other,
-                },
-            };
-            error = loaded.err().map(|e| e.to_string());
-        }
+        let (js, bridge, error) = js::Js::start(bundle, &options);
         let mut ui = Self {
             bridge,
             edits: HashMap::new(),
@@ -143,14 +136,15 @@ impl EffectUi {
             attach: Cell::new(None),
             seen: Cell::new(None),
             globals: RefCell::new(Vec::new()),
-            engine,
+            js,
         };
         ui.after_entry(None);
         ui
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn engine(&self) -> &Engine {
-        &self.engine
+        self.js.engine()
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -162,7 +156,7 @@ impl EffectUi {
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
-        self.engine.set_waker(waker.clone());
+        self.js.set_waker(waker.clone());
         self.scrolls.borrow_mut().set_waker(waker.clone());
         self.images.borrow_mut().set_waker(waker.clone());
         self.waker = Some(waker);
@@ -194,15 +188,20 @@ impl EffectUi {
             return;
         }
         let mut globals = self.globals.borrow_mut();
+        // Each event carries a state, so a queued one is replaced rather than repeated.
+        let mut queue = |event: &'static str, payload: Data| match globals.iter_mut().find(|(e, _)| *e == event) {
+            Some(slot) => slot.1 = payload,
+            None => globals.push((event, payload)),
+        };
         if before.is_none_or(|b| b.size != now.size) {
             let [w, h] = now.size;
-            globals.push(("resize", Data::map([("width", Data::Num(w.into())), ("height", Data::Num(h.into()))])));
+            queue("resize", Data::map([("width", Data::Num(w.into())), ("height", Data::Num(h.into()))]));
         }
         if before.is_none_or(|b| b.dark != now.dark) {
-            globals.push(("appearance", Data::map([("dark", Data::Bool(now.dark))])));
+            queue("appearance", Data::map([("dark", Data::Bool(now.dark))]));
         }
         if before.is_none_or(|b| b.reduced_motion != now.reduced_motion) {
-            globals.push(("reducedmotion", Data::map([("reduce", Data::Bool(now.reduced_motion))])));
+            queue("reducedmotion", Data::map([("reduce", Data::Bool(now.reduced_motion))]));
         }
         if let Some(w) = &self.waker {
             w();
@@ -217,10 +216,7 @@ impl EffectUi {
 
     fn emit(&mut self, event: &str, payload: Data, tx: &mut Tx) -> u32 {
         let Some(f) = self.bridge.global.borrow().clone() else { return 0 };
-        let answer = self.engine.enter(|ctx| {
-            let payload = (&payload).into_js(ctx)?;
-            f.restore(ctx)?.call::<_, u32>((event, payload))
-        });
+        let answer = self.js.emit(f, event, &payload);
         self.after_entry(Some(tx));
         answer.unwrap_or_else(|e| {
             self.report(&e);
@@ -229,14 +225,21 @@ impl EffectUi {
     }
 
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
-        self.engine.set_now(now * 1000.0);
-        if let Err(e) = self.engine.run_due() {
+        if let Err(e) = self.js.advance(now) {
             self.error = Some(e.to_string());
             return true;
         }
         self.after_entry(Some(tx));
-        for (event, payload) in self.globals.take() {
-            self.emit(event, payload, tx);
+        for id in self.js.answered_inputs() {
+            if !self.js.answering(id) {
+                self.restore_value(id);
+            }
+        }
+        // Window events wait for the app's listener (on the web the page may mount after Rune starts).
+        if self.bridge.global.borrow().is_some() {
+            for (event, payload) in self.globals.take() {
+                self.emit(event, payload, tx);
+            }
         }
         let scrolls = self.scrolls.borrow_mut().take();
         let loads = self.images.borrow_mut().settled();
@@ -251,10 +254,7 @@ impl EffectUi {
 
     pub fn dispatch(&mut self, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
         let Some(f) = self.bridge.dispatch.borrow().clone() else { return 0 };
-        let answer = self.engine.enter(|ctx| {
-            let payload = (&payload).into_js(ctx)?;
-            f.restore(ctx)?.call::<_, u32>((id, event.name(), payload))
-        });
+        let answer = self.js.dispatch(f, id, event.name(), &payload);
         self.after_entry(Some(tx));
         answer.unwrap_or_else(|e| {
             self.report(&e);
@@ -278,7 +278,20 @@ impl EffectUi {
         self.edits.entry(id).or_insert_with(|| TextEdit::new(""))
     }
 
-    pub(crate) fn restore_value(&mut self, id: NodeId) {
+    /// An input's text changed: tells the app, then puts back a value the model didn't take
+    /// once it has answered.
+    pub(crate) fn input_changed(&mut self, id: NodeId, tx: &mut Tx) {
+        self.js.input_begin(id);
+        if self.wants(id, Event::Input) {
+            let value = self.edit_text(id);
+            self.dispatch(id, Event::Input, Data::map([("value", Data::str(&value))]), tx);
+        }
+        if self.js.input_end(id) {
+            self.restore_value(id);
+        }
+    }
+
+    fn restore_value(&mut self, id: NodeId) {
         let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
         if let (Some(Data::Str(want)), Some(edit)) = (want, self.edits.get_mut(&id))
             && edit.text != *want
@@ -287,9 +300,9 @@ impl EffectUi {
         }
     }
 
-    fn report(&mut self, e: &EngineError) {
-        log::error(&e.to_string());
-        if matches!(e, EngineError::Timeout | EngineError::Memory) {
+    fn report(&mut self, e: &js::Error) {
+        js::error(&e.to_string());
+        if js::fatal(e) {
             self.error = Some(e.to_string());
         }
     }
@@ -300,7 +313,7 @@ impl EffectUi {
             (tree.take_changes(), std::mem::take(&mut tree.warnings))
         };
         for w in warnings {
-            log::warn(&w);
+            js::warn(&w);
         }
         for id in changes.freed {
             self.edits.remove(&id);
@@ -308,6 +321,10 @@ impl EffectUi {
             self.images.borrow_mut().forget(id);
         }
         for id in changes.values {
+            // The user's newer text stands until the model answers it.
+            if self.js.answering(id) {
+                continue;
+            }
             let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
             let text = match want {
                 Some(Data::Str(s)) => s.to_string(),
@@ -330,9 +347,8 @@ impl EffectUi {
                 tx.focus(key, true);
             }
         }
-        if let Some(due) = self.engine.next_deadline() {
-            let wait = ((due - self.engine.now()) / 1000.0).max(0.0);
-            tx.wake_after(Duration::from_secs_f64(wait));
+        if let Some(wait) = self.js.next_wake() {
+            tx.wake_after(wait);
         }
     }
 }
@@ -349,33 +365,36 @@ fn error_card(message: &str, env: &Env) -> El {
         .key("rune-effect-error")
 }
 
-mod log {
-    pub fn warn(m: &str) {
-        eprintln!("[rune-effect warn] {m}");
-    }
-    pub fn error(m: &str) {
-        eprintln!("[rune-effect error] {m}");
-    }
-}
-
 pub struct App {
     pub title: &'static str,
     pub size: (f32, f32),
+    /// The app's JavaScript, bundled for QuickJS. Unused on the web, where the page runs it.
     pub bundle: &'static str,
     pub options: Options,
+    /// Web: the id of the page's `<canvas>` to draw in, inline at its parent's width, instead of
+    /// a full-window canvas of Rune's own. Ignored on native.
+    pub canvas: Option<String>,
 }
 
 impl App {
     pub fn new(title: &'static str, size: (f32, f32), bundle: &'static str) -> Self {
-        Self { title, size, bundle, options: Options::default() }
+        Self { title, size, bundle, options: Options::default(), canvas: None }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn bytecode(mut self, bytes: &'static [u8]) -> Self {
         self.options.bytecode = bytes;
         self
     }
 
+    /// The page's engine runs the source on the web.
+    #[cfg(target_arch = "wasm32")]
+    pub fn bytecode(self, _bytes: &'static [u8]) -> Self {
+        self
+    }
+
     /// Adds host functions (a platform layer, app-specific natives).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn natives(mut self, natives: Natives) -> Self {
         self.options.natives.push(natives);
         self
@@ -412,8 +431,13 @@ pub fn spec(app: App) -> AppSpec<EffectUi> {
     AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), ..AppSpec::new(app.title, app.size, init, view) }
 }
 
-pub fn run(app: App) {
-    rune::run(spec(app));
+pub fn run(mut app: App) {
+    let canvas = app.canvas.take();
+    let mut rune_app = rune::App::new(spec(app));
+    if let Some(id) = canvas {
+        rune_app = rune_app.canvas_id(id);
+    }
+    rune_app.run();
 }
 
 /// The app `rune_effect_build::bundle("app/main.ts", "app.js")` built into `OUT_DIR`, with its
@@ -426,5 +450,5 @@ macro_rules! bundled_app {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
