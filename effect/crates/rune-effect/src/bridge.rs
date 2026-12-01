@@ -1,10 +1,12 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune_effect_js::rquickjs::{Ctx, Function, Object, Persistent, Value};
+use rune_effect_js::{AsyncHandle, host_fn};
 
 use rune_effect_js::Data;
 use crate::protocol::{Prop, Tag};
+use crate::requests::Request;
 use crate::style;
 use crate::tree::{NodeId, Tree};
 
@@ -12,15 +14,27 @@ use crate::tree::{NodeId, Tree};
 pub(crate) struct Bridge {
     pub(crate) tree: RefCell<Tree>,
     pub(crate) dispatch: RefCell<Option<Persistent<Function<'static>>>>,
-    pub(crate) quit: Cell<bool>,
-    pub(crate) title: RefCell<Option<String>>,
+    /// `(event, payload) => answer bits` for window-level events.
+    pub(crate) global: RefCell<Option<Persistent<Function<'static>>>>,
+    pub(crate) requests: RefCell<Vec<Request>>,
+}
+
+impl Bridge {
+    fn request(&self, r: Request) {
+        self.requests.borrow_mut().push(r);
+    }
+
+    pub(crate) fn release(&self) {
+        self.dispatch.borrow_mut().take();
+        self.global.borrow_mut().take();
+    }
 }
 
 fn id_of(n: f64) -> Option<NodeId> {
     (n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0).then_some(n as NodeId)
 }
 
-pub(crate) fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>) -> rune_effect_js::rquickjs::Result<()> {
+pub(crate) fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_effect_js::rquickjs::Result<()> {
     let rune = Object::new(ctx.clone())?;
     macro_rules! native {
         ($name:literal, |$b:ident $(, $arg:ident : $ty:ty)*| $body:expr) => {{
@@ -81,8 +95,62 @@ pub(crate) fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>) -> rune_effect_js::rqu
         }
     });
     native!("commit", |b| b.tree.borrow_mut().commit());
-    native!("quit", |b| b.quit.set(true));
-    native!("title", |b, title: String| *b.title.borrow_mut() = Some(title));
+    native!("quit", |b| b.request(Request::Quit));
+    native!("title", |b, title: String| b.request(Request::Title(title)));
+    native!("focus", |b, id: f64| {
+        if let Some(id) = id_of(id) {
+            b.request(Request::Focus(id));
+        }
+    });
+    native!("blur", |b| b.request(Request::Blur));
+    native!("scrollIntoView", |b, id: f64| {
+        if let Some(id) = id_of(id) {
+            b.request(Request::ScrollIntoView(id));
+        }
+    });
+    native!("copy", |b, text: String| b.request(Request::Copy(text)));
+    native!("openUrl", |b, url: String| b.request(Request::OpenUrl(url)));
+    native!("announce", |b, text: String, assertive: bool| b.request(Request::Announce(text, assertive)));
+    {
+        let (b, h) = (bridge.clone(), handle.clone());
+        rune.set(
+            "measure",
+            Function::new(
+                ctx.clone(),
+                host_fn(move |ctx, args| {
+                    let (promise, done) = h.promise(&ctx)?;
+                    match args.0.first().and_then(|v| v.as_number()).and_then(id_of) {
+                        Some(id) => b.request(Request::Measure(id, done)),
+                        None => done.resolve(Data::Nil),
+                    }
+                    Ok(promise.into_value())
+                }),
+            )?,
+        )?;
+    }
+    {
+        let (b, h) = (bridge.clone(), handle.clone());
+        rune.set(
+            "paste",
+            Function::new(
+                ctx.clone(),
+                host_fn(move |ctx, _| {
+                    let (promise, done) = h.promise(&ctx)?;
+                    b.request(Request::Paste(done));
+                    Ok(promise.into_value())
+                }),
+            )?,
+        )?;
+    }
+    {
+        let b = bridge.clone();
+        rune.set(
+            "listen",
+            Function::new(ctx.clone(), move |f: Persistent<Function<'static>>| {
+                *b.global.borrow_mut() = Some(f);
+            })?,
+        )?;
+    }
     {
         let b = bridge.clone();
         rune.set(

@@ -89,6 +89,8 @@ Colours are palette names that follow light and dark mode (`bg`, `card`, `card-b
 
 Events: `press`, `hover`, `focus`, `blur`, `keydown` on every element, plus `input` and `submit` on `input`.
 
+Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `measure`, `writeClipboard`, `readClipboard`, `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts`, `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
+
 ## Testing
 
 ```sh
@@ -98,6 +100,15 @@ cargo run -p example-counter -- --snap counter.png
 ```
 
 Apps run headless with Rune's test runtime: find elements by `id`, tap, type, step the clock, read text and the accessibility tree. See `effect/examples/counter/src/tests.rs`.
+
+Without Rust, `@effect/ui-rune/testing` mounts a component in memory:
+
+```ts
+const t = yield* RuneTest.mount(Todo, {})
+yield* t.input("draft", "milk")
+yield* t.press("add")
+expect(t.text("item-0")).toBe("milk")
+```
 
 ## How it works
 
@@ -119,7 +130,7 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 | Effect runtime in the embedded engine | Works |
 | Host, core elements, events, controlled inputs | Works |
 | Linux desktop | Works |
-| Commands and Subscriptions (focus, scroll, clipboard, keys) | In progress |
+| Commands and Subscriptions (focus, scroll, measure, clipboard, keys, resize, appearance) | Works |
 | `@effect/platform-rune` (files, HTTP, sockets, SQLite, workers) | Planned |
 | Component kit (dialogs, menus, selects, date pickers, ...) | Planned |
 | macOS, Windows, web, iOS, Android | Planned |
