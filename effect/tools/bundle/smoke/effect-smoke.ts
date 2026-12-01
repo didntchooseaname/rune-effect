@@ -1,5 +1,6 @@
 import {
   Context,
+  DateTime,
   Deferred,
   Duration,
   Effect,
@@ -168,6 +169,48 @@ const suite = Effect.gen(function*() {
   }))
 
   yield* check("text encoding (Schema/Encoding module load)", 5, Effect.sync(() => new TextEncoder().encode("héllo").length - 1))
+
+  // Engines built without the `intl` feature have no Intl.
+  if (typeof Intl !== "undefined") {
+    yield* check("DateTime: zoned across a DST gap", [
+      "2024-03-10T01:59:59.000-05:00[America/New_York]",
+      "2024-03-10T03:00:00.000-04:00[America/New_York]",
+      "Mar 10, 2024, 3:00:00 AM EDT"
+    ], Effect.sync(() => {
+      const before = DateTime.makeZonedUnsafe("2024-03-10T06:59:59Z", { timeZone: "America/New_York" })
+      const after = DateTime.add(before, { seconds: 1 })
+      return [
+        DateTime.formatIsoZoned(before),
+        DateTime.formatIsoZoned(after),
+        DateTime.format(after, { locale: "en-US", dateStyle: "medium", timeStyle: "long" })
+      ]
+    }))
+
+    yield* check("DateTime: ambiguous wall time in a DST overlap", [
+      "2024-10-27T02:30:00.000+02:00[Europe/Paris]",
+      "2024-10-27T02:30:00.000+01:00[Europe/Paris]",
+      "2024-03-31T03:30:00.000+02:00[Europe/Paris]",
+      "27.10.24, 02:30:00 Mitteleuropäische Sommerzeit"
+    ], Effect.sync(() => {
+      const wall = { year: 2024, month: 10, day: 27, hour: 2, minute: 30 }
+      const earlier = DateTime.makeZonedUnsafe(wall, { timeZone: "Europe/Paris", adjustForTimeZone: true })
+      const later = DateTime.makeZonedUnsafe(wall, { timeZone: "Europe/Paris", adjustForTimeZone: true, disambiguation: "later" })
+      const gap = DateTime.makeZonedUnsafe({ ...wall, month: 3, day: 31 }, { timeZone: "Europe/Paris", adjustForTimeZone: true })
+      const de = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Paris", dateStyle: "short", timeStyle: "full" })
+      return [DateTime.formatIsoZoned(earlier), DateTime.formatIsoZoned(later), DateTime.formatIsoZoned(gap), DateTime.formatIntl(earlier, de)]
+    }))
+
+    yield* check("DateTime: parts and locale format in Asia/Kolkata", [15, 35, "+05:30", "vendredi 5 janvier 2024 à 15:35"], Effect.sync(() => {
+      const zoned = DateTime.setZoneNamedUnsafe(DateTime.makeUnsafe("2024-01-05T10:05:07.123Z"), "Asia/Kolkata")
+      const parts = DateTime.toParts(zoned)
+      return [
+        parts.hour,
+        parts.minute,
+        DateTime.zonedOffsetIso(zoned),
+        DateTime.format(zoned, { locale: "fr-FR", dateStyle: "full", timeStyle: "short" })
+      ]
+    }))
+  }
 
   yield* check("Effect UI: mount, click, render", "1", Effect.gen(function*() {
     const root = yield* TestHost.mount(Counter, {})
