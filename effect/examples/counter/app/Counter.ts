@@ -1,21 +1,22 @@
 import { Option, Schema } from "effect"
-import { UiSchema } from "effect/ui"
+import { Component, UiSchema } from "effect/ui"
 import { Rune, RuneCommand, RuneSubscription } from "@effect/ui-rune"
 
-export const Msg = UiSchema.TaggedEnum({
-  Increment: {},
-  Decrement: {},
-  Reset: {},
-  NameChanged: { value: Schema.String },
-  EditName: {},
-  Measured: { width: Schema.Number },
-  Resized: { width: Schema.Number, height: Schema.Number }
+// A button and a key do the same thing, so the message names what they share.
+export const CounterMessage = UiSchema.TaggedEnum({
+  RequestedIncrement: {},
+  RequestedDecrement: {},
+  RequestedReset: {},
+  UpdatedName: { value: Schema.String },
+  PressedEditName: {},
+  CompletedMeasure: { width: Schema.Number },
+  ResizedWindow: { width: Schema.Number, height: Schema.Number }
 })
+export type CounterMessage = typeof CounterMessage.Type
 
 const name = Rune.ref("name")
-type Msg = typeof Msg.Type
 
-const button = (h: Rune.H<Msg>, id: string, label: string, message: Msg) =>
+const button = (h: Rune.H<CounterMessage>, id: string, label: string, message: CounterMessage) =>
   h.row
     .style({ id, px: 14, py: 8, radius: 8, fill: "card", hover: "hover", press: "press", border: "card-border", role: "button", label, focusable: true, pressScale: 0.96 })
     .on("press", message)
@@ -29,45 +30,46 @@ export const Counter = Rune.component({
     field: Schema.Number,
     window: Schema.String
   }),
-  message: Msg
+  message: CounterMessage
 }).make({
   init: () => ({ count: 0, name: "", field: 0, window: "" }),
   update: {
-    Increment: ($) => $.evolve({ count: (n) => n + 1 }),
-    Decrement: ($) => $.evolve({ count: (n) => n - 1 }),
-    Reset: ($) => $.evolve({ count: () => 0 }),
-    NameChanged: ($, message) => $.evolve({ name: () => message.value }),
-    EditName: ($) =>
+    RequestedIncrement: ($) => $.evolve({ count: (n) => n + 1 }),
+    RequestedDecrement: ($) => $.evolve({ count: (n) => n - 1 }),
+    RequestedReset: ($) => $.evolve({ count: 0 }),
+    UpdatedName: ($, { value }) => $.evolve({ name: value }),
+    PressedEditName: ($) =>
       $.run(
-        RuneCommand.focus(name, () => Msg.Measured({ width: $.model.field })),
-        RuneCommand.measure(name, (rect) => Msg.Measured({ width: Option.match(rect, { onNone: () => 0, onSome: (r) => r.width }) }))
+        RuneCommand.focus(name, () => Component.noop),
+        RuneCommand.measure(name, (rect) =>
+          CounterMessage.CompletedMeasure({ width: Option.match(rect, { onNone: () => 0, onSome: (r) => r.width }) }))
       ),
-    Measured: ($, message) => $.evolve({ field: () => message.width }),
-    Resized: ($, message) => $.evolve({ window: () => `${message.width}x${message.height}` })
+    CompletedMeasure: ($, { width }) => $.evolve({ field: width }),
+    ResizedWindow: ($, { height, width }) => $.evolve({ window: `${width}x${height}` })
   },
   subscriptions: () => [
     RuneSubscription.shortcuts([
-      { key: "Escape", message: Msg.Reset() },
-      { key: "=", message: Msg.Increment() },
-      { key: "-", message: Msg.Decrement() }
+      { key: "Escape", message: CounterMessage.RequestedReset() },
+      { key: "=", message: CounterMessage.RequestedIncrement() },
+      { key: "-", message: CounterMessage.RequestedDecrement() }
     ]),
-    RuneSubscription.onResize((p) => Msg.Resized({ width: p.width, height: p.height }))
+    RuneSubscription.onResize((p) => CounterMessage.ResizedWindow({ width: p.width, height: p.height }))
   ],
   view: (h, model) =>
     h.col.style({ w: "full", h: "full", center: true, gap: 16, fill: "bg" }).children(
       h.text.style({ id: "count", size: 40, weight: "semibold", role: "status" }).children(String(model.count)),
       h.row.style({ gap: 8 }).children(
-        button(h, "dec", "−", Msg.Decrement()),
-        button(h, "reset", "Reset", Msg.Reset()),
-        button(h, "inc", "+", Msg.Increment()),
-        button(h, "edit", "Edit name", Msg.EditName())
+        button(h, "dec", "−", CounterMessage.RequestedDecrement()),
+        button(h, "reset", "Reset", CounterMessage.RequestedReset()),
+        button(h, "inc", "+", CounterMessage.RequestedIncrement()),
+        button(h, "edit", "Edit name", CounterMessage.PressedEditName())
       ),
       h.input
         .style({ id: "name", label: "Name", w: 220, px: 8, py: 6, radius: 6, border: "separator", fill: "card" })
         .ref(name)
         .placeholder("Your name")
         .value(model.name)
-        .on("input", (p) => Msg.NameChanged({ value: p.value })),
+        .on("input", (p) => CounterMessage.UpdatedName({ value: p.value })),
       h.text.style({ id: "greeting", color: "text-secondary" }).children(
         model.name === "" ? "Type your name" : `Hello, ${model.name}!`
       ),
