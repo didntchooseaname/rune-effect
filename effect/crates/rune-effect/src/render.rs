@@ -139,6 +139,14 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
             dispatch(s, id, Event::Dismiss, reason("escape"), tx);
         });
     }
+    // A non-modal popup hears presses outside it without taking them.
+    if has(Event::Dismiss) && !modal {
+        e = e.on_any_press(move |s: &mut S, _, p: rune::PointerEvent, tx: &mut Tx| {
+            if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
+                dispatch(s, id, Event::Dismiss, reason("outside"), tx);
+            }
+        });
+    }
     if has(Event::Step) {
         e = e.on_step(move |s: &mut S, delta: i32, tx: &mut Tx| {
             dispatch(s, id, Event::Step, Data::map([("delta", Data::Num(delta.into()))]), tx);

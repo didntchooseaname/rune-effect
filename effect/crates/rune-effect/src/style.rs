@@ -74,7 +74,7 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         Prop::Orientation => one_of(v, name, &["horizontal", "vertical"]),
         Prop::Side => one_of(v, name, &["top", "bottom", "left", "right"]),
         Prop::AnchorAlign => one_of(v, name, &["start", "center", "end"]),
-        Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor => match v {
+        Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor | Prop::ActiveDescendant => match v {
             Data::Str(_) => Ok(()),
             _ => bad("an element id"),
         },
@@ -488,6 +488,7 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
         // Rune names one controlled element: the first of an ARIA id list.
         Prop::Controls => opt(e, v.as_str().and_then(|s| s.split_whitespace().next()), |e, k| e.controls(k)),
         Prop::LabelledBy => opt(e, v.as_str(), |e, k| e.labelled_by(k)),
+        Prop::ActiveDescendant => opt(e, v.as_str(), |e, k| e.active_descendant(k)),
         Prop::DescribedBy => opt(e, v.as_str(), |e, k| e.described_by(k)),
         Prop::Mixed if flag => e.checked_mixed(),
         Prop::Range => match v {

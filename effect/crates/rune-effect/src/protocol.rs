@@ -133,6 +133,7 @@ vocabulary! {
         Src = "src",
         Fit = "fit",
         At = "at",
+        ActiveDescendant = "activeDescendant",
     }
 }
 

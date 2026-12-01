@@ -102,6 +102,8 @@ export interface Style {
   readonly controls?: string | undefined
   readonly labelledBy?: string | undefined
   readonly describedBy?: string | undefined
+  /** The id of the option a focused input or container is on (ARIA `aria-activedescendant`). */
+  readonly activeDescendant?: string | undefined
   /** A checkbox's mixed state. */
   readonly mixed?: boolean | undefined
   /** `[value, min, max]` of a slider, meter or progress bar. */
@@ -111,7 +113,10 @@ export interface Style {
   readonly orientation?: "horizontal" | "vertical" | undefined
   /** Arrow keys, Home, End and type-to-select move focus among the focusable children. */
   readonly focusGroup?: boolean | undefined
-  /** Traps focus and makes everything behind inert; `dismiss` reports Escape and outside presses. */
+  /**
+   * Traps focus and makes everything behind inert. `dismiss` reports Escape and outside presses,
+   * on a non-modal element too.
+   */
   readonly modal?: boolean | undefined
   /** Draws above everything, out of its ancestors' clipping. */
   readonly layer?: boolean | undefined

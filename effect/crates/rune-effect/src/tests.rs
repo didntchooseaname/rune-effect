@@ -168,6 +168,24 @@ fn an_input_with_focus_handlers_still_takes_typing() {
 }
 
 #[test]
+fn a_non_modal_popup_hears_presses_outside_it() {
+    let mut rt = runtime(
+        r#"el(1, "view", 0, { id: "other", w: 100, h: 40 }, []);
+        el(2, "view", 0, { id: "popup", w: 100, h: 40, activeDescendant: "other" }, ["dismiss"]);"#,
+    );
+    let (x, y) = rt.find("popup").expect("popup");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'dismiss').length"), "0", "a press inside");
+    let (x, y) = rt.find("other").expect("other");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("dismiss", "reason")), "outside");
+}
+
+#[test]
 fn scroll_reports_coalesce_until_the_next_poll() {
     let mut s = crate::scrolls::Scrolls::default();
     let pos = |y: f32| {
