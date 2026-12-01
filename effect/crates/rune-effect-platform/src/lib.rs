@@ -1,3 +1,4 @@
+mod crypto;
 mod fs;
 mod http;
 mod mailbox;
@@ -36,6 +37,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Result<()
     root.set("ws", ws::install(ctx, handle)?)?;
     root.set("sql", sqlite::install(ctx, handle)?)?;
     root.set("worker", worker::install(ctx, handle)?)?;
+    root.set("crypto", crypto::install(ctx, handle)?)?;
     root.set("server", server::install(ctx, handle, &streams)?)?;
     ctx.globals().set("__rune_platform", root)
 }

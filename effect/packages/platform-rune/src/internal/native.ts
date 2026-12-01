@@ -32,6 +32,20 @@ export interface Natives {
     stdio(fd: 0 | 1 | 2): number
     isTerminal(fd: 0 | 1 | 2): boolean
   }
+  readonly crypto: {
+    digest(hash: string, data: Uint8Array): Uint8Array
+    hmac(hash: string, key: Uint8Array, data: Uint8Array): Uint8Array
+    hkdf(hash: string, secret: Uint8Array, salt: Uint8Array, info: Uint8Array, length: number): Uint8Array
+    pbkdf2(hash: string, secret: Uint8Array, salt: Uint8Array, iterations: number, length: number): Promise<Uint8Array>
+    seal(algorithm: string, key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Uint8Array
+    open(
+      algorithm: string,
+      key: Uint8Array,
+      nonce: Uint8Array,
+      ciphertext: Uint8Array,
+      aad: Uint8Array
+    ): Uint8Array | undefined
+  }
   readonly term: {
     size(fd: 0 | 1 | 2): readonly [columns: number, rows: number] | undefined
     setRawMode(enabled: boolean): boolean

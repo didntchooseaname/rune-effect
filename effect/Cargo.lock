@@ -3398,6 +3398,7 @@ dependencies = [
  "getrandom 0.3.4",
  "httparse",
  "libc",
+ "ring",
  "rune-effect-js",
  "rusqlite",
  "rustls",
