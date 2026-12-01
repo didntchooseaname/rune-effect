@@ -3,6 +3,7 @@ import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
+import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { layout } from "./internal/parts.ts"
 
 export const OTPFieldValidationType = Schema.Literals(["numeric", "alpha", "alphanumeric", "none"])
@@ -49,14 +50,16 @@ const patterns: Record<OTPFieldValidationType, RegExp> = {
 /**
  * A one-time code entered one character per slot. Typing moves to the next slot, Backspace on
  * an empty slot clears the one before, and a paste fills the slots from the one it lands in.
- * Emits `Completed` once every slot holds a character.
+ * Emits `Completed` once every slot holds a character. Left and Right swap under a
+ * right-to-left `DirectionProvider`.
  */
 export const OTPField = Rune.component({
   name: "OTPField",
   props: OTPFieldProps,
   model: Schema.Struct({ focus: Schema.NullOr(Schema.Number) }),
   message: OTPFieldMessage,
-  events: OTPFieldEvents
+  events: OTPFieldEvents,
+  reads: directionRead
 }).make({
   init: () => ({ focus: null }),
   update: ($, message) => {
@@ -93,7 +96,7 @@ export const OTPField = Rune.component({
         return updated(next.slice(0, length), reason, at + accepted.length)
       },
       Keyed: ({ index, key }) => {
-        switch (key) {
+        switch (logicalKey(key, rightToLeft($.reads.provider))) {
           case "ArrowLeft":
             return $.set(focusAt(index - 1))
           case "ArrowRight":

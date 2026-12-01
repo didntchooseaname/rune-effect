@@ -129,6 +129,12 @@ export interface Style {
   readonly raise?: boolean | undefined
   /** Out of flow at this offset from the parent's top-left; a layered element's parent is the window. */
   readonly at?: readonly [number, number] | undefined
+  /**
+   * Lays this element and what it holds out in a direction, as HTML's `dir`: `rtl` mirrors rows,
+   * start and end, anchored sides and the keys of sliders and focus groups; `auto` follows the
+   * first strong character of its text. Unset, it takes its parent's.
+   */
+  readonly dir?: "ltr" | "rtl" | "auto" | undefined
 }
 
 export interface TextStyle extends Style {

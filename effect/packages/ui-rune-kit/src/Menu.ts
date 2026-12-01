@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema"
 import * as Command from "effect/ui/Command"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
+import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { MenubarKey, MenubarMessage, wait } from "./internal/menu.ts"
 import { layout, ownId, reading } from "./internal/parts.ts"
 
@@ -150,7 +151,8 @@ export const Menu = Rune.component({
       optional: true,
       report: (model, props) => ({ open: props.open, trigger: props.parentItem !== undefined ? null : model.trigger }),
       onChange: (menubar) => MenuMessage.ChangedMenubar({ current: menubar.current })
-    }
+    },
+    ...directionRead
   }
 }).make({
   init: () => ({ highlighted: null, focus: null, trigger: null, pending: null, point: null, closeReason: null, refocus: false }),
@@ -254,6 +256,7 @@ export const Menu = Rune.component({
     const menubar = nested ? undefined : p.reads.menubar
     const disabled = props.disabled === true || parent?.disabled === true || menubar?.disabled === true
     const orientation = props.orientation ?? "vertical"
+    const rtl = rightToLeft(p.reads.provider)
     const open = props.open
     const popupId = props.id ?? p.id("popup")
     let drawnTrigger = p.id("trigger")
@@ -318,7 +321,9 @@ export const Menu = Rune.component({
     const submenuTriggerPart = p.part(layout, (b, id: string) =>
       b.style({ id, hasPopup: "menu", expanded: open, ...(open ? { controls: popupId } : {}) })
         .on("press", MenuMessage.PressedTrigger({ trigger: id }))
-        .on("keydown", (k) => (k.key === "ArrowRight" ? MenuMessage.KeyedTrigger({ trigger: id }) : undefined), { preventDefault: true })
+        .on("keydown", (k) => (logicalKey(k.key, rtl) === "ArrowRight" ? MenuMessage.KeyedTrigger({ trigger: id }) : undefined), {
+          preventDefault: true
+        })
         .on("hover", (h) => MenuMessage.HoveredTrigger({ trigger: id, inside: h.inside })))
     const popupPart = p.part(layout, (b, id: string) => {
       const el = b.style({
@@ -333,7 +338,9 @@ export const Menu = Rune.component({
       const back = orientation === "vertical" ? "ArrowLeft" : "ArrowUp"
       // A menu that isn't modal hears Escape in its popup too.
       const keyed = nested
-        ? el.on("keydown", (k) => (k.key === back ? MenuMessage.KeyedPopup({ key: k.key }) : undefined), { preventDefault: true })
+        ? el.on("keydown", (k) => (logicalKey(k.key, rtl) === back ? MenuMessage.KeyedPopup({ key: k.key }) : undefined), {
+          preventDefault: true
+        })
         : !modal
         ? el.on("keydown", (k) => (k.key === "Escape" ? MenuMessage.Dismissed({ reason: "escape" }) : undefined), { preventDefault: true })
         : el

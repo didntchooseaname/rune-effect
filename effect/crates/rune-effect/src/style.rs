@@ -74,6 +74,7 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         Prop::Orientation => one_of(v, name, &["horizontal", "vertical"]),
         Prop::Side => one_of(v, name, &["top", "bottom", "left", "right"]),
         Prop::AnchorAlign => one_of(v, name, &["start", "center", "end"]),
+        Prop::Dir => one_of(v, name, &["ltr", "rtl", "auto"]),
         Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor | Prop::ActiveDescendant => match v {
             Data::Str(_) => Ok(()),
             _ => bad("an element id"),
@@ -543,6 +544,12 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
                 (Some(x), Some(y)) => e.absolute(x, y),
                 _ => e,
             },
+            _ => e,
+        },
+        Prop::Dir => match v.as_str() {
+            Some("ltr") => e.dir(rune::Direction::Ltr),
+            Some("rtl") => e.dir(rune::Direction::Rtl),
+            Some("auto") => e.dir(rune::Direction::Auto),
             _ => e,
         },
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),

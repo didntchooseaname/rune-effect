@@ -15,6 +15,8 @@ mod forms_tests;
 #[cfg(test)]
 mod groups_tests;
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod menus_tests;
 #[cfg(test)]
 mod pickers_tests;

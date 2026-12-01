@@ -134,6 +134,7 @@ vocabulary! {
         Fit = "fit",
         At = "at",
         ActiveDescendant = "activeDescendant",
+        Dir = "dir",
     }
 }
 

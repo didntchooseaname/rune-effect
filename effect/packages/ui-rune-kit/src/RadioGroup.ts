@@ -2,6 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
+import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { keyed, layout } from "./internal/parts.ts"
 
 const itemSchema = <S extends Schema.Codec<string, string>>(value: S) =>
@@ -45,7 +46,8 @@ const backward = new Set(["ArrowUp", "ArrowLeft"])
 /**
  * A radio group whose values are typed by `options.value`. The picked value lives in the
  * consumer's Model: `Picked` asks for the radio the user pressed, or moved to with the arrow
- * keys, which also move focus and wrap at the ends. Draw `radioGroup.radio({ element, value })`
+ * keys, which also move focus and wrap at the ends (Left and Right swap under a right-to-left
+ * `DirectionProvider`). Draw `radioGroup.radio({ element, value })`
  * for each item and `radioGroup.indicator({ element, value })`, which is `undefined` while its
  * radio is unchecked unless `keepMounted`.
  */
@@ -76,12 +78,17 @@ export const makeRadioGroup = <V extends string>(options: { readonly value: Sche
     props: propsSchema(options.value),
     model: Schema.Struct({}),
     message: Message,
-    events: Events
+    events: Events,
+    reads: directionRead
   }).make({
     init: () => ({}),
     update: ($, m) => {
       const from = $.props.items.find((i) => i.value === m.value)
-      const item = m._tag === "PressedRadio" ? from : from?.readOnly === true ? undefined : moved($.props, m.value, m.key)
+      const item = m._tag === "PressedRadio"
+        ? from
+        : from?.readOnly === true
+        ? undefined
+        : moved($.props, m.value, logicalKey(m.key, rightToLeft($.reads.provider)))
       return item === undefined || !picks($.props, item) || item.value === $.props.value
         ? $.model
         : $.emit(Events.Picked({ value: item.value }))

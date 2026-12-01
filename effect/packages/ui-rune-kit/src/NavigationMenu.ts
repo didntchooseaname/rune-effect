@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema"
 import * as Command from "effect/ui/Command"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
+import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { wait } from "./internal/menu.ts"
 import { layout, ownId, reading } from "./internal/parts.ts"
 
@@ -64,7 +65,8 @@ export const NavigationMenu = Rune.component({
   props: NavigationMenuProps,
   model: NavigationMenuModel,
   message: NavigationMenuMessage,
-  events: NavigationMenuEvents
+  events: NavigationMenuEvents,
+  reads: directionRead
 }).make({
   init: () => ({ pending: null, reason: null, trigger: null, pressedClosed: null, dismissed: null }),
   update: ($, message) => {
@@ -133,7 +135,7 @@ export const NavigationMenu = Rune.component({
         ? el
         : el.on("press", NavigationMenuMessage.PressedTrigger({ value }))
           .on("hover", (h) => NavigationMenuMessage.HoveredTrigger({ value, inside: h.inside }))
-          .on("keydown", (k) => (k.key === opens ? NavigationMenuMessage.KeyedTrigger({ value }) : escape(k.key)), { preventDefault: true })
+          .on("keydown", (k) => (logicalKey(k.key, rightToLeft(p.reads.provider)) === opens ? NavigationMenuMessage.KeyedTrigger({ value }) : escape(k.key)), { preventDefault: true })
     })
     // The popup isn't modal, so Escape is also heard where focus is: on a trigger or in the popup.
     const escape = (key: string) => (key === "Escape" && props.value !== null ? NavigationMenuMessage.Dismissed({ reason: "escape" }) : undefined)
