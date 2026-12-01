@@ -11,6 +11,8 @@ mod tests;
 #[cfg(test)]
 mod data_tests;
 #[cfg(test)]
+mod dates_tests;
+#[cfg(test)]
 mod forms_tests;
 #[cfg(test)]
 mod groups_tests;

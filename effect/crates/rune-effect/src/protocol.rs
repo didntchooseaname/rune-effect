@@ -135,6 +135,8 @@ vocabulary! {
         At = "at",
         ActiveDescendant = "activeDescendant",
         AnchorBoundary = "anchorBoundary",
+        TabStop = "tabStop",
+        ReadOnly = "readOnly",
         Dir = "dir",
         Hidden = "hidden",
         Autofocus = "autofocus",

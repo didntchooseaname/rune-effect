@@ -18,9 +18,9 @@ pub fn key_of(n: &Node, id: NodeId) -> String {
 pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
     let tree = ui.bridge.tree.borrow();
     let body = node::<S>(&tree, ui, ROOT, env).w_full().h_full();
-    // Layered elements draw above the body, out of their ancestors' clipping. The body sits in
-    // the stack with or without layers, so its elements keep their identity (and hover) when
-    // the first layer opens.
+    // Layered elements draw above the body, out of their ancestors' clipping. The body stays in
+    // the stack without them too, so a layer coming in keeps its scroll views' offsets and the
+    // body's elements keep their identity (and hover).
     let mut stack = rune::el().w_full().h_full().child(body);
     let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_shown(id)).collect();
     // Overlays anchored to a rect anchor to an empty element placed there.
