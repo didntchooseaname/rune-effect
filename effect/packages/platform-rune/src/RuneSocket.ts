@@ -155,10 +155,11 @@ export class WebSocket implements Socket.WebSocketLike {
       let event: WsEvent | undefined
       try {
         event = await ws.next(this.#id)
-      } catch {
-        event = undefined
+      } catch (error) {
+        this.#dispatch("error", { type: "error", data: error })
       }
-      if (event === undefined) return
+      // The native socket ended without a close event: fail the connection as a browser does.
+      event ??= { type: "close", code: 1006, reason: "", wasClean: false }
       switch (event.type) {
         case "open":
           if (this.readyState === CONNECTING) this.readyState = OPEN
