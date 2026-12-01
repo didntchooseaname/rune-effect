@@ -2,7 +2,11 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { Button, Checkbox, Collapsible, Dialog, Meter, Popover, Progress, RadioGroup, Separator, Slider, Switch, Tabs, Tooltip } from "@effect/ui-rune-kit"
+import { Data } from "./Data.ts"
+import { Forms } from "./Forms.ts"
 import { Groups } from "./Groups.ts"
+import { Menus } from "./Menus.ts"
+import { Pickers } from "./Pickers.ts"
 import { card } from "./ui.ts"
 
 const Msg = UiSchema.TaggedEnum({
@@ -18,7 +22,7 @@ const Msg = UiSchema.TaggedEnum({
 })
 type Msg = typeof Msg.Type
 
-const pages = ["general", "audio", "about", "groups"]
+const pages = ["general", "audio", "about", "groups", "forms", "pickers", "menus", "data"]
 
 const label = (h: Rune.H<Msg>, s: string) => h.text.style({ grow: 1 }).children(s)
 
@@ -132,6 +136,10 @@ export const Gallery = Rune.component({
                     })
                   ),
                 tabs.value === "groups" && Groups(h, {}),
+                tabs.value === "forms" && Forms(h, {}),
+                tabs.value === "pickers" && Pickers(h, {}),
+                tabs.value === "menus" && Menus(h, {}),
+                tabs.value === "data" && Data(h, {}),
                 tabs.value === "about" &&
                   card(h, "ABOUT").children(
                     Collapsible(h, {
