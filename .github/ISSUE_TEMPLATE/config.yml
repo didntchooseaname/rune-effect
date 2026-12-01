@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Rune bug or request
+    url: https://github.com/anomalyco/rune/issues
+    about: Problems in Rune itself (rendering, text, windows, platforms) belong upstream.
+  - name: Effect or Effect UI bug
+    url: https://github.com/Effect-TS/effect/issues
+    about: Problems in Effect or Effect UI that also happen on other hosts.
