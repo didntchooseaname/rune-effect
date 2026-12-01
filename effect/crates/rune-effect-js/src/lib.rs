@@ -1,15 +1,20 @@
+mod data;
 mod error;
 mod natives;
+mod pending;
 mod timers;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+pub use data::Data;
 pub use error::EngineError;
+pub use pending::{AsyncHandle, Completer, Waker, host_fn, spawn_blocking};
 pub use rquickjs;
 use rquickjs::{Context, Ctx, Function, Module, Persistent, Runtime};
 
+use crate::pending::Pending;
 use crate::timers::Timers;
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -98,6 +103,7 @@ pub struct Engine {
     ctx: Context,
     rt: Runtime,
     shared: Rc<Shared>,
+    pending: Rc<Pending>,
     entry_budget: Duration,
     module_budget: Duration,
 }
@@ -147,6 +153,7 @@ impl Engine {
             ctx,
             rt,
             shared,
+            pending: Rc::new(Pending::default()),
             entry_budget: options.entry_budget,
             module_budget: options.module_budget,
         })
@@ -245,6 +252,7 @@ impl Engine {
     }
 
     pub fn run_due(&self) -> Result<usize, EngineError> {
+        let settled = self.run_completions()?;
         let now = self.now();
         let mut due = Vec::new();
         {
@@ -266,7 +274,37 @@ impl Engine {
                 }
             })?;
         }
-        Ok(due.len())
+        Ok(due.len() + settled)
+    }
+
+    /// Settles promises whose host work finished, then drains microtasks.
+    pub fn run_completions(&self) -> Result<usize, EngineError> {
+        let done = self.pending.take();
+        if done.is_empty() {
+            return Ok(0);
+        }
+        let n = done.len();
+        self.enter(|ctx| self.pending.settle_in(ctx, done))?;
+        Ok(n)
+    }
+
+    pub fn async_handle(&self) -> AsyncHandle {
+        AsyncHandle(self.pending.clone())
+    }
+
+    /// Called from any thread when host work finishes, so the host polls again.
+    pub fn set_waker(&self, waker: Waker) {
+        self.pending.set_waker(waker);
+    }
+
+    /// Promises waiting on host work.
+    pub fn pending_async(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Blocks until some host work finished or `timeout` passed (headless runs and tests).
+    pub fn wait_async(&self, timeout: Duration) -> bool {
+        self.pending.wait(timeout)
     }
 
     pub fn next_deadline(&self) -> Option<f64> {
@@ -280,14 +318,17 @@ impl Engine {
     pub fn run_until_idle(&self, limit_ms: f64) -> Result<usize, EngineError> {
         let mut fired = 0;
         self.drain();
-        while let Some(due) = self.next_deadline() {
-            if due > limit_ms {
-                break;
+        loop {
+            fired += self.run_completions()?;
+            match self.next_deadline() {
+                Some(due) if due <= limit_ms => {
+                    self.set_now(due);
+                    fired += self.run_due()?;
+                }
+                _ if self.pending_async() > 0 && self.wait_async(Duration::from_secs(30)) => {}
+                _ => return Ok(fired),
             }
-            self.set_now(due);
-            fired += self.run_due()?;
         }
-        Ok(fired)
     }
 
     pub fn take_errors(&self) -> Vec<String> {
@@ -304,6 +345,12 @@ impl Engine {
 
     pub fn with<R>(&self, f: impl for<'js> FnOnce(Ctx<'js>) -> R) -> R {
         self.ctx.with(f)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.pending.clear();
     }
 }
 

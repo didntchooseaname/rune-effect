@@ -1,6 +1,6 @@
 use rune::{El, Tx, col, row, spacer, text, text_input};
 
-use crate::data::Data;
+use rune_effect_js::Data;
 use crate::keys::key_payload;
 use crate::protocol::{Event, Prop, Tag, answer};
 use crate::style::{self, Env};

@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune_effect_js::rquickjs::{Ctx, Function, Object, Persistent, Value};
 
-use crate::data::Data;
+use rune_effect_js::Data;
 use crate::protocol::{Prop, Tag};
 use crate::style;
 use crate::tree::{NodeId, Tree};

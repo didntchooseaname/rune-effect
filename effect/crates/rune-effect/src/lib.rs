@@ -1,5 +1,4 @@
 mod bridge;
-pub mod data;
 mod keys;
 pub mod motion;
 pub mod protocol;
@@ -17,7 +16,7 @@ pub use rune_effect_js::ClockMode;
 use rune_effect_js::{Engine, EngineError, EngineOptions, rquickjs::IntoJs};
 
 use crate::bridge::Bridge;
-pub use crate::data::Data;
+pub use rune_effect_js::Data;
 pub use crate::protocol::{Event, Prop, Tag};
 pub use crate::render::key_of;
 pub use crate::style::{Env, Palette, default_palette};
@@ -101,6 +100,7 @@ impl EffectUi {
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
+        self.engine.set_waker(waker.clone());
         self.waker = Some(waker);
     }
 

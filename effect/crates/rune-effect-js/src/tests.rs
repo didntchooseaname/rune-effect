@@ -126,3 +126,44 @@ fn modules_evaluate_and_compile_to_bytecode() {
     let bytes = e.compile_module("n.js", "export const y = 1;").unwrap();
     assert!(!bytes.is_empty());
 }
+
+#[test]
+fn host_work_settles_promises_from_other_threads() {
+    let e = engine();
+    let handle = e.async_handle();
+    e.enter(|ctx| {
+        let start = handle.blocking(ctx, |args| {
+            let n = match args.first() {
+                Some(Data::Num(n)) => *n,
+                _ => return Err("work takes a number".into()),
+            };
+            Ok(move || if n < 0.0 { Err("negative".into()) } else { Ok(Data::Num(n * 2.0)) })
+        })?;
+        ctx.globals().set("work", start)?;
+        ctx.eval::<(), _>("globalThis.out = []; work(21).then((v) => out.push(v)); work(-1).catch((e) => out.push(e.message))")
+    })
+    .unwrap();
+    assert_eq!(e.pending_async(), 2);
+    e.run_until_idle(0.0).unwrap();
+    assert_eq!(e.pending_async(), 0);
+    let out: String = e.enter(|ctx| ctx.eval("out.sort().join(',')")).unwrap();
+    assert_eq!(out, "42,negative");
+    let threw: bool = e.enter(|ctx| ctx.eval("try { work('x'); false } catch (e) { e instanceof TypeError }")).unwrap();
+    assert!(threw, "argument errors throw synchronously");
+}
+
+#[test]
+fn a_dropped_completer_rejects_its_promise() {
+    let e = engine();
+    let handle = e.async_handle();
+    e.enter(|ctx| {
+        let (promise, done) = handle.promise(ctx)?;
+        drop(done);
+        ctx.globals().set("p", promise)?;
+        ctx.eval::<(), _>("globalThis.why = ''; p.catch((e) => { why = e.message })")
+    })
+    .unwrap();
+    e.run_until_idle(0.0).unwrap();
+    let why: String = e.enter(|ctx| ctx.eval("why")).unwrap();
+    assert_eq!(why, "operation dropped");
+}

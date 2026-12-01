@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, El, ScrollSpec, TextStyle};
 
-use crate::data::Data;
+use rune_effect_js::Data;
 use crate::protocol::Prop;
 
 pub type Palette = Rc<dyn Fn(&str, bool) -> Option<Color>>;

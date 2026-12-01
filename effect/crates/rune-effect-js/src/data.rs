@@ -1,6 +1,6 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
-use rune_effect_js::rquickjs::{self, Array, Ctx, IntoJs, Object, Value};
+use rquickjs::{Array, Ctx, IntoJs, Object, TypedArray, Value};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Data {
@@ -8,9 +8,10 @@ pub enum Data {
     Nil,
     Bool(bool),
     Num(f64),
-    Str(Rc<str>),
+    Str(Arc<str>),
+    Bytes(Arc<[u8]>),
     List(Vec<Data>),
-    Map(Vec<(Rc<str>, Data)>),
+    Map(Vec<(Arc<str>, Data)>),
 }
 
 const MAX_DEPTH: usize = 32;
@@ -21,7 +22,7 @@ impl Data {
     }
 
     pub fn map(fields: impl IntoIterator<Item = (&'static str, Data)>) -> Self {
-        Self::Map(fields.into_iter().map(|(k, v)| (Rc::from(k), v)).collect())
+        Self::Map(fields.into_iter().map(|(k, v)| (Arc::from(k), v)).collect())
     }
 
     pub fn as_f32(&self) -> Option<f32> {
@@ -59,6 +60,7 @@ impl Data {
             Self::Bool(_) => "boolean",
             Self::Num(_) => "number",
             Self::Str(_) => "string",
+            Self::Bytes(_) => "bytes",
             Self::List(_) => "array",
             Self::Map(_) => "object",
         }
@@ -82,6 +84,12 @@ fn from_js(value: &Value<'_>, depth: usize) -> Data {
     if let Some(s) = value.as_string() {
         return s.to_string().map(|s| Data::Str(s.into())).unwrap_or(Data::Nil);
     }
+    if let Some(bytes) = value.as_object().and_then(|o| TypedArray::<u8>::from_object(o.clone()).ok())
+        && let Some(raw) = bytes.as_raw()
+    {
+        // SAFETY: attached (checked by as_raw), copied before any JS runs.
+        return Data::Bytes(Arc::from(unsafe { raw.as_ref() }));
+    }
     if let Some(a) = value.as_array() {
         return Data::List(a.iter::<Value>().filter_map(Result::ok).map(|v| from_js(&v, depth + 1)).collect());
     }
@@ -90,7 +98,7 @@ fn from_js(value: &Value<'_>, depth: usize) -> Data {
     {
         let mut fields = Vec::new();
         for (k, v) in o.props::<String, Value>().flatten() {
-            fields.push((Rc::from(k.as_str()), from_js(&v, depth + 1)));
+            fields.push((Arc::from(k.as_str()), from_js(&v, depth + 1)));
         }
         return Data::Map(fields);
     }
@@ -104,6 +112,7 @@ impl<'js> IntoJs<'js> for &Data {
             Data::Bool(b) => Value::new_bool(ctx.clone(), *b),
             Data::Num(n) => Value::new_number(ctx.clone(), *n),
             Data::Str(s) => rquickjs::String::from_str(ctx.clone(), s)?.into_value(),
+            Data::Bytes(b) => TypedArray::<u8>::new_copy(ctx.clone(), &b[..])?.into_value(),
             Data::List(items) => {
                 let a = Array::new(ctx.clone())?;
                 for (i, item) in items.iter().enumerate() {
@@ -125,7 +134,7 @@ impl<'js> IntoJs<'js> for &Data {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune_effect_js::{ClockMode, Engine, EngineOptions};
+    use crate::{ClockMode, Engine, EngineOptions};
 
     #[test]
     fn values_round_trip_through_the_engine() {
@@ -146,5 +155,20 @@ mod tests {
             })
             .unwrap();
         assert_eq!(json, r#"{"a":1,"b":[true,"x",null],"c":{"d":2.5}}"#);
+    }
+
+    #[test]
+    fn bytes_cross_as_uint8_arrays() {
+        let e = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
+        let back: String = e
+            .enter(|ctx| {
+                let v: Value = ctx.eval("new Uint8Array([104, 105])")?;
+                let data = Data::from_js(&v);
+                assert_eq!(data, Data::Bytes(Arc::from(&b"hi"[..])));
+                let f: rquickjs::Function = ctx.eval("(b) => b instanceof Uint8Array ? new TextDecoder().decode(b) : 'no'")?;
+                f.call(((&data).into_js(ctx)?,))
+            })
+            .unwrap();
+        assert_eq!(back, "hi");
     }
 }
