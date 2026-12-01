@@ -14,6 +14,10 @@ path = "src/main.rs"
 rune.workspace = true
 rune-effect.workspace = true
 
+# The web build (`bun run web counter`) links the library as a cdylib.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
 [build-dependencies]
 rune-effect-build = { path = "../../crates/rune-effect-build" }
 

@@ -9,5 +9,10 @@ license.workspace = true
 rune.workspace = true
 rune-effect-js.workspace = true
 
+# On the web the page's JavaScript runs the app; the transport is wasm-bindgen exports.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
 [lints]
 workspace = true
