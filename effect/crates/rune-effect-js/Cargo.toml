@@ -1,0 +1,13 @@
+[package]
+name = "rune-effect-js"
+description = "Embedded JavaScript engine (QuickJS-ng via rquickjs) with the web globals Effect needs, driven by a host clock."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rquickjs.workspace = true
+getrandom = "0.3"
+
+[lints]
+workspace = true
