@@ -24,6 +24,15 @@ pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
         return body;
     }
     let mut stack = rune::el().w_full().h_full().child(body);
+    // Overlays anchored to a rect anchor to an empty element placed there.
+    let mut proxies: Vec<String> = Vec::new();
+    for rect in layers.iter().filter_map(|&id| tree.get(id)?.prop(Prop::Anchor).and_then(style::rect_of)) {
+        let key = style::rect_anchor_key(rect);
+        if !proxies.contains(&key) {
+            stack = stack.child(rune::el().absolute(rect[0], rect[1]).w(rect[2]).h(rect[3]).key(key.clone()));
+            proxies.push(key);
+        }
+    }
     for id in layers {
         let layer = node::<S>(&tree, ui, id, env);
         let placed = tree.get(id).is_some_and(|n| n.prop(Prop::Anchor).is_some() || n.prop(Prop::At).is_some());
@@ -71,7 +80,15 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     }
     e = handlers::<S>(e, id, n.events, tag, n.prop(Prop::Modal) == Some(&Data::Bool(true)));
     e = observers::<S>(e, ui, id, n.events);
-    e.key(key_of(n, id))
+    let key = key_of(n, id);
+    // Reading the placement makes the memo rebuild when a flip changes it.
+    if n.events & Event::Place.bit() != 0
+        && n.prop(Prop::Anchor).is_some()
+        && let Some((side, align)) = rune::memo::anchor_placement(&key)
+    {
+        ui.placements.borrow_mut().observe(id, side, align);
+    }
+    e.key(key)
 }
 
 fn input<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {

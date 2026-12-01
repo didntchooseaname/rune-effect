@@ -120,12 +120,18 @@ export interface Style {
   readonly modal?: boolean | undefined
   /** Draws above everything, out of its ancestors' clipping. */
   readonly layer?: boolean | undefined
-  /** Places this element next to the element with this id, flipping when it doesn't fit. */
-  readonly anchor?: string | undefined
-  readonly side?: "top" | "bottom" | "left" | "right" | undefined
+  /**
+   * Places this element next to the element with this id, or next to a window rect
+   * `[x, y, width, height]` (on a layered element), flipping when it doesn't fit.
+   */
+  readonly anchor?: string | readonly [number, number, number, number] | undefined
+  /** The inline sides are the left and right ones: the host lays out left to right. */
+  readonly side?: "top" | "bottom" | "left" | "right" | "inline-start" | "inline-end" | undefined
   readonly anchorAlign?: "start" | "center" | "end" | undefined
   readonly anchorGap?: number | undefined
   readonly anchorFit?: boolean | undefined
+  /** Flips and shifts an anchored element inside the element with this id instead of the window. */
+  readonly anchorBoundary?: string | undefined
   readonly raise?: boolean | undefined
   /** Out of flow at this offset from the parent's top-left; a layered element's parent is the window. */
   readonly at?: readonly [number, number] | undefined
@@ -192,18 +198,18 @@ export interface KeyPayload {
   readonly ctrl: boolean
   readonly alt: boolean
   readonly meta: boolean
+  /** The platform shortcut modifier: Command on macOS, Ctrl elsewhere. */
   readonly mod: boolean
+  /** The key is held and this is the system's auto-repeat. */
+  readonly repeat: boolean
+  /** A text field has focus. */
+  readonly editable: boolean
 }
 
 export interface ValuePayload {
   readonly value: string
 }
-  /** The platform shortcut modifier: Command on macOS, Ctrl elsewhere. */
 
-  /** The key is held and this is the system's auto-repeat. */
-  readonly repeat: boolean
-  /** A text field has focus. */
-  readonly editable: boolean
 export interface StepPayload {
   readonly delta: number
 }
@@ -261,6 +267,12 @@ export interface DropHoverPayload {
   readonly inside: boolean
 }
 
+/** Where an anchored element ended up, after flipping: on its first placement and when it changes. */
+export interface PlacePayload {
+  readonly side: "top" | "bottom" | "left" | "right"
+  readonly align: "start" | "center" | "end"
+}
+
 export interface Events {
   readonly press: PressPayload
   readonly hover: HoverPayload
@@ -276,6 +288,7 @@ export interface Events {
   readonly layout: LayoutPayload
   readonly drop: DropPayload
   readonly drophover: DropHoverPayload
+  readonly place: PlacePayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
