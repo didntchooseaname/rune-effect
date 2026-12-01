@@ -28,6 +28,13 @@
         "@effect/ui-rune-kit": "workspace:*",
       },
     },
+    "packages/platform-rune": {
+      "name": "@effect/platform-rune",
+      "version": "0.0.0",
+      "peerDependencies": {
+        "effect": "*",
+      },
+    },
     "packages/ui-rune": {
       "name": "@effect/ui-rune",
       "version": "0.0.0",
@@ -56,6 +63,8 @@
     "effect": "https://pkg.pr.new/Effect-TS/effect/effect@4641c9c7f75cd101f291dffca586c552c4a8aeeb",
   },
   "packages": {
+    "@effect/platform-rune": ["@effect/platform-rune@workspace:packages/platform-rune"],
+
     "@effect/ui-rune": ["@effect/ui-rune@workspace:packages/ui-rune"],
 
     "@effect/ui-rune-kit": ["@effect/ui-rune-kit@workspace:packages/ui-rune-kit"],

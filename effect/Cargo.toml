@@ -15,6 +15,7 @@ rquickjs = { version = "0.15", default-features = false, features = ["std", "arr
 
 rune-effect = { path = "crates/rune-effect" }
 rune-effect-js = { path = "crates/rune-effect-js" }
+rune-effect-platform = { path = "crates/rune-effect-platform" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
