@@ -1,5 +1,7 @@
 mod data;
 mod error;
+#[cfg(feature = "intl")]
+mod intl;
 mod natives;
 mod pending;
 mod timers;
@@ -42,7 +44,10 @@ pub struct EngineOptions {
     pub module_budget: Duration,
     pub memory_limit: usize,
     pub max_stack: usize,
+    /// BCP 47 tag `Intl` and `navigator.language` default to.
     pub locale: String,
+    /// IANA zone or `±HH:MM` offset `Intl` defaults to; `None` reads `TZ`, then `/etc/localtime`.
+    pub time_zone: Option<String>,
     pub log: Option<LogSink>,
 }
 
@@ -55,6 +60,7 @@ impl Default for EngineOptions {
             memory_limit: 256 << 20,
             max_stack: 1 << 20,
             locale: "en-US".into(),
+            time_zone: None,
             log: None,
         }
     }
@@ -144,7 +150,15 @@ impl Engine {
         }
         let ctx = Context::full(&rt)?;
         let fire = ctx.with(|ctx| -> Result<_, EngineError> {
-            natives::install(&ctx, &shared).map_err(|e| EngineError::from_js(&ctx, e))?;
+            let rq = natives::install(&ctx, &shared).map_err(|e| EngineError::from_js(&ctx, e))?;
+            #[cfg(feature = "intl")]
+            {
+                let state = std::rc::Rc::new(intl::State::new(&shared.locale, options.time_zone.as_deref()));
+                intl::install(&ctx, &rq, state).map_err(|e| EngineError::from_js(&ctx, e))?;
+                ctx.eval::<(), _>(intl::SCRIPT).map_err(|e| EngineError::from_js(&ctx, e))?;
+            }
+            #[cfg(not(feature = "intl"))]
+            let _ = (rq, options.time_zone);
             ctx.eval::<(), _>(PRELUDE).map_err(|e| EngineError::from_js(&ctx, e))?;
             let fire: Function = ctx.globals().get("__rq_fire").map_err(|e| EngineError::from_js(&ctx, e))?;
             Ok(Persistent::save(&ctx, fire))

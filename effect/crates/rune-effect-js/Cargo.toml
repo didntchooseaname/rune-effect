@@ -5,9 +5,43 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["intl"]
+# ECMA-402 `Intl` over ICU4X compiled data.
+intl = [
+    "dep:fixed_decimal",
+    "dep:icu_calendar",
+    "dep:icu_collator",
+    "dep:icu_datetime",
+    "dep:icu_decimal",
+    "dep:icu_experimental",
+    "dep:icu_list",
+    "dep:icu_locale",
+    "dep:icu_locale_core",
+    "dep:icu_plurals",
+    "dep:icu_provider",
+    "dep:icu_time",
+    "dep:writeable",
+    "dep:zoneinfo64",
+]
+
 [dependencies]
 rquickjs.workspace = true
 getrandom = "0.3"
+fixed_decimal = { version = "0.7", default-features = false, optional = true }
+icu_calendar = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+icu_collator = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+icu_datetime = { version = "2.4", default-features = false, features = ["compiled_data", "unstable"], optional = true }
+icu_decimal = { version = "2.4", default-features = false, features = ["compiled_data", "unstable"], optional = true }
+icu_experimental = { version = "0.7", default-features = false, features = ["compiled_data"], optional = true }
+icu_list = { version = "2.4", default-features = false, features = ["compiled_data", "alloc"], optional = true }
+icu_locale = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+icu_locale_core = { version = "2.4", default-features = false, features = ["alloc"], optional = true }
+icu_plurals = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+icu_provider = { version = "2.4", default-features = false, optional = true }
+icu_time = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+writeable = { version = "0.6", optional = true }
+zoneinfo64 = { version = "0.3", optional = true }
 
 [lints]
 workspace = true
