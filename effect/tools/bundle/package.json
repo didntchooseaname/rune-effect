@@ -1,0 +1,6 @@
+{
+  "name": "@rune-effect/bundle",
+  "private": true,
+  "type": "module",
+  "bin": { "rune-effect-bundle": "./build.ts" }
+}

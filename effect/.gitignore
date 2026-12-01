@@ -1,0 +1,47 @@
+# Build output
+/target/
+dist/
+*.tsbuildinfo
+*.snap.png
+
+# Dependencies
+node_modules/
+
+
+# Documentation, notes and plans stay local
+*.md
+docs/
+plans/
+notes/
+
+# Local tool configuration
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+.claude/
+.cursor/
+.cursorrules
+.windsurf/
+.aider*
+.codex/
+.gemini/
+.github/copilot-instructions.md
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Logs and caches
+*.log
+coverage/
+.cache/

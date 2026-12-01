@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "examples/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/didntchooseaname/rune-effect"
+
+[workspace.dependencies]
+# Rune from this fork (synced with anomalyco/rune by effect/tools/sync).
+rune = { path = "../crates/rune" }
+rquickjs = { version = "0.15", default-features = false, features = ["std", "array-buffer", "classes", "properties", "macro", "loader"] }
+
+rune-effect = { path = "crates/rune-effect" }
+rune-effect-js = { path = "crates/rune-effect-js" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.test]
+opt-level = 1
+
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.release]
+codegen-units = 16
+incremental = true
+
+[profile.perf]
+inherits = "release"
+opt-level = 3
+lto = false
+
+# Rune's [patch.crates-io] list (a dependency's patches don't apply to other workspaces).
+[patch.crates-io]
+wgpu-hal = { path = "../vendor/wgpu-hal" }
+naga = { path = "../vendor/naga" }
+winit = { path = "../vendor/winit" }
+sctk-adwaita = { path = "../vendor/sctk-adwaita" }
+parley_engine = { path = "../vendor/parley_engine" }
+accesskit_windows = { path = "../vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "../vendor/accesskit_atspi_common" }
+accesskit_unix = { path = "../vendor/accesskit_unix" }
+accesskit_macos = { path = "../vendor/accesskit_macos" }
