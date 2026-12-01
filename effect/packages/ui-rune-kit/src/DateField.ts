@@ -3,7 +3,8 @@ import * as DateTime from "effect/DateTime"
 import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
-import { cached, CalendarDate, formatControls, formatterOf, type Locale, normalizeOptional } from "./internal/calendar.ts"
+import { cached, CalendarDate, dateKey, formatControls, formatterOf, type Locale, normalizeOptional } from "./internal/calendar.ts"
+import { formField } from "./internal/parts.ts"
 import * as TextField from "./internal/textField.ts"
 
 export const DateFieldProps = Schema.Struct({
@@ -140,7 +141,9 @@ export const DateField = Rune.component({
       readOnly,
       required: p.props.required === true,
       input: p.part(["input"], (b) => {
-        const el = b.style({ disabled, readOnly }).value(inputValue)
+        // With a `name`, a `Form` gets the date as `YYYY-MM-DD`, or "" while empty.
+        const field = formField(p.props.name, p.props.form, value === null ? "" : dateKey(value))
+        const el = b.style({ disabled, readOnly, ...field }).value(inputValue)
         return disabled ? el : el
           .on("input", (e) => TextField.Message.UpdatedInput({ value: e.value }))
           .on("blur", TextField.Message.BlurredInput())

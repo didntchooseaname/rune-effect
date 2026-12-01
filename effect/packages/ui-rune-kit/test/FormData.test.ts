@@ -1,11 +1,12 @@
 import { describe, expect, it, layer } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
 import { RuneLocator, RunePlay, RuneTest } from "@effect/ui-rune/testing"
-import { Effect, Redacted, Schema } from "effect"
+import { DateTime, Effect, Redacted, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { TestHost } from "effect/ui/testing"
 import { Checkbox } from "../src/Checkbox.ts"
 import { CheckboxGroup } from "../src/CheckboxGroup.ts"
+import { DateField } from "../src/DateField.ts"
 import { Form } from "../src/Form.ts"
 import { NumberField } from "../src/NumberField.ts"
 import { OTPField } from "../src/OTPField.ts"
@@ -13,6 +14,7 @@ import { RadioGroup } from "../src/RadioGroup.ts"
 import { Select } from "../src/Select.ts"
 import { Slider } from "../src/Slider.ts"
 import { Switch } from "../src/Switch.ts"
+import { TimeField } from "../src/TimeField.ts"
 
 const OrderMessage = UiSchema.TaggedEnum({
   SubmittedOrderForm: { entries: Schema.Array(Schema.Tuple([Schema.String, Schema.String])) },
@@ -89,6 +91,14 @@ const Order = Rune.component({
               props: { value: Redacted.make("12"), length: 2, name: "code" },
               view: (otp) => otp.root(h.row).children(otp.input({ element: h.input, index: 0 }), otp.input({ element: h.input, index: 1 }))
             }),
+            DateField(h, {
+              props: { value: DateTime.makeUnsafe("2026-12-24T00:00:00Z"), locale: "en-US", name: "day" },
+              view: (field) => field.input(h.input)
+            }),
+            TimeField(h, {
+              props: { value: null, locale: "en-US", name: "at" },
+              view: (field) => field.input(h.input)
+            }),
             form.submit(h.row.style({ id: "send" }))
           )
       }),
@@ -98,7 +108,7 @@ const Order = Rune.component({
     )
 })
 
-const all = "who=Ada&gift=no&topping=olives&express=on&size=m&color=red&color=blue&qty=3&low=20&high=60&code=12&note=ring twice"
+const all = "who=Ada&gift=no&topping=olives&express=on&size=m&color=red&color=blue&qty=3&low=20&high=60&code=12&day=2026-12-24&at=&note=ring twice"
 
 describe("Form", () => {
   it.effect("collects the named controls inside it and the ones naming it, as FormData does", () =>

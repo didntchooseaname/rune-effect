@@ -27,6 +27,8 @@ export const DatePickerProps = Schema.Struct({
   open: Schema.Boolean,
   ...CalendarGridPropsFields,
   required: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String),
+  form: Schema.optional(Schema.String),
   side: Schema.optional(PopupSide),
   align: Schema.optional(PopupAlign),
   sideOffset: Schema.optional(Schema.Number)
@@ -182,7 +184,9 @@ export const DatePicker = Rune.component({
         locale: props.locale,
         disabled: props.disabled,
         readOnly: props.readOnly,
-        required: props.required
+        required: props.required,
+        name: props.name,
+        form: props.form
       },
       onEmit: { Committed: ({ date }) => DatePickerMessage.CommittedDateField({ date }) },
       parts: (dateField) =>

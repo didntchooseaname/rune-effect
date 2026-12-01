@@ -3,6 +3,7 @@ import { escape } from "effect/RegExp"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import { cached, formatControls, formatterOf, type Locale } from "./internal/calendar.ts"
+import { formField } from "./internal/parts.ts"
 import * as TextField from "./internal/textField.ts"
 
 /**
@@ -147,7 +148,8 @@ export const TimeField = Rune.component({
       readOnly,
       required: p.props.required === true,
       input: p.part(["input"], (b) => {
-        const el = b.style({ disabled, readOnly }).value(inputValue)
+        // With a `name`, a `Form` gets the time as `HH:mm` or `HH:mm:ss`, or "" while empty.
+        const el = b.style({ disabled, readOnly, ...formField(p.props.name, p.props.form, value ?? "") }).value(inputValue)
         return disabled ? el : el
           .on("input", (e) => TextField.Message.UpdatedInput({ value: e.value }))
           .on("blur", TextField.Message.BlurredInput())
