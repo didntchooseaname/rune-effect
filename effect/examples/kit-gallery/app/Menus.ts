@@ -103,7 +103,7 @@ export const Menus = Rune.component({
           }),
           Drawer(h, {
             props: { open: isOpen("drawer") },
-            onEmit: opened("drawer"),
+            onEmit: { ...opened("drawer"), Snapped: () => undefined },
             view: (drawer) =>
               h.row.children(
                 drawer.trigger(button(h, "drawer-trigger")).children(h.text("Drawer")),

@@ -6,6 +6,7 @@ import { TestClock } from "effect/testing"
 import { UiSchema } from "effect/ui"
 import { AlertDialog } from "../src/AlertDialog.ts"
 import { DirectionProvider } from "../src/DirectionProvider.ts"
+import { Drawer, DrawerSnapPoint } from "../src/Drawer.ts"
 import { Popover } from "../src/Popover.ts"
 import { Tooltip } from "../src/Tooltip.ts"
 
@@ -255,5 +256,81 @@ describe("Popover hover", () => {
       yield* wait(500)
       yield* t.press("a")
       expect(t.find("positioner")).toBeUndefined()
+    }).pipe(Effect.scoped))
+})
+
+const SheetMessage = UiSchema.TaggedEnum({
+  SnappedSheetDrawer: { snapPoint: DrawerSnapPoint },
+  RequestedCloseSheetDrawer: { reason: Schema.String }
+})
+
+const Sheet = Rune.component({
+  name: "Sheet",
+  model: Schema.Struct({ open: Schema.Boolean, snap: DrawerSnapPoint, log: Schema.Array(Schema.String) }),
+  message: SheetMessage
+}).make({
+  init: () => ({ open: true, snap: 0.5, log: [] }),
+  update: {
+    SnappedSheetDrawer: ($, { snapPoint }) => $.evolve({ snap: snapPoint, log: (l) => [...l, `snap:${snapPoint}`] }),
+    RequestedCloseSheetDrawer: ($, { reason }) => $.evolve({ open: false, log: (l) => [...l, `close:${reason}`] })
+  },
+  view: (h, model) =>
+    Drawer(h, {
+      props: { open: model.open, snapPoints: [0.5, "100px", 1], snapPoint: model.snap, id: "sheet" },
+      onEmit: {
+        Snapped: ({ snapPoint }) => SheetMessage.SnappedSheetDrawer({ snapPoint }),
+        RequestedClose: ({ reason }) => SheetMessage.RequestedCloseSheetDrawer({ reason }),
+        RequestedOpen: () => undefined
+      },
+      view: (drawer) =>
+        h.col.children(
+          drawer.portal(h.view)?.children(
+            drawer.backdrop(h.view.style({ id: "sheet-backdrop" })).children(
+              drawer.popup(h.col).children(
+                drawer.snapTrigger(h.row.style({ id: "sheet-snap" })),
+                drawer.snapStatus(h.text.style({ id: "sheet-status" })).children(String(drawer.snapPoint))
+              )
+            )
+          ),
+          h.text.style({ id: "log" }).children(model.log.join(" "))
+        )
+    })
+})
+
+const swipe = (phase: "down" | "move" | "up", dy: number) => ({ phase, x: 0, y: 0, width: 300, height: 400, dx: 0, dy })
+
+describe("Drawer snap points", () => {
+  it.effect("shows as much as its snap point and rests a swipe on the nearest one", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Sheet, {})
+      expect(t.prop("sheet", "maxH")).toBeUndefined()
+      yield* t.emitTo(t.find("sheet-backdrop")!, "layout", { x: 0, y: 0, width: 300, height: 400 })
+      expect(t.prop("sheet", "maxH")).toBe(200)
+      expect(t.prop("sheet", "clip")).toBe(true)
+      expect(t.prop("sheet-status", "role")).toBe("status")
+      const popup = t.find("sheet")!
+      yield* t.emitTo(popup, "drag", swipe("down", 0))
+      yield* t.emitTo(popup, "drag", swipe("move", -150))
+      expect(t.prop("sheet", "maxH")).toBe(350)
+      yield* t.emitTo(popup, "drag", swipe("up", -150))
+      expect(t.prop("sheet", "maxH")).toBe(400)
+      yield* t.emitTo(popup, "drag", swipe("up", 240))
+      expect(t.prop("sheet", "maxH")).toBe(200)
+      yield* t.emitTo(popup, "drag", swipe("up", 120))
+      expect(t.prop("sheet", "maxH")).toBe(100)
+      yield* t.emitTo(popup, "drag", swipe("up", 90))
+      expect(t.find("sheet")).toBeUndefined()
+      expect(t.text("log")).toBe("snap:1 snap:0.5 snap:100px close:swipe")
+    }).pipe(Effect.scoped))
+
+  it.effect("steps to the next snap point by height from its trigger, wrapping", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Sheet, {})
+      yield* t.emitTo(t.find("sheet-backdrop")!, "layout", { x: 0, y: 0, width: 300, height: 400 })
+      yield* t.press("sheet-snap")
+      yield* t.press("sheet-snap")
+      yield* t.press("sheet-snap")
+      expect(t.text("log")).toBe("snap:1 snap:100px snap:0.5")
+      expect(t.text("sheet-status")).toBe("0.5")
     }).pipe(Effect.scoped))
 })

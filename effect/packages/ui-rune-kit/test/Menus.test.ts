@@ -275,7 +275,7 @@ const Overlays = Rune.component({
     h.col.children(
       Drawer(h, {
         props: { open: model.drawer, swipeDirection: "down" },
-        onEmit: (e) => Overlay.Opened({ what: "drawer", open: e._tag === "RequestedOpen", reason: e.reason }),
+        onEmit: (e) => (e._tag === "Snapped" ? undefined : Overlay.Opened({ what: "drawer", open: e._tag === "RequestedOpen", reason: e.reason })),
         view: (drawer) =>
           h.col.children(
             drawer.trigger(h.row.style({ id: "drawer-trigger" })),

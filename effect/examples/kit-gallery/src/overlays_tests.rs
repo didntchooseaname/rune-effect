@@ -44,3 +44,37 @@ fn the_popover_opens_on_hover_and_stays_open_while_the_pointer_is_on_it() {
     settle(&mut rt);
     assert!(find(&rt, "shortcuts-popup").is_none(), "closed once the pointer left both");
 }
+
+#[test]
+fn the_sheet_rests_at_its_snap_points_and_a_drag_moves_it_between_them() {
+    let mut rt = overlays();
+    tap(&mut rt, "sheet-trigger");
+    let height = |rt: &Runtime<EffectUi>| find(rt, "sheet-popup").expect("sheet").rect[3];
+    assert!((height(&rt) - 0.4 * 520.0).abs() < 1.5, "peeking at 40%: {}", height(&rt));
+    assert_eq!(text(&rt, "sheet-status").as_deref(), Some("Peeking"));
+    let popup = find(&rt, "sheet-popup").expect("sheet").rect;
+    let (x, y) = (popup[0] + popup[2] / 2.0, popup[1] + 10.0);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, y - 120.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, y - 200.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y - 200.0);
+    settle(&mut rt);
+    assert!((height(&rt) - 0.9 * 520.0).abs() < 1.5, "expanded to 90%: {}", height(&rt));
+    assert_eq!(text(&rt, "sheet-status").as_deref(), Some("Expanded"));
+    tap(&mut rt, "sheet-snap");
+    assert!((height(&rt) - 0.4 * 520.0).abs() < 1.5, "the snap trigger steps back: {}", height(&rt));
+    let popup = find(&rt, "sheet-popup").expect("sheet").rect;
+    let (x, y) = (popup[0] + popup[2] / 2.0, popup[1] + 10.0);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, y + 100.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, y + 180.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y + 180.0);
+    settle(&mut rt);
+    assert!(find(&rt, "sheet-popup").is_none(), "a drag past the lowest snap point closes it");
+}

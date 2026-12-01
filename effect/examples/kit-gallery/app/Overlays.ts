@@ -1,7 +1,7 @@
 import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
-import { AlertDialog, Popover } from "@effect/ui-rune-kit"
+import { AlertDialog, Drawer, DrawerSnapPoint, Popover } from "@effect/ui-rune-kit"
 import { button, card } from "./ui.ts"
 
 const OverlaysMessage = UiSchema.TaggedEnum({
@@ -9,21 +9,33 @@ const OverlaysMessage = UiSchema.TaggedEnum({
   RequestedCloseDiscardAlertDialog: { reason: Schema.String },
   PressedDiscard: {},
   RequestedOpenShortcutsPopover: {},
-  RequestedCloseShortcutsPopover: {}
+  RequestedCloseShortcutsPopover: {},
+  RequestedOpenSheetDrawer: {},
+  RequestedCloseSheetDrawer: {},
+  SnappedSheetDrawer: { snapPoint: DrawerSnapPoint }
 })
 
 export const Overlays = Rune.component({
   name: "Overlays",
-  model: Schema.Struct({ confirming: Schema.Boolean, draft: Schema.String, shortcuts: Schema.Boolean }),
+  model: Schema.Struct({
+    confirming: Schema.Boolean,
+    draft: Schema.String,
+    shortcuts: Schema.Boolean,
+    sheet: Schema.Boolean,
+    snap: DrawerSnapPoint
+  }),
   message: OverlaysMessage
 }).make({
-  init: () => ({ confirming: false, draft: "Draft kept", shortcuts: false }),
+  init: () => ({ confirming: false, draft: "Draft kept", shortcuts: false, sheet: false, snap: 0.4 }),
   update: {
     RequestedOpenDiscardAlertDialog: ($) => $.evolve({ confirming: true }),
     RequestedCloseDiscardAlertDialog: ($, { reason }) => $.evolve({ confirming: false, draft: `Draft kept (${reason})` }),
     PressedDiscard: ($) => $.evolve({ confirming: false, draft: "Draft discarded" }),
     RequestedOpenShortcutsPopover: ($) => $.evolve({ shortcuts: true }),
-    RequestedCloseShortcutsPopover: ($) => $.evolve({ shortcuts: false })
+    RequestedCloseShortcutsPopover: ($) => $.evolve({ shortcuts: false }),
+    RequestedOpenSheetDrawer: ($) => $.evolve({ sheet: true, snap: 0.4 }),
+    RequestedCloseSheetDrawer: ($) => $.evolve({ sheet: false }),
+    SnappedSheetDrawer: ($, { snapPoint }) => $.evolve({ snap: snapPoint })
   },
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
@@ -42,6 +54,35 @@ export const Overlays = Rune.component({
                   popover.popup(h.col.style({ pad: 12, gap: 4, radius: 8, fill: "card", border: "card-border", w: 200 })).children(
                     popover.title(h.text.style({ weight: "semibold" })).children("Shortcuts"),
                     popover.description(h.text.style({ color: "text-secondary" })).children("Ctrl+K opens the palette.")
+                  )
+                )
+              )
+            )
+        })
+      ),
+      card(h, "DRAWER WITH SNAP POINTS").children(
+        Drawer(h, {
+          props: { open: model.sheet, snapPoints: [0.4, 0.9], snapPoint: model.snap, id: "sheet-popup" },
+          onEmit: {
+            RequestedOpen: () => OverlaysMessage.RequestedOpenSheetDrawer(),
+            RequestedClose: () => OverlaysMessage.RequestedCloseSheetDrawer(),
+            Snapped: ({ snapPoint }) => OverlaysMessage.SnappedSheetDrawer({ snapPoint })
+          },
+          view: (drawer) =>
+            h.row.children(
+              drawer.trigger(button(h, "sheet-trigger")).children(h.text("Open sheet")),
+              drawer.portal(h.view)?.children(
+                drawer.backdrop(h.view.style({ fill: "#00000044" })).children(
+                  drawer.popup(h.col.style({ pad: 18, gap: 10, fill: "card", radius: 14, h: 480 })).children(
+                    h.view.style({ w: 36, h: 4, radius: 2, fill: "separator", mx: 2 }),
+                    drawer.title(h.text.style({ size: 15, weight: "semibold" })).children("Route details"),
+                    h.row.style({ gap: 8, align: "center" }).children(
+                      drawer.snapTrigger(button(h, "sheet-snap")).children(h.text(drawer.expanded ? "Less" : "More")),
+                      drawer.snapStatus(h.text.style({ id: "sheet-status", color: "text-secondary" })).children(
+                        drawer.snapPoint === 0.9 ? "Expanded" : "Peeking"
+                      )
+                    ),
+                    drawer.description(h.text.style({ color: "text-secondary" })).children("Drag the sheet up to see every stop.")
                   )
                 )
               )
