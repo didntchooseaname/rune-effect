@@ -1,6 +1,7 @@
 import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
+import { CheckboxGroupKey, CheckboxGroupMessage, type CheckboxGroupShared } from "./internal/checkboxGroup.ts"
 import { layout } from "./internal/parts.ts"
 
 export const CheckboxProps = Schema.Struct({
@@ -8,6 +9,9 @@ export const CheckboxProps = Schema.Struct({
   indeterminate: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
+  required: Schema.optional(Schema.Boolean),
+  value: Schema.optional(Schema.String),
+  parent: Schema.optional(Schema.Boolean),
   id: Schema.optional(Schema.String)
 })
 export type CheckboxProps = typeof CheckboxProps.Type
@@ -17,38 +21,78 @@ export type CheckboxEvents = typeof CheckboxEvents.Type
 
 const CheckboxMessage = UiSchema.TaggedEnum({ Pressed: {} })
 
-/** A checkbox whose value lives in the consumer's Model; emits `Toggled` with the asked-for value. */
+const isMember = (props: CheckboxProps) => props.parent !== true && props.value !== undefined
+
+const resolve = (props: CheckboxProps, group: typeof CheckboxGroupShared.Type | undefined) => {
+  const own = {
+    indeterminate: props.indeterminate === true,
+    disabled: props.disabled === true || group?.disabled === true,
+    readOnly: props.readOnly === true,
+    required: props.required === true
+  }
+  if (props.parent === true && group?.parent != null) {
+    const { checked, controls, indeterminate } = group.parent
+    return { ...own, role: "parent" as const, checked, indeterminate: own.indeterminate || indeterminate, controls }
+  }
+  if (group !== undefined && isMember(props)) {
+    return { ...own, role: "member" as const, checked: group.value.includes(props.value!), controls: "" }
+  }
+  return { ...own, role: undefined, checked: props.checked === true, controls: "" }
+}
+
+/**
+ * A checkbox whose value lives in the consumer's Model; emits `Toggled` with the asked-for
+ * value. Inside a `CheckboxGroup` the group ticks it instead.
+ */
 export const Checkbox = Rune.component({
   name: "Checkbox",
   props: CheckboxProps,
   model: Schema.Struct({}),
   message: CheckboxMessage,
-  events: CheckboxEvents
+  events: CheckboxEvents,
+  reads: {
+    group: {
+      owner: CheckboxGroupKey,
+      optional: true,
+      report: (_model, props, id) =>
+        isMember(props) ? { value: props.value!, disabled: props.disabled === true, id: props.id ?? id("root") } : null
+    }
+  }
 }).make({
   init: () => ({}),
   update: {
-    Pressed: ($) =>
-      $.props.disabled === true || $.props.readOnly === true
-        ? $.model
-        : $.emit(CheckboxEvents.Toggled({ checked: $.props.indeterminate === true ? true : !$.props.checked }))
+    Pressed: ($) => {
+      const r = resolve($.props, $.reads.group)
+      if (r.disabled || r.readOnly) return $.model
+      const toggled = $.emit(CheckboxEvents.Toggled({ checked: r.indeterminate ? true : !r.checked }))
+      switch (r.role) {
+        case "member":
+          return toggled.send(CheckboxGroupKey, CheckboxGroupMessage.ToggledItem({ value: $.props.value! }))
+        case "parent":
+          return toggled.send(CheckboxGroupKey, CheckboxGroupMessage.ToggledParent())
+        default:
+          return toggled
+      }
+    }
   },
   parts: (p) => {
-    const checked = p.props.checked === true
-    const indeterminate = p.props.indeterminate === true
-    const disabled = p.props.disabled === true
+    const r = resolve(p.props, p.reads.group)
+    const id = p.props.id ?? (r.role === "member" ? p.id("root") : undefined)
     return {
-      checked,
-      indeterminate,
-      disabled,
-      readOnly: p.props.readOnly === true,
+      checked: r.checked,
+      indeterminate: r.indeterminate,
+      disabled: r.disabled,
+      readOnly: r.readOnly,
+      required: r.required,
       root: p.part(layout, (b) =>
         b.style({
           role: "checkbox",
-          checked,
-          mixed: indeterminate,
-          disabled,
-          focusable: !disabled,
-          ...(p.props.id === undefined ? {} : { id: p.props.id })
+          checked: r.checked,
+          mixed: r.indeterminate,
+          disabled: r.disabled,
+          focusable: !r.disabled,
+          ...(id === undefined ? {} : { id }),
+          ...(r.controls === "" ? {} : { controls: r.controls })
         }).on("press", CheckboxMessage.Pressed())),
       indicator: p.part(layout, (b) => b)
     }

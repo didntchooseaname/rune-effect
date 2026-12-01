@@ -2,6 +2,12 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { Button, Checkbox, Collapsible, Dialog, Meter, Popover, Progress, RadioGroup, Separator, Slider, Switch, Tabs, Tooltip } from "@effect/ui-rune-kit"
+import { Data } from "./Data.ts"
+import { Forms } from "./Forms.ts"
+import { Groups } from "./Groups.ts"
+import { Menus } from "./Menus.ts"
+import { Pickers } from "./Pickers.ts"
+import { card } from "./ui.ts"
 
 const Msg = UiSchema.TaggedEnum({
   Notify: { checked: Schema.Boolean },
@@ -16,10 +22,7 @@ const Msg = UiSchema.TaggedEnum({
 })
 type Msg = typeof Msg.Type
 
-const card = (h: Rune.H<Msg>, title: string) =>
-  h.col.style({ gap: 10, pad: 14, radius: 10, fill: "card", border: "card-border", w: "full" }).children(
-    h.text.style({ weight: "semibold", color: "text-secondary", size: 11 }).children(title)
-  )
+const pages = ["general", "audio", "about", "groups", "forms", "pickers", "menus", "data"]
 
 const label = (h: Rune.H<Msg>, s: string) => h.text.style({ grow: 1 }).children(s)
 
@@ -58,8 +61,8 @@ export const Gallery = Rune.component({
           onEmit: { ValueChanged: ({ value }) => Msg.Tab({ value }) },
           view: (tabs) =>
             tabs.root(h.col.style({ gap: 14 })).children(
-              tabs.list(h.row.style({ gap: 4, pad: 3, radius: 8, fill: "card", border: "card-border" })).children(
-                ...["general", "audio", "about"].map((v) =>
+              tabs.list(h.row.style({ gap: 4, pad: 3, radius: 8, fill: "card", border: "card-border", wrap: true })).children(
+                ...pages.map((v) =>
                   tabs.tab(h.row.style({ px: 12, py: 6, radius: 6, hover: "hover", ...(tabs.value === v ? { fill: "press" } : {}) }), v)
                     .children(h.text.style({ weight: "medium" }).children(v[0]!.toUpperCase() + v.slice(1)))
                 )
@@ -132,6 +135,11 @@ export const Gallery = Rune.component({
                       view: (p) => p.root(h.row.style({ gap: 8, align: "center" })).children(p.label(h.text.style({ size: 11, color: "text-secondary" })).children("Syncing library"))
                     })
                   ),
+                tabs.value === "groups" && Groups(h, {}),
+                tabs.value === "forms" && Forms(h, {}),
+                tabs.value === "pickers" && Pickers(h, {}),
+                tabs.value === "menus" && Menus(h, {}),
+                tabs.value === "data" && Data(h, {}),
                 tabs.value === "about" &&
                   card(h, "ABOUT").children(
                     Collapsible(h, {

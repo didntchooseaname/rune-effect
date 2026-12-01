@@ -10,3 +10,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod data_tests;
+#[cfg(test)]
+mod forms_tests;
+#[cfg(test)]
+mod groups_tests;
+#[cfg(test)]
+mod menus_tests;
+#[cfg(test)]
+mod pickers_tests;

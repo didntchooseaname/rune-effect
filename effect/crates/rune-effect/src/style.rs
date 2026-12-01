@@ -61,11 +61,20 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
             Data::List(l) if l.len() == 3 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
             _ => bad("[value, min, max]"),
         },
+        Prop::At => match v {
+            Data::List(l) if l.len() == 2 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
+            _ => bad("[x, y]"),
+        },
+        Prop::Src => match v {
+            Data::Str(_) | Data::Bytes(_) => Ok(()),
+            _ => bad("a URL, a file path or bytes"),
+        },
+        Prop::Fit => one_of(v, name, &["contain", "cover", "fill"]),
         Prop::HasPopup => one_of(v, name, &["menu", "listbox", "tree", "grid", "dialog"]),
         Prop::Orientation => one_of(v, name, &["horizontal", "vertical"]),
         Prop::Side => one_of(v, name, &["top", "bottom", "left", "right"]),
         Prop::AnchorAlign => one_of(v, name, &["start", "center", "end"]),
-        Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor => match v {
+        Prop::Controls | Prop::LabelledBy | Prop::DescribedBy | Prop::Anchor | Prop::ActiveDescendant => match v {
             Data::Str(_) => Ok(()),
             _ => bad("an element id"),
         },
@@ -255,7 +264,7 @@ pub fn text_style(props: &[(Prop, Data)], env: &Env) -> TextStyle {
 pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     let mut p = Pending::default();
     for (prop, v) in props {
-        e = apply_one(e, &mut p, *prop, v, env, text);
+        e = apply_one(e, &mut p, props, (*prop, v), env, text);
     }
     match (p.pad, p.sides) {
         (Some(v), 0) => e = e.padding(v),
@@ -315,7 +324,7 @@ pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     e
 }
 
-fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool) -> El {
+fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &Data), env: &Env, text: bool) -> El {
     let num = v.as_f32();
     let flag = v.as_bool().unwrap_or(false);
     let color = || v.as_str().and_then(|s| env.color(s));
@@ -440,6 +449,8 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
         Prop::Label => opt(e, label(v), |e, s| e.label(s)),
         Prop::Help => opt(e, label(v), |e, s| e.help(s)),
         Prop::Checked => e.checked(flag),
+        // A disabled element that stays focusable is only announced as disabled.
+        Prop::Disabled if flag && props.iter().any(|(k, v)| *k == Prop::Focusable && *v == Data::Bool(true)) => e.aria_disabled(true),
         Prop::Disabled => e.disabled(flag),
         Prop::Selected => {
             p.selected = flag;
@@ -474,8 +485,10 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
             Some("dialog") => e.has_popup(rune::HasPopup::Dialog),
             _ => e,
         },
-        Prop::Controls => opt(e, v.as_str(), |e, k| e.controls(k)),
+        // Rune names one controlled element: the first of an ARIA id list.
+        Prop::Controls => opt(e, v.as_str().and_then(|s| s.split_whitespace().next()), |e, k| e.controls(k)),
         Prop::LabelledBy => opt(e, v.as_str(), |e, k| e.labelled_by(k)),
+        Prop::ActiveDescendant => opt(e, v.as_str(), |e, k| e.active_descendant(k)),
         Prop::DescribedBy => opt(e, v.as_str(), |e, k| e.described_by(k)),
         Prop::Mixed if flag => e.checked_mixed(),
         Prop::Range => match v {
@@ -525,6 +538,13 @@ fn apply_one(e: El, p: &mut Pending, prop: Prop, v: &Data, env: &Env, text: bool
             p.anchor_fit = flag;
             e
         }
+        Prop::At => match v {
+            Data::List(l) => match (l.first().and_then(Data::as_f32), l.get(1).and_then(Data::as_f32)) {
+                (Some(x), Some(y)) => e.absolute(x, y),
+                _ => e,
+            },
+            _ => e,
+        },
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),
         Prop::Rotate => opt(e, num, |e, n| e.rotate(n.to_radians())),
         _ => e,
