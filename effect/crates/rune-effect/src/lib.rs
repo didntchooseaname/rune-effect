@@ -178,6 +178,10 @@ impl EffectUi {
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
         self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion });
+            // Requests that waited for this view run on the next poll.
+            if let Some(w) = self.waker.as_ref().filter(|_| !self.bridge.requests.borrow().is_empty()) {
+                w();
+            }
         render::root::<S>(self, &env)
     }
 
@@ -341,7 +345,8 @@ impl EffectUi {
         let Some(tx) = tx else { return };
         let requests = self.bridge.requests.take();
         if !requests.is_empty() {
-            requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx);
+            let waiting = requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx);
+            self.bridge.requests.borrow_mut().splice(0..0, waiting);
         }
         for id in changes.focus {
             let key = self.bridge.tree.borrow().get(id).map(|n| key_of(n, id));

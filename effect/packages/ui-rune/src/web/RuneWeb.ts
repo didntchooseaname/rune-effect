@@ -68,7 +68,7 @@ export const transport = (wasm: Exports): Transport => ({
   scrollTo: (id, x, y, smooth) => wasm.effect_scroll_to(id, x, y, smooth),
   measure: (id) => wasm.effect_measure(id) as Promise<Rect | undefined>,
   copy: (text) => wasm.effect_copy(text),
-  paste: () => wasm.effect_paste() as Promise<string | undefined>,
+  paste: () => wasm.effect_paste() as Promise<string>,
   openUrl: (url) => wasm.effect_open_url(url),
   announce: (text, assertive) => wasm.effect_announce(text, assertive),
   listen: (listener) => wasm.effect_listen(listener)

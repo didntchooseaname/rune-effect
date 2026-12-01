@@ -32,7 +32,10 @@ const App = Rune.component({
     Copied: ($) =>
       $.run(
         RuneCommand.writeClipboard("hello"),
-        RuneCommand.readClipboard((text) => Msg.Pasted({ text: Option.getOrElse(text, () => "") }))
+        RuneCommand.readClipboard({
+          onSuccess: (text) => Msg.Pasted({ text: Option.getOrElse(text, () => "") }),
+          onFailure: (error) => Msg.Pasted({ text: `failed: ${error.message}` })
+        })
       ),
     Pasted: ($, m) => $.evolve({ log: (l) => [...l, `pasted:${m.text}`] }),
     FocusName: ($) =>
@@ -91,6 +94,17 @@ describe("RuneCommand and RuneSubscription", () => {
       expect(log).toContain("focused:true")
       expect(log).toContain("width:120")
       expect(log).toContain("pasted:hello")
+    }).pipe(Effect.scoped))
+
+  it.effect("reports a clipboard that can't be read apart from an empty one", () =>
+    Effect.gen(function*() {
+      const rec = recording()
+      const root = yield* RuneHost.mountEffect(App, {}, { transport: rec.transport })
+      yield* settle
+      rec.setClipboard({ failure: "the system refused" })
+      root.send(Msg.Copied())
+      yield* settle
+      expect(lastText(rec.ops)).toBe("pasted:failed: the system refused")
     }).pipe(Effect.scoped))
 })
 

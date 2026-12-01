@@ -301,7 +301,8 @@ export class Host extends Context.Service<Host, {
   readonly scrollIntoView: (node: RuneNode) => void
   readonly measure: (node: RuneNode) => Promise<Rect | undefined>
   readonly writeClipboard: (text: string) => void
-  readonly readClipboard: () => Promise<string | undefined>
+  /** The clipboard's text, `""` when it holds none. Rejects when the clipboard can't be read. */
+  readonly readClipboard: () => Promise<string>
   readonly openUrl: (url: string) => void
   readonly announce: (text: string, assertive: boolean) => void
   /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
