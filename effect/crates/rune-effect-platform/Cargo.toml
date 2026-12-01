@@ -1,0 +1,21 @@
+[package]
+name = "rune-effect-platform"
+description = "Host natives for @effect/platform-rune: files, HTTP, processes, SQLite and sockets for Effect apps in the embedded engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+getrandom = "0.3"
+rune-effect-js.workspace = true
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "backup", "cache"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+webpki-roots = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
