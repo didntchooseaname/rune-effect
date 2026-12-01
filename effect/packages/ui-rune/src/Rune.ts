@@ -70,7 +70,7 @@ export interface Style {
   readonly justify?: "start" | "center" | "end" | "between" | undefined
   readonly center?: boolean | undefined
   readonly wrap?: boolean | undefined
-    readonly cols?: number | undefined
+  readonly cols?: number | undefined
   readonly fill?: Color | undefined
   readonly hover?: Color | undefined
   readonly press?: Color | undefined
@@ -78,23 +78,57 @@ export interface Style {
   readonly borderWidth?: number | undefined
   readonly radius?: number | undefined
   readonly opacity?: number | undefined
-    readonly clip?: boolean | number | undefined
+  readonly clip?: boolean | number | undefined
   readonly outline?: Color | undefined
   readonly outlineWidth?: number | undefined
   readonly role?: Role | undefined
   readonly label?: string | undefined
-    readonly help?: string | undefined
+  readonly help?: string | undefined
   readonly checked?: boolean | undefined
   readonly disabled?: boolean | undefined
   readonly selected?: boolean | undefined
   readonly focusable?: boolean | undefined
   readonly cursor?: Cursor | undefined
   readonly pressScale?: number | undefined
-    readonly layout?: boolean | undefined
+  readonly layout?: boolean | undefined
   readonly enter?: Transition | undefined
   readonly exit?: Transition | undefined
   readonly scale?: number | undefined
-    readonly rotate?: number | undefined
+  /** Degrees. */
+  readonly rotate?: number | undefined
+  readonly expanded?: boolean | undefined
+  readonly hasPopup?: "menu" | "listbox" | "tree" | "grid" | "dialog" | undefined
+  /** Ids (`id` style prop) of the elements this one controls, is labelled or described by. */
+  readonly controls?: string | undefined
+  readonly labelledBy?: string | undefined
+  readonly describedBy?: string | undefined
+  /** The id of the option a focused input or container is on (ARIA `aria-activedescendant`). */
+  readonly activeDescendant?: string | undefined
+  /** A checkbox's mixed state. */
+  readonly mixed?: boolean | undefined
+  /** `[value, min, max]` of a slider, meter or progress bar. */
+  readonly range?: readonly [number, number, number] | undefined
+  readonly step?: number | undefined
+  readonly level?: number | undefined
+  readonly orientation?: "horizontal" | "vertical" | undefined
+  /** Arrow keys, Home, End and type-to-select move focus among the focusable children. */
+  readonly focusGroup?: boolean | undefined
+  /**
+   * Traps focus and makes everything behind inert. `dismiss` reports Escape and outside presses,
+   * on a non-modal element too.
+   */
+  readonly modal?: boolean | undefined
+  /** Draws above everything, out of its ancestors' clipping. */
+  readonly layer?: boolean | undefined
+  /** Places this element next to the element with this id, flipping when it doesn't fit. */
+  readonly anchor?: string | undefined
+  readonly side?: "top" | "bottom" | "left" | "right" | undefined
+  readonly anchorAlign?: "start" | "center" | "end" | undefined
+  readonly anchorGap?: number | undefined
+  readonly anchorFit?: boolean | undefined
+  readonly raise?: boolean | undefined
+  /** Out of flow at this offset from the parent's top-left; a layered element's parent is the window. */
+  readonly at?: readonly [number, number] | undefined
 }
 
 export interface TextStyle extends Style {
@@ -113,13 +147,21 @@ export interface TextStyle extends Style {
 }
 
 export interface ScrollStyle extends Style {
+  /** Scrolls horizontally; on `scroll`, both ways. */
   readonly scrollX?: boolean | undefined
-    readonly stickBottom?: boolean | undefined
+  readonly stickBottom?: boolean | undefined
 }
 
 export interface InputStyle extends TextStyle {
   readonly placeholder?: string | undefined
   readonly secure?: boolean | undefined
+}
+
+export interface ImageStyle extends Style {
+  /** A URL, a file path or the encoded bytes (PNG, JPEG, GIF, WebP, BMP, ICO or SVG). */
+  readonly src?: string | Uint8Array | undefined
+  /** `contain` letterboxes, `cover` crops, `fill` (the default) stretches. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
 }
 
 export interface TagStyleMap {
@@ -131,6 +173,7 @@ export interface TagStyleMap {
   readonly text: TextStyle
   readonly span: TextStyle
   readonly input: InputStyle
+  readonly image: ImageStyle
 }
 
 export interface PressPayload {}
@@ -149,11 +192,68 @@ export interface KeyPayload {
   readonly ctrl: boolean
   readonly alt: boolean
   readonly meta: boolean
-    readonly mod: boolean
+  readonly mod: boolean
 }
 
 export interface ValuePayload {
   readonly value: string
+}
+
+export interface StepPayload {
+  readonly delta: number
+}
+
+export interface SetValuePayload {
+  readonly value: number
+}
+
+export interface DismissPayload {
+  readonly reason: "escape" | "outside"
+}
+
+export interface DragPayload {
+  readonly phase: "down" | "move" | "up"
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly dx: number
+  readonly dy: number
+}
+
+/** A secondary press (right-click, Menu key, Shift+F10) at a window point. */
+export interface ContextMenuPayload {
+  readonly x: number
+  readonly y: number
+}
+
+/** Where a scroll viewport is scrolled to, and its own and its content's size. */
+export interface ScrollPayload {
+  readonly x: number
+  readonly y: number
+  readonly viewportWidth: number
+  readonly viewportHeight: number
+  readonly contentWidth: number
+  readonly contentHeight: number
+}
+
+/** The element's laid-out rect in window points, after scrolling. */
+export interface LayoutPayload extends Rect {}
+
+/** An image settled. */
+export interface LoadPayload {
+  readonly status: "loaded" | "error"
+  readonly width: number
+  readonly height: number
+}
+
+/** Files dropped on the element from another app. */
+export interface DropPayload {
+  readonly paths: ReadonlyArray<string>
+}
+
+export interface DropHoverPayload {
+  readonly inside: boolean
 }
 
 export interface Events {
@@ -162,12 +262,22 @@ export interface Events {
   readonly focus: FocusPayload
   readonly blur: BlurPayload
   readonly keydown: KeyPayload
+  readonly step: StepPayload
+  readonly setvalue: SetValuePayload
+  readonly dismiss: DismissPayload
+  readonly drag: DragPayload
+  readonly contextmenu: ContextMenuPayload
+  readonly scroll: ScrollPayload
+  readonly layout: LayoutPayload
+  readonly drop: DropPayload
+  readonly drophover: DropHoverPayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
     readonly input: ValuePayload
     readonly submit: ValuePayload
   }
+  : K extends "image" ? Events & { readonly load: LoadPayload }
   : K extends "span" ? {}
   : Events
 
@@ -189,6 +299,8 @@ export class Host extends Context.Service<Host, {
   readonly readClipboard: () => Promise<string | undefined>
   readonly openUrl: (url: string) => void
   readonly announce: (text: string, assertive: boolean) => void
+  /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
+  readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {
@@ -239,15 +351,15 @@ export class VoidElement<
     return mergeProps(this, options as Readonly<Record<string, unknown>>)
   }
 
-    focused(focused: boolean): this {
+  focused(focused: boolean): this {
     return this.prop("focused", focused) as any
   }
 
-    value(this: VoidElement<Msg, R, E, Node, "input", Options>, value: string): this {
+  value(this: VoidElement<Msg, R, E, Node, "input", Options>, value: string): this {
     return this.prop("value", value) as any
   }
 
-    placeholder(this: VoidElement<Msg, R, E, Node, "input", Options>, placeholder: string | undefined): this {
+  placeholder(this: VoidElement<Msg, R, E, Node, "input", Options>, placeholder: string | undefined): this {
     return this.prop("placeholder", placeholder) as any
   }
 }
@@ -292,7 +404,7 @@ export class TextElement<
 
 export const layoutTags = ["view", "row", "col", "scroll"] as const
 export const textParents = ["text", "span"] as const
-export const voidTags = ["input", "spacer"] as const
+export const voidTags = ["input", "spacer", "image"] as const
 
 export type LayoutTag = typeof layoutTags[number]
 export type TextParentTag = typeof textParents[number]

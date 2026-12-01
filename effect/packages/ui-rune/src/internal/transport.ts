@@ -22,6 +22,7 @@ export interface Transport {
   openUrl(url: string): void
   announce(text: string, assertive: boolean): void
   listen(listener: (event: string, payload: unknown) => number): void
+  scrollTo(id: number, x: number, y: number, smooth: boolean): void
 }
 
 export interface Rect {
@@ -85,7 +86,8 @@ export const recording = () => {
     announce: record("announce"),
     listen(f) {
       global = f
-    }
+    },
+    scrollTo: record("scrollTo")
   }
   return {
     transport,

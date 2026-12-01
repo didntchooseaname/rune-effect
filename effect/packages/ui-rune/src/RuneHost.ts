@@ -27,7 +27,7 @@ export const makeHost = (transport: Transport): {
   let nextId = ROOT + 1
   const root = new RuneNode(ROOT, "view")
   const nodes = new Map<number, RuneNode>([[ROOT, root]])
-    const removed = new Set<RuneNode>()
+  const removed = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
     nodes.set(n.id, n)
@@ -176,7 +176,8 @@ const makeContext = (transport: Transport): {
       writeClipboard: (text) => transport.copy(text),
       readClipboard: () => transport.paste(),
       openUrl: (url) => transport.openUrl(url),
-      announce: (text, assertive) => transport.announce(text, assertive)
+      announce: (text, assertive) => transport.announce(text, assertive),
+      scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth)
     }),
     Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport))
   )
@@ -194,7 +195,7 @@ const defaultTransport = (): Transport => {
 export interface MountOptions<V extends View.Elements, RF, Events> {
   readonly transport?: Transport | undefined
   readonly key?: string | undefined
-    readonly fallback?: ((failure: any, h: View.WithTags<never, {}, V>) => View.Content<never, RF>) | undefined
+  readonly fallback?: ((failure: any, h: View.WithTags<never, {}, V>) => View.Content<never, RF>) | undefined
   readonly query?: Renderer.QueryOptions | undefined
   readonly onEmit?: ((event: Events) => void) | undefined
 }

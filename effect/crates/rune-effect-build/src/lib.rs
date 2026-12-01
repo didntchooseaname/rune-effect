@@ -32,6 +32,26 @@ pub fn bundle(entry: &str, out: &str) {
         Ok(s) => panic!("bundling {} failed ({s})", entry_path.display()),
         Err(e) => panic!("can't run `{bun}` to bundle {} ({e}); install bun or set {env_key}", entry_path.display()),
     }
+    write_bytecode(&target, release);
+}
+
+// Bytecode only when the engine running here matches the app's target; elsewhere the app
+// loads the source (an empty file).
+fn write_bytecode(bundle: &Path, strip: bool) {
+    println!("cargo:rerun-if-env-changed=RUNE_EFFECT_BYTECODE");
+    let out = bundle.with_extension("js.bc");
+    let same_target = std::env::var("HOST").ok() == std::env::var("TARGET").ok();
+    let wanted = std::env::var("RUNE_EFFECT_BYTECODE").map_or(true, |v| v != "0");
+    let bytes = if same_target && wanted {
+        let source = std::fs::read_to_string(bundle).expect("bundle");
+        let engine = rune_effect_js::Engine::new(Default::default()).expect("engine");
+        engine
+            .compile_module_with("app.js", &source, strip)
+            .unwrap_or_else(|e| panic!("compiling {} to bytecode failed: {e}", bundle.display()))
+    } else {
+        Vec::new()
+    };
+    std::fs::write(&out, bytes).expect("write bytecode");
 }
 
 fn find_workspace(start: &Path) -> PathBuf {

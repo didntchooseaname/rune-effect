@@ -1,0 +1,21 @@
+{
+  "name": "@effect/ui-rune-kit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Accessible components for effect/ui on Rune, with the API of effect/ui/kit",
+  "sideEffects": [],
+  "exports": {
+    "./package.json": "./package.json",
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts",
+    "./internal/*": null
+  },
+  "dependencies": {
+    "@effect/ui-rune": "workspace:*"
+  },
+  "peerDependencies": {
+    "effect": "*"
+  }
+}

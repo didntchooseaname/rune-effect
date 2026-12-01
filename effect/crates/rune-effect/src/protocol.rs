@@ -33,6 +33,7 @@ vocabulary! {
         Span = "span",
         Input = "input",
         Spacer = "spacer",
+        Image = "image",
     }
 }
 
@@ -110,6 +111,29 @@ vocabulary! {
         Placeholder = "placeholder",
         Secure = "secure",
         Focused = "focused",
+        Expanded = "expanded",
+        HasPopup = "hasPopup",
+        Controls = "controls",
+        LabelledBy = "labelledBy",
+        DescribedBy = "describedBy",
+        Mixed = "mixed",
+        Range = "range",
+        Step = "step",
+        Level = "level",
+        Orientation = "orientation",
+        FocusGroup = "focusGroup",
+        Modal = "modal",
+        Layer = "layer",
+        Anchor = "anchor",
+        Side = "side",
+        AnchorAlign = "anchorAlign",
+        AnchorGap = "anchorGap",
+        AnchorFit = "anchorFit",
+        Raise = "raise",
+        Src = "src",
+        Fit = "fit",
+        At = "at",
+        ActiveDescendant = "activeDescendant",
     }
 }
 
@@ -122,6 +146,16 @@ vocabulary! {
         KeyDown = "keydown",
         Input = "input",
         Submit = "submit",
+        Step = "step",
+        SetValue = "setvalue",
+        Dismiss = "dismiss",
+        Drag = "drag",
+        ContextMenu = "contextmenu",
+        Scroll = "scroll",
+        Layout = "layout",
+        Load = "load",
+        Drop = "drop",
+        DropHover = "drophover",
     }
 }
 

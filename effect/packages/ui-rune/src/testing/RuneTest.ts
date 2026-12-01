@@ -33,6 +33,8 @@ export interface Harness<Model, Msg> {
   /** A key no element handled; returns the answer bits. */
   readonly key: (payload: Partial<Rune.KeyPayload> & { readonly key: string }) => Effect.Effect<number>
   readonly emit: (event: string, payload: object) => Effect.Effect<number>
+  /** Sends an element event (as Rune would) to the node with this node id. */
+  readonly emitTo: (node: number, event: string, payload?: object) => Effect.Effect<number>
   readonly setRect: (id: string, rect: Rect) => void
   readonly settle: Effect.Effect<void>
 }
@@ -123,6 +125,7 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
           () => settle
         ),
       emit: (event, payload) => Effect.tap(Effect.sync(() => rec.emit(event, payload)), () => settle),
+      emitTo: (node, event, payload = {}) => Effect.tap(Effect.sync(() => rec.send(node, event, payload)), () => settle),
       setRect: (key, rect) => {
         const id = find(key)
         if (id !== undefined) rec.setRect(id, rect)

@@ -1,7 +1,6 @@
-static APP: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
-
 fn app() -> rune_effect::App {
-    example_counter::app(APP)
+    example_counter::app(include_str!(concat!(env!("OUT_DIR"), "/app.js")))
+        .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc")))
 }
 
 fn main() {

@@ -4,7 +4,7 @@ use rquickjs::{Ctx, Exception, Function, Object, TypedArray};
 
 use super::{Level, Shared};
 
-pub(crate) fn install(ctx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+pub(crate) fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<Object<'js>> {
     let rq = Object::new(ctx.clone())?;
 
     let s = shared.clone();
@@ -43,7 +43,8 @@ pub(crate) fn install(ctx: &Ctx<'_>, shared: &Rc<Shared>) -> rquickjs::Result<()
     let s = shared.clone();
     rq.set("locale", Function::new(ctx.clone(), move || s.locale.clone())?)?;
 
-    ctx.globals().set("__rq", rq)
+    ctx.globals().set("__rq", rq.clone())?;
+    Ok(rq)
 }
 
 fn utf8_encode<'js>(ctx: Ctx<'js>, text: rquickjs::String<'js>) -> rquickjs::Result<TypedArray<'js, u8>> {

@@ -110,6 +110,12 @@ impl Bridge {
         }
     }
 
+    pub(crate) fn scroll_to(&self, id: f64, x: f64, y: f64, smooth: bool) {
+        if let Some(id) = id_of(id) {
+            self.request(Request::ScrollTo(id, x as f32, y as f32, smooth));
+        }
+    }
+
     /// Resolves `done` with the node's rect, or `undefined` for an id that names no node.
     pub(crate) fn measure(&self, id: f64, done: Completer) {
         match id_of(id) {

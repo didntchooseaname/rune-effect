@@ -38,8 +38,13 @@ pub(crate) struct Js {
 impl Js {
     /// Starts the engine, installs the transport and the app's natives, and runs the bundle.
     pub(crate) fn start(bundle: &str, options: &Options) -> (Self, Rc<Bridge>, Option<String>) {
-        let engine = Engine::new(EngineOptions { clock: options.clock, locale: options.locale.clone(), ..Default::default() })
-            .expect("the JavaScript engine starts");
+        let engine = Engine::new(EngineOptions {
+            clock: options.clock,
+            locale: options.locale.clone(),
+            time_zone: options.time_zone.clone(),
+            ..Default::default()
+        })
+        .expect("the JavaScript engine starts");
         let bridge = Rc::new(Bridge::default());
         let handle = engine.async_handle();
         let mut error = engine
@@ -50,7 +55,17 @@ impl Js {
             .map_err(|e| e.to_string())
             .err();
         if error.is_none() {
-            error = engine.eval_module("app.js", bundle).err().map(|e| e.to_string());
+            let loaded = match options.bytecode {
+                [] => engine.eval_module("app.js", bundle),
+                bytes => match engine.eval_module_bytecode(bytes) {
+                    Err(EngineError::Engine(why)) => {
+                        warn(&format!("{why}; loading the source"));
+                        engine.eval_module("app.js", bundle)
+                    }
+                    other => other,
+                },
+            };
+            error = loaded.err().map(|e| e.to_string());
         }
         (Self { engine }, bridge, error)
     }
@@ -133,6 +148,7 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     native!("blur", |b| b.request(Request::Blur));
     native!("scrollIntoView", |b, id: f64| b.scroll_into_view(id));
     native!("copy", |b, text: String| b.request(Request::Copy(text)));
+    native!("scrollTo", |b, id: f64, x: f64, y: f64, smooth: bool| b.scroll_to(id, x, y, smooth));
     native!("openUrl", |b, url: String| b.request(Request::OpenUrl(url)));
     native!("announce", |b, text: String, assertive: bool| b.request(Request::Announce(text, assertive)));
     {

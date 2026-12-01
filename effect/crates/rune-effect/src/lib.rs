@@ -1,4 +1,5 @@
 mod bridge;
+mod images;
 mod keys;
 pub mod motion;
 pub mod protocol;
@@ -6,6 +7,7 @@ pub mod protocol;
 mod quickjs;
 mod render;
 mod requests;
+mod scrolls;
 pub mod style;
 pub mod tree;
 #[cfg(target_arch = "wasm32")]
@@ -50,8 +52,14 @@ pub struct Options {
     pub clock: ClockMode,
     #[cfg(not(target_arch = "wasm32"))]
     pub locale: String,
+    /// IANA zone for `Intl`; `None` uses the host's (mobile hosts should pass theirs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub time_zone: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub natives: Vec<Natives>,
+    /// The bundle compiled by `rune-effect-build`; empty or stale bytecode falls back to the source.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bytecode: &'static [u8],
 }
 
 impl Default for Options {
@@ -64,7 +72,11 @@ impl Default for Options {
             #[cfg(not(target_arch = "wasm32"))]
             locale: "en-US".into(),
             #[cfg(not(target_arch = "wasm32"))]
+            time_zone: None,
+            #[cfg(not(target_arch = "wasm32"))]
             natives: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            bytecode: &[],
         }
     }
 }
@@ -73,6 +85,8 @@ pub struct EffectUi {
     pub(crate) bridge: Rc<Bridge>,
     pub(crate) edits: HashMap<NodeId, TextEdit>,
     pub(crate) scratch: TextEdit,
+    pub(crate) scrolls: scrolls::SharedScrolls,
+    pub(crate) images: RefCell<images::Images>,
     options: Options,
     error: Option<String>,
     waker: Option<Waker>,
@@ -114,6 +128,8 @@ impl EffectUi {
             bridge,
             edits: HashMap::new(),
             scratch: TextEdit::new(""),
+            scrolls: Rc::default(),
+            images: RefCell::default(),
             options,
             error,
             waker: None,
@@ -141,6 +157,8 @@ impl EffectUi {
 
     pub fn set_waker(&mut self, waker: Waker) {
         self.js.set_waker(waker.clone());
+        self.scrolls.borrow_mut().set_waker(waker.clone());
+        self.images.borrow_mut().set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -223,6 +241,14 @@ impl EffectUi {
                 self.emit(event, payload, tx);
             }
         }
+        let scrolls = self.scrolls.borrow_mut().take();
+        let loads = self.images.borrow_mut().settled();
+        let observed = scrolls.into_iter().map(|(id, p)| (id, Event::Scroll, p)).chain(loads.into_iter().map(|(id, p)| (id, Event::Load, p)));
+        for (id, event, payload) in observed {
+            if self.wants(id, event) {
+                self.dispatch(id, event, payload, tx);
+            }
+        }
         self.bridge.tree.borrow_mut().take_dirty()
     }
 
@@ -291,6 +317,8 @@ impl EffectUi {
         }
         for id in changes.freed {
             self.edits.remove(&id);
+            self.scrolls.borrow_mut().forget(id);
+            self.images.borrow_mut().forget(id);
         }
         for id in changes.values {
             // The user's newer text stands until the model answers it.
@@ -353,6 +381,18 @@ impl App {
         Self { title, size, bundle, options: Options::default(), canvas: None }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn bytecode(mut self, bytes: &'static [u8]) -> Self {
+        self.options.bytecode = bytes;
+        self
+    }
+
+    /// The page's engine runs the source on the web.
+    #[cfg(target_arch = "wasm32")]
+    pub fn bytecode(self, _bytes: &'static [u8]) -> Self {
+        self
+    }
+
     /// Adds host functions (a platform layer, app-specific natives).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn natives(mut self, natives: Natives) -> Self {
@@ -398,6 +438,16 @@ pub fn run(mut app: App) {
         rune_app = rune_app.canvas_id(id);
     }
     rune_app.run();
+}
+
+/// The app `rune_effect_build::bundle("app/main.ts", "app.js")` built into `OUT_DIR`, with its
+/// bytecode: `rune_effect::run(rune_effect::bundled_app!("Title", (480.0, 360.0)))`.
+#[macro_export]
+macro_rules! bundled_app {
+    ($title:expr, $size:expr) => {
+        $crate::App::new($title, $size, include_str!(concat!(env!("OUT_DIR"), "/app.js")))
+            .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc")))
+    };
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

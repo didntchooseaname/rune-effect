@@ -16,6 +16,7 @@ pub(crate) enum Request {
     Announce(String, bool),
     Title(String),
     Quit,
+    ScrollTo(NodeId, f32, f32, bool),
 }
 
 /// Tx calls that need the app's state type, picked when `view::<S>` first runs.
@@ -75,6 +76,11 @@ pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static A
             }
             Request::Title(title) => tx.set_title(title),
             Request::Quit => tx.quit(),
+            Request::ScrollTo(id, x, y, smooth) => {
+                if let Some(k) = key(id) {
+                    if smooth { tx.scroll_to(k, x, y) } else { tx.scroll_to_instant(k, x, y) }
+                }
+            }
         }
     }
 }

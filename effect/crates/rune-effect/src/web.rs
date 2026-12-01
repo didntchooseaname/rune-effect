@@ -345,6 +345,12 @@ pub fn effect_measure(id: f64) -> Promise {
 }
 
 #[wasm_bindgen]
+pub fn effect_scroll_to(id: f64, x: f64, y: f64, smooth: bool) {
+    with(|b| b.scroll_to(id, x, y, smooth));
+    wake();
+}
+
+#[wasm_bindgen]
 pub fn effect_copy(text: String) {
     request(Request::Copy(text));
 }

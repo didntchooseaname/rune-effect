@@ -54,7 +54,10 @@ pub fn start(canvas: Option<String>) {
 }
 `,
   "src/main.rs": `fn main() {
-    rune_effect::run(${crate}::app(include_str!(concat!(env!("OUT_DIR"), "/app.js"))));
+    rune_effect::run(
+        ${crate}::app(include_str!(concat!(env!("OUT_DIR"), "/app.js")))
+            .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc"))),
+    );
 }
 `,
   "app/package.json": `${JSON.stringify({ name: `@apps/${name}`, private: true, type: "module", dependencies: { "@effect/ui-rune": "workspace:*" } }, null, 2)}

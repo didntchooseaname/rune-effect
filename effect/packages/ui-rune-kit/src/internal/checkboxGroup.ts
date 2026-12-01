@@ -1,0 +1,25 @@
+import * as Schema from "effect/Schema"
+import * as Component from "effect/ui/Component"
+import * as UiSchema from "effect/ui/UiSchema"
+
+export const CheckboxGroupMessage = UiSchema.TaggedEnum({
+  ToggledItem: { value: Schema.String },
+  ToggledParent: {}
+})
+
+export const CheckboxGroupShared = Schema.Struct({
+  value: Schema.Array(Schema.String),
+  disabled: Schema.Boolean,
+  parent: Schema.NullOr(Schema.Struct({ checked: Schema.Boolean, indeterminate: Schema.Boolean, controls: Schema.String }))
+})
+
+export const CheckboxGroupReport = Schema.NullOr(Schema.Struct({ value: Schema.String, disabled: Schema.Boolean, id: Schema.String }))
+
+// Checkboxes name the group by its key, so a standalone checkbox doesn't bundle `CheckboxGroup`.
+export const CheckboxGroupKey = Component.sharedKey({
+  name: "CheckboxGroup",
+  schema: CheckboxGroupShared,
+  message: CheckboxGroupMessage,
+  receives: ["ToggledItem", "ToggledParent"],
+  reports: CheckboxGroupReport
+})
