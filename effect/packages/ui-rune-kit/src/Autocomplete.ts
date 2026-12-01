@@ -2,6 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
+import { type TextFilter, textFilter } from "./internal/filter.ts"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug } from "./internal/listbox.ts"
 import { formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
 
@@ -43,6 +44,7 @@ export const AutocompleteProps = Schema.Struct({
   filter: Schema.optional(FilterMode),
   filteredItems: Schema.optional(Schema.Array(AutocompleteItem)),
   limit: Schema.optional(Schema.Number),
+  locale: Schema.optional(Schema.String),
   autoHighlight: Schema.optional(Schema.Boolean),
   highlightItemOnHover: Schema.optional(Schema.Boolean),
   loopFocus: Schema.optional(Schema.Boolean),
@@ -80,8 +82,18 @@ const labeled = (items: ReadonlyArray<AutocompleteItem>) => items.map((i) => ({ 
 const shownItems = (props: AutocompleteProps) => {
   if (props.filteredItems !== undefined) return labeled(props.filteredItems)
   const filtering = props.mode === undefined || props.mode === "list" || props.mode === "both"
-  return filterItems(labeled(props.items), filtering ? props.value : "", props.filter ?? "contains", props.limit)
+  return filterItems(labeled(props.items), filtering ? props.value : "", props.filter ?? "contains", props.limit, props.locale)
 }
+
+/**
+ * The matchers an `Autocomplete` filters with, for a consumer's own filter. Each takes an item's
+ * text and the query, and ignores case, accents and punctuation. An empty query matches
+ * everything.
+ */
+export interface AutocompleteFilter extends TextFilter {}
+
+/** The `AutocompleteFilter` for a locale, the runtime's when left out. It's cached. */
+export const makeAutocompleteFilter = (locale?: string | undefined): AutocompleteFilter => textFilter(locale)
 
 /**
  * A text input that suggests completions. The input's text is the value: typing emits
@@ -116,7 +128,8 @@ export const Autocomplete = Rune.component({
       Typed: ({ text }) => {
         if (props.readOnly === true) return $.model
         const reason = text === "" ? "input-clear" : "input-change"
-        const first = filterItems(labeled(props.items), text, props.filter ?? "contains", props.limit).find((i) => i.disabled !== true)
+        const first = filterItems(labeled(props.items), text, props.filter ?? "contains", props.limit, props.locale)
+          .find((i) => i.disabled !== true)
         const next = highlight(props.autoHighlight === true ? first?.value ?? null : null, "none")
           .emit(AutocompleteEvents.Updated({ value: text, reason }))
         return props.open || text === "" ? next : next.emit(AutocompleteEvents.RequestedOpen({ reason }))

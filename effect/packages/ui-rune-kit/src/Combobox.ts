@@ -2,6 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
+import { type TextFilter, textFilter } from "./internal/filter.ts"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug, valuesOf } from "./internal/listbox.ts"
 import { formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading, toggled } from "./internal/parts.ts"
 
@@ -49,6 +50,7 @@ export const ComboboxProps = Schema.Struct({
   filter: Schema.optional(FilterMode),
   filteredItems: Schema.optional(Schema.Array(ComboboxItem)),
   limit: Schema.optional(Schema.Number),
+  locale: Schema.optional(Schema.String),
   autoHighlight: Schema.optional(Schema.Boolean),
   highlightItemOnHover: Schema.optional(Schema.Boolean),
   loopFocus: Schema.optional(Schema.Boolean),
@@ -83,13 +85,30 @@ const ComboboxMessage = UiSchema.TaggedEnum({
   RemovedChip: { value: Schema.String }
 })
 
+/** Whether the input shows the single selection's label, as the locale compares it. */
+const showsSelection = (props: ComboboxProps) => {
+  const query = props.inputValue.trim()
+  const value = valuesOf(props.value)[0]
+  if (props.multiple === true || query === "" || value === undefined || value === "") return false
+  const label = props.items.find((i) => i.value === value)?.label ?? value
+  return label.length === query.length && textFilter(props.locale).contains(label, query)
+}
+
 /** What the list shows: all items while the input shows the single selection's label. */
 const shownItems = (props: ComboboxProps) => {
-  if (props.filteredItems !== undefined) return props.filteredItems
-  const selected = props.multiple === true ? undefined : props.items.find((i) => i.value === valuesOf(props.value)[0])
-  const query = selected !== undefined && selected.label === props.inputValue ? "" : props.inputValue
-  return filterItems(props.items, query, props.filter ?? "contains", props.limit)
+  const bypass = showsSelection(props)
+  if (props.filteredItems !== undefined && !bypass) return props.filteredItems
+  return filterItems(props.items, bypass ? "" : props.inputValue, props.filter ?? "contains", props.limit, props.locale)
 }
+
+/**
+ * The matchers a `Combobox` filters with, for a consumer's own filter. Each takes an item's text
+ * and the query, and ignores case, accents and punctuation. An empty query matches everything.
+ */
+export interface ComboboxFilter extends TextFilter {}
+
+/** The `ComboboxFilter` for a locale, the runtime's when left out. It's cached. */
+export const makeComboboxFilter = (locale?: string | undefined): ComboboxFilter => textFilter(locale)
 
 /**
  * An input that filters a list of items to pick from. The consumer owns `open`, `inputValue`
@@ -132,7 +151,8 @@ export const Combobox = Rune.component({
       Typed: ({ text }) => {
         if (props.readOnly === true) return $.model
         const reason = text === "" ? "input-clear" : "input-change"
-        const first = filterItems(props.items, text, props.filter ?? "contains", props.limit).find((i) => i.disabled !== true)
+        const first = filterItems(props.items, text, props.filter ?? "contains", props.limit, props.locale)
+          .find((i) => i.disabled !== true)
         const next = highlight(props.autoHighlight === true ? first?.value ?? null : null, "none")
           .emit(ComboboxEvents.RequestedInputValue({ inputValue: text, reason }))
         return props.open ? next : next.emit(ComboboxEvents.RequestedOpen({ reason }))

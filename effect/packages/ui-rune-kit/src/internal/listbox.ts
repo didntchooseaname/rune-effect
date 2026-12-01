@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema"
+import { textFilter } from "./filter.ts"
 
 export interface ListItem<V extends string = string> {
   readonly value: V
@@ -13,14 +14,19 @@ export type FilterMode = typeof FilterMode.Type
 export const PopupSide = Schema.Literals(["top", "bottom", "left", "right"])
 export const PopupAlign = Schema.Literals(["start", "center", "end"])
 
-/** The items whose label matches `query` by `mode`, ignoring case, at most `limit`. */
-export const filterItems = <I extends ListItem>(items: ReadonlyArray<I>, query: string, mode: FilterMode, limit?: number): ReadonlyArray<I> => {
-  const q = query.trim().toLowerCase()
-  const match = (label: string) => {
-    const l = label.toLowerCase()
-    return mode === "startsWith" ? l.startsWith(q) : mode === "endsWith" ? l.endsWith(q) : l.includes(q)
-  }
-  const shown = mode === "none" || q === "" ? items : items.filter((i) => match(i.label))
+/**
+ * The items whose label matches `query` by `mode`, at most `limit`. Matching compares in the
+ * `locale` and ignores case, accents and punctuation.
+ */
+export const filterItems = <I extends ListItem>(
+  items: ReadonlyArray<I>,
+  query: string,
+  mode: FilterMode,
+  limit?: number,
+  locale?: string
+): ReadonlyArray<I> => {
+  const q = query.trim()
+  const shown = mode === "none" || q === "" ? items : items.filter((i) => textFilter(locale)[mode](i.label, q))
   return limit !== undefined && limit >= 0 ? shown.slice(0, limit) : shown
 }
 
