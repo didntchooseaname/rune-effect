@@ -249,5 +249,18 @@ globalThis.intlCases = () => {
   run("resolved locale extension", () => new Intl.NumberFormat("en-US-u-nu-thai-ca-japanese").resolvedOptions().locale)
   run("resolved locale fallback", () => new Intl.NumberFormat(["xx", "de-AT"]).resolvedOptions().locale)
   run("toStringTag", () => [Object.prototype.toString.call(Intl), Object.prototype.toString.call(new Intl.Collator())])
+
+  // What the date kit (Calendar, DateField, TimeField) reads.
+  const gregory = (locale, options) => new Intl.DateTimeFormat(locale, { ...options, calendar: "gregory", timeZone: "UTC" })
+  const day = at("2026-11-26T00:00:00Z")
+  for (const locale of [...locales, "en-GB"]) {
+    run(`kit date parts ${locale}`, () => gregory(locale, { year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(day))
+    run(`kit hour cycle ${locale}`, () => gregory(locale, { hour: "numeric" }).resolvedOptions().hourCycle)
+    run(`kit h12 parts ${locale}`, () =>
+      [1, 13].map((h) => gregory(locale, { hour: "numeric", minute: "2-digit", hourCycle: "h12" }).formatToParts(Date.UTC(1970, 0, 1, h))))
+    run(`kit year ${locale}`, () => new Intl.NumberFormat(locale, { minimumIntegerDigits: 4, useGrouping: false }).format(7))
+  }
+  run("kit week start", () =>
+    ["en-US-u-fw-mon", "fr-FR-u-fw-sun"].map((t) => new Intl.Locale(Intl.DateTimeFormat.supportedLocalesOf(t)[0]).getWeekInfo().firstDay))
   return out
 }
