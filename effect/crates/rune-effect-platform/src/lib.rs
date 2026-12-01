@@ -7,6 +7,7 @@ mod server;
 mod sqlite;
 mod streams;
 mod sys;
+mod term;
 mod worker;
 mod ws;
 
@@ -26,6 +27,7 @@ pub fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Result<()
     let streams = Rc::new(streams::Streams::default());
     let root = Object::new(ctx.clone())?;
     root.set("sys", sys::install(ctx, handle, &streams)?)?;
+    root.set("term", term::install(ctx, handle, &streams)?)?;
     root.set("stream", streams::install(ctx, handle, &streams)?)?;
     root.set("fs", fs::install(ctx, handle)?)?;
     root.set("http", http::install(ctx, handle, &streams)?)?;

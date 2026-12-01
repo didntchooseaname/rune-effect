@@ -32,6 +32,11 @@ export interface Natives {
     stdio(fd: 0 | 1 | 2): number
     isTerminal(fd: 0 | 1 | 2): boolean
   }
+  readonly term: {
+    size(fd: 0 | 1 | 2): readonly [columns: number, rows: number] | undefined
+    setRawMode(enabled: boolean): boolean
+    resizes(): number
+  }
   readonly stream: {
     read(id: number): Promise<Uint8Array | undefined>
     write(id: number, chunk: Uint8Array): Promise<void>

@@ -54,6 +54,22 @@ impl Mailbox {
         }
     }
 
+    /// Queues `item` without blocking, dropping it when the queue is full. Returns false once
+    /// the consumer is gone.
+    pub(crate) fn offer(&self, item: Item) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        if let Some(waiter) = state.waiter.take() {
+            drop(state);
+            waiter.settle(item);
+        } else if state.items.len() < state.capacity {
+            state.items.push_back(item);
+        }
+        true
+    }
+
     /// No more items: pulls past the queued ones resolve with `undefined`.
     pub(crate) fn end(&self) {
         let mut state = self.state.lock().unwrap();
