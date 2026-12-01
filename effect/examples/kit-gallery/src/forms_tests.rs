@@ -38,7 +38,10 @@ fn the_field_shows_its_error_while_the_email_is_invalid_and_the_form_saves() {
     typed(&mut rt, "@example.com");
     assert!(find(&rt, "email-error").is_none(), "valid again");
     key(&mut rt, Key::Enter);
-    assert_eq!(text(&rt, "saved").as_deref(), Some("Saved email=ada@example.com note="));
+    assert_eq!(text(&rt, "saved").as_deref(), Some("Saved email=ada@example.com quantity=1"), "a disabled note is left out");
+    tap(&mut rt, "gift");
+    tap(&mut rt, "save-form");
+    assert_eq!(text(&rt, "saved").as_deref(), Some("Saved email=ada@example.com gift=on note= quantity=1"));
 }
 
 #[test]

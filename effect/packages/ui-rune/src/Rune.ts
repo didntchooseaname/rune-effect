@@ -152,6 +152,12 @@ export interface Style {
    * where it sits; every one stays a Tab stop, and focus stops at the edges.
    */
   readonly directionalFocus?: boolean | undefined
+  /** The name a form submits this element's value under. */
+  readonly name?: string | undefined
+  /** The `id` of the form this element belongs to, when it isn't inside it. */
+  readonly form?: string | undefined
+  /** What a named element submits: a string, one entry per string of an array, nothing when unset. */
+  readonly formValue?: string | number | ReadonlyArray<string> | undefined
 }
 
 export interface TextStyle extends Style {
@@ -340,6 +346,8 @@ export class Host extends Context.Service<Host, {
   readonly announce: (text: string, assertive: boolean) => void
   /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
+  /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
+  readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {

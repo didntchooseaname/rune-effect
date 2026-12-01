@@ -10,6 +10,8 @@ export class RuneNode {
   first: RuneNode | undefined = undefined
   last: RuneNode | undefined = undefined
   events: Renderer.Events | undefined = undefined
+  /** The props a form reads (`formProps`), kept for `Rune.Host.formData`. */
+  fields: Record<string, unknown> | undefined = undefined
   constructor(id: number, tag: string | undefined, kind: "element" | "text" | "container" = "element") {
     this.id = id
     this.tag = tag

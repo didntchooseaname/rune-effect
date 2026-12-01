@@ -11,6 +11,8 @@ export const CheckboxProps = Schema.Struct({
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
   value: Schema.optional(Schema.String),
+  name: Schema.optional(Schema.String),
+  uncheckedValue: Schema.optional(Schema.String),
   parent: Schema.optional(Schema.Boolean),
   id: Schema.optional(Schema.String)
 })
@@ -42,7 +44,8 @@ const resolve = (props: CheckboxProps, group: typeof CheckboxGroupShared.Type | 
 
 /**
  * A checkbox whose value lives in the consumer's Model; emits `Toggled` with the asked-for
- * value. Inside a `CheckboxGroup` the group ticks it instead.
+ * value. Inside a `CheckboxGroup` the group ticks it instead. With a `name`, a `Form` gets its
+ * `value` (`"on"` by default) while it is ticked and its `uncheckedValue`, if any, otherwise.
  */
 export const Checkbox = Rune.component({
   name: "Checkbox",
@@ -78,6 +81,10 @@ export const Checkbox = Rune.component({
   parts: (p) => {
     const r = resolve(p.props, p.reads.group)
     const id = p.props.id ?? (r.role === "member" ? p.id("root") : undefined)
+    // A ticked checkbox submits `value` ("on" by default), an unticked one `uncheckedValue`; a
+    // member without a `name` takes its group's, and a parent submits nothing.
+    const name = r.role === "parent" ? undefined : p.props.name ?? (r.role === "member" ? p.reads.group?.name ?? undefined : undefined)
+    const formValue = r.checked ? p.props.value ?? "on" : p.props.uncheckedValue
     return {
       checked: r.checked,
       indeterminate: r.indeterminate,
@@ -92,6 +99,7 @@ export const Checkbox = Rune.component({
           disabled: r.disabled,
           focusable: !r.disabled,
           ...(id === undefined ? {} : { id }),
+          ...(name === undefined ? {} : { name, formValue }),
           ...(r.controls === "" ? {} : { controls: r.controls })
         }).on("press", CheckboxMessage.Pressed())),
       indicator: p.part(layout, (b) => b)

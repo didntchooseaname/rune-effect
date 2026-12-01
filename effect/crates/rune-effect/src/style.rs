@@ -91,7 +91,12 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
                 _ => bad("a boolean"),
             }
         }
-        Prop::Id | Prop::Label | Prop::Help | Prop::Placeholder | Prop::Value => match v {
+        Prop::FormValue => match v {
+            Data::Str(_) | Data::Num(_) => Ok(()),
+            Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
+            _ => bad("a string or a list of strings"),
+        },
+        Prop::Id | Prop::Label | Prop::Help | Prop::Placeholder | Prop::Value | Prop::Name | Prop::Form => match v {
             Data::Str(_) | Data::Num(_) => Ok(()),
             _ => bad("a string"),
         },

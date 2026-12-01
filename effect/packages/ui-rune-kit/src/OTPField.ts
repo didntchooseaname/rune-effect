@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
-import { layout } from "./internal/parts.ts"
+import { formField, layout } from "./internal/parts.ts"
 
 export const OTPFieldValidationType = Schema.Literals(["numeric", "alpha", "alphanumeric", "none"])
 export type OTPFieldValidationType = typeof OTPFieldValidationType.Type
@@ -17,7 +17,9 @@ export const OTPFieldProps = Schema.Struct({
   mask: Schema.optional(Schema.Boolean),
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
-  required: Schema.optional(Schema.Boolean)
+  required: Schema.optional(Schema.Boolean),
+  name: Schema.optional(Schema.String),
+  form: Schema.optional(Schema.String)
 })
 export type OTPFieldProps = typeof OTPFieldProps.Type
 
@@ -144,7 +146,8 @@ export const OTPField = Rune.component({
       disabled,
       readOnly: p.props.readOnly === true,
       required: p.props.required === true,
-      root: p.part(layout, (b) => b.style({ role: "group", disabled })),
+      root: p.part(layout, (b) =>
+        b.style({ role: "group", disabled, ...formField(p.props.name, p.props.form, chars.join("")) })),
       input: <B extends View.PartTarget<"input">>(options: { readonly element: B; readonly index: number }): ReturnType<B["attr"]> =>
         slot(options.element, options.index)
     }

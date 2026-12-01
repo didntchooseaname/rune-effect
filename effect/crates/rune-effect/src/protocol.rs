@@ -140,6 +140,9 @@ vocabulary! {
         Autofocus = "autofocus",
         Current = "current",
         DirectionalFocus = "directionalFocus",
+        Name = "name",
+        Form = "form",
+        FormValue = "formValue",
     }
 }
 

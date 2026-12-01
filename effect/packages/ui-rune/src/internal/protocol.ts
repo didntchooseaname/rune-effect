@@ -117,6 +117,9 @@ export const props = {
   autofocus: 98,
   current: 99,
   directionalFocus: 100,
+  name: 101,
+  form: 102,
+  formValue: 103,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */

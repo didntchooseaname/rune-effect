@@ -211,7 +211,9 @@ export const Slider = Rune.component({
         step: r.step,
         orientation,
         disabled: r.disabled,
-        focusable: !r.disabled
+        focusable: !r.disabled,
+        // A `name` the consumer sets on the thumb submits its value.
+        formValue: String(value)
       })
       return r.disabled ? el : el
         .on("step", (s) => SliderMessage.SteppedThumb({ index, delta: s.delta }))
