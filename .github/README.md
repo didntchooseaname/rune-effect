@@ -91,6 +91,26 @@ Events: `press`, `hover`, `focus`, `blur`, `keydown` on every element, plus `inp
 
 Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `measure`, `writeClipboard`, `readClipboard`, `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts`, `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
 
+## Components
+
+`@effect/ui-rune-kit` follows the API of `effect/ui/kit`: the same component names, props, events and parts, applied to Rune builders. Behavior comes from Rune itself (focus groups with type-to-select, modal focus traps, anchored popups that flip to fit, slider keyboard and assistive actions).
+
+```ts
+Switch(h, {
+  props: { checked: model.notify },
+  onToggle: ({ checked }) => Msg.Notify({ checked }),
+  view: (s) =>
+    s.root(h.row.style({ w: 38, h: 22, radius: 11, pad: 2, fill: s.checked ? "accent" : "control-off" }))
+      .children(s.thumb(h.view.style({ w: 18, h: 18, radius: 9, fill: "white" })))
+})
+```
+
+<p align="center">
+  <img src="assets/kit-gallery.png" alt="The component gallery" width="520">
+</p>
+
+Run it with `cargo run -p example-kit-gallery`.
+
 ## Testing
 
 ```sh
@@ -132,7 +152,8 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 | Linux desktop | Works |
 | Commands and Subscriptions (focus, scroll, measure, clipboard, keys, resize, appearance) | Works |
 | `@effect/platform-rune` (files, HTTP, sockets, SQLite, workers) | Planned |
-| Component kit (dialogs, menus, selects, date pickers, ...) | Planned |
+| Component kit, first wave (Button, Toggle, Switch, Checkbox, RadioGroup, Slider, Tabs, Collapsible, Dialog, Popover, Tooltip, Progress, Meter, Separator) | Works |
+| Component kit, next waves (Menu, Select, Combobox, Toast, date and number fields, ...) | In progress |
 | macOS, Windows, web, iOS, Android | Planned |
 
 ## Staying current

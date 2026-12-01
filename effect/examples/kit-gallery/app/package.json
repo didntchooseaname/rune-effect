@@ -1,0 +1,9 @@
+{
+  "name": "@rune-effect/example-kit-gallery",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@effect/ui-rune": "workspace:*",
+    "@effect/ui-rune-kit": "workspace:*"
+  }
+}

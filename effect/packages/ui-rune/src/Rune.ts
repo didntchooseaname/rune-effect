@@ -70,7 +70,7 @@ export interface Style {
   readonly justify?: "start" | "center" | "end" | "between" | undefined
   readonly center?: boolean | undefined
   readonly wrap?: boolean | undefined
-    readonly cols?: number | undefined
+  readonly cols?: number | undefined
   readonly fill?: Color | undefined
   readonly hover?: Color | undefined
   readonly press?: Color | undefined
@@ -78,23 +78,50 @@ export interface Style {
   readonly borderWidth?: number | undefined
   readonly radius?: number | undefined
   readonly opacity?: number | undefined
-    readonly clip?: boolean | number | undefined
+  readonly clip?: boolean | number | undefined
   readonly outline?: Color | undefined
   readonly outlineWidth?: number | undefined
   readonly role?: Role | undefined
   readonly label?: string | undefined
-    readonly help?: string | undefined
+  readonly help?: string | undefined
   readonly checked?: boolean | undefined
   readonly disabled?: boolean | undefined
   readonly selected?: boolean | undefined
   readonly focusable?: boolean | undefined
   readonly cursor?: Cursor | undefined
   readonly pressScale?: number | undefined
-    readonly layout?: boolean | undefined
+  readonly layout?: boolean | undefined
   readonly enter?: Transition | undefined
   readonly exit?: Transition | undefined
   readonly scale?: number | undefined
-    readonly rotate?: number | undefined
+  /** Degrees. */
+  readonly rotate?: number | undefined
+  readonly expanded?: boolean | undefined
+  readonly hasPopup?: "menu" | "listbox" | "tree" | "grid" | "dialog" | undefined
+  /** Ids (`id` style prop) of the elements this one controls, is labelled or described by. */
+  readonly controls?: string | undefined
+  readonly labelledBy?: string | undefined
+  readonly describedBy?: string | undefined
+  /** A checkbox's mixed state. */
+  readonly mixed?: boolean | undefined
+  /** `[value, min, max]` of a slider, meter or progress bar. */
+  readonly range?: readonly [number, number, number] | undefined
+  readonly step?: number | undefined
+  readonly level?: number | undefined
+  readonly orientation?: "horizontal" | "vertical" | undefined
+  /** Arrow keys, Home, End and type-to-select move focus among the focusable children. */
+  readonly focusGroup?: boolean | undefined
+  /** Traps focus and makes everything behind inert; `dismiss` reports Escape and outside presses. */
+  readonly modal?: boolean | undefined
+  /** Draws above everything, out of its ancestors' clipping. */
+  readonly layer?: boolean | undefined
+  /** Places this element next to the element with this id, flipping when it doesn't fit. */
+  readonly anchor?: string | undefined
+  readonly side?: "top" | "bottom" | "left" | "right" | undefined
+  readonly anchorAlign?: "start" | "center" | "end" | undefined
+  readonly anchorGap?: number | undefined
+  readonly anchorFit?: boolean | undefined
+  readonly raise?: boolean | undefined
 }
 
 export interface TextStyle extends Style {
@@ -114,7 +141,7 @@ export interface TextStyle extends Style {
 
 export interface ScrollStyle extends Style {
   readonly scrollX?: boolean | undefined
-    readonly stickBottom?: boolean | undefined
+  readonly stickBottom?: boolean | undefined
 }
 
 export interface InputStyle extends TextStyle {
@@ -149,11 +176,33 @@ export interface KeyPayload {
   readonly ctrl: boolean
   readonly alt: boolean
   readonly meta: boolean
-    readonly mod: boolean
+  readonly mod: boolean
 }
 
 export interface ValuePayload {
   readonly value: string
+}
+
+export interface StepPayload {
+  readonly delta: number
+}
+
+export interface SetValuePayload {
+  readonly value: number
+}
+
+export interface DismissPayload {
+  readonly reason: "escape" | "outside"
+}
+
+export interface DragPayload {
+  readonly phase: "down" | "move" | "up"
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly dx: number
+  readonly dy: number
 }
 
 export interface Events {
@@ -162,6 +211,10 @@ export interface Events {
   readonly focus: FocusPayload
   readonly blur: BlurPayload
   readonly keydown: KeyPayload
+  readonly step: StepPayload
+  readonly setvalue: SetValuePayload
+  readonly dismiss: DismissPayload
+  readonly drag: DragPayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
@@ -239,15 +292,15 @@ export class VoidElement<
     return mergeProps(this, options as Readonly<Record<string, unknown>>)
   }
 
-    focused(focused: boolean): this {
+  focused(focused: boolean): this {
     return this.prop("focused", focused) as any
   }
 
-    value(this: VoidElement<Msg, R, E, Node, "input", Options>, value: string): this {
+  value(this: VoidElement<Msg, R, E, Node, "input", Options>, value: string): this {
     return this.prop("value", value) as any
   }
 
-    placeholder(this: VoidElement<Msg, R, E, Node, "input", Options>, placeholder: string | undefined): this {
+  placeholder(this: VoidElement<Msg, R, E, Node, "input", Options>, placeholder: string | undefined): this {
     return this.prop("placeholder", placeholder) as any
   }
 }

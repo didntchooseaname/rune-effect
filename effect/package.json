@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "new": "bun tools/new.ts",
-    "check": "tsc -p packages/ui-rune/tsconfig.json && tsc -p packages/platform-rune/tsconfig.json && tsc -p tools/bundle/tsconfig.json",
+    "check": "tsc -p packages/ui-rune/tsconfig.json && tsc -p packages/ui-rune-kit/tsconfig.json && tsc -p packages/platform-rune/tsconfig.json && tsc -p examples/tsconfig.json && tsc -p tools/bundle/tsconfig.json",
     "test": "vitest run"
   },
   "dependencies": {
