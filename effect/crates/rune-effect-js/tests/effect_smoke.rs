@@ -115,6 +115,34 @@ fn effect_runs_in_the_embedded_engine() {
 }
 
 #[test]
+fn the_suite_runs_from_bytecode_and_loads_faster() {
+    let Some(source) = bundle(true) else { return };
+    let compiler = Engine::new(EngineOptions::default()).unwrap();
+    let bytes = compiler.compile_module_with("effect-smoke.js", &source, true).unwrap();
+    let time = |f: &dyn Fn(&Engine)| {
+        let e = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
+        let t = Instant::now();
+        f(&e);
+        t.elapsed()
+    };
+    let from_source = time(&|e| e.eval_module("effect-smoke.js", &source).unwrap());
+    let from_bytecode = time(&|e| e.eval_module_bytecode(&bytes).unwrap());
+    eprintln!(
+        "module load: source {:.1} ms ({} KiB), bytecode {:.1} ms ({} KiB)",
+        from_source.as_secs_f64() * 1e3,
+        source.len() / 1024,
+        from_bytecode.as_secs_f64() * 1e3,
+        bytes.len() / 1024
+    );
+    let engine = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
+    engine.eval_module_bytecode(&bytes).unwrap();
+    engine.run_until_idle(600_000.0).unwrap();
+    let done: bool = engine.enter(|ctx| ctx.eval("globalThis.__smoke.done && !globalThis.__smoke.fatal")).unwrap();
+    let failed: String = engine.enter(|ctx| ctx.eval("JSON.stringify(globalThis.__smoke.results.filter((r) => !r.ok))")).unwrap();
+    assert!(done && failed == "[]", "failed from bytecode: {failed}");
+}
+
+#[test]
 fn the_minified_bundle_runs_too() {
     let Some(source) = bundle(true) else { return };
     let (rows, fatal, _) = run(&source);

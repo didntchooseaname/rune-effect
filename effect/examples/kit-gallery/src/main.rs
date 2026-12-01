@@ -1,7 +1,5 @@
-static APP: &str = include_str!(concat!(env!("OUT_DIR"), "/app.js"));
-
 fn app() -> rune_effect::App {
-    rune_effect::App::new("Kit Gallery", (600.0, 520.0), APP)
+    rune_effect::bundled_app!("Kit Gallery", (600.0, 520.0))
 }
 
 fn main() {

@@ -3012,6 +3012,9 @@ dependencies = [
 [[package]]
 name = "rune-effect-build"
 version = "0.0.1"
+dependencies = [
+ "rune-effect-js",
+]
 
 [[package]]
 name = "rune-effect-js"

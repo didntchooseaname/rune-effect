@@ -42,6 +42,8 @@ pub struct Options {
     pub clock: ClockMode,
     pub locale: String,
     pub natives: Vec<Natives>,
+    /// The bundle compiled by `rune-effect-build`; empty or stale bytecode falls back to the source.
+    pub bytecode: &'static [u8],
 }
 
 impl Default for Options {
@@ -52,6 +54,7 @@ impl Default for Options {
             clock: ClockMode::Wall,
             locale: "en-US".into(),
             natives: Vec::new(),
+            bytecode: &[],
         }
     }
 }
@@ -108,7 +111,17 @@ impl EffectUi {
             .map_err(|e| e.to_string())
             .err();
         if error.is_none() {
-            error = engine.eval_module("app.js", bundle).err().map(|e| e.to_string());
+            let loaded = match options.bytecode {
+                [] => engine.eval_module("app.js", bundle),
+                bytes => match engine.eval_module_bytecode(bytes) {
+                    Err(EngineError::Engine(why)) => {
+                        log::warn(&format!("{why}; loading the source"));
+                        engine.eval_module("app.js", bundle)
+                    }
+                    other => other,
+                },
+            };
+            error = loaded.err().map(|e| e.to_string());
         }
         let mut ui = Self {
             bridge,
@@ -349,6 +362,11 @@ impl App {
         Self { title, size, bundle, options: Options::default() }
     }
 
+    pub fn bytecode(mut self, bytes: &'static [u8]) -> Self {
+        self.options.bytecode = bytes;
+        self
+    }
+
     /// Adds host functions (a platform layer, app-specific natives).
     pub fn natives(mut self, natives: Natives) -> Self {
         self.options.natives.push(natives);
@@ -388,6 +406,16 @@ pub fn spec(app: App) -> AppSpec<EffectUi> {
 
 pub fn run(app: App) {
     rune::run(spec(app));
+}
+
+/// The app `rune_effect_build::bundle("app/main.ts", "app.js")` built into `OUT_DIR`, with its
+/// bytecode: `rune_effect::run(rune_effect::bundled_app!("Title", (480.0, 360.0)))`.
+#[macro_export]
+macro_rules! bundled_app {
+    ($title:expr, $size:expr) => {
+        $crate::App::new($title, $size, include_str!(concat!(env!("OUT_DIR"), "/app.js")))
+            .bytecode(include_bytes!(concat!(env!("OUT_DIR"), "/app.js.bc")))
+    };
 }
 
 #[cfg(test)]
