@@ -1,7 +1,7 @@
 use rune::Runtime;
 use rune_effect::EffectUi;
 
-use crate::tests::{find, runtime, settle, tap, text};
+use crate::tests::{find, key, runtime, settle, tap, text};
 
 /// An element that shows, not one playing its exit transition.
 fn shown(rt: &Runtime<EffectUi>, key: &str) -> bool {
@@ -112,6 +112,36 @@ fn the_virtual_list_draws_only_rows_near_the_view() {
     settle(&mut rt);
     assert_eq!(text(&rt, "list-range").as_deref(), Some("Showing 5001 to 5006 of 10000"));
     assert!(find(&rt, "list-5000").is_some_and(|e| (e.rect[1] - r[1]).abs() < 2.0), "row 5001 sits at the top");
+}
+
+#[test]
+fn the_sortable_list_moves_rows_by_keyboard_and_by_drag() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-data");
+    reveal(&mut rt, "chore-Trash");
+    tap(&mut rt, "chore-Dishes-handle");
+    assert_eq!(text(&rt, "chores-status").as_deref(), Some("Dishes: picked up 1 of 4"));
+    key(&mut rt, rune::Key::Escape);
+    assert_eq!(text(&rt, "chores-status").as_deref(), Some("Dishes: back at 1 of 4"));
+    key(&mut rt, rune::Key::Text(" ".into()));
+    assert_eq!(text(&rt, "chores-status").as_deref(), Some("Dishes: picked up 1 of 4"), "Space picks it up again");
+    key(&mut rt, rune::Key::Down);
+    key(&mut rt, rune::Key::Down);
+    assert_eq!(text(&rt, "chores-status").as_deref(), Some("Dishes: moving to 3 of 4"));
+    key(&mut rt, rune::Key::Enter);
+    assert_eq!(text(&rt, "chores-order").as_deref(), Some("Laundry, Plants, Dishes, Trash"));
+    assert!(find(&rt, "chore-Dishes-handle").is_some_and(|e| e.focused), "the moved row's handle keeps focus");
+    let r = reveal(&mut rt, "chore-Trash");
+    let (x, y) = (r[0] + r[2] - 20.0, r[1] + r[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, y - 40.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(x, y - 68.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y - 68.0);
+    settle(&mut rt);
+    assert_eq!(text(&rt, "chores-order").as_deref(), Some("Laundry, Trash, Plants, Dishes"));
 }
 
 #[test]

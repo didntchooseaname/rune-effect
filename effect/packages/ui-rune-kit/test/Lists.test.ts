@@ -4,6 +4,7 @@ import { RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { windowOf } from "../src/internal/virtual.ts"
+import { SortableList } from "../src/SortableList.ts"
 import { VirtualGrid } from "../src/VirtualGrid.ts"
 import { VirtualList, type VirtualListScrollTo } from "../src/VirtualList.ts"
 
@@ -101,6 +102,81 @@ const Sheet = Rune.component({ name: "Sheet", model: Schema.Null, message: Schem
           )
         )
     })
+})
+
+const SortMsg = UiSchema.TaggedEnum({ Reordered: { from: Schema.Number, to: Schema.Number } })
+
+const Chores = Rune.component({ name: "Chores", model: Schema.Array(Schema.String), message: SortMsg }).make({
+  init: () => ["dishes", "laundry", "plants", "trash"],
+  update: {
+    Reordered: ($, m) => {
+      const next = [...$.model]
+      const [moved] = next.splice(m.from, 1)
+      next.splice(m.to, 0, moved!)
+      return next
+    }
+  },
+  view: (h, chores) =>
+    SortableList(h, {
+      props: { items: chores },
+      onEmit: { Reordered: ({ from, to }) => SortMsg.Reordered({ from, to }) },
+      view: (sort) =>
+        h.col.children(
+          sort.list(h.col.style({ id: "chores" })).children(
+            ...chores.map((id) =>
+              sort.item({ element: h.row.style({ id: `chore-${id}` }), id }).children(
+                sort.handle({ element: h.row.style({ id: `handle-${id}` }), id }),
+                h.text(`${id}${sort.dropPosition(id) === undefined ? "" : ` (${sort.dropPosition(id)})`}`)
+              )
+            )
+          ),
+          h.text.style({ id: "order" }).children(chores.join(",")),
+          sort.status(h.text.style({ id: "status" })).children(
+            sort.announcement === undefined ? "" : `${sort.announcement._tag} ${sort.announcement.id} ${sort.announcement.position}/${sort.announcement.count}`
+          )
+        )
+    })
+})
+
+const keyOf = (key: string) => ({ key, shift: false, ctrl: false, alt: false, meta: false, mod: false })
+
+describe("SortableList", () => {
+  it.live("moves a row with its handle and the keyboard", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Chores, {})
+      expect(t.prop("chores", "role")).toBe("list")
+      yield* t.press("handle-laundry")
+      expect(t.text("status")).toBe("PickedUp laundry 2/4")
+      yield* t.emitTo(t.find("handle-laundry")!, "keydown", keyOf("ArrowDown"))
+      yield* t.emitTo(t.find("handle-laundry")!, "keydown", keyOf("ArrowDown"))
+      expect(t.text("status")).toBe("Moved laundry 4/4")
+      expect(t.text("chore-trash")).toContain("(after)")
+      yield* t.press("handle-laundry")
+      expect(t.text("order")).toBe("dishes,plants,trash,laundry")
+      expect(t.text("status")).toBe("Dropped laundry 4/4")
+      yield* t.press("handle-trash")
+      yield* t.emitTo(t.find("handle-trash")!, "keydown", keyOf("Home"))
+      yield* t.emitTo(t.find("handle-trash")!, "keydown", keyOf("Escape"))
+      expect(t.text("order")).toBe("dishes,plants,trash,laundry")
+      expect(t.text("status")).toBe("Cancelled trash 3/4")
+      yield* t.press("handle-plants")
+      yield* t.press("handle-dishes")
+      expect(t.text("order")).toBe("plants,dishes,trash,laundry")
+    }).pipe(Effect.scoped))
+
+  it.live("moves a row dragged by the pointer", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Chores, {})
+      const row = t.find("chore-dishes")!
+      const drag = (phase: string, dy: number) => ({ phase, x: 10, y: 10 + dy, width: 200, height: 30, dx: 0, dy })
+      yield* t.emitTo(row, "drag", drag("down", 0))
+      yield* t.emitTo(row, "drag", drag("move", 2))
+      expect(t.text("status")).toBe("")
+      yield* t.emitTo(row, "drag", drag("move", 62))
+      expect(t.text("status")).toBe("PickedUp dishes 3/4")
+      yield* t.emitTo(row, "drag", drag("up", 62))
+      expect(t.text("order")).toBe("laundry,plants,dishes,trash")
+    }).pipe(Effect.scoped))
 })
 
 describe("VirtualGrid", () => {
