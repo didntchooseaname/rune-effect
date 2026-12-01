@@ -27,7 +27,7 @@ export const makeHost = (transport: Transport): {
   let nextId = ROOT + 1
   const root = new RuneNode(ROOT, "view")
   const nodes = new Map<number, RuneNode>([[ROOT, root]])
-    const removed = new Set<RuneNode>()
+  const removed = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
     nodes.set(n.id, n)
@@ -194,7 +194,7 @@ const defaultTransport = (): Transport => {
 export interface MountOptions<V extends View.Elements, RF, Events> {
   readonly transport?: Transport | undefined
   readonly key?: string | undefined
-    readonly fallback?: ((failure: any, h: View.WithTags<never, {}, V>) => View.Content<never, RF>) | undefined
+  readonly fallback?: ((failure: any, h: View.WithTags<never, {}, V>) => View.Content<never, RF>) | undefined
   readonly query?: Renderer.QueryOptions | undefined
   readonly onEmit?: ((event: Events) => void) | undefined
 }

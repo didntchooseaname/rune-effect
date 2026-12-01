@@ -87,6 +87,25 @@ export const props = {
   placeholder: 69,
   secure: 70,
   focused: 71,
+  expanded: 72,
+  hasPopup: 73,
+  controls: 74,
+  labelledBy: 75,
+  describedBy: 76,
+  mixed: 77,
+  range: 78,
+  step: 79,
+  level: 80,
+  orientation: 81,
+  focusGroup: 82,
+  modal: 83,
+  layer: 84,
+  anchor: 85,
+  side: 86,
+  anchorAlign: 87,
+  anchorGap: 88,
+  anchorFit: 89,
+  raise: 90,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */
@@ -98,6 +117,10 @@ export const events = {
   keydown: 4,
   input: 5,
   submit: 6,
+  step: 7,
+  setvalue: 8,
+  dismiss: 9,
+  drag: 10,
 } as const
 
 /** Bits of a dispatch answer. */

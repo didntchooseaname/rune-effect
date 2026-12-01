@@ -889,6 +889,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-kit-gallery"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "rune-effect",
+ "rune-effect-build",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
