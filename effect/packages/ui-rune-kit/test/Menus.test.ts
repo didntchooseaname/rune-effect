@@ -5,7 +5,10 @@ import { Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { ContextMenu } from "../src/ContextMenu.ts"
 import { Menu, type MenuEvents } from "../src/Menu.ts"
+import { Drawer } from "../src/Drawer.ts"
 import { Menubar } from "../src/Menubar.ts"
+import { NavigationMenu } from "../src/NavigationMenu.ts"
+import { PreviewCard } from "../src/PreviewCard.ts"
 
 const Msg = UiSchema.TaggedEnum({
   Open: { menu: Schema.String, open: Schema.Boolean, reason: Schema.String },
@@ -244,5 +247,148 @@ describe("Menubar", () => {
       expect(t.find("view-popup")).toBeDefined()
       expect(t.prop("view-positioner", "modal")).toBe(false)
       expect(logOf(t)).toEqual(["edit:open:trigger-press", "view:open:trigger-hover", "edit:close:sibling-open"])
+    }).pipe(Effect.scoped))
+})
+
+const Overlay = UiSchema.TaggedEnum({
+  Opened: { what: Schema.String, open: Schema.Boolean, reason: Schema.String },
+  Navigated: { value: Schema.NullOr(Schema.String), reason: Schema.String }
+})
+
+const Overlays = Rune.component({
+  name: "Overlays",
+  model: Schema.Struct({ drawer: Schema.Boolean, card: Schema.Boolean, nav: Schema.NullOr(Schema.String), log: Schema.Array(Schema.String) }),
+  message: Overlay
+}).make({
+  init: () => ({ drawer: false, card: false, nav: null, log: [] }),
+  update: {
+    Opened: ($, m) =>
+      $.evolve({
+        drawer: (d) => (m.what === "drawer" ? m.open : d),
+        card: (c) => (m.what === "card" ? m.open : c),
+        log: (l) => [...l, `${m.what}:${m.open ? "open" : "close"}:${m.reason}`]
+      }),
+    Navigated: ($, m) => $.evolve({ nav: () => m.value, log: (l) => [...l, `nav:${m.value ?? "none"}:${m.reason}`] })
+  },
+  view: (h, model) =>
+    h.col.children(
+      Drawer(h, {
+        props: { open: model.drawer, swipeDirection: "down" },
+        onEmit: (e) => Overlay.Opened({ what: "drawer", open: e._tag === "RequestedOpen", reason: e.reason }),
+        view: (drawer) =>
+          h.col.children(
+            drawer.trigger(h.row.style({ id: "drawer-trigger" })),
+            drawer.swipeArea({ element: h.view.style({ id: "drawer-edge", h: 20 }) }),
+            drawer.open && drawer.backdrop(h.view.style({ id: "drawer-backdrop" })).children(
+              drawer.popup(h.col.style({ id: "drawer-popup" })).children(
+                drawer.title(h.text.style({ id: "drawer-title" })).children("Settings"),
+                drawer.close(h.row.style({ id: "drawer-close" }))
+              )
+            )
+          )
+      }),
+      PreviewCard(h, {
+        props: { open: model.card, id: "card-popup" },
+        onEmit: (e) => Overlay.Opened({ what: "card", open: e._tag === "RequestedOpen", reason: e.reason }),
+        view: (card) =>
+          h.col.children(
+            card.trigger({ element: h.row.style({ id: "card-link" }), delay: 0, closeDelay: 30 }),
+            card.open && card.positioner(h.view.style({ id: "card-positioner" })).children(card.popup(h.col))
+          )
+      }),
+      NavigationMenu(h, {
+        props: { value: model.nav, delay: 0, closeDelay: 30 },
+        onEmit: (e) => Overlay.Navigated({ value: e._tag === "RequestedOpen" ? e.value : null, reason: e.reason }),
+        view: (nav) =>
+          nav.root(h.col.style({ id: "nav" })).children(
+            nav.list(h.row.style({ id: "nav-list" })).children(
+              ...["products", "docs"].map((v) => nav.item(h.row).children(nav.trigger({ element: h.row.style({ id: `nav-${v}` }), value: v })))
+            ),
+            nav.open && nav.positioner(h.view.style({ id: "nav-positioner" })).children(
+              nav.popup(h.col.style({ id: "nav-popup" })).children(nav.link({ element: h.row.style({ id: "nav-link" }) }))
+            )
+          )
+      }),
+      h.text.style({ id: "overlay-log" }).children(model.log.join(" "))
+    )
+})
+
+const overlayLog = (t: { readonly text: (id: string) => string | undefined }) =>
+  t.text("overlay-log")!.split(" ").filter((s) => s !== "")
+
+const drag = (phase: "down" | "move" | "up", dy: number) => ({ phase, x: 0, y: 0, width: 300, height: 200, dx: 0, dy })
+
+const wait = (ms: number) => Effect.sleep(`${ms} millis`)
+
+describe("Drawer", () => {
+  it.live("opens from its trigger and follows a swipe that closes it past a threshold", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Overlays, {})
+      expect(t.prop("drawer-trigger", "hasPopup")).toBe("dialog")
+      yield* t.press("drawer-trigger")
+      expect(t.prop("drawer-backdrop", "modal")).toBe(true)
+      expect(t.prop("drawer-backdrop", "justify")).toBe("end")
+      expect(t.prop("drawer-popup", "role")).toBe("dialog")
+      expect(t.prop("drawer-popup", "labelledBy")).toMatch(/-title$/)
+      const popup = t.find("drawer-popup")!
+      yield* t.emitTo(popup, "drag", drag("move", 50))
+      expect(t.prop("drawer-popup", "mb")).toBe(-50)
+      yield* t.emitTo(popup, "drag", drag("up", 50))
+      expect(t.prop("drawer-popup", "mb")).toBeUndefined()
+      yield* t.emitTo(popup, "drag", drag("up", 120))
+      expect(t.find("drawer-popup")).toBeUndefined()
+      yield* t.emitTo(t.find("drawer-edge")!, "drag", drag("up", -60))
+      yield* t.emitTo(t.find("drawer-backdrop")!, "dismiss", { reason: "escape" })
+      expect(overlayLog(t)).toEqual(["drawer:open:trigger-press", "drawer:close:swipe", "drawer:open:swipe", "drawer:close:escape-key"])
+    }).pipe(Effect.scoped))
+})
+
+describe("PreviewCard", () => {
+  it.live("opens on hover, stays open while the pointer is on the card, and closes after it leaves", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Overlays, {})
+      expect(t.prop("card-link", "role")).toBe("link")
+      yield* t.emitTo(t.find("card-link")!, "hover", { inside: true })
+      yield* wait(10)
+      expect(t.prop("card-positioner", "anchor")).toBe("card-link")
+      expect(t.prop("card-positioner", "modal")).toBeUndefined()
+      expect(t.prop("card-link", "describedBy")).toBe("card-popup")
+      yield* t.emitTo(t.find("card-link")!, "hover", { inside: false })
+      yield* t.emitTo(t.find("card-positioner")!, "hover", { inside: true })
+      yield* wait(60)
+      expect(t.find("card-popup")).toBeDefined()
+      yield* t.emitTo(t.find("card-positioner")!, "hover", { inside: false })
+      yield* wait(60)
+      expect(t.find("card-popup")).toBeUndefined()
+      expect(overlayLog(t)).toEqual(["card:open:trigger-hover", "card:close:trigger-hover"])
+    }).pipe(Effect.scoped))
+})
+
+describe("NavigationMenu", () => {
+  it.live("opens panels on press and hover, switches between triggers and closes on a link", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Overlays, {})
+      expect(t.prop("nav", "role")).toBe("navigation")
+      expect(t.prop("nav-list", "focusGroup")).toBe(true)
+      yield* t.press("nav-products")
+      expect(t.prop("nav-products", "expanded")).toBe(true)
+      expect(t.prop("nav-positioner", "anchor")).toBe("nav-products")
+      yield* t.emitTo(t.find("nav-docs")!, "hover", { inside: true })
+      expect(t.prop("nav-positioner", "anchor")).toBe("nav-docs")
+      yield* t.press("nav-link")
+      expect(t.find("nav-popup")).toBeUndefined()
+      yield* t.emitTo(t.find("nav-products")!, "keydown", { key: "ArrowDown", shift: false, ctrl: false, alt: false, meta: false, mod: false })
+      yield* t.emitTo(t.find("nav-positioner")!, "dismiss", { reason: "escape" })
+      yield* t.press("nav-docs")
+      yield* t.emitTo(t.find("nav-docs")!, "keydown", { key: "Escape", shift: false, ctrl: false, alt: false, meta: false, mod: false })
+      expect(overlayLog(t)).toEqual([
+        "nav:products:trigger-press",
+        "nav:docs:trigger-hover",
+        "nav:none:link-press",
+        "nav:products:list-navigation",
+        "nav:none:escape-key",
+        "nav:docs:trigger-press",
+        "nav:none:escape-key"
+      ])
     }).pipe(Effect.scoped))
 })

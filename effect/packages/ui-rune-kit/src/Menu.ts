@@ -268,6 +268,7 @@ export const Menu = Rune.component({
     const itemOf = (value: string) => props.items.find((i) => i.value === value)
     const itemId = (value: string) => p.id("item", value)
     const groupLabelId = (group: string) => p.id("group-label", group)
+    const modal = menubar?.modal ?? props.modal !== false
     const placement = { side, anchorAlign: align, anchorGap: props.sideOffset ?? (nested ? 0 : 4), anchorFit: true } as const
     const dismissal = (b: any) => b.on("dismiss", (d: { readonly reason: "escape" | "outside" }) => MenuMessage.Dismissed({ reason: d.reason }))
     const menuItem = (role: "menuitem" | "menuitemcheckbox" | "menuitemradio", kind: typeof ItemKind.Type, closes: boolean) =>
@@ -329,8 +330,12 @@ export const Menu = Rune.component({
         exit: "fade",
         ...(context ? { layer: true, modal: true, anchor: pointId, side: "bottom", anchorAlign: "start", anchorGap: 0, anchorFit: true } : { labelledBy: anchorId() })
       })
+      const back = orientation === "vertical" ? "ArrowLeft" : "ArrowUp"
+      // A menu that isn't modal hears Escape in its popup too.
       const keyed = nested
-        ? el.on("keydown", (k) => (k.key === (orientation === "vertical" ? "ArrowLeft" : "ArrowUp") ? MenuMessage.KeyedPopup({ key: k.key }) : undefined), { preventDefault: true })
+        ? el.on("keydown", (k) => (k.key === back ? MenuMessage.KeyedPopup({ key: k.key }) : undefined), { preventDefault: true })
+        : !modal
+        ? el.on("keydown", (k) => (k.key === "Escape" ? MenuMessage.Dismissed({ reason: "escape" }) : undefined), { preventDefault: true })
         : el
       return context ? dismissal(keyed) : keyed
     })
@@ -357,7 +362,7 @@ export const Menu = Rune.component({
             ? dismissal(b.style({ anchor: anchorId(), ...placement }))
             : context
             ? b.style({ id: point, layer: true, at: model.point!, w: 0, h: 0 })
-            : dismissal(b.style({ layer: true, modal: menubar?.modal ?? props.modal !== false, anchor: anchorId(), ...placement }))),
+            : dismissal(b.style({ layer: true, modal, anchor: anchorId(), ...placement }))),
         (b) => (pointId = ownId(b) ?? pointId)
       ),
       popup: reading(popupPart, (b) => ownId(b) ?? popupId),
