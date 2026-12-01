@@ -1,0 +1,13 @@
+[package]
+name = "rune-effect"
+description = "Effect UI on Rune: runs an Effect UI app in the embedded engine and draws its host tree with Rune."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-effect-js.workspace = true
+
+[lints]
+workspace = true

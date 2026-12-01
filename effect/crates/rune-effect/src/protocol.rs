@@ -1,0 +1,189 @@
+macro_rules! vocabulary {
+    ($(#[$meta:meta])* $enum:ident { $($(#[$vmeta:meta])* $variant:ident = $name:literal,)* }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[repr(u16)]
+        pub enum $enum { $($(#[$vmeta])* $variant,)* }
+
+        impl $enum {
+            pub const ALL: &'static [$enum] = &[$($enum::$variant,)*];
+
+            pub fn name(self) -> &'static str {
+                match self { $($enum::$variant => $name,)* }
+            }
+
+            pub fn from_id(id: u32) -> Option<Self> {
+                Self::ALL.get(id as usize).copied()
+            }
+
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name { $($name => Some($enum::$variant),)* _ => None }
+            }
+        }
+    };
+}
+
+vocabulary! {
+    Tag {
+        View = "view",
+        Row = "row",
+        Col = "col",
+        Scroll = "scroll",
+        Text = "text",
+        Span = "span",
+        Input = "input",
+        Spacer = "spacer",
+    }
+}
+
+vocabulary! {
+    Prop {
+        Id = "id",
+        W = "w",
+        H = "h",
+        MinW = "minW",
+        MinH = "minH",
+        MaxW = "maxW",
+        MaxH = "maxH",
+        Grow = "grow",
+        Shrink = "shrink",
+        Aspect = "aspect",
+        Pad = "pad",
+        Px = "px",
+        Py = "py",
+        Pt = "pt",
+        Pr = "pr",
+        Pb = "pb",
+        Pl = "pl",
+        M = "m",
+        Mx = "mx",
+        My = "my",
+        Mt = "mt",
+        Mr = "mr",
+        Mb = "mb",
+        Ml = "ml",
+        Gap = "gap",
+        Align = "align",
+        Justify = "justify",
+        Center = "center",
+        Wrap = "wrap",
+        Cols = "cols",
+        Fill = "fill",
+        Hover = "hover",
+        Press = "press",
+        Border = "border",
+        BorderWidth = "borderWidth",
+        Radius = "radius",
+        Opacity = "opacity",
+        Clip = "clip",
+        Outline = "outline",
+        OutlineWidth = "outlineWidth",
+        Color = "color",
+        Size = "size",
+        Weight = "weight",
+        LineHeight = "lineHeight",
+        Tracking = "tracking",
+        Mono = "mono",
+        Italic = "italic",
+        NoWrap = "noWrap",
+        Truncate = "truncate",
+        MaxLines = "maxLines",
+        Selectable = "selectable",
+        TextAlign = "textAlign",
+        Role = "role",
+        Label = "label",
+        Help = "help",
+        Checked = "checked",
+        Disabled = "disabled",
+        Selected = "selected",
+        Focusable = "focusable",
+        Cursor = "cursor",
+        PressScale = "pressScale",
+        ScrollX = "scrollX",
+        StickBottom = "stickBottom",
+        Layout = "layout",
+        Enter = "enter",
+        Exit = "exit",
+        Scale = "scale",
+        Rotate = "rotate",
+        Value = "value",
+        Placeholder = "placeholder",
+        Secure = "secure",
+        Focused = "focused",
+    }
+}
+
+vocabulary! {
+    Event {
+        Press = "press",
+        Hover = "hover",
+        Focus = "focus",
+        Blur = "blur",
+        KeyDown = "keydown",
+        Input = "input",
+        Submit = "submit",
+    }
+}
+
+impl Event {
+    pub fn bit(self) -> u32 {
+        1 << self as u32
+    }
+}
+
+pub mod answer {
+    pub const HANDLED: u32 = 1;
+    pub const PREVENTED: u32 = 2;
+}
+
+pub fn protocol_ts() -> String {
+    fn table(out: &mut String, name: &str, doc: &str, names: impl Iterator<Item = &'static str>) {
+        out.push_str(&format!("/** {doc} */\nexport const {name} = {{\n"));
+        for (i, n) in names.enumerate() {
+            out.push_str(&format!("  {n}: {i},\n"));
+        }
+        out.push_str("} as const\n\n");
+    }
+    let mut out = String::from(
+        "// Generated from crates/rune-effect/src/protocol.rs: do not edit.\n\
+         // Regenerate with `RUNE_EFFECT_BLESS=1 cargo test -p rune-effect protocol`.\n\n",
+    );
+    table(&mut out, "tags", "Element tags by id.", Tag::ALL.iter().map(|t| t.name()));
+    table(&mut out, "props", "Element props by id.", Prop::ALL.iter().map(|p| p.name()));
+    table(&mut out, "events", "Events by id (an element's handler mask sets bit `1 << id`).", Event::ALL.iter().map(|e| e.name()));
+    out.push_str(&format!(
+        "/** Bits of a dispatch answer. */\nexport const answer = {{\n  handled: {},\n  prevented: {}\n}} as const\n\n\
+         export type TagName = keyof typeof tags\nexport type PropName = keyof typeof props\nexport type EventName = keyof typeof events\n",
+        answer::HANDLED,
+        answer::PREVENTED
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_round_trip_through_names() {
+        for (i, p) in Prop::ALL.iter().enumerate() {
+            assert_eq!(*p as usize, i);
+            assert_eq!(Prop::from_name(p.name()), Some(*p));
+            assert_eq!(Prop::from_id(i as u32), Some(*p));
+        }
+        assert!(Event::ALL.len() <= 32, "event masks are u32");
+    }
+
+    #[test]
+    fn protocol_ts_is_in_sync() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/ui-rune/src/internal/protocol.ts");
+        let want = protocol_ts();
+        if std::env::var_os("RUNE_EFFECT_BLESS").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &want).unwrap();
+            return;
+        }
+        let got = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(got == want, "{} is stale: run `RUNE_EFFECT_BLESS=1 cargo test -p rune-effect protocol`", path.display());
+    }
+}

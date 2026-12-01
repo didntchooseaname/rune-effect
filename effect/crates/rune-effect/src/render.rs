@@ -1,0 +1,117 @@
+use rune::{El, Tx, col, row, spacer, text, text_input};
+
+use crate::data::Data;
+use crate::keys::key_payload;
+use crate::protocol::{Event, Prop, Tag, answer};
+use crate::style::{self, Env};
+use crate::tree::{Kind, Node, NodeId, ROOT, Tree};
+use crate::{EffectUi, HostState};
+
+pub fn key_of(n: &Node, id: NodeId) -> String {
+    match n.prop(Prop::Id) {
+        Some(Data::Str(s)) => s.to_string(),
+        Some(Data::Num(v)) => v.to_string(),
+        _ => format!("ru{id}"),
+    }
+}
+
+pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
+    let tree = ui.bridge.tree.borrow();
+    node::<S>(&tree, ui, ROOT, env).w_full().h_full()
+}
+
+fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env) -> El {
+    let Some(n) = tree.get(id) else { return spacer() };
+    // Inputs read live TextEdit state, so they are never memoized.
+    if n.tag() == Some(Tag::Input) {
+        return build::<S>(tree, ui, id, n, env);
+    }
+    // A memo id becomes its root's key.
+    rune::memo::memo_with_hash(key_of(n, id), n.version, || build::<S>(tree, ui, id, n, env))
+}
+
+fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
+    let tag = match &n.kind {
+        Kind::Text(t) => return text(t.as_str()).font(env.text).color(env.text_color()),
+        Kind::Container => return spacer(),
+        Kind::Element(tag) => *tag,
+    };
+    let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input);
+    let mut e = match tag {
+        Tag::View | Tag::Col => col(),
+        Tag::Row => row(),
+        Tag::Scroll => col().scroll(rune::ScrollSpec::default()),
+        Tag::Spacer => spacer(),
+        Tag::Text | Tag::Span => text(tree.text_of(id)),
+        Tag::Input => input::<S>(ui, id, n, env),
+    };
+    e = style::apply(e, &n.props, env, is_text);
+    if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) {
+        for &child in &n.children {
+            e = e.child(node::<S>(tree, ui, child, env));
+        }
+    }
+    e = handlers::<S>(e, id, n.events, tag);
+    e.key(key_of(n, id))
+}
+
+fn input<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
+    let style = style::text_style(&n.props, env);
+    let edit = ui.edits.get(&id).unwrap_or(&ui.scratch);
+    let mut e = text_input(edit, style).on_edit(move |s: &mut S| s.effect_ui_mut().edit_mut(id));
+    if let Some(Data::Str(p)) = n.prop(Prop::Placeholder) {
+        e = e.placeholder(p.to_string(), env.color("text-secondary").unwrap_or(env.text_color()));
+    }
+    if n.prop(Prop::Secure) == Some(&Data::Bool(true)) {
+        e = e.secure();
+    }
+    e
+}
+
+fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
+    s.effect_ui_mut().dispatch(id, event, payload, tx)
+}
+
+fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag) -> El {
+    let has = |ev: Event| mask & ev.bit() != 0;
+    if has(Event::Press) {
+        e = e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, id, Event::Press, Data::Nil, tx);
+        });
+    }
+    if has(Event::Hover) {
+        e = e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+            dispatch(s, id, Event::Hover, Data::map([("inside", Data::Bool(inside))]), tx);
+        });
+    }
+    if has(Event::Focus) || has(Event::Blur) {
+        e = e.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+            let ev = if focused { Event::Focus } else { Event::Blur };
+            if s.effect_ui().wants(id, ev) {
+                dispatch(s, id, ev, Data::map([]), tx);
+            }
+        });
+    }
+    if has(Event::KeyDown) {
+        e = e.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            dispatch(s, id, Event::KeyDown, key_payload(ev), tx) & answer::PREVENTED != 0
+        });
+    }
+    if tag == Tag::Input {
+        e = e.on_input_change(move |s: &mut S, tx: &mut Tx| {
+            let value = s.effect_ui().edit_text(id);
+            let ui = s.effect_ui_mut();
+            if ui.wants(id, Event::Input) {
+                ui.dispatch(id, Event::Input, Data::map([("value", Data::str(&value))]), tx);
+            }
+            ui.restore_value(id);
+        });
+        if has(Event::Submit) {
+            e = e.on_submit(move |s: &mut S, tx: &mut Tx| {
+                let value = s.effect_ui().edit_text(id);
+                dispatch(s, id, Event::Submit, Data::map([("value", Data::str(&value))]), tx);
+            });
+        }
+    }
+    e
+}

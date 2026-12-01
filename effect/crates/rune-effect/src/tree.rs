@@ -1,0 +1,336 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::data::Data;
+use crate::protocol::{Prop, Tag};
+
+pub type NodeId = u32;
+
+pub const ROOT: NodeId = 0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Element(Tag),
+    Text(String),
+    Container,
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub kind: Kind,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub props: Vec<(Prop, Data)>,
+    pub unknown: Vec<(String, Data)>,
+    pub events: u32,
+    pub version: u64,
+}
+
+impl Node {
+    fn new(kind: Kind) -> Self {
+        Self { kind, parent: None, children: Vec::new(), props: Vec::new(), unknown: Vec::new(), events: 0, version: 0 }
+    }
+
+    pub fn prop(&self, p: Prop) -> Option<&Data> {
+        self.props.binary_search_by_key(&p, |(k, _)| *k).ok().map(|i| &self.props[i].1)
+    }
+
+    pub fn tag(&self) -> Option<Tag> {
+        match self.kind {
+            Kind::Element(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Changes {
+    pub values: Vec<NodeId>,
+    pub focus: Vec<NodeId>,
+    pub freed: Vec<NodeId>,
+}
+
+#[derive(Debug)]
+pub struct Tree {
+    nodes: HashMap<NodeId, Node>,
+    clock: u64,
+    detached: HashSet<NodeId>,
+    containers: HashSet<NodeId>,
+    dirty: bool,
+    changes: Changes,
+    pub warnings: Vec<String>,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        let mut nodes = HashMap::new();
+        nodes.insert(ROOT, Node::new(Kind::Element(Tag::View)));
+        Self {
+            nodes,
+            clock: 1,
+            detached: HashSet::new(),
+            containers: HashSet::new(),
+            dirty: true,
+            changes: Changes::default(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl Tree {
+    pub fn get(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(&id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.len() <= 1
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
+    fn warn(&mut self, message: String) {
+        if self.warnings.len() < 64 {
+            self.warnings.push(message);
+        }
+    }
+
+    pub fn touch(&mut self, mut id: NodeId) {
+        self.clock += 1;
+        let v = self.clock;
+        loop {
+            let Some(n) = self.nodes.get_mut(&id) else { return };
+            n.version = v;
+            match n.parent {
+                Some(p) => id = p,
+                None => return,
+            }
+        }
+    }
+
+    pub fn create(&mut self, id: NodeId, tag: Tag) {
+        self.insert_node(id, Node::new(Kind::Element(tag)));
+    }
+
+    pub fn create_text(&mut self, id: NodeId, text: String) {
+        self.insert_node(id, Node::new(Kind::Text(text)));
+    }
+
+    pub fn create_container(&mut self, id: NodeId) {
+        self.insert_node(id, Node::new(Kind::Container));
+        self.containers.insert(id);
+    }
+
+    fn insert_node(&mut self, id: NodeId, node: Node) {
+        if id == ROOT || self.nodes.insert(id, node).is_some() {
+            self.warn(format!("node {id} created twice"));
+        }
+        self.detached.insert(id);
+    }
+
+    pub fn set_text(&mut self, id: NodeId, text: String) {
+        match self.nodes.get_mut(&id) {
+            Some(Node { kind: Kind::Text(t), .. }) => *t = text,
+            _ => return self.warn(format!("setText on {id}, which is not a text node")),
+        }
+        self.touch(id);
+    }
+
+    pub fn set_prop(&mut self, id: NodeId, prop: Prop, value: Data) {
+        let Some(n) = self.nodes.get_mut(&id) else { return self.warn(format!("setProp on unknown node {id}")) };
+        let i = n.props.binary_search_by_key(&prop, |(k, _)| *k);
+        let changed = match (i, &value) {
+            (Ok(i), Data::Nil) => {
+                n.props.remove(i);
+                true
+            }
+            (Ok(i), v) if n.props[i].1 == *v => false,
+            (Ok(i), v) => {
+                n.props[i].1 = v.clone();
+                true
+            }
+            (Err(_), Data::Nil) => false,
+            (Err(i), v) => {
+                n.props.insert(i, (prop, v.clone()));
+                true
+            }
+        };
+        match prop {
+            // Controlled props are re-sent after every patch.
+            Prop::Value => self.changes.values.push(id),
+            Prop::Focused if value == Data::Bool(true) => self.changes.focus.push(id),
+            _ => {}
+        }
+        if changed {
+            self.touch(id);
+        }
+    }
+
+    pub fn set_unknown_prop(&mut self, id: NodeId, name: String, value: Data) {
+        let Some(n) = self.nodes.get_mut(&id) else { return };
+        if let Some(slot) = n.unknown.iter_mut().find(|(k, _)| *k == name) {
+            slot.1 = value;
+        } else {
+            n.unknown.push((name.clone(), value));
+            self.warn(format!("unknown prop `{name}` on node {id}"));
+        }
+    }
+
+    pub fn set_events(&mut self, id: NodeId, mask: u32) {
+        let Some(n) = self.nodes.get_mut(&id) else { return };
+        if n.events != mask {
+            n.events = mask;
+            self.touch(id);
+        }
+    }
+
+    pub fn insert(&mut self, parent: NodeId, id: NodeId, before: Option<NodeId>) {
+        if !self.nodes.contains_key(&parent) || !self.nodes.contains_key(&id) || parent == id {
+            return self.warn(format!("insert {id} under {parent}: unknown node"));
+        }
+        self.detach(id);
+        let siblings = &mut self.nodes.get_mut(&parent).unwrap().children;
+        let at = before.and_then(|b| siblings.iter().position(|&c| c == b)).unwrap_or(siblings.len());
+        siblings.insert(at, id);
+        self.nodes.get_mut(&id).unwrap().parent = Some(parent);
+        self.detached.remove(&id);
+        self.touch(parent);
+    }
+
+    pub fn remove(&mut self, id: NodeId) {
+        if id == ROOT {
+            return;
+        }
+        self.detach(id);
+        self.detached.insert(id);
+    }
+
+    fn detach(&mut self, id: NodeId) {
+        let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else { return };
+        if let Some(p) = self.nodes.get_mut(&parent) {
+            p.children.retain(|&c| c != id);
+        }
+        self.touch(parent);
+    }
+
+    pub fn commit(&mut self) {
+        let detached: Vec<NodeId> = self.detached.drain().collect();
+        for id in detached {
+            let parked = self.nodes.get(&id).is_some_and(|n| n.parent.is_some());
+            if !parked && !self.containers.contains(&id) {
+                self.free(id);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn free(&mut self, id: NodeId) {
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            if let Some(n) = self.nodes.remove(&id) {
+                stack.extend(n.children);
+                self.changes.freed.push(id);
+                self.containers.remove(&id);
+            }
+        }
+    }
+
+    pub fn release_container(&mut self, id: NodeId) {
+        if self.containers.remove(&id) {
+            self.free(id);
+        }
+    }
+
+    pub fn text_of(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.push_text(id, &mut out);
+        out
+    }
+
+    fn push_text(&self, id: NodeId, out: &mut String) {
+        let Some(n) = self.nodes.get(&id) else { return };
+        match &n.kind {
+            Kind::Text(t) => out.push_str(t),
+            _ => n.children.iter().for_each(|&c| self.push_text(c, out)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_bump_versions_up_the_ancestor_chain_only() {
+        let mut t = Tree::default();
+        t.create(1, Tag::Col);
+        t.create(2, Tag::Row);
+        t.create(3, Tag::Text);
+        t.insert(ROOT, 1, None);
+        t.insert(1, 2, None);
+        t.insert(1, 3, None);
+        t.commit();
+        let v = |t: &Tree, id| t.get(id).unwrap().version;
+        let (root, row) = (v(&t, ROOT), v(&t, 2));
+        t.set_prop(3, Prop::Color, Data::str("text"));
+        assert!(v(&t, 3) > root && v(&t, 1) > root && v(&t, ROOT) > root);
+        assert_eq!(v(&t, 2), row, "a sibling keeps its version");
+        let before = v(&t, ROOT);
+        t.set_prop(3, Prop::Color, Data::str("text"));
+        assert_eq!(v(&t, ROOT), before, "setting the same value changes nothing");
+    }
+
+    #[test]
+    fn insert_before_moves_and_remove_frees_at_commit_unless_reinserted() {
+        let mut t = Tree::default();
+        for id in 1..=3 {
+            t.create(id, Tag::View);
+            t.insert(ROOT, id, None);
+        }
+        t.insert(ROOT, 3, Some(1));
+        assert_eq!(t.get(ROOT).unwrap().children, vec![3, 1, 2]);
+        t.remove(1);
+        t.remove(2);
+        t.insert(ROOT, 2, None);
+        t.commit();
+        assert!(t.get(1).is_none(), "removed and not re-inserted: freed");
+        assert!(t.get(2).is_some(), "moved: kept");
+        assert_eq!(t.take_changes().freed, vec![1]);
+    }
+
+    #[test]
+    fn containers_survive_commits_and_park_children() {
+        let mut t = Tree::default();
+        t.create_container(10);
+        t.create(11, Tag::View);
+        t.insert(ROOT, 11, None);
+        t.commit();
+        t.insert(10, 11, None);
+        t.commit();
+        assert!(t.get(11).is_some() && t.get(10).is_some());
+        t.insert(ROOT, 11, None);
+        t.release_container(10);
+        assert!(t.get(10).is_none() && t.get(11).is_some());
+    }
+
+    #[test]
+    fn text_of_joins_text_and_span_children() {
+        let mut t = Tree::default();
+        t.create(1, Tag::Text);
+        t.create_text(2, "Hello, ".into());
+        t.create(3, Tag::Span);
+        t.create_text(4, "world".into());
+        t.insert(1, 2, None);
+        t.insert(1, 3, None);
+        t.insert(3, 4, None);
+        assert_eq!(t.text_of(1), "Hello, world");
+    }
+}
