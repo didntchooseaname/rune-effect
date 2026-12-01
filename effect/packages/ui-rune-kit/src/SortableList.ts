@@ -2,7 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import * as View from "effect/ui/View"
-import { clamp, heading, layout } from "./internal/parts.ts"
+import { clamp, heading, layout, targets } from "./internal/parts.ts"
 
 export const SortableListProps = Schema.Struct({
   items: Schema.Array(Schema.String),
@@ -132,7 +132,7 @@ export const SortableList = Rune.component({
       if (at < 0) throw new Error(`SortableList: "${id}" isn't in items`)
       return at
     }
-    const item = p.part(heading, (b, id: string) => {
+    const item = p.part(targets, (b, id: string) => {
       index(id)
       const el = b.style({ role: "listitem" })
       return disabled ? el : el.on("drag", (d) =>

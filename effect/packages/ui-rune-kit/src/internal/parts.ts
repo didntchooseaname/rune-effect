@@ -17,6 +17,8 @@ export const force = <B extends Styled>(builder: B, style: Rune.Style & Rune.Tex
 export const layout = ["view", "row", "col", "scroll"] as const
 export const text = ["text"] as const
 export const heading = ["view", "row", "col", "scroll", "text", "span"] as const
+/** The tags that take events: everything but `span`, `input`, `spacer` and `image`. */
+export const targets = ["view", "row", "col", "scroll", "text"] as const
 export type LayoutTag = typeof layout[number]
 export type HeadingTag = typeof heading[number]
 
