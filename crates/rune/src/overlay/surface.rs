@@ -156,7 +156,9 @@ impl OverlayCore {
         let a11y = wake.and_then(|wake| match &backing {
             Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-            Backing::Layer(_) | Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
+            Backing::Layer(_) => crate::a11y::Adapter::windowless(wake),
+            #[cfg(x11)]
+            Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
         });
         #[cfg(target_os = "macos")]
         let moved = self.panel.as_ref().map(|p| p.raw_handles());
@@ -208,7 +210,7 @@ impl OverlayCore {
                     }
                     .ok()
                 }
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                #[cfg(x11)]
                 Backing::Xwayland(surface) => {
                     let (display, window) = surface.raw_handles()?;
                     // SAFETY: the X window and its connection outlive this wgpu surface (`Live`
@@ -265,9 +267,21 @@ impl OverlayCore {
             frame_latency: crate::window::frame_latency(self.frame_latency),
             prewarm_effects: self.prewarm_effects,
         };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        let layer_scale = match &backing {
+            Backing::Layer(layer) => Some(layer.current_scale()),
+            _ => None,
+        };
         let make_surface = |instance: &wgpu::Instance| make(instance).ok_or_else(|| "could not create its GPU surface".to_owned());
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, existing: Option<Renderer>| -> Result<_, crate::render::SurfaceSetupError> {
-            let size = overlay_surface_size(logical, scale, crate::window::max_surface_dim(Some(gpu)));
+            let max_dim = crate::window::max_surface_dim(Some(gpu));
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            let size = match layer_scale {
+                Some(s) => s.buffer_size(logical, max_dim),
+                None => overlay_surface_size(logical, scale, max_dim),
+            };
+            #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            let size = overlay_surface_size(logical, scale, max_dim);
             let (config, opaque_fallback) = crate::window::configure_surface(
                 gpu, surface, size, &params, "the GPU adapter can't present to this overlay",
                 |config, translucent| {
@@ -446,6 +460,20 @@ impl OverlayCore {
         rt.transparent = true;
         rt.set_renderer_kind(crate::RendererKind::Gpu);
         rt.set_viewport(self.at.size, scale);
+        let os_drag = match &backing {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            Backing::Layer(_) => crate::drag_out::supported_overlay_backing(true, false, false),
+            #[cfg(x11)]
+            Backing::Xwayland(_) => crate::drag_out::supported_overlay_backing(false, true, false),
+            Backing::Window(window) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                let is_wayland_toplevel = super::toplevel::is_toplevel(window);
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let is_wayland_toplevel = { let _ = window; false };
+                crate::drag_out::supported_overlay_backing(false, false, is_wayland_toplevel)
+            }
+        };
+        rt.set_os_drag(os_drag);
         #[cfg(target_os = "macos")]
         let pacing = self.frame_wake.clone().and_then(|wake| {
             let Backing::Window(window) = &backing;
@@ -468,6 +496,11 @@ impl OverlayCore {
         if let Some(h) = &handover && let Err(error) = h.commit() {
             eprintln!("rune: overlay {} DirectComposition commit failed: {error}", self.name);
         }
+        #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+        let present_damage = crate::window::damage::overlay_present_damage(
+            matches!(backing, Backing::Layer(_)),
+            crate::window::damage::vulkan_present::presents_rects(&surface),
+        );
         Some(Live {
             #[cfg(target_os = "macos")]
             pacing,
@@ -492,6 +525,8 @@ impl OverlayCore {
             poll_pace: crate::window::poll_pace::PollPace::default(),
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             wayland_backdrop: None,
+            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+            present_damage,
             a11y, alpha, surface, config, damage: Default::default(), presented_once: false, backing, scale,
         })
     }
@@ -508,7 +543,19 @@ impl OverlayCore {
                 crate::window::FrameHoldEffect::RequestRedraw => self.dirty = true,
             }
         }
-        (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, crate::window::max_surface_dim(Some(gpu)));
+        let max_dim = crate::window::max_surface_dim(Some(gpu));
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if let Backing::Layer(layer) = &mut live.backing {
+            let layer_scale = layer.current_scale();
+            layer.apply_scale_and_size(self.at.size, layer_scale);
+            (live.config.width, live.config.height) = layer_scale.buffer_size(self.at.size, max_dim);
+        } else {
+            (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        }
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        {
+            (live.config.width, live.config.height) = overlay_rescale_size(self.at.size, scale, max_dim);
+        }
         live.settle();
         // DX12 `configure` calls `ResizeBuffers` on the same swap chain, preserving its waitable
         // semaphore and count; on failure `surface_refused` -> `release` resets the slot.
@@ -526,7 +573,7 @@ impl OverlayCore {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
             crate::platform::macos::sync_contents_scale(&live.surface, scale);
         }
-        live.damage.reset();
+        live.reset_damage();
         if let Some(alpha) = &mut live.alpha {
             alpha.resize(&gpu.device, (live.config.width, live.config.height));
         }
@@ -658,8 +705,12 @@ impl OverlayCore {
             self.native.take();
             self.backdrop_tracker = Default::default();
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.x11.take();
+        self.files = Default::default();
+        #[cfg(x11)]
+        {
+            self.x11.take();
+            self.x11_drag_window.take();
+        }
         drop(backing);
         self.wayland_resize.step(super::sizing::WaylandResizeEvent::Reset);
         self.position_owner.step(input::PositionEvent::WindowReleased);

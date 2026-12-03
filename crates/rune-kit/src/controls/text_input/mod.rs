@@ -119,10 +119,43 @@ macro_rules! rich_forwarders {
         pub fn decorations(self, spans: impl Into<Vec<Span>>) -> Self {
             self.spans(spans)
         }
+        pub fn conceal(mut self, ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+            let ranges: Vec<std::ops::Range<usize>> = ranges.into_iter().collect();
+            self.edits.visual(move |e| e.conceal(ranges));
+            self
+        }
+        pub fn replace_range(
+            mut self,
+            range: std::ops::Range<usize>,
+            replacement: impl Into<String>,
+        ) -> Self {
+            let replacement = replacement.into();
+            self.edits.visual(move |e| e.replace_range(range, replacement));
+            self
+        }
+        pub fn replace_ranges<S: Into<String>>(
+            mut self,
+            replacements: impl IntoIterator<Item = (std::ops::Range<usize>, S)>,
+        ) -> Self {
+            let list: Vec<(std::ops::Range<usize>, String)> =
+                replacements.into_iter().map(|(r, s)| (r, s.into())).collect();
+            self.edits.visual(move |e| e.replace_ranges(list));
+            self
+        }
+        pub fn text_byte_order(mut self, enabled: bool) -> Self {
+            self.edits.visual(move |e| e.text_byte_order(enabled));
+            self
+        }
         pub fn rich_style(mut self, style: RichStyle) -> Self {
             self.edits.visual(move |e| e.rich_style(style));
             self
         }
+        pub fn code_block_style(mut self, style: rune::CodeBlockStyle) -> Self { self.edits.visual(move |e| e.code_block_style(style)); self }
+        pub fn code_line_numbers(mut self, on: bool) -> Self { self.edits.visual(move |e| e.code_line_numbers(on)); self }
+        pub fn code_padding(mut self, pad_x: f32, pad_y: f32) -> Self { self.edits.visual(move |e| e.code_padding(pad_x, pad_y)); self }
+        pub fn code_spacing(mut self, margin_y: f32) -> Self { self.edits.visual(move |e| e.code_spacing(margin_y)); self }
+        pub fn code_line_number_color(mut self, color: Color) -> Self { self.edits.visual(move |e| e.code_line_number_color(color)); self }
+        pub fn code_gutter_divider(mut self, color: Color) -> Self { self.edits.visual(move |e| e.code_gutter_divider(color)); self }
         /// See [`El::line_fill`](rune::El::line_fill).
         pub fn line_fill(mut self, fill: rune::LineFill) -> Self {
             self.edits.visual(move |e| e.line_fill(fill));

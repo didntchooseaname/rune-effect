@@ -181,7 +181,21 @@ impl Host {
     }
 
     pub(in crate::window) fn run_on_ready(&mut self) {
-        self.hooks.run_ready(&self.native_handle);
+        if self.app.rt().panic_recovery_enabled() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.hooks.run_ready(&self.native_handle);
+            })) {
+                let mut caught = Some(payload);
+                self.app.with_driver(&mut |core, driver| {
+                    if let Some(payload) = caught.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                    }
+                });
+                if let Some(w) = &self.win { w.window.request_redraw(); }
+            }
+        } else {
+            self.hooks.run_ready(&self.native_handle);
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.wayland_drop_ready();
@@ -284,6 +298,20 @@ impl Host {
         if let Some(w) = &self.win {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
         }
+    }
+
+    /// Wayland without data-control (GNOME): holds the display's `wl_data_device` for the clipboard
+    /// (`clipboard::wayland`) from `announce_created`, before the first frame and focus, which
+    /// brings the selection. An `x11` build with `DISPLAY` keeps X11's clipboard.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn hold_wayland_clipboard(&mut self) {
+        if !self.wayland || (cfg!(x11) && std::env::var_os("DISPLAY").is_some()) { return; }
+        let Some(w) = self.win.as_mut().filter(|w| w.native.clipboard_hold.is_none()) else { return };
+        let handle = self.native_handle.clone();
+        w.native.clipboard_hold = crate::platform::wayland::drop::hold_clipboard(
+            &w.window,
+            std::sync::Arc::new(move || handle.send(|_| crate::window::WakeEvent::FileDrop)),
+        );
     }
 
     /// Wayland: attaches the shared unwatched per-seat input serial listener after frame 1 so
@@ -450,8 +478,15 @@ impl Host {
         if let Some(monitor) = crate::overlay::monitor_at(event_loop, &request.display, request.pointer) {
             let scale = monitor.scale_factor();
             let area = monitor.size();
-            let rect = crate::overlay::options::local_rect(crate::windows::PlaceRequest::at(self.app.rt().window_viewport()), Some(request.placement),
-                (area.width as f32 / scale as f32, area.height as f32 / scale as f32));
+            let origin = monitor.position();
+            let display = ((origin.x, origin.y), (area.width, area.height));
+            let local_pointer = crate::overlay::pointer_in_work_area(display, display, scale, request.pointer);
+            let rect = crate::overlay::options::local_rect_with_pointer(
+                crate::windows::PlaceRequest::at(self.app.rt().window_viewport()),
+                Some(request.placement),
+                (area.width as f32 / scale as f32, area.height as f32 / scale as f32),
+                local_pointer,
+            );
             let origin = monitor.position();
             let applied = chrome::request_inner_size(&w.window, (rect[2], rect[3]));
             w.window.set_outer_position(PhysicalPosition::new(origin.x + (f64::from(rect[0]) * scale).round() as i32,
@@ -610,13 +645,13 @@ impl Host {
             let border_h = outer.height.saturating_sub(inner.height) as f32;
             let visible = monitor.as_ref().map(|m| {
                 let fallback = ((m.position().x, m.position().y), (m.size().width, m.size().height));
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                #[cfg(x11)]
                 let ((vx, vy), (vw, vh)) = if self.wayland {
                     fallback
                 } else {
                     crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
                 };
-                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                #[cfg(not(x11))]
                 let ((vx, vy), (vw, vh)) = fallback;
                 [vx as f32, vy as f32, vw as f32, vh as f32]
             });

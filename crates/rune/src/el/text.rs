@@ -74,6 +74,7 @@ impl El {
                 cold.overlines.clear();
                 cold.span_boxes.clear();
                 cold.no_wrap_ranges.clear();
+                cold.span_styles.clear();
                 cold.highlights.clear();
                 cold.line_fills.clear();
                 cold.isolates.clear();
@@ -254,6 +255,185 @@ impl El {
             let points = if points == 0.0 { 0.0 } else { points };
             if t.cold.text_indent != points {
                 t.cold.text_indent = points;
+            }
+        }
+        self
+    }
+    /// Indents every wrapped continuation line of a [`text`](crate::text()), [`rich`], or
+    /// [`text_input`] element by `points` from its inline-start edge while keeping line 0 and
+    /// every line after an explicit `\n` flush at the start edge (matching CSS Text Module Level 3
+    /// `text-indent: <length> hanging each-line`).
+    ///
+    /// Mirrors to the right edge in right-to-left text. Zero or negative values clear any hanging
+    /// indent (including [`El::hanging_indent_chars`]) without allocating cold text state on plain
+    /// text. Non-finite values are ignored.
+    ///
+    /// ```no_run
+    /// # use rune::text;
+    /// let logs = text("web    | GET /health 200 OK ...\napi    | POST /jobs 201 Created ...")
+    ///     .w(320.0)
+    ///     .wrap_anywhere()
+    ///     .selectable(true)
+    ///     .hanging_indent(64.0);
+    /// ```
+    #[inline]
+    pub fn hanging_indent(mut self, points: f32) -> Self {
+        self.set_hanging_indent(points);
+        self
+    }
+    /// [`El::hanging_indent`] in place.
+    #[inline]
+    pub fn set_hanging_indent(&mut self, points: f32) -> &mut Self {
+        if let Some(next) = crate::text::HangingIndent::points(points)
+            && let Some(t) = &mut self.text
+        {
+            if next.is_none() {
+                if let Some(cold) = t.cold.get_mut_if_some() {
+                    cold.hanging_indent = next;
+                }
+            } else if t.cold.hanging_indent != next {
+                t.cold.hanging_indent = next;
+            }
+        }
+        self
+    }
+    /// Indents every wrapped continuation line of each paragraph by the shaped advance of that
+    /// paragraph's first `chars` Unicode scalar values (for example a fixed-column log prefix such
+    /// as `"web    | "`), while keeping line 0 and every line after an explicit `\n` flush at the
+    /// inline-start edge.
+    ///
+    /// Mirrors to the right edge in right-to-left text and tracks the paragraph's own font, size,
+    /// spans, and display scale. Passing `0` clears any hanging indent (including
+    /// [`El::hanging_indent`]) without allocating cold text state on plain text.
+    ///
+    /// ```no_run
+    /// # use rune::text;
+    /// let logs = text("web    | GET /health 200 OK ...\napi    | POST /jobs 201 Created ...")
+    ///     .w(320.0)
+    ///     .wrap_anywhere()
+    ///     .selectable(true)
+    ///     .hanging_indent_chars(9);
+    /// ```
+    #[inline]
+    pub fn hanging_indent_chars(mut self, chars: usize) -> Self {
+        self.set_hanging_indent_chars(chars);
+        self
+    }
+    /// [`El::hanging_indent_chars`] in place.
+    #[inline]
+    pub fn set_hanging_indent_chars(&mut self, chars: usize) -> &mut Self {
+        let next = crate::text::HangingIndent::chars(chars);
+        if let Some(t) = &mut self.text {
+            if next.is_none() {
+                if let Some(cold) = t.cold.get_mut_if_some() {
+                    cold.hanging_indent = next;
+                }
+            } else if t.cold.hanging_indent != next {
+                t.cold.hanging_indent = next;
+            }
+        }
+        self
+    }
+    /// Outlines each glyph by `width` points outside its contour in `color`, drawn behind the
+    /// glyph fills (matching CSS `paint-order: stroke fill`) so neighbouring glyphs never cover
+    /// each other's fills and thin strokes stay crisp.
+    ///
+    /// `width` is clamped to `0.0..=16.0` points; non-finite, non-positive, or transparent
+    /// values clear any existing stroke without allocating cold text state on plain text.
+    #[inline]
+    pub fn text_stroke(mut self, width: f32, color: Color) -> Self {
+        self.set_text_stroke(width, color);
+        self
+    }
+    /// [`El::text_stroke`] in place.
+    #[inline]
+    pub fn set_text_stroke(&mut self, width: f32, color: Color) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            if width.is_finite() && width > 0.0 && color.a > 0.0 {
+                let next = Some(text_spec::TextStroke::new(
+                    width.min(text_spec::MAX_TEXT_STROKE_WIDTH),
+                    color,
+                ));
+                if t.cold.text_stroke != next {
+                    t.cold.text_stroke = next;
+                }
+            } else if let Some(cold) = t.cold.get_mut_if_some() {
+                cold.text_stroke = None;
+            }
+        }
+        self
+    }
+    /// Draws a CSS-style drop shadow behind each glyph, offset by `(dx, dy)` points with CSS
+    /// blur radius `blur` (`blur = 2σ`, clamped to `0.0..=32.0`; `0.0` draws a crisp hard drop
+    /// shadow). Repeated calls stack shadows in order. Non-finite parameters or transparent
+    /// colours are ignored without allocating cold text state.
+    #[inline]
+    pub fn text_shadow(mut self, dx: f32, dy: f32, blur: f32, color: Color) -> Self {
+        self.add_text_shadow(text_spec::TextShadow::new(dx, dy, blur, color));
+        self
+    }
+    /// Appends multiple glyph drop shadows (see [`El::text_shadow`]).
+    pub fn text_shadows(mut self, shadows: impl IntoIterator<Item = text_spec::TextShadow>) -> Self {
+        for sh in shadows {
+            self.add_text_shadow(sh);
+        }
+        self
+    }
+    /// Appends one glyph drop shadow in place (see [`El::text_shadow`]).
+    #[inline]
+    pub fn add_text_shadow(&mut self, shadow: text_spec::TextShadow) -> &mut Self {
+        if shadow.x.is_finite()
+            && shadow.y.is_finite()
+            && shadow.blur.is_finite()
+            && shadow.color.a > 0.0
+            && let Some(t) = &mut self.text
+        {
+            let norm = |v: f32| if v == 0.0 { 0.0 } else { v };
+            let sh = text_spec::TextShadow {
+                x: norm(shadow.x),
+                y: norm(shadow.y),
+                blur: norm(shadow.blur.clamp(0.0, text_spec::MAX_TEXT_SHADOW_BLUR)),
+                color: shadow.color,
+            };
+            t.cold.text_shadows.push(sh);
+        }
+        self
+    }
+    /// Removes all glyph drop shadows added via [`El::text_shadow`] or [`El::text_shadows`].
+    #[inline]
+    pub fn clear_text_shadows(&mut self) -> &mut Self {
+        if let Some(t) = &mut self.text
+            && let Some(cold) = t.cold.get_mut_if_some()
+        {
+            cold.text_shadows.clear();
+        }
+        self
+    }
+    /// Fills this text element's glyphs with a linear [`Gradient`](crate::Gradient) mapped across
+    /// the element's text box, matching CSS `background: linear-gradient(...); background-clip:
+    /// text; -webkit-text-fill-color: transparent`.
+    ///
+    /// The gradient spans all wrapped lines seamlessly while preserving kerning, text selection,
+    /// inline spans, [`El::text_stroke`], [`El::text_shadow`], and [`El::opacity`]. Passing an
+    /// empty gradient clears any existing text gradient without allocating cold text state on
+    /// plain text.
+    #[inline]
+    pub fn text_gradient(mut self, gradient: crate::Gradient) -> Self {
+        let next = (!gradient.is_empty()).then_some(gradient);
+        self.set_text_gradient(next);
+        self
+    }
+    /// [`El::text_gradient`] in place; pass `None` or an empty gradient to restore flat ink.
+    #[inline]
+    pub fn set_text_gradient(&mut self, gradient: Option<crate::Gradient>) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            let next = gradient.filter(|g| !g.is_empty()).map(Box::new);
+            if next.is_some() {
+                if t.cold.text_gradient != next {
+                    t.cold.text_gradient = next;
+                }
+            } else if let Some(cold) = t.cold.get_mut_if_some() {
+                cold.text_gradient = None;
             }
         }
         self

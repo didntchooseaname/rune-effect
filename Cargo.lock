@@ -2031,6 +2031,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ios-hello"
+version = "0.0.1"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2155,6 +2162,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-theme-opencode",
+ "wasm-bindgen",
  "wgpu",
 ]
 
@@ -2873,6 +2881,7 @@ checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
 dependencies = [
  "bitflags 2.13.2",
  "objc2-core-foundation",
+ "objc2-core-graphics",
 ]
 
 [[package]]
@@ -3892,8 +3901,8 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+ "skrifa",
  "subsecond",
- "swash",
  "taffy",
  "unicode-segmentation",
  "wasm-bindgen",
@@ -3910,9 +3919,11 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.61.2",
  "winit",
+ "wl-clipboard-rs",
  "x11rb",
  "xkbcommon",
  "zbus",
+ "zeno",
  "zeroize",
 ]
 
@@ -4125,6 +4136,7 @@ dependencies = [
  "blake3",
  "block2 0.6.2",
  "bytemuck",
+ "js-sys",
  "libc",
  "objc2 0.6.5",
  "objc2-av-foundation",
@@ -4142,6 +4154,9 @@ dependencies = [
  "rune-image",
  "rune-staging",
  "symphonia",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "wgpu",
  "windows",
  "windows-sys 0.61.2",
@@ -4252,6 +4267,7 @@ dependencies = [
  "icu_segmenter",
  "objc2 0.6.5",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-core-text",
  "parley",
  "parley_engine",
@@ -4262,12 +4278,12 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde_json",
  "skrifa",
- "swash",
  "unicode-segmentation",
  "wasm-bindgen",
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
+ "zeno",
  "zeroize",
 ]
 
@@ -4768,17 +4784,6 @@ checksum = "68c7541fff44b35860c1a7a47a7cadf3e4a304c457b58f9870d9706ece028afc"
 dependencies = [
  "kurbo",
  "siphasher",
-]
-
-[[package]]
-name = "swash"
-version = "0.2.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
-dependencies = [
- "skrifa",
- "yazi",
- "zeno",
 ]
 
 [[package]]
@@ -6234,12 +6239,6 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
-
-[[package]]
-name = "yazi"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e01738255b5a16e78bbb83e7fbba0a1e7dd506905cfc53f4622d89015a03fbb5"
 
 [[package]]
 name = "yeslogic-fontconfig-sys"

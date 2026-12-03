@@ -3,8 +3,11 @@
 use crate::*;
 
 mod link;
+mod style;
 
 pub use link::{Link, LinkPaint};
+pub use style::{SpanFamily, SpanStyle, parse_css_features, push_feature};
+pub(crate) use style::{flatten_span_styles, merge_parley_features};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph
 /// colour is resolved from [`TextSystem::set_glyph_inks`] at emission.
@@ -119,6 +122,8 @@ pub struct PillChip {
     pub start: u32,
     pub end: u32,
     pub icon: Option<&'static Icon>,
+    pub icon_anim_rate: Option<crate::AnimRate>,
+    pub icon_playback: Option<crate::AnimPlayback>,
     pub image: Option<rune_image::pixels::Pixels>,
     pub bg: Option<Color>,
     pub fg: Option<Color>,
@@ -356,6 +361,16 @@ impl InlineBox {
 pub struct InlineBoxRun {
     pub at: u32,
     pub slot: InlineBox,
+    pub child: u32,
+}
+
+/// A full-width block widget reserved below the visual line holding UTF-8 byte offset `at` of a
+/// text field, bound to direct child ordinal `child` (`El::line_widget`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineWidgetRun {
+    pub at: u32,
+    pub height: f32,
     pub child: u32,
 }
 

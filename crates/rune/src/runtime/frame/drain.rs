@@ -123,7 +123,8 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        for Queued { action, at, input } in queue {
+        let mut iter = queue.into_iter();
+        while let Some(Queued { action, at, input }) = iter.next() {
             if *drag_cancelled {
                 match &action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -131,12 +132,12 @@ impl RuntimeCore {
                     _ => {}
                 }
             }
-            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _)) {
+            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _)) {
                 crate::marks::input_handled(true);
             }
             *pointer_hover |= matches!(action, Action::Hover(_));
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
-            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _) | Action::Press(..) | Action::Focus(..)) {
+            if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
             }
             // State may have requested focus on a newly mounted field. Resolve the new tree before
@@ -162,7 +163,8 @@ impl RuntimeCore {
                     deferred.restore_into(tx);
                 }
                 if *ran || self.commit.dirty {
-                    self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tx);
+                    let tracing = self.tracing();
+                    self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
                     match self.commit.pending_settle() {
                         commit::PendingSettle::PinBottom => tx.settle(),
                         commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
@@ -207,9 +209,12 @@ impl RuntimeCore {
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
                 *ran_layout |= self.run_action(app, action, tx);
             } else {
-                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::FarFromBottom(..));
+                let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
+                if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
+                    self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
+                }
                 let r = self.run_action(app, action, tx);
                 #[cfg(debug_assertions)]
                 let non_live = r && checks == self.frame.live_checks();
@@ -223,7 +228,13 @@ impl RuntimeCore {
                 *ran |= r;
                 if r { *why |= if input { CommitWhy::INPUT } else { CommitWhy::DIRTY }; }
             }
+            if self.commit.panic.caught_in_frame() {
+                break;
+            }
             self.run_pick_reads(app, tx);
+            if self.commit.panic.caught_in_frame() {
+                break;
+            }
             *drag_cancelled |= self.flush_cancel_pointer(
                 app,
                 tx,
@@ -233,6 +244,9 @@ impl RuntimeCore {
                 #[cfg(debug_assertions)]
                 ran_other,
             );
+            if self.commit.panic.caught_in_frame() {
+                break;
+            }
         }
     }
 
@@ -282,25 +296,37 @@ impl RuntimeCore {
         let outcome = drain_turn(
             &mut ctx,
             |c| {
-                *c.handler_ran
-                    || c.tx.request_poll
-                    || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
-                    || (c.rt.frame.queue.has_input() && !c.rt.files_held())
+                !c.rt.commit.panic.caught_in_frame()
+                    && (*c.handler_ran
+                        || c.tx.request_poll
+                        || c.tx.cold().is_some_and(|cold| !cold.keys.is_empty())
+                        || (c.rt.frame.queue.has_input() && !c.rt.files_held()))
             },
             |c, _| {
-                let need_poll = std::mem::take(c.handler_ran) || std::mem::take(&mut c.tx.request_poll);
+                let need_poll = (std::mem::take(c.handler_ran) || std::mem::take(&mut c.tx.request_poll)) && !c.rt.is_panicked();
                 if need_poll {
                     let mut one = c.rt.transaction(c.app);
                     one.clock = poll_clock;
                     one.input_waiting = *c.frame_had_input || c.rt.frame.queue.has_input();
-                    if c.rt.frame.record_poll(crate::tooling::perf_warn::timed("poll", || {
-                        c.app.poll(poll_clock, &mut one)
-                    })) {
-                        *c.ran = true;
-                        *c.why |= CommitWhy::POLL;
-                        c.rt.commit.watch.meter.poll();
+                    match c.rt.run_poll_step(c.app, poll_clock, &mut one, true) {
+                        Some(changed) => {
+                            if changed {
+                                *c.ran = true;
+                                #[cfg(debug_assertions)]
+                                { *c.ran_other = true; }
+                                *c.why |= CommitWhy::POLL;
+                                c.rt.commit.watch.meter.poll();
+                            }
+                            merge(c.tx, one);
+                        }
+                        None => {
+                            *c.ran = true;
+                            #[cfg(debug_assertions)]
+                            { *c.ran_other = true; }
+                            *c.why |= CommitWhy::DIRTY;
+                            return;
+                        }
                     }
-                    merge(c.tx, one);
                 }
                 for ev in c.tx.take_cold(|cold| &mut cold.keys) {
                     c.rt.key(ev);

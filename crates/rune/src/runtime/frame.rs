@@ -73,6 +73,7 @@ impl RuntimeCore {
                     | Action::Visible(..)
                     | Action::VisibleRows(..)
                     | Action::AtBottom(..)
+                    | Action::GrowthSettled(..)
                     | Action::FarFromBottom(..)
             ))
     }
@@ -93,6 +94,12 @@ impl RuntimeCore {
     /// A live-edit patch arrived that the next frame hasn't rebuilt the view with yet.
     pub(crate) fn patch_pending(&self) -> bool {
         self.frame.hot_pending()
+    }
+
+    /// Custom element shaders emitted for the current frame's `instances`.
+    #[inline]
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
+        self.paint.element_shaders()
     }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
@@ -237,11 +244,21 @@ impl RuntimeCore {
         // is the earliest part of the step.
         let target = self.clock + elapsed;
         if self.wall_start.is_none() && self.timer_step(target).is_some() {
-            // Immediate hover changes were already emitted by the pointer move that scheduled
-            // any hover-delay timer, so deliver them before a later leave deadline fires.
+            // Immediate hover changes and observer reports already queued before this step
+            // belong to prior layout, paint, scroll, or pointer state rather than input timed
+            // at `target`. Deliver them first so a timer sub-step cannot queue a newer report
+            // ahead of an older held one.
             let mut input = Vec::new();
             for q in std::mem::take(&mut self.frame.queue) {
-                if matches!(q.action, Action::HoverChange(..) | Action::LinkHover(..)) {
+                if matches!(
+                    q.action,
+                    Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
+                        | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
+                        | Action::Visible(..) | Action::VisibleRows(..)
+                        | Action::AtBottom(..) | Action::FarFromBottom(..)
+                        | Action::SelectionChange(..)
+                ) || (!q.input && matches!(q.action, Action::Hover(..)))
+                {
                     self.frame.queue.push_queued(q);
                 } else {
                     input.push(q);
@@ -257,9 +274,80 @@ impl RuntimeCore {
             self.frame.queue.extend(input);
             let step = target - self.clock;
             let old = step.min(catch_up);
-            return self.frame_step(app, step, old, step - old);
+            let animating = self.frame_step(app, step, old, step - old);
+            return self.finish_scene_setup(app, animating);
         }
-        self.frame_step(app, elapsed, catch_up, dt)
+        let animating = self.frame_step(app, elapsed, catch_up, dt);
+        self.finish_scene_setup(app, animating)
+    }
+
+    /// Programmatically focuses the element keyed `key` (as `Tx::focus(key, ring)`),
+    /// used by `--script`'s `focus_key` event and `rune::scene_focus`.
+    pub(crate) fn script_focus_key(&mut self, key: String, ring: bool) {
+        self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(
+            key,
+            ring,
+            crate::el::FocusAsk::Focus,
+        ));
+        self.commit.dirty = true;
+    }
+
+    fn finish_scene_setup(&mut self, app: &mut dyn AppDriver, animating: bool) -> bool {
+        if !self.tree.built {
+            return animating;
+        }
+        let Some(setup) = self.frame.take_scene_setup() else {
+            return animating;
+        };
+        self.apply_scene_setup(app, setup)
+    }
+
+    /// Applies `rune::scene_hover` and `rune::scene_focus` once the scene's initial layout and
+    /// hit tree are built, settling hover/group tracks and callbacks before frame 0 renders.
+    fn apply_scene_setup(&mut self, app: &mut dyn AppDriver, setup: crate::SceneSetup) -> bool {
+        let commits0 = self.commit.commits;
+        let mut hovered = false;
+        if let Some(key) = setup.hover
+            && let Ok((x, y)) = self.find_shown(&key)
+        {
+            self.pointer_move(app, x, y);
+            hovered = true;
+            if !self.frame.queue.is_empty() || self.needs_commit() {
+                self.frame.set_follow_up_poll(self.clock);
+                self.frame_step(app, 0.0, 0.0, 0.0);
+            }
+        }
+        let hover_committed = self.commit.commits != commits0;
+        let mut focused = false;
+        if let Some((key, ring)) = setup.focus {
+            self.script_focus_key(key, ring);
+            focused = true;
+        }
+        if !hovered && !focused {
+            return self.animating;
+        }
+        if focused || hover_committed || self.needs_commit() || !self.frame.queue.is_empty() {
+            self.settle_all();
+            self.frame.set_follow_up_poll(self.clock);
+            self.frame_step(app, 0.0, 0.0, 0.0);
+        }
+        let mut repaint = self.update_interaction(None);
+        for n in &self.tree.nodes {
+            for prop in [P_HOVER, P_GROUP_LIT] {
+                if let Some(target) = self.scene.store().target(n.id, prop)
+                    && (self.scene.get(n.id, prop) != Some(target)
+                        || self.scene.store().is_animating(n.id, prop))
+                {
+                    self.scene.set(n.id, prop, target);
+                    repaint = true;
+                }
+            }
+        }
+        if repaint {
+            self.frame.set_follow_up_poll(self.clock);
+            self.frame_step(app, 0.0, 0.0, 0.0);
+        }
+        self.animating
     }
 
     /// When a headless step toward `target` stops early for a timer: the next deadline, but no
@@ -276,6 +364,7 @@ impl RuntimeCore {
     pub(super) fn frame_step(&mut self, app: &mut dyn AppDriver, elapsed: f64, mut catch_up: f64, mut dt: f64) -> bool {
         // Each queued action runs with its own input's arrival time; nothing else has one.
         let _input = crate::input::time::scope(None);
+        self.commit.panic.clear_caught_in_frame();
         self.interaction_frame_begins();
         let mut live_woke = self.take_live_wake();
         // Another window may have switched the font families since this one's last frame.
@@ -283,6 +372,15 @@ impl RuntimeCore {
         for v in self.commit.virtuals.values_mut() { v.frame_begins(); }
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
+            if app.has_hot_setup() {
+                // Re-run `setup` through the patch table so theme, font, and state setup
+                // edits take effect before the patched view commits.
+                let ((), setup) = crate::with_scene_setup(|| {
+                    crate::text::lend(&mut self.text, || app.run_hot_setup())
+                });
+                self.frame.merge_scene_setup(setup);
+                self.follow_font_families();
+            }
             // Replace handler trait objects before queued input can call an old vtable.
             // A regular commit preserves keyed nodes, scrolls and spring velocities.
             self.commit.clear_memo();
@@ -349,16 +447,7 @@ impl RuntimeCore {
         self.frame.set_poll_capped(false);
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
-            tx.request_poll = false;
-            let mut one = self.transaction(app);
-            one.input_waiting = frame_had_input;
-            // Scheduling does not imply a model change.
-            if self.frame.record_poll(crate::tooling::perf_warn::timed("poll", || app.poll(self.clock, &mut one))) {
-                ran = true;
-                why |= CommitWhy::POLL;
-                self.commit.watch.meter.poll();
-            }
-            merge(&mut tx, one);
+            self.run_frame_poll(app, &mut tx, frame_had_input, &mut ran, &mut why);
         }
         if !polled && app.playground().is_some_and(|p| p.polls()) {
             let mut one = self.transaction(app);
@@ -376,6 +465,7 @@ impl RuntimeCore {
         self.report_visible_rows();
         // Hosts take a drag-out inside the move that asked for it; by now nothing will.
         self.drop_drag_out_request();
+        self.sync_remote_app_drag();
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
         let queue = order_drag_ends(std::mem::take(&mut self.frame.queue), ended, &mut self.pointer.drags_open);
         let queue = self.hold_files(queue, ran || self.commit.dirty);
@@ -476,7 +566,6 @@ impl RuntimeCore {
         }
         self.release_files();
         self.schedule_wakes(tx.wakes.drain(..));
-        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, &mut tx);
         if self.edit.caret_watch && self.caret_moved(None) { self.commit.dirty = true; }
         let read_moved = self.layout_reads_moved();
         self.commit.set_read_moved(read_moved);
@@ -487,6 +576,9 @@ impl RuntimeCore {
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
         let defer_shift = shifted && !ran && !ran_layout && !read_moved && !tx.commit.lands() && has_scroll_request;
+        if ran {
+            app.notify_state_changed();
+        }
         let besides = self.commit.dirty || self.commit.relayout || settling || (shifted && !defer_shift);
         let other = ran || besides;
         self.count_layout_echo(ran_layout || read_moved, other);
@@ -503,6 +595,8 @@ impl RuntimeCore {
             self.commit.set_state_unchanged(!ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0);
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved { self.frame.clear_live_check(); }
+            let tracing = self.tracing();
+            self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
             self.capture_keeps(&mut tx);
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's
@@ -528,6 +622,9 @@ impl RuntimeCore {
             &mut end_of_frame,
             mount::MAX_MOUNT_ROUNDS,
         );
+        if mount_rounds > 0 {
+            app.notify_state_changed();
+        }
         if std::mem::take(&mut tx.request_poll) {
             self.schedule_wakes([std::time::Duration::ZERO]);
         }
@@ -613,11 +710,12 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         {
             let clear = self.clear_color();
-            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons();
+            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active();
             let title = self.host.window_title.current();
             self.frame.idle_frame_ends(self.clock, self.animating, clear, self.viewport, self.env.scale, self.paint.srgb_blend(), self.transparent, self.images.copies, &self.instances, opaque, title);
         }
         self.interaction_built();
+        self.fulfill_headless_subtree_captures();
         if !end_of_frame.open_urls.is_empty() { self.open_urls(end_of_frame.open_urls); }
         if !end_of_frame.open_paths.is_empty() { self.open_paths(end_of_frame.open_paths); }
         if !end_of_frame.haptics.is_empty() {
@@ -674,7 +772,8 @@ impl RuntimeCore {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
-        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tx);
+        let tracing = self.tracing();
+        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),

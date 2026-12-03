@@ -107,7 +107,7 @@ impl RuntimeCore {
             && self.commit.reuse.scale == self.env.scale
             && !(self.commit.reuse.window_size_read && self.commit.reuse.window_size != self.cx_window_size())
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
-            && !self.tree.has_playground && !self.patch_pending()
+            && !self.tree.has_playground && !self.patch_pending() && !self.commit.panic.caught_in_frame()
             // Exiting nodes left the layout tree.
             && self.commit.layout.live_count() == self.tree.nodes.len();
         if !unchanged { return (CommitKind::Rebuild, None); }
@@ -251,8 +251,12 @@ impl Measurement<'_> {
                 );
             }
         }
-        // As flattening does: secure leaves don't keep a measurement.
-        for n in nodes.iter().filter(|n| n.text.as_ref().is_some_and(|t| t.redacted)) {
+        // As flattening does: secure leaves don't keep a measurement, and text leaves shaped at
+        // an older font/fallback epoch must re-measure in the new fonts.
+        let text_epoch = text.text_epoch();
+        for n in nodes.iter().filter(|n| {
+            n.text.as_ref().is_some_and(|t| t.redacted || n.text_epoch != text_epoch)
+        }) {
             taffy.mark_dirty_and_ancestors(
                 n.taffy,
                 std::iter::successors(n.parent, |&p| nodes[p].parent).map(|p| nodes[p].taffy),
@@ -298,8 +302,9 @@ impl Measurement<'_> {
         for v in self.virtuals.values_mut() {
             let scroll = self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id));
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
-            let held = scroll.map_or_else(sticky, |s| s.pinned());
-            let (offset, pinned) = v.locate(scroll.map_or(0.0, |s| s.offset as f32), held);
+            let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
+            let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset as f32) } else { scroll.map_or(0.0, |s| s.offset as f32) };
+            let (offset, pinned) = v.locate(raw, held);
             v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
         }
     }
@@ -322,7 +327,7 @@ impl Measurement<'_> {
     fn windows_move(&self) -> bool {
         self.virtuals.values().any(|v| {
             self.path_ids.get(&v.scroll_path).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
-                let (offset, pinned) = v.at(s.offset as f32, s.pinned());
+                let (offset, pinned) = if v.horizontal { v.at(s.x.offset as f32, false) } else { v.at(s.offset as f32, s.pinned()) };
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| c.wants_window(path, self.focused))
@@ -383,6 +388,9 @@ impl Measurement<'_> {
         for i in 0..nodes.len() {
             let Some(spec) = nodes[i].text.as_deref() else { continue };
             let w = (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
+            let prev_text_epoch = nodes[i].text_epoch;
+            let epoch_stale = prev_text_epoch != text.text_epoch();
+            let mut epoch_bumped = false;
             if spec.cold.live.is_some() {
                 while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= i {
                     span_idx += 1;
@@ -393,6 +401,7 @@ impl Measurement<'_> {
                     .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                 let width_sensitive = spec.wrap || spec.truncate || spec.max_lines > 0;
                 let kept_valid = nodes[i].text_layout.is_some()
+                    && !epoch_stale
                     && reused_old.is_some_and(|old| {
                         !width_sensitive || (old.local.w - old.inset[0] - old.inset[2]).max(0.0) == w
                     });
@@ -412,10 +421,14 @@ impl Measurement<'_> {
                 }
                 if reused_old.is_some() {
                     nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    epoch_bumped = true;
                 }
             }
             lay_out_text(text, &mut nodes[i], w, scale);
-            if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some()) {
+            if !epoch_bumped && nodes[i].text_epoch != prev_text_epoch {
+                nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            }
+            if nodes[i].text.as_ref().is_some_and(|t| !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || !t.cold.line_widgets.is_empty()) {
                 inline::place_inline_children(&mut taffy, text, &mut nodes, i, scale);
             }
         }
@@ -533,6 +546,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     if spec.positioned().is_some() {
         n.text_layout = None;
         n.elided = None;
+        n.text_epoch = text.text_epoch();
         return;
     }
     // A cell of a run draws from the run's layout (and keeps it cached) instead of its own.
@@ -540,6 +554,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     if let Some((r, _)) = run.filter(|(r, at)| r.x(*at).is_some()) {
         n.text_layout = Some(TextLayout::Single(r.layout.clone()));
         n.cold_mut().run_layout = Some(r);
+        n.text_epoch = text.text_epoch();
         return;
     }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
@@ -554,6 +569,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
                 n.text_layout = Some(TextLayout::Paragraphs(p));
                 n.elided = None;
+                n.text_epoch = text.text_epoch();
                 return;
             }
         }
@@ -569,4 +585,5 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     }
     n.text_layout = Some(TextLayout::Single(layout));
     n.elided = elided;
+    n.text_epoch = text.text_epoch();
 }

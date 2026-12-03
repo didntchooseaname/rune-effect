@@ -47,8 +47,9 @@ impl El {
     /// gesture, as in AppKit. Shift with a mouse wheel scrolls it on Windows, Linux and the web
     /// (macOS does that itself). Left and Right arrows don't scroll it (text fields own them),
     /// nor do Page Up and Page Down. [`El::scroll_edge_fade`] fades its left and right edges,
-    /// and [`Tx::scroll_into_view`] scrolls it to show a row. `El::virtualize` and
-    /// `El::virtual_rows` window vertical lists only.
+    /// and [`Tx::scroll_into_view`] scrolls it to show an item. Use [`El::virtual_cols`] or
+    /// [`El::virtualize`] on a horizontal `row()` inside `scroll_x` / `scroll_xy` to window long
+    /// horizontal strips.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
     pub fn scroll_x(mut self) -> Self {
@@ -90,6 +91,16 @@ impl El {
     /// The first report after mounting can confirm state the app already drew.
     pub fn on_at_bottom_if<S: 'static>(mut self, f: impl Fn(&mut S, bool) -> bool + 'static) -> Self {
         self.handlers.on_at_bottom = Some(Rc::new(move |s, at| f(downcast::<S>(s), at)));
+        self
+    }
+    /// On a row inside a growth stack, called once on the exact frame its `GrowTrack` finishes
+    /// moving and its bottom feather clears to zero (never while climbing).
+    pub fn on_growth_settled<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+        self.on_growth_settled_tx(move |s, _| f(s))
+    }
+    /// Like [`Self::on_growth_settled`], with `Tx` to schedule wakes or animations.
+    pub fn on_growth_settled_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut crate::Tx) + 'static) -> Self {
+        self.handlers.on_growth_settled = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
         self
     }
     /// On a scroll viewport, called with whether it stands more than its own height, and at

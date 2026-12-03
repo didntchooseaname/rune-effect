@@ -111,6 +111,12 @@ impl MotionState {
         &self.flights
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn text_flight_count(&self) -> usize {
+        self.flights.len()
+    }
+
     #[inline]
     pub(in crate::runtime) fn flights_mut(&mut self) -> &mut Vec<TextFlight> {
         &mut self.flights
@@ -247,6 +253,9 @@ impl MotionState {
     pub(in crate::runtime) fn launches_mut(&mut self) -> &mut flights::Launches {
         &mut self.launches
     }
+    pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
+        self.launches.take_trace_events()
+    }
 
     #[inline]
     pub(in crate::runtime) fn insert_fold_header(&mut self, id: NodeId, header: String) {
@@ -370,7 +379,9 @@ impl MotionState {
         now: f64,
         time_scaled: bool,
         was_present: bool,
-        instant: bool,
+        // This commit snaps its own changes (`Tx::instant`, `Tx::settle`), so a live text's
+        // rewrite shows whole. An unprompted commit snaps layout but still fades appended words.
+        snapped: bool,
         unprompted: bool,
         virtual_mount: bool,
         reduced_motion: bool,
@@ -379,7 +390,7 @@ impl MotionState {
         // A text that has never faded here starts level with its content, or at none when
         // it is entering. A state that outlived its node (an instant parent unmount keeps
         // the reveal, and its path, for the child's return) keeps its words.
-        let mounted_late = !was_present && !instant && !unprompted && !virtual_mount;
+        let mounted_late = !was_present && !snapped && !unprompted && !virtual_mount;
         let (st, vacant) = match self.reveals.entry(id) {
             Entry::Occupied(st) => (st.into_mut(), false),
             Entry::Vacant(st) => {
@@ -387,7 +398,7 @@ impl MotionState {
                 (st.insert(RevealPhase::Idle { shown }), true)
             }
         };
-        let arrival = if instant || (!was_present && virtual_mount) || content.len() < st.shown() || !content.is_char_boundary(st.shown()) {
+        let arrival = if snapped || (!was_present && virtual_mount) || content.len() < st.shown() || !content.is_char_boundary(st.shown()) {
             Arrival::Replaced
         } else if !vacant {
             Arrival::Kept
@@ -494,10 +505,11 @@ impl MotionState {
         }
     }
 
-    /// Drops landed matched/launch flights from `flying` and `launches`; returns whether any left.
-    pub(in crate::runtime) fn prune_landed_flights(&mut self, scene: &Scene) -> bool {
+    /// Drops landed matched/launch flights from `flying` and `launches`; returns
+    /// `(any_pruned, any_gate_flipped)`.
+    pub(in crate::runtime) fn prune_landed_flights(&mut self, scene: &Scene, tracing: bool) -> (bool, bool) {
         if self.flying.is_empty() {
-            return false;
+            return (false, false);
         }
         let before = self.flying.len();
         // Screen travel ends once it lands and no ancestor still moves. An exiting flight
@@ -505,10 +517,10 @@ impl MotionState {
         self.flying.retain(|(id, _)| scene.store().has(*id, prop::TRAVEL)
             || matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. })));
         if self.flying.len() != before {
-            self.launches.keep(&self.flying);
-            true
+            let flipped = self.launches.keep(&self.flying, tracing);
+            (true, flipped)
         } else {
-            false
+            (false, false)
         }
     }
 
@@ -544,6 +556,7 @@ impl MotionState {
         scene: &Scene,
         node_index: &NodeIndex,
         reveals_limit: usize,
+        tracing: bool,
     ) {
         if !self.loops.is_empty() {
             self.loops.retain(|id, _| scene.contains(*id));
@@ -563,7 +576,7 @@ impl MotionState {
         }
         // A flight that left the tree stays lifted and covered while it exits, so it doesn't pop.
         self.flying.retain(|(id, _)| node_index.contains_key(id));
-        self.launches.keep(&self.flying);
+        self.launches.keep(&self.flying, tracing);
     }
 
     #[inline]
@@ -644,15 +657,40 @@ impl RuntimeCore {
         if self.scene.store().is_animating(id, prop) { self.scene.get(id, prop).unwrap_or(rest) } else { rest }
     }
 
-    /// Shadow `k` of node `id` with its geometry where its spring has it.
+    /// Shadow `k` of node `id` with its geometry where its spring and any `ShadowSequence` loop have it.
     pub(in crate::runtime) fn shadow_at(&self, id: NodeId, k: usize, sh: &crate::el::Shadow) -> crate::el::Shadow {
-        match P_SHADOW_GEO.get(k) {
+        let base = match P_SHADOW_GEO.get(k) {
             Some(&prop) if self.scene.store().active_len() > 0 && self.scene.store().is_animating(id, prop) => match self.scene.get(id, prop) {
                 Some(g) => crate::el::Shadow { x: g.x, y: g.y, blur: g.w.max(0.0), spread: g.h, ..*sh },
                 None => *sh,
             },
             _ => *sh,
+        };
+        if k == 0
+            && let Some(track) = self.motion.loop_track(id)
+            && let Some((beat, w)) = track.shadow_pose(self.scene.store().node_time(id), self.reduced_motion)
+        {
+            let lerp = |a: f32, b: f32| a + (b - a) * w;
+            return crate::el::Shadow {
+                x: lerp(base.x, beat.x),
+                y: lerp(base.y, beat.y),
+                blur: lerp(base.blur, beat.blur).max(0.0),
+                spread: lerp(base.spread, beat.spread),
+                ..base
+            };
         }
+        base
+    }
+
+    /// Alpha multiplier applied to shadow `k` of node `id` by a `ShadowSequence` loop (`1.0` otherwise).
+    pub(in crate::runtime) fn shadow_loop_alpha(&self, id: NodeId, k: usize) -> f32 {
+        if k == 0
+            && let Some(track) = self.motion.loop_track(id)
+            && let Some((beat, w)) = track.shadow_pose(self.scene.store().node_time(id), self.reduced_motion)
+        {
+            return (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0);
+        }
+        1.0
     }
 
     pub(in crate::runtime) fn step_growth(&mut self, dt: f32) -> bool {
@@ -711,10 +749,19 @@ impl RuntimeCore {
                 let r = std::mem::take(&mut g.restore);
                 if r > 0.0 { restored.push((ci, *id, r)); }
                 if let Some(share) = g.give { gave.push((*id, (h0 - g.h) * share)); }
-                if !g.moving() { g.give = None; }
+                let now_moving = g.moving();
+                if !now_moving { g.give = None; }
+                if g.was_moving && !now_moving {
+                    if let Some(&ri) = self.tree.node_index.get(id)
+                        && self.tree.nodes[ri].handlers.on_growth_settled.is_some()
+                    {
+                        self.frame.queue.push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
+                    }
+                }
+                g.was_moving = now_moving;
                 stack.grown += (g.h - h0).max(0.0);
                 st_growing |= g.target > g.h + 1.0 / 128.0;
-                st_moving |= g.moving() || (g.h - h0).abs() > 1e-5;
+                st_moving |= now_moving || (g.h - h0).abs() > 1e-5;
                 st_moving |= stack.slides.step(*id, g, spec.spring, steps);
             }
             stack.order.retain(|id| {
@@ -776,6 +823,11 @@ impl RuntimeCore {
             // A horizontal viewport doesn't move vertically, even with content taller than it.
             let overflow = if axes.y() { self.scroll_overflow(i) } else { 0.0 };
             if let Some(active) = self.step_touch_scroll(id, overflow, dt, false) {
+                if !active && sp.stick_bottom && self.pointer.touch_scroll().is_none()
+                    && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                {
+                    st.land(true);
+                }
                 moving |= active;
                 continue;
             }
@@ -795,10 +847,13 @@ impl RuntimeCore {
                     st.offset = laid.filter(|&end| st.offset <= end + 1e-6).map_or(st.max, |end| st.max.min(end));
                     if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
                 }
-                ScrollMode::Glide { .. } => {
+                ScrollMode::Glide { direct, .. } => {
                     let before = st.offset;
                     moving |= scroll_bottom::glide(st, dt);
-                    if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                    if direct { st.moved(); }
+                    if (st.offset - before).abs() > 1e-6 {
+                        st.note_source(if direct { crate::ScrollSource::Direct } else { crate::ScrollSource::Programmatic });
+                    }
                 }
                 ScrollMode::Momentum { v, .. } if v.abs() > 1.0 => {
                     let before = st.offset;

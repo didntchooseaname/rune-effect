@@ -51,6 +51,7 @@ impl OverlayCore {
                 let mhz = match backing {
                     Backing::Window(w) => crate::window::poll_pace::window_refresh_mhz(w),
                     Backing::Layer(layer) => layer.refresh_rate_millihertz(),
+                    #[cfg(x11)]
                     Backing::Xwayland(_) => None,
                 };
                 crate::window::poll_pace::monitor_grid(mhz, previous, polled)
@@ -101,6 +102,7 @@ impl OverlayCore {
         }).flatten()).min();
         deadline.into_iter().chain(self.backoff.deadline().filter(|_| self.presence.drawing())).chain(self.presence.deadline())
             .chain(self.hidden_pace.deadline().filter(|_| !self.presence.drawing()))
+            .chain((self.presence.shown() && self.files.pointer.is_some()).then(|| crate::time::now() + crate::window::DROP_SAMPLE))
             .chain(self.activation_tokens.deadline())
             .chain(self.frame_hold.deadline())
             .chain(self.rest.deadline())
@@ -145,6 +147,7 @@ impl OverlayCore {
             rt.frame.set_record_events(false);
         }
         self.clipboard.connect(wake.clone());
+        self.frame_capture.connect(wake.clone());
         self.popup.connect(wake.clone());
         self.gpu_pool = gpu;
         {
@@ -192,6 +195,7 @@ impl OverlayCore {
         self.cancel_after_hidden(app);
         self.drop_injected_pointers();
         app.popup_cancel(&mut self.popup);
+        app.driver(|rt, app| rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed));
         self.hide(app);
         self.release();
         self.set_availability(Availability::Unavailable);
@@ -307,11 +311,12 @@ impl AnyHost for OverlayHost {
         self.core.meter.waited();
         #[cfg(target_os = "windows")]
         if matches!(event, WakeEvent::FrameSlot(_)) {
-            // The frame that waited for room in the swap chain draws now, after what changed
-            // meanwhile. It waited from a turn `frame::turn` said had a frame to draw, and that
-            // turn left `dirty` and `idle` as they were, so the gate still does.
-            if let Some(live) = self.core.surface.live_mut() && live.slot.waiting() {
-                live.slot.came_back();
+            // The frame that waited for room in the swap chain draws when signalled, or re-checks
+            // swap-chain and GPU liveness on the next `about_to_wait` turn after a timeout. It
+            // waited from a turn `frame::turn` said had a frame to draw, and that turn left
+            // `dirty` and `idle` as they were, so the gate still does.
+            if let Some(live) = self.core.surface.live_mut() {
+                let _ = live.slot.came_back();
             }
         }
         #[cfg(target_os = "macos")]
@@ -415,7 +420,7 @@ impl AnyHost for OverlayHost {
             core.sync_live_origin(app.rt_mut());
         }
         if !core.presence.shown() { return; }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. })
             && let Some(x11) = &core.x11 { x11.update_geometry(); }
         #[cfg(target_os = "windows")]
@@ -423,7 +428,7 @@ impl AnyHost for OverlayHost {
             && let Some(native) = &core.native { native.update_geometry(); }
         // A click gives an overlay that may take keys the focus, as it does the macOS panel; the
         // window manager gives an override-redirect window none.
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } = event
             && !core.pointer_owner.captured_by_injected()
             && let Some(x11) = &core.x11 { x11.request_keys(); }
@@ -497,7 +502,17 @@ impl AnyHost for OverlayHost {
                 core.dirty = true;
                 core.release_frame_hold();
             }
+            WindowEvent::CursorEntered { .. } if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_enter(window);
+                }
+            }
             WindowEvent::CursorMoved { position, .. } if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_motion(window, position.x, position.y);
+                }
                 let input_scale = app.rt().input_scale();
                 let (x, y) = (position.x as f32 / input_scale, position.y as f32 / input_scale);
                 #[cfg(target_os = "macos")]
@@ -529,6 +544,12 @@ impl AnyHost for OverlayHost {
                 }
             }
             WindowEvent::Touch(touch) if input_enabled => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if matches!(touch.phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved)
+                    && let Some(window) = core.live_window()
+                {
+                    crate::platform::wayland::pointer::note_window_motion(window, touch.location.x, touch.location.y);
+                }
                 let is_edge = matches!(
                     touch.phase,
                     winit::event::TouchPhase::Started
@@ -551,7 +572,13 @@ impl AnyHost for OverlayHost {
                     core.release_frame_hold();
                 }
             }
-            WindowEvent::Focused(_) => {
+            WindowEvent::Focused(focused) => {
+                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                if let Some(window) = core.live_window() {
+                    crate::platform::wayland::pointer::note_window_focus(window, focused);
+                }
+                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                let _ = focused;
                 host_events::refresh_focus_preferences(app.rt_mut(), None);
                 core.dirty = true;
                 core.release_frame_hold();
@@ -638,6 +665,15 @@ impl AnyHost for OverlayHost {
                 if !core.dispatch_immediate_pointer(app) { core.release_frame_hold(); }
                 core.apply_input(app.rt());
             }
+            WindowEvent::HoveredFile(path) if input_enabled => {
+                core.files.file(path, false);
+            }
+            WindowEvent::DroppedFile(path) if input_enabled => {
+                core.files.file(path, true);
+            }
+            WindowEvent::HoveredFileCancelled if input_enabled => {
+                core.files.steps.push(crate::window::FileStep::Leave);
+            }
             _ => {}
         }
     }
@@ -660,6 +696,8 @@ impl AnyHost for OverlayHost {
         }
         // A window switched the font families (`Tx::set_font_families`).
         core.dirty |= app.rt_mut().follow_font_families();
+        // Pump completed X11 drag-out outcomes whether the overlay is shown or hidden.
+        core.drag_ends_due(app);
         // A fading-out overlay takes no input; it only draws its exit.
         if !core.presence.shown() {
             core.hidden_input(app);
@@ -671,7 +709,7 @@ impl AnyHost for OverlayHost {
             core.poll_after_hidden(app);
             return core.a11y_turn(app.rt_mut()) || more;
         }
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        #[cfg(x11)]
         if let Some(live) = core.surface.live() && let Some(x11) = &core.x11 && let Some((point, desktop)) = x11.take_pointer(live.scale) {
             core.observe_pointer(app, point.0, point.1);
             core.follow_pointer(app, _event_loop, desktop);
@@ -700,6 +738,7 @@ impl AnyHost for OverlayHost {
                 }
             }
         }
+        core.flush_files(app);
         #[cfg(target_os = "windows")]
         let more = if core.has_cpu() { core.draw_cpu(app, Some(_event_loop)) } else { core.draw(app, Some(_event_loop)) };
         #[cfg(not(target_os = "windows"))]
@@ -742,10 +781,9 @@ impl AnyHost for OverlayHost {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn primary_text_wanted(&mut self, source: u64) -> bool {
-        // Built as a clipboard reply is delivered: now when hidden, else on the next frame.
         #[cfg(target_os = "linux")]
         if self.app.rt_mut().primary_text_wanted(source) {
-            self.core.clipboard_due(self.app.as_mut());
+            self.core.primary_due(self.app.as_mut());
             return true;
         }
         #[cfg(not(target_os = "linux"))]
@@ -773,6 +811,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_wheel_glide(&mut self, on: bool) {
         OverlayHost::inherit_wheel_glide(self, on);
     }
+    fn inherit_wheel_curve(&mut self, curve: crate::WheelCurve) {
+        OverlayHost::inherit_wheel_curve(self, curve);
+    }
     fn inherit_wheel_line(&mut self, points: Option<f32>) {
         OverlayHost::inherit_wheel_line(self, points);
     }
@@ -789,6 +830,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(test)]
     fn wheel_glide(&self) -> bool {
         self.app.rt().wheel_glide()
+    }
+    #[cfg(test)]
+    fn wheel_curve(&self) -> crate::WheelCurve {
+        self.app.rt().wheel_curve()
     }
     #[cfg(test)]
     fn wheel_line(&self) -> Option<f32> {

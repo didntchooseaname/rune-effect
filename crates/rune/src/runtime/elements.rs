@@ -30,8 +30,11 @@ pub struct ElementInfo {
     /// Playing its exit transition, or inside an element that is. Lookups by key treat it
     /// as gone; it stays listed so tools can watch the exit.
     pub exiting: bool,
+    pub flying: bool,
     pub path: String,
     pub key: Option<String>,
+    /// Test selector identifier ([`El::test_id`](crate::El::test_id)).
+    pub test_id: Option<String>,
     pub role: &'static str,
     pub label: Option<String>,
     /// What a text element shows (none for a secure field). An element of role `"text"` drawn
@@ -321,7 +324,17 @@ impl RuntimeCore {
                     [c.x + (drawn[0] - d.x) * zx, c.y + (drawn[1] - d.y) * zy, drawn[2] * zx, drawn[3] * zy]
                 });
                 let s = self.env.scale;
-                let clip = if self.motion.launches().flying(n.id) { NO_CLIP } else {
+                let clip = if self.motion.launches().flying(n.id) {
+                    let dest_top = n.parent
+                        .and_then(|p| self.paint.inh_scratch.get(p))
+                        .map_or(n.target[1], |h| {
+                            let c = self.paint.inh_cold_of(h);
+                            let (k, a, ato) = c.still;
+                            let dy = h.dy - c.cover[1];
+                            ato[1] + (n.target[1] + dy - a[1]) * k
+                        });
+                    self.motion.launches().slot_clip(&self.scene, n.id, rect[1], dest_top, s).unwrap_or(NO_CLIP)
+                } else {
                     flight.map_or_else(|| self.screen_clip_of_parent(n.parent), |f| f.clip.map(|v| v * s))
                 };
                 let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
@@ -429,8 +442,10 @@ impl RuntimeCore {
                     focus_visible: self.kbd.focus.keyboard() && self.kbd.focus.path() == Some(&n.path),
                     inert: !self.allowed(i) || exiting,
                     exiting,
+                    flying: self.motion.launches().flying(n.id),
                     path: n.path.clone(),
                     key: n.key.clone(),
+                    test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role,
                     label: n.label.as_deref().map(str::to_owned),
                     text: match &n.text {
@@ -515,8 +530,8 @@ impl RuntimeCore {
                 trace_name: None,
                 trace_namespace: None,
                 loop_phase: None,
-                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false,
-                key: Some(path.clone()), path, role: "text", label: None, text: None,
+                focusable: false, focused: false, focus_visible: false, inert: true, exiting: false, flying: true,
+                key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, border_color: None, text_color: None, text_style: None,
                 inset: [0.0; 4], text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
@@ -661,59 +676,40 @@ impl RuntimeCore {
 
     pub(super) fn run_pick_reads(&mut self, app: &mut dyn AppDriver, tx: &mut Tx) {
         let mut elements: Option<Vec<ElementInfo>> = None;
+        let mut ran_any = false;
         for read in tx.take_cold(|cold| &mut cold.pick_reads) {
-            match read {
+            ran_any = true;
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
                 crate::el::PickRead::Element { within, x, y, pick, f } => {
-                    let picked = self.element_at_within(within.as_deref(), x, y, pick);
-                    if let Some(f) = f.take() {
-                        f(app.states(), picked, tx);
-                        self.commit.dirty = true;
-                    }
+                    let picked = this.element_at_within(within.as_deref(), x, y, pick);
+                    if let Some(f) = f.take() { f(app.states(), picked, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Stack { within, x, y, pick, f } => {
-                    if let Some(f) = f.take() {
-                        let picked = self.elements_at_within(within.as_deref(), x, y, pick);
-                        f(app.states(), picked, tx);
-                        self.commit.dirty = true;
-                    }
+                    if let Some(f) = f.take() { let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::TextOffset { key, x, y, f } => {
-                    if !self.paint.text_rows.is_empty() { self.fill_text_near(); }
-                    let offset = self.text_offset_at(&key, x, y);
-                    if let Some(f) = f.take() {
-                        f(app.states(), offset, tx);
-                        self.commit.dirty = true;
-                    }
+                    if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
+                    let offset = this.text_offset_at(&key, x, y);
+                    if let Some(f) = f.take() { f(app.states(), offset, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::TextLine { key, byte, f } => {
-                    let line = self.text_line(&key, byte);
-                    if let Some(f) = f.take() {
-                        f(app.states(), line, tx);
-                        self.commit.dirty = true;
-                    }
+                    let line = this.text_line(&key, byte);
+                    if let Some(f) = f.take() { f(app.states(), line, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Elements { f } => {
-                    if let Some(f) = f.take() {
-                        let list = elements.get_or_insert_with(|| self.elements());
-                        f(app.states(), list, tx);
-                        self.commit.dirty = true;
-                    }
+                    if let Some(f) = f.take() { let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Layout { key, f } => {
-                    if let Some(f) = f.take() {
-                        let rect = self.window_layout_now(&key);
-                        f(app.states(), rect, tx);
-                        self.commit.dirty = true;
-                    }
+                    if let Some(f) = f.take() { let rect = this.window_layout_now(&key); f(app.states(), rect, out); this.commit.dirty = true; }
                 }
                 crate::el::PickRead::Presented { key, f } => {
-                    if let Some(f) = f.take() {
-                        let drawn = self.presented(&key);
-                        f(app.states(), drawn, tx);
-                        self.commit.dirty = true;
-                    }
+                    if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
                 }
-            }
+            });
+            if !ok { break; }
+        }
+        if ran_any {
+            app.notify_state_changed();
         }
         // A callback may ask again, but cannot keep this dispatch running indefinitely.
         let again = tx.take_cold(|cold| &mut cold.pick_reads);
@@ -738,10 +734,13 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let mut shadows: Vec<_> = n.vis.shadows.iter().enumerate().map(|(k, sh)| {
             let sh = self.shadow_at(n.id, k, sh);
-            match P_SHADOWS.get(k) {
-                Some(&p) => crate::el::Shadow { color: self.color(n.id, p, sh.color), ..sh },
-                None => sh,
-            }
+            let mut color = match P_SHADOWS.get(k) {
+                Some(&p) => self.color(n.id, p, sh.color),
+                None => sh.color,
+            };
+            let la = self.shadow_loop_alpha(n.id, k);
+            if la != 1.0 { color = color.alpha(color.a * la); }
+            crate::el::Shadow { color, ..sh }
         }).collect();
         let stuck_k = self.stuck_shadow_alpha(i);
         if stuck_k > 0.0 && let Some(sticky) = &n.sticky {

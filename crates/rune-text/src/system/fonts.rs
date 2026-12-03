@@ -56,7 +56,10 @@ impl TextSystem {
         #[cfg(target_arch = "wasm32")]
         let families = if fonts.is_empty() { ("Inter", "IBM Plex Mono") } else { families };
         let (sans, mono) = families::slots(families.0, families.1);
+        let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
         let mut text = TextSystem {
+            script_fallbacks,
+            script_fonts_epoch,
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             families: (families.0.to_owned(), families.1.to_owned()),
             sans,
@@ -82,7 +85,6 @@ impl TextSystem {
         TextSystem {
             font_cx: FontContext { collection, source_cache: SourceCache::default() },
             layout_cx: LayoutContext::new(),
-            scale_cx: ScaleContext::new(),
             layouts: Default::default(),
             shapes: Default::default(),
             superseded: Default::default(),
@@ -107,6 +109,8 @@ impl TextSystem {
             symbol_families: Vec::new(),
             emoji: None,
             preferred_emoji: None,
+            script_fallbacks: std::collections::BTreeMap::new(),
+            script_fonts_epoch: 0,
             math: None,
             mono_scripts: None,
             system_mono: None,
@@ -119,6 +123,7 @@ impl TextSystem {
             installed: Default::default(),
             atlas: Atlas::empty(),
             color_glyphs: GlyphMap::default(),
+            color_faces: Default::default(),
             color_pixels: Vec::new(),
             color_bytes: 0,
             color_placed: 0,
@@ -140,6 +145,7 @@ impl TextSystem {
             glyph_cache: Default::default(),
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
+            glyph_effect: None,
             paths: Default::default(),
             masks: Default::default(),
             face_kinds: Default::default(),
@@ -170,7 +176,7 @@ impl TextSystem {
         }
         let font = self.primary_font(family, weight, italic);
         let axes: Rc<[parley::FontVariation]> = font
-            .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index as usize).map(|r| hidden_axes(r, weight)))
+            .and_then(|f| FontRef::from_index(f.blob.as_ref(), f.index).ok().map(|r| hidden_axes(&r, weight)))
             .unwrap_or_default()
             .into();
         if self.primary_axes.len() >= 256 && !self.primary_axes.contains_key(&key) {
@@ -182,10 +188,12 @@ impl TextSystem {
 
     /// The ascent and descent per em of the font text in `family` at `weight` shapes with first.
     pub(crate) fn primary_extents(&mut self, family: Family, weight: f32, italic: bool) -> Option<(f32, f32)> {
+        use skrifa::MetadataProvider;
         let font = self.primary_font(family, weight, italic)?;
-        let m = FontRef::from_index(font.blob.as_ref(), font.index as usize)?.metrics(&[]);
+        let face = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
+        let m = face.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
         let em = f32::from(m.units_per_em.max(1));
-        Some((m.ascent / em, m.descent / em))
+        Some((m.ascent / em, -m.descent / em))
     }
 
     /// The font text in `family` at `weight` shapes with first.

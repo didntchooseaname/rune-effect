@@ -1,6 +1,6 @@
 //! Inject native dialogs in the shell, scripted responses in headless fixtures.
-//! Native futures use rfd on macOS and Windows, and the XDG desktop portal's FileChooser
-//! over zbus on Linux.
+//! Native futures use rfd on macOS, Win32 `IFileDialog` on Windows, and the XDG desktop
+//! portal's FileChooser over zbus on Linux.
 //!
 //! A handler can also ask with [`Tx::open_file`], [`Tx::open_files`], [`Tx::save_file`] or
 //! [`Tx::open_folder`]: the window shows the dialog once the handler's frame is done, and the
@@ -23,6 +23,8 @@ use crate::Tx;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::runtime::Waker;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod filter;
 mod handle;
 #[cfg(test)]
 mod handle_tests;
@@ -41,16 +43,53 @@ pub(crate) use portal::{window_focus, window_hidden};
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
 use portal::{show as native, show_files as native_files, show_outcome as portal_show_outcome};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(test, target_os = "windows")))]
+mod windows;
+#[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
+use windows::{show as native, show_files as native_files, show_outcome as windows_show_outcome};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileDialogOptions {
     pub title: String,
     pub directory: Option<PathBuf>,
     pub file_name: Option<String>,
     pub filters: Vec<(String, Vec<String>)>,
+    /// Whether the OS may record chosen files in Recent files / Quick Access.
+    ///
+    /// Defaults to `true`. Setting this to `false` (or calling
+    /// [`FileDialogOptions::add_to_recent`]) sets `FOS_DONTADDTORECENT` on Windows. It is a
+    /// no-op on macOS and on Linux's XDG desktop portal, which do not expose a per-dialog
+    /// opt-out.
+    pub add_to_recent: bool,
+}
+impl Default for FileDialogOptions {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            directory: None,
+            file_name: None,
+            filters: Vec::new(),
+            add_to_recent: true,
+        }
+    }
 }
 impl FileDialogOptions {
+    /// Creates default dialog options with an empty title, no filters, and `add_to_recent` enabled.
+    pub fn new() -> Self { Self::default() }
+    /// Appends a file-type filter named `name`. Entries may be file extensions (`"png"`, `".png"`,
+    /// `"*.png"`) or MIME patterns (`"image/*"`, `"image/png"`, `"application/pdf"`). Web, Android,
+    /// and Linux's XDG desktop portal forward MIME patterns natively; extension-only native
+    /// pickers (Windows, macOS) apply the filter's extensions and ignore MIME-only entries.
     pub fn filter(mut self, name: impl Into<String>, extensions: &[&str]) -> Self {
         self.filters.push((name.into(), extensions.iter().map(|s| (*s).into()).collect())); self
+    }
+    /// Controls whether chosen files may be added to the OS Recent files / Quick Access list.
+    ///
+    /// Defaults to `true`. Honored on Windows (`FOS_DONTADDTORECENT` when `false`); a no-op
+    /// on macOS and Linux (XDG desktop portal).
+    pub fn add_to_recent(mut self, add: bool) -> Self {
+        self.add_to_recent = add;
+        self
     }
 }
 
@@ -252,24 +291,27 @@ impl FileDialogs {
     }
 }
 
-#[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 async fn native(kind: FileDialogKind, options: FileDialogOptions) -> FileDialogResult {
     rfd_show(rfd_dialog(options), kind).await
 }
-#[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 async fn native_files(options: FileDialogOptions) -> FileDialogFilesResult {
     rfd_show_files(rfd_dialog(options)).await
 }
-#[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 fn rfd_dialog(options: FileDialogOptions) -> rfd::AsyncFileDialog {
     let mut dialog = rfd::AsyncFileDialog::new().set_title(options.title);
     if let Some(directory) = options.directory { dialog = dialog.set_directory(directory); }
     if let Some(file_name) = options.file_name { dialog = dialog.set_file_name(file_name); }
-    for (name, extensions) in options.filters { dialog = dialog.add_filter(name, &extensions); }
+    for (name, extensions) in options.filters {
+        let exts = filter::extension_only_filter(&extensions);
+        if !exts.is_empty() { dialog = dialog.add_filter(name, &exts); }
+    }
     dialog
 }
 /// Calling this starts the dialog (on macOS, a sheet over the parent); awaiting reads it.
-#[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 fn rfd_show(dialog: rfd::AsyncFileDialog, kind: FileDialogKind) -> impl Future<Output = FileDialogResult> {
     let file: Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>> = match kind {
         FileDialogKind::Open => Box::pin(dialog.pick_file()),
@@ -279,7 +321,7 @@ fn rfd_show(dialog: rfd::AsyncFileDialog, kind: FileDialogKind) -> impl Future<O
     async move { Ok(file.await.map(|file| file.path().to_path_buf())) }
 }
 /// Calling this starts the multi-file Open dialog (on macOS, a sheet over the parent); awaiting reads it.
-#[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
 fn rfd_show_files(dialog: rfd::AsyncFileDialog) -> impl Future<Output = FileDialogFilesResult> {
     let files = dialog.pick_files();
     async move { Ok(files.await.map(|list| list.into_iter().map(|file| file.path().to_path_buf()).collect())) }
@@ -458,6 +500,7 @@ impl Pending {
         if self.handles { v["handles"] = true.into(); }
         if let Some(dir) = &o.directory { v["directory"] = dir.display().to_string().into(); }
         if let Some(name) = &o.file_name { v["fileName"] = name.clone().into(); }
+        if !o.add_to_recent { v["addToRecent"] = false.into(); }
         v
     }
 }
@@ -693,7 +736,7 @@ impl Drop for Presenter {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn show_over(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, window: &winit::window::Window) -> Pin<Box<dyn Future<Output = DialogOutcome>>> {
-    #[cfg(all(feature = "native-file-dialog", any(target_os = "macos", target_os = "windows")))]
+    #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
     return if multiple && kind == FileDialogKind::Open {
         let files = rfd_show_files(rfd_dialog(options).set_parent(window));
         Box::pin(async move { files.await.map(DialogAnswer::Many) })
@@ -701,6 +744,8 @@ fn show_over(kind: FileDialogKind, multiple: bool, options: FileDialogOptions, w
         let file = rfd_show(rfd_dialog(options).set_parent(window), kind);
         Box::pin(async move { file.await.map(DialogAnswer::Single) })
     };
+    #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
+    return Box::pin(windows_show_outcome(kind, multiple, options, crate::platform::win32::hwnd(window)));
     // The portal's parent is the focused window (`window_focus`).
     #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
     return { let _ = window; Box::pin(portal_show_outcome(kind, multiple, options)) };
