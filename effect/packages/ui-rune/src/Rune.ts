@@ -793,6 +793,8 @@ export interface SpanStyle extends TextStyle {
   readonly pad?: number | undefined
   /** On a span: a ring of this colour around its range (`outlineWidth` wide), and `noWrap` keeps it on one line. */
   readonly outline?: Color | undefined
+  /** Draws its range as one chip, as a field draws a pill: `fill` behind, `color` for the label. */
+  readonly pillStyle?: { readonly fill?: Color | undefined; readonly color?: Color | undefined } | undefined
 }
 
 export interface ScrollStyle extends Style {

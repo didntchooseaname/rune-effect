@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use rune::{Color, Direction, El, Link, LinkPaint, Span, SpanFamily, TextHighlight};
+use rune::{Color, Direction, El, Link, LinkPaint, PillStyle, Span, SpanFamily, TextHighlight};
 use rune_effect_js::Data;
 
 use crate::protocol::{Event, Prop, Tag};
@@ -21,6 +21,7 @@ pub(crate) struct Rich {
     no_wrap: Vec<Range<usize>>,
     features: Vec<(Range<usize>, String)>,
     highlights: Vec<TextHighlight>,
+    pills: Vec<(Range<usize>, PillStyle)>,
 }
 
 impl Rich {
@@ -75,6 +76,12 @@ impl Rich {
         }
         if s != plain {
             self.spans.push(s);
+        }
+        // A span with `pillStyle` draws as one chip that never splits across lines.
+        if let Some(look) = n.prop(Prop::PillStyle) {
+            let paint = |k: &str| values::field(look, k).and_then(|c| values::color(env, c));
+            let style = paint("fill").map_or(PillStyle::new(), |c| PillStyle::new().bg(c));
+            self.pills.push((range.clone(), paint("color").map_or(style, |c| style.fg(c))));
         }
         self.decorate(n, range.clone(), env);
         if let Some(d) = n.prop(Prop::Dir).and_then(Data::as_str).and_then(direction) {
@@ -208,6 +215,9 @@ impl Rich {
         }
         if !self.highlights.is_empty() {
             e = e.text_highlights(self.highlights);
+        }
+        if !self.pills.is_empty() {
+            e = e.pills(self.pills);
         }
         e
     }
