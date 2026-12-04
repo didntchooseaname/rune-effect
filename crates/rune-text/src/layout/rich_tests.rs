@@ -306,6 +306,7 @@ fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
         start: 3,
         end: 8,
         icon: None,
+        icon_anim_rate: None, icon_playback: None,
         image: None,
         bg: None,
         fg: None,
@@ -332,8 +333,8 @@ fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
     let spec = TextInput { pills: &pills, span_boxes: &padded, ..TextInput::plain(full, &[], style) };
 
     let cut_plain = ts.layout_cut(&spec, cut, &[], scale, None, Alignment::Start, true);
-    let cut_rich = ts.layout_cut_rich(&spec, cut, &[], &pills, &padded, &[], &[], scale, None, Alignment::Start, true);
-    let cut_live = ts.layout_cut_live_rich(&spec, cut, &[], &pills, &padded, &[], &[], scale, None, Alignment::Start);
+    let cut_rich = ts.layout_cut_rich(&spec, cut, &[], &pills, &padded, &[], &[], &[], scale, None, Alignment::Start, true);
+    let cut_live = ts.layout_cut_live_rich(&spec, cut, &[], &pills, &padded, &[], &[], &[], scale, None, Alignment::Start);
 
     // Inline image box is present in both cached and live rich cut layouts at 22pt * 2 = 44px.
     for (name, layout) in [("cached", &cut_rich), ("live", &cut_live)] {
@@ -364,11 +365,175 @@ fn layout_cut_rich_preserves_pills_inline_images_and_padded_span_boxes() {
     let mut plain_icons = Vec::new();
     bare_icons(&cut_plain, &pills, scale, [0.0, 0.0], &mut plain_icons);
     assert!(plain_icons.is_empty());
-    let cut_no_pad = ts.layout_cut_rich(&spec, cut, &[], &pills, &[], &[], &[], scale, None, Alignment::Start, true);
+    let cut_no_pad = ts.layout_cut_rich(&spec, cut, &[], &pills, &[], &[], &[], &[], scale, None, Alignment::Start, true);
     assert!(
         (cut_rich.full_width() - cut_no_pad.full_width() - 24.0).abs() < 1.0,
         "span box padding must add 24px: rich={} no_pad={}",
         cut_rich.full_width(),
         cut_no_pad.full_width()
     );
+}
+
+#[test]
+fn byte_order_ltr_ignores_bidi_override_and_reorders_nothing() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    // U+202E RIGHT-TO-LEFT OVERRIDE reverses "def" under normal UAX #9 bidi.
+    let spoof = "abc\u{202E}def";
+
+    let normal = ts.layout_rich_with(
+        spoof,
+        &[],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::new().direction(Direction::Ltr),
+    );
+    let byte_ord = ts.layout_rich_with(
+        spoof,
+        &[],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::new().direction(Direction::Ltr).byte_order(true),
+    );
+
+    assert!(!byte_ord.is_rtl());
+    for line in byte_ord.lines() {
+        for run in line.runs() {
+            assert!(!run.is_rtl(), "byte-order mode must keep every run LTR");
+        }
+    }
+
+    // Collect visual cluster byte starts left-to-right for both layouts.
+    let visual_bytes = |l: &parley::Layout<Ink>| -> Vec<usize> {
+        let mut out = Vec::new();
+        for line in l.lines() {
+            for item in line.items() {
+                if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                    for c in gr.run().visual_clusters() {
+                        let r = c.text_range();
+                        if !r.is_empty() {
+                            out.push(r.start);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let norm_order = visual_bytes(&normal);
+    let byte_order_seq = visual_bytes(&byte_ord);
+
+    // Under normal UAX #9 bidi, U+202E reverses "def" so 'f' precedes 'd'.
+    let d_pos = spoof.find('d').unwrap();
+    let f_pos = spoof.find('f').unwrap();
+    let norm_d = norm_order.iter().position(|&b| b == d_pos).unwrap();
+    let norm_f = norm_order.iter().position(|&b| b == f_pos).unwrap();
+    assert!(norm_f < norm_d, "sanity: normal bidi must reverse under U+202E: {norm_order:?}");
+
+    // Under byte-order mode, visual order is strictly monotonic in UTF-8 byte order.
+    assert!(
+        byte_order_seq.windows(2).all(|w| w[0] < w[1]),
+        "byte-order clusters must be strictly ascending in byte order: {byte_order_seq:?}"
+    );
+    let bo_d = byte_order_seq.iter().position(|&b| b == d_pos).unwrap();
+    let bo_f = byte_order_seq.iter().position(|&b| b == f_pos).unwrap();
+    assert!(bo_d < bo_f, "byte-order must draw 'd' before 'f' despite U+202E: {byte_order_seq:?}");
+
+    // Caret x positions are monotonically non-decreasing across every char boundary.
+    let mut prev_x = -1.0f32;
+    for (i, _) in spoof.char_indices().chain(std::iter::once((spoof.len(), '\0'))) {
+        let c = parley::Cursor::from_byte_index(&byte_ord, i, parley::Affinity::Downstream);
+        let x = crate::cursor_geometry(&c, &byte_ord, 1.0).x0 as f32;
+        assert!(x >= prev_x - 1e-3, "caret x regressed at byte {i}: {x} < {prev_x}");
+        prev_x = x;
+    }
+
+    // Hit-testing midpoints of 'a', 'd', 'e', 'f' returns exact logical bytes in order.
+    for ch in ['a', 'b', 'c', 'd', 'e', 'f'] {
+        let b = spoof.find(ch).unwrap();
+        let x0 = crate::cursor_geometry(&parley::Cursor::from_byte_index(&byte_ord, b, parley::Affinity::Downstream), &byte_ord, 1.0).x0 as f32;
+        let x1 = crate::cursor_geometry(&parley::Cursor::from_byte_index(&byte_ord, b + 1, parley::Affinity::Downstream), &byte_ord, 1.0).x0 as f32;
+        assert!(x1 > x0, "char '{ch}' must have positive LTR advance: {x0}..{x1}");
+        let hit = crate::cursor_from_point(&byte_ord, x0 + (x1 - x0) * 0.25, 4.0);
+        assert_eq!(hit.index(), b, "clicking left quarter of '{ch}' must hit byte {b}");
+    }
+}
+
+#[test]
+fn byte_order_ltr_keeps_mixed_latin_hebrew_and_arabic_in_logical_order() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    for sample in ["abc שלום def", "abc مرحبا 123", "שלום"] {
+        let normal = ts.layout_rich_with(
+            sample,
+            &[],
+            style,
+            1.0,
+            None,
+            RichLayoutOptions::new().direction(Direction::Auto),
+        );
+        let byte_ord = ts.layout_rich_with(
+            sample,
+            &[],
+            style,
+            1.0,
+            None,
+            RichLayoutOptions::new().direction(Direction::Rtl).byte_order(true),
+        );
+
+        assert!(!byte_ord.is_rtl(), "byte_order must force LTR even when direction(Rtl) was set on {sample:?}");
+        for line in byte_ord.lines() {
+            for run in line.runs() {
+                assert!(!run.is_rtl(), "every run must be LTR in byte_order mode for {sample:?}");
+            }
+        }
+        // Cache separation: normal and byte_ord must not collide.
+        assert!(!std::rc::Rc::ptr_eq(&normal, &byte_ord), "cache must separate normal and byte_order layouts");
+
+        // Visual cluster byte offsets strictly increase left-to-right.
+        let mut starts = Vec::new();
+        for line in byte_ord.lines() {
+            for item in line.items() {
+                if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                    for c in gr.run().visual_clusters() {
+                        if !c.text_range().is_empty() {
+                            starts.push(c.text_range().start);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            starts.windows(2).all(|w| w[0] < w[1]),
+            "byte-order clusters must strictly increase for {sample:?}: {starts:?}"
+        );
+    }
+}
+
+#[test]
+fn byte_order_ltr_multi_paragraph_layout_preserves_logical_order() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let content = "line1 \u{202E}abc\nשלום world\nمرحبا 42";
+    let spec = TextInput {
+        by_paragraph: true,
+        dir: TextDir::ByteOrder,
+        ..TextInput::plain(content, &[], style)
+    };
+    let laid = ts.layout_text(&spec, true, 1.0, Some(400.0), Alignment::Start, None);
+    let flow = laid.view();
+    assert_eq!(flow.flow(), Flow::Ltr);
+    let mut prev_x = -1.0f32;
+    let line2_start = content.find("שלום").unwrap();
+    let line2_end = content.find("\nمرحبا").unwrap();
+    for (rel, _) in content[line2_start..line2_end].char_indices() {
+        let byte = line2_start + rel;
+        let x = flow.caret(byte, parley::Affinity::Downstream, 1.0).x0 as f32;
+        assert!(x >= prev_x - 1e-3, "line 2 caret x must not regress at byte {byte}: {x} < {prev_x}");
+        prev_x = x;
+    }
 }

@@ -181,7 +181,21 @@ impl Host {
     }
 
     pub(in crate::window) fn run_on_ready(&mut self) {
-        self.hooks.run_ready(&self.native_handle);
+        if self.app.rt().panic_recovery_enabled() {
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.hooks.run_ready(&self.native_handle);
+            })) {
+                let mut caught = Some(payload);
+                self.app.with_driver(&mut |core, driver| {
+                    if let Some(payload) = caught.take() {
+                        core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+                    }
+                });
+                if let Some(w) = &self.win { w.window.request_redraw(); }
+            }
+        } else {
+            self.hooks.run_ready(&self.native_handle);
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.wayland_drop_ready();
@@ -286,6 +300,20 @@ impl Host {
         }
     }
 
+    /// Wayland without data-control (GNOME): holds the display's `wl_data_device` for the clipboard
+    /// (`clipboard::wayland`) from `announce_created`, before the first frame and focus, which
+    /// brings the selection. An `x11` build with `DISPLAY` keeps X11's clipboard.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::window) fn hold_wayland_clipboard(&mut self) {
+        if !self.wayland || (cfg!(x11) && std::env::var_os("DISPLAY").is_some()) { return; }
+        let Some(w) = self.win.as_mut().filter(|w| w.native.clipboard_hold.is_none()) else { return };
+        let handle = self.native_handle.clone();
+        w.native.clipboard_hold = crate::platform::wayland::drop::hold_clipboard(
+            &w.window,
+            std::sync::Arc::new(move || handle.send(|_| crate::window::WakeEvent::FileDrop)),
+        );
+    }
+
     /// Wayland: attaches the shared unwatched per-seat input serial listener after frame 1 so
     /// in-app `open()` / `focus()` can request an `xdg_activation_v1` token with the triggering
     /// input serial and requesting `wl_surface`, even when primary selection or drag-out is absent.
@@ -319,6 +347,7 @@ impl Host {
         let key = {
             let rt = self.app.rt();
             let active_drag = rt.has_active_drag_out()
+                || rt.has_pending_drop_finish()
                 || self.win.as_ref().is_some_and(|w| crate::platform::wayland::drop::has_active_drag(&w.window));
             crate::platform::wayland::drop::binding::SyncKey {
                 commit: rt.commit_generation(),
@@ -450,8 +479,15 @@ impl Host {
         if let Some(monitor) = crate::overlay::monitor_at(event_loop, &request.display, request.pointer) {
             let scale = monitor.scale_factor();
             let area = monitor.size();
-            let rect = crate::overlay::options::local_rect(crate::windows::PlaceRequest::at(self.app.rt().window_viewport()), Some(request.placement),
-                (area.width as f32 / scale as f32, area.height as f32 / scale as f32));
+            let origin = monitor.position();
+            let display = ((origin.x, origin.y), (area.width, area.height));
+            let local_pointer = crate::overlay::pointer_in_work_area(display, display, scale, request.pointer);
+            let rect = crate::overlay::options::local_rect_with_pointer(
+                crate::windows::PlaceRequest::at(self.app.rt().window_viewport()),
+                Some(request.placement),
+                (area.width as f32 / scale as f32, area.height as f32 / scale as f32),
+                local_pointer,
+            );
             let origin = monitor.position();
             let applied = chrome::request_inner_size(&w.window, (rect[2], rect[3]));
             w.window.set_outer_position(PhysicalPosition::new(origin.x + (f64::from(rect[0]) * scale).round() as i32,
@@ -610,13 +646,13 @@ impl Host {
             let border_h = outer.height.saturating_sub(inner.height) as f32;
             let visible = monitor.as_ref().map(|m| {
                 let fallback = ((m.position().x, m.position().y), (m.size().width, m.size().height));
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                #[cfg(x11)]
                 let ((vx, vy), (vw, vh)) = if self.wayland {
                     fallback
                 } else {
                     crate::platform::x11::wm_state::work_area(fallback.0, fallback.1).unwrap_or(fallback)
                 };
-                #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+                #[cfg(not(x11))]
                 let ((vx, vy), (vw, vh)) = fallback;
                 [vx as f32, vy as f32, vw as f32, vh as f32]
             });
@@ -672,9 +708,10 @@ impl Host {
     /// surface size changed.
     #[cfg(target_os = "macos")]
     fn sync_surface_size(&mut self) -> bool {
-        let (Some(w), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) else { return false };
+        let Some(w) = self.win.as_mut() else { return false };
+        let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();
-        let resized = w.resize_surface(Some(&**gpu), size);
+        let resized = w.resize_surface(gpu, size);
         let scale = w.window.scale_factor() as f32;
         self.app.rt_mut().set_viewport((size.width as f32 / scale, size.height as f32 / scale), scale);
         resized
@@ -694,7 +731,8 @@ impl Host {
             // moves from the next frame.
             let resting = self.idle;
             let moving = FrameMove::moving(&self.frame_move);
-            let (Some(w), Some((gpu, ..))) = (self.win.as_mut(), self.gpu.as_ref()) else { return };
+            let Some(w) = self.win.as_mut() else { return };
+            let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
             w.present_with_transaction(moving);
             if resting { return; }
             let Some(FrameMove::Moving { anim, origin }) = self.frame_move.as_mut() else { return };
@@ -712,7 +750,7 @@ impl Host {
             let rt = self.app.rt_mut();
             sync_chrome_core(rt, w, self.chrome, self.titlebar);
             let size = w.window.inner_size();
-            w.resize_surface(Some(&**gpu), size);
+            w.resize_surface(gpu, size);
             let scale = w.window.scale_factor() as f32;
             rt.step_viewport((size.width as f32 / scale, size.height as f32 / scale), scale);
             // In this frame's layout, not the next one when `Moved` arrives.

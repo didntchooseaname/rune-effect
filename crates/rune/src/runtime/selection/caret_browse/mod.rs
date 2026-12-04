@@ -296,7 +296,7 @@ impl RuntimeCore {
     ) -> Option<[f32; 4]> {
         let n = &nodes[i];
         let spec = n.text.as_ref()?;
-        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
         let y = t[1] + self.stack_row_dy(nodes, i);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];
@@ -410,7 +410,7 @@ impl RuntimeCore {
             one.live_only();
             return true;
         }
-        let Some((mov, shift)) = crate::edit::classify_caret_key(ev, cfg!(target_os = "macos"), false) else {
+        let Some((mov, shift)) = crate::edit::classify_caret_key(ev, cfg!(any(target_os = "macos", target_os = "ios")), false) else {
             return false;
         };
         self.move_selection_in_host(app, host, mov, shift, pending::Scope::FocusedCaretHost, one)
@@ -425,7 +425,7 @@ impl RuntimeCore {
         if self.focused_input().is_some() {
             return false;
         }
-        let Some((mov, true)) = crate::edit::classify_caret_key(ev, cfg!(target_os = "macos"), false) else {
+        let Some((mov, true)) = crate::edit::classify_caret_key(ev, cfg!(any(target_os = "macos", target_os = "ios")), false) else {
             return false;
         };
         if !self.has_nonempty_selection() && !self.edit.selectable.phase.keyboard_extended() {

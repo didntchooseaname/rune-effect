@@ -214,7 +214,13 @@ impl TextSystem {
     pub(crate) fn push_glyph(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
         #[cfg(target_arch = "wasm32")]
         if crate::fonts::platform_face::is(&face.font) {
+            if let Some(effect) = self.glyph_effect {
+                return self.push_platform_effect_glyph(face, glyph, at, k, ink, byte, effect, out);
+            }
             return self.push_platform_glyph(face, glyph, at, k, ink, byte, out);
+        }
+        if let Some(effect) = self.glyph_effect {
+            return self.push_effect_glyph(face, coords, glyph, at, k, ink, byte, effect, out);
         }
         if self.emit == outline::Emit::Outline && let Some(placed) = self.push_outline(face, coords, glyph, at, k, ink, byte, out) {
             return placed;
@@ -272,25 +278,31 @@ impl TextSystem {
                 if windfoil && let Some(placed) = self.cached_mask(&key, face) {
                     return landed(placed, out);
                 }
-                let Some(font_ref) = FontRef::from_index(font.data.as_ref(), font.index as usize) else {
+                let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
                     return Placed::Other;
                 };
                 // A colour glyph an earlier launch saved: no paint.
-                let color_font = [*b"COLR", *b"CBDT", *b"sbix"].iter().any(|t| font_ref.table(swash::tag_from_bytes(t)).is_some());
+                let has_table = |t: &[u8; 4]| font_ref.table_data(skrifa::Tag::new(t)).is_some();
+                let has_colr = has_table(b"COLR");
+                let has_bitmap = has_table(b"CBDT") || has_table(b"sbix");
+                let color_font = has_colr || has_bitmap;
                 if color_font && let Some((pixels, at)) = self.cached_color(&color_key, face) {
                     out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));
                     return Placed::Other;
                 }
-                let mut scaler = self
-                    .scale_cx
-                    .builder(font_ref)
-                    .size(font_size)
-                    .hint(false)
-                    .normalized_coords(coords.iter().copied())
-                    .build();
-                // COLR v1 first (Windows 11's emoji, COLR v1 Noto Color Emoji), then swash's COLR v0 and bitmaps.
-                let v1 = if scaler.has_color_outlines() { crate::raster::colr::rasterize(font.data.as_ref(), font.index, glyph, font_size, coords) } else { None };
-                if let Some((pixels, at)) = v1.or_else(|| rasterize_color(&mut scaler, glyph as u16)) {
+                // COLR v1 / v0 first, then embedded colour bitmaps (`sbix` / `CBDT`), and last
+                // an embedded `sbix` image only the platform's text system decodes (iOS's `emjc`
+                // emoji). A font without bitmaps is asked nothing more.
+                let color_image = if has_colr {
+                    crate::raster::colr::rasterize(&font_ref, glyph, font_size, coords)
+                } else {
+                    None
+                }.or_else(|| {
+                    has_bitmap.then(|| crate::raster::bitmap::rasterize_color(&font_ref, glyph, font_size)).flatten()
+                }).or_else(|| {
+                    has_bitmap.then(|| crate::raster::color_glyph::platform(&mut self.color_faces, font, &font_ref, glyph, font_size)).flatten()
+                });
+                if let Some((pixels, at)) = color_image {
                     out.push(self.add_color_glyph(color_key, face, pixels, at).quad(gx, gy, glide, ink, byte));
                     return Placed::Other;
                 }
@@ -304,7 +316,7 @@ impl TextSystem {
                 let (phase_x, shift_y) = (subpx as f32 / coretext_match::PHASES, subpy as f32 / GLIDE_PHASES as f32);
                 #[cfg(target_os = "windows")]
                 let placed = (direct_write && !face.bold).then(|| self.windows.rasterize(&mut self.atlas, &windows::Job {
-                    font: font_ref, blob: &font.data, key: (key.font, key.index, key.coords), coords, glyph: glyph as u16, ppem: font_size,
+                    font: &font_ref, blob: &font.data, key: (key.font, key.index, key.coords), coords, glyph: glyph as u16, ppem: font_size,
                     phase_x, shift_y, skew, lum: gamma, lcd: self.smoothing == FontSmoothing::ClearType,
                 })).flatten();
                 #[cfg(not(target_os = "windows"))]
@@ -314,7 +326,7 @@ impl TextSystem {
                     // Off Windfoil, synthetic bold draws from Skia's stroked outline, through its text gamma.
                     None if face.bold => {
                         let lum = direct_write.then_some(gamma);
-                        match synthetic_bold::mask(&mut self.scale_cx, font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew) {
+                        match synthetic_bold::mask(&font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew) {
                             Some((mut data, at)) if at.width > 0 && at.height > 0 && data.iter().any(|&c| c != 0) => {
                                 if let Some(lum) = lum {
                                     let table = windows::skia_gamma::table(lum);
@@ -328,8 +340,8 @@ impl TextSystem {
                             _ => Rasterized::Empty,
                         }
                     }
-                    None => self.apple.rasterize(&mut self.scale_cx, &mut self.atlas, macos::smoothing::Job {
-                        font: font_ref, key: (key.font, key.index, key.coords), coords, glyph: glyph as u16, ppem: font_size,
+                    None => self.apple.rasterize(&mut self.atlas, macos::smoothing::Job {
+                        font: &font_ref, key: (key.font, key.index, key.coords), coords, glyph: glyph as u16, ppem: font_size,
                         phase_x, shift_y, radius, skew,
                     }),
                 };
@@ -357,7 +369,7 @@ impl TextSystem {
 
     /// Keeps colour glyph `key`'s image, painted now or saved by an earlier launch, and notes its
     /// font so the cross-launch cache can name it by its bytes.
-    fn add_color_glyph(&mut self, key: GlyphKey, face: &Face, pixels: rune_image::pixels::Pixels, at: swash::zeno::Placement) -> ColorGlyph {
+    fn add_color_glyph(&mut self, key: GlyphKey, face: &Face, pixels: rune_image::pixels::Pixels, at: zeno::Placement) -> ColorGlyph {
         self.note_mask_font(face);
         self.color_bytes = self.color_bytes.saturating_add((at.width as usize) * (at.height as usize) * 4);
         self.color_pixels.push(pixels);

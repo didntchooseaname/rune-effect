@@ -4,6 +4,28 @@ use super::*;
 
 #[allow(dead_code)]
 impl<S: 'static> Runtime<S> {
+    /// The key of the window hosting this runtime, matching [`Cx::window_key`] and
+    /// [`Tx::window_key`]. Returns `None` for a standalone headless `Runtime` unless set with
+    /// [`Self::set_window_key`].
+    #[inline(always)]
+    pub fn window_key(&self) -> Option<&str> { self.core().window_key() }
+
+    /// Sets what [`Cx::window_key`] and [`Tx::window_key`] report in headless tests, marking the
+    /// view and its memos dirty when it changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(cx.window_key().unwrap_or("none"))
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.set_window_key(Some("panel-1"));
+    /// rt.frame(0.0);
+    /// assert!(rt.find("panel-1").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn set_window_key(&mut self, key: Option<&str>) { self.core_mut().set_window_key(key); }
+
     #[inline(always)]
     pub fn set_system_dark(&mut self, dark: bool) { self.core_mut().set_system_dark(dark); }
 
@@ -139,6 +161,16 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn set_tab_visits_controls(&mut self, on: bool) { self.core_mut().set_tab_visits_controls(on); }
+
+    /// Whether pop-up and text-field menus route to
+    /// [`App::on_popup_menu`](crate::App::on_popup_menu) /
+    /// [`App::on_field_menu`](crate::App::on_field_menu) on macOS and Windows too (default `false`).
+    #[inline(always)]
+    pub fn in_window_popup_menus(&self) -> bool { self.core().in_window_popup_menus() }
+
+    /// Configures [`App::in_window_popup_menus`](crate::App::in_window_popup_menus) on this runtime.
+    #[inline(always)]
+    pub fn set_in_window_popup_menus(&mut self, enabled: bool) { self.core_mut().set_in_window_popup_menus(enabled); }
 
     #[inline(always)]
     pub fn set_system_contrast(&mut self, contrast: Option<crate::SystemContrast>) { self.core_mut().set_system_contrast(contrast); }
@@ -291,6 +323,30 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn emoji_family(&self) -> Option<&str> { self.core().emoji_family() }
+
+    /// Sets or clears a per-script fallback font family across every runtime on this thread
+    /// (matching [`Tx::set_script_fallback`](crate::Tx::set_script_fallback)).
+    #[inline(always)]
+    pub fn set_script_fallback(&mut self, script: impl Into<crate::ScriptTag>, family: Option<&str>) {
+        self.core_mut().set_script_fallback(script, family);
+    }
+
+    /// Replaces the entire per-script fallback font map across every runtime on this thread
+    /// (matching [`Tx::set_script_fallbacks`](crate::Tx::set_script_fallbacks)).
+    #[inline(always)]
+    pub fn set_script_fallbacks<T, F>(&mut self, entries: impl IntoIterator<Item = (T, F)>)
+    where
+        T: Into<crate::ScriptTag>,
+        F: AsRef<str>,
+    {
+        self.core_mut().set_script_fallback_map(crate::text::build_script_map(entries));
+    }
+
+    /// Registered fallback family names for ISO 15924 `script` on this runtime (empty when none).
+    #[inline(always)]
+    pub fn script_fallback(&self, script: impl Into<crate::ScriptTag>) -> &[String] {
+        self.core().script_fallback(script)
+    }
 
     #[inline(always)]
     pub(crate) fn follow_font_families(&mut self) -> bool { self.core_mut().follow_font_families() }

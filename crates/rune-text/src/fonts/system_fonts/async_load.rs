@@ -16,27 +16,15 @@ use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Weak;
 
-use parley::fontique::{Blob, FallbackKey, Script};
+use parley::fontique::Blob;
 
 use crate::TextSystem;
 use crate::fonts::fallback;
 
 use super::{
-    SYMBOL_FAMILIES, load_preloaded, present_families, register_system_cjk_ids,
+    SYMBOL_FAMILIES, load_preloaded, present_families, shared_primary_family_ids,
     system_fonts_enabled,
 };
-
-fn register_system_cjk_preloaded(
-    collection: &mut parley::fontique::Collection,
-    aliases: &mut crate::fonts::aliases::FamilyAliases,
-    loaded: &mut super::LoadedFiles,
-    entries: Vec<PreloadedFont>,
-    families: (&str, &str),
-    all: &mut Vec<parley::fontique::FamilyId>,
-) {
-    let added = load_preloaded(collection, aliases, loaded, entries);
-    register_system_cjk_ids(collection, aliases, added, families, all);
-}
 
 impl TextSystem {
     #[cfg_attr(not(all(unix, not(target_vendor = "apple"))), allow(dead_code))]
@@ -48,51 +36,56 @@ impl TextSystem {
         self.finish_fallback_emoji(family, added);
     }
 
-    pub(super) fn add_symbol_entries(&mut self, entries: Vec<PreloadedFont>) {
+    pub(crate) fn add_symbol_entries(&mut self, entries: Vec<PreloadedFont>) {
         let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
         self.register_symbol_family_ids(added);
     }
 
-    pub(super) fn register_script_entries(&mut self, index: usize, entries: Vec<PreloadedFont>) -> bool {
+    pub(crate) fn register_script_entries(&mut self, index: usize, entries: Vec<PreloadedFont>) -> bool {
         let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
         if added.is_empty() {
             return false;
         }
         let fonts = &fallback::SCRIPT_FONTS[index];
-        if matches!(fonts.script, b"Arab" | b"Hebr") {
-            self.font_cx.collection.append_fallbacks(
-                FallbackKey::new(Script::from_bytes(*b"Latn"), None),
-                added.iter().copied(),
-            );
-        }
-        self.font_cx.collection.append_fallbacks(
-            FallbackKey::new(Script::from_bytes(*fonts.script), None),
-            added.into_iter(),
-        );
+        self.append_script_fallbacks(fonts.script, &added);
         true
     }
 
-    pub(super) fn register_cjk_entries(&mut self, entries: Vec<PreloadedFont>) -> bool {
-        let families = (self.families.0.clone(), self.families.1.clone());
-        let prev = self.fallbacks.cjk_families.len();
-        register_system_cjk_preloaded(
+    pub(crate) fn register_cjk_entries(&mut self, entries: Vec<PreloadedFont>) -> bool {
+        let added = load_preloaded(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             &mut self.font_files,
             entries,
-            (&families.0, &families.1),
-            &mut self.fallbacks.cjk_families,
         );
-        self.sync_system_cjk_from(prev)
+        self.record_system_cjk_ids(added)
     }
 
-    pub(super) fn sync_system_cjk_from(&mut self, prev: usize) -> bool {
-        for &id in &self.fallbacks.cjk_families[prev..] {
+    pub(super) fn record_system_cjk_ids(&mut self, added: Vec<parley::fontique::FamilyId>) -> bool {
+        for &id in &added {
             if !self.fallbacks.system_cjk.contains(&id) {
                 self.fallbacks.system_cjk.push(id);
             }
         }
-        self.fallbacks.cjk_families.len() > prev
+        let shared_primary = shared_primary_family_ids(
+            &mut self.font_cx.collection,
+            &self.family_aliases,
+            &self.families.0,
+            &self.families.1,
+        );
+        let prev = self.fallbacks.cjk_families.len();
+        for id in added {
+            if !shared_primary.contains(&id) && !self.fallbacks.cjk_families.contains(&id) {
+                self.fallbacks.cjk_families.push(id);
+            }
+        }
+        if self.fallbacks.cjk_families.len() > prev {
+            let cjk = self.fallbacks.cjk_families.clone();
+            self.register_cjk_fallbacks(&cjk);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -112,7 +105,7 @@ pub(super) enum SlotLoadState {
     Loaded,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 pub(super) const WINDOWS_TEXT_SYMBOLS: [&str; 4] = ["Segoe UI", "Arial", "Times New Roman", "Segoe UI Symbol"];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -135,12 +128,20 @@ pub(super) enum FallbackJob {
     Cjk {
         chars: Vec<char>,
         locale: Option<String>,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        msyh_weights: super::windows_fast_path::MsyhWeights,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_fonts_dir: Option<PathBuf>,
     },
     MissingChars {
         chars: Vec<char>,
         locale: Option<String>,
-        #[cfg(windows)]
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         windows_text_symbols: bool,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_segoe_styles: super::windows_fast_path::SegoeStyles,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_fonts_dir: Option<PathBuf>,
     },
     SystemMono,
     InstalledFamily {
@@ -148,7 +149,7 @@ pub(super) enum FallbackJob {
     },
 }
 
-pub(super) type PreloadedFont = (PathBuf, Blob<u8>);
+pub(crate) type PreloadedFont = (PathBuf, Blob<u8>);
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) enum FallbackResult {
@@ -172,11 +173,21 @@ pub(super) enum FallbackResult {
     },
     Cjk {
         entries: Vec<PreloadedFont>,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        msyh_entries: Vec<PreloadedFont>,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        msyh_weights: super::windows_fast_path::MsyhWeights,
     },
     MissingChars {
         entries: Vec<PreloadedFont>,
-        #[cfg(windows)]
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         windows_text_entries: Option<Vec<PreloadedFont>>,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_text_symbols_checked: bool,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_segoe_entries: Vec<PreloadedFont>,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        windows_segoe_styles: super::windows_fast_path::SegoeStyles,
     },
     SystemMono {
         preferred_family: Option<String>,
@@ -479,29 +490,70 @@ fn run_job(job: FallbackJob) -> FallbackResult {
                 mono_entries,
             }
         }
-        FallbackJob::Cjk { chars, locale } => {
-            let files = platform::fallback_family_files(&chars, locale.as_deref())
-                .into_iter()
-                .take(16);
-            FallbackResult::Cjk {
-                entries: blobs::preload_paths(files),
+        FallbackJob::Cjk {
+            chars,
+            locale,
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            msyh_weights,
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            windows_fonts_dir,
+        } => {
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            {
+                let (entries, msyh_entries, msyh_weights) =
+                    super::windows_fast_path::run_windows_cjk_job(
+                        windows_fonts_dir.as_deref(),
+                        chars,
+                        locale.as_deref(),
+                        msyh_weights,
+                    );
+                FallbackResult::Cjk { entries, msyh_entries, msyh_weights }
+            }
+            #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+            {
+                let files = platform::fallback_family_files(&chars, locale.as_deref())
+                    .into_iter()
+                    .take(16);
+                FallbackResult::Cjk { entries: blobs::preload_paths(files) }
             }
         }
         FallbackJob::MissingChars {
             chars,
             locale,
-            #[cfg(windows)]
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
             windows_text_symbols,
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            windows_segoe_styles,
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            windows_fonts_dir,
         } => {
-            #[cfg(windows)]
-            let windows_text_entries = windows_text_symbols.then(|| {
-                blobs::preload_paths(platform::family_files(&WINDOWS_TEXT_SYMBOLS))
-            });
-            let entries = blobs::preload_paths(platform::fallback_family_files(&chars, locale.as_deref()));
-            FallbackResult::MissingChars {
-                entries,
-                #[cfg(windows)]
-                windows_text_entries,
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+            {
+                let (
+                    entries,
+                    windows_text_entries,
+                    windows_text_symbols_checked,
+                    windows_segoe_entries,
+                    windows_segoe_styles,
+                ) = super::windows_fast_path::run_windows_missing_chars_job(
+                    windows_fonts_dir.as_deref(),
+                    chars,
+                    locale.as_deref(),
+                    windows_text_symbols,
+                    windows_segoe_styles,
+                );
+                FallbackResult::MissingChars {
+                    entries,
+                    windows_text_entries,
+                    windows_text_symbols_checked,
+                    windows_segoe_entries,
+                    windows_segoe_styles,
+                }
+            }
+            #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+            {
+                let entries = blobs::preload_paths(platform::fallback_family_files(&chars, locale.as_deref()));
+                FallbackResult::MissingChars { entries }
             }
         }
         FallbackJob::SystemMono => {
@@ -655,27 +707,54 @@ impl TextSystem {
                 }
                 changed || self.font_files.len() > files_before
             }
-            FallbackResult::Cjk { entries } => {
-                self.register_cjk_entries(entries) || self.font_files.len() > files_before
+            FallbackResult::Cjk {
+                entries,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                msyh_entries,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                msyh_weights,
+            } => {
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                let msyh_changed = if !msyh_weights.is_empty() {
+                    self.register_msyh_entries(msyh_entries, msyh_weights)
+                } else {
+                    false
+                };
+                #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+                let msyh_changed = false;
+                let dw_changed = !entries.is_empty() && self.register_cjk_entries(entries);
+                msyh_changed || dw_changed || self.font_files.len() > files_before
             }
             FallbackResult::MissingChars {
                 entries,
-                #[cfg(windows)]
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                 windows_text_entries,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_text_symbols_checked,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_segoe_entries,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_segoe_styles,
             } => {
-                let sym_before = self.symbol_families.len();
-                #[cfg(windows)]
-                if let Some(text_entries) = windows_text_entries {
-                    self.add_symbol_entries(text_entries);
-                    let (mut text, rest): (Vec<_>, Vec<_>) = self
-                        .symbol_families
-                        .drain(..)
-                        .partition(|f| WINDOWS_TEXT_SYMBOLS.contains(f));
-                    text.sort_by_key(|f| WINDOWS_TEXT_SYMBOLS.iter().position(|n| n == f));
-                    self.symbol_families = text.into_iter().chain(rest).collect();
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                {
+                    self.apply_windows_missing_result(
+                        entries,
+                        windows_text_entries,
+                        windows_text_symbols_checked,
+                        windows_segoe_entries,
+                        windows_segoe_styles,
+                        files_before,
+                    )
                 }
-                self.add_symbol_entries(entries);
-                self.symbol_families.len() > sym_before || self.font_files.len() > files_before
+                #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
+                {
+                    let sym_before = self.symbol_families.len();
+                    if !entries.is_empty() {
+                        self.add_symbol_entries(entries);
+                    }
+                    self.symbol_families.len() > sym_before || self.font_files.len() > files_before
+                }
             }
             FallbackResult::SystemMono {
                 preferred_family,
