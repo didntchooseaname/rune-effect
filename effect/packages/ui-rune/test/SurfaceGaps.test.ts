@@ -214,6 +214,81 @@ describe("the rest of Rune's surface", () => {
     }).pipe(Effect.scoped))
 })
 
+const AudioMessage = UiSchema.TaggedEnum({
+  PressedOpen: {},
+  PressedPush: {},
+  PressedRead: {},
+  PressedClose: {},
+  Answered: { value: Schema.String }
+})
+
+const Audio = Rune.component({ name: "Audio", model: Schema.Array(Schema.String), message: AudioMessage }).make({
+  init: () => [],
+  update: {
+    PressedOpen: ($) =>
+      $.run(
+        RuneContent.openAudioOutput(
+          { format: "i16", silent: true },
+          (o) => AudioMessage.Answered({ value: o._tag === "Done" ? `open:${o.value.handle}` : o.message })
+        )
+      ),
+    PressedPush: ($) =>
+      $.run(
+        RuneContent.pushAudio(
+          1,
+          new Uint8Array(8),
+          (o) => AudioMessage.Answered({ value: o._tag === "Done" ? `push:${o.value.accepted}` : o.message })
+        )
+      ),
+    PressedRead: ($) =>
+      $.run(
+        RuneContent.readAudio(
+          2,
+          (o) => AudioMessage.Answered({ value: o._tag === "Done" ? `read:${Array.from(o.value.samples).join(",")}` : o.message }),
+          2
+        )
+      ),
+    PressedClose: ($) => $.run(RuneContent.closeAudio(1, (r) => AudioMessage.Answered({ value: `close:${r.found}` }))),
+    Answered: ($, m) => [...$.model, m.value]
+  },
+  view: (h, log) =>
+    h.col.children(
+      h.row.style({ id: "open" }).on("press", AudioMessage.PressedOpen()),
+      h.row.style({ id: "push" }).on("press", AudioMessage.PressedPush()),
+      h.row.style({ id: "read" }).on("press", AudioMessage.PressedRead()),
+      h.row.style({ id: "close" }).on("press", AudioMessage.PressedClose()),
+      h.text.style({ id: "log" }).children(log.join(" "))
+    )
+})
+
+describe("audio streams", () => {
+  it.effect("open, push, read and close through content calls", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Audio, {})
+      t.answerContent((op) => {
+        switch (op) {
+          case "audioOpen":
+            return { handle: 1, sampleRate: 48000, channels: 2, backend: "silent" }
+          case "audioPush":
+            return { accepted: 8, free: 1024 }
+          case "audioRead":
+            return { samples: new Uint8Array(new Float32Array([0.5, -0.25]).buffer), level: 0.1, dropped: 0 }
+          default:
+            return null
+        }
+      })
+      for (const id of ["open", "push", "read", "close"]) yield* t.press(id)
+      expect(t.text("log")).toBe("open:1 push:8 read:0.5,-0.25 close:true")
+      const calls = t.ops.filter(([op]) => op === "content").map(([, name, node, args]) => [name, node, args])
+      expect(calls).toEqual([
+        ["audioOpen", -1, { format: "i16", silent: true }],
+        ["audioPush", -1, { handle: 1, bytes: new Uint8Array(8) }],
+        ["audioRead", -1, { handle: 2, max: 2 }],
+        ["audioClose", -1, { handle: 1 }]
+      ])
+    }).pipe(Effect.scoped))
+})
+
 describe("the new calls on the web transport", () => {
   it.effect("go through the module's content export", () =>
     Effect.gen(function*() {

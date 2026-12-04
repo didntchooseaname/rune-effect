@@ -32,6 +32,10 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
         "seek" => node(id).and_then(|id| super::media::seek(&mut ui.content, id, &args)),
         #[cfg(feature = "media")]
         "recordStart" | "recordStop" | "recordCancel" | "recordStatus" => return super::recording::run(&mut ui.content, &op, &args, done),
+        #[cfg(feature = "media")]
+        "audioOpen" | "audioInputOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
+            return super::pcm::run(&mut ui.content.pcm, &op, &args, done);
+        }
         #[cfg(feature = "kit")]
         "find" => super::search::find(&args),
         #[cfg(feature = "kit")]

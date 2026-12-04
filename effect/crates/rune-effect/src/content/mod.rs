@@ -22,6 +22,8 @@ mod markdown;
 mod media;
 #[cfg(feature = "mermaid")]
 mod mermaid;
+#[cfg(feature = "media")]
+mod pcm;
 #[cfg(feature = "kit")]
 mod preview;
 #[cfg(feature = "media")]
@@ -144,6 +146,8 @@ pub(crate) struct Content {
     pub(crate) markdown: markdown::Shared,
     #[cfg(feature = "media")]
     recording: recording::Recording,
+    #[cfg(feature = "media")]
+    pcm: pcm::Pcm,
 }
 
 /// What a lens reads for a node that is gone: rows still mounted can ask once after it's freed.
