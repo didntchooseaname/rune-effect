@@ -25,8 +25,7 @@ const BenchModel = Schema.Struct({
   nextId: Schema.Number,
   seed: Schema.Number,
   mode: Mode,
-  value: Schema.Number,
-  first: Schema.Number
+  value: Schema.Number
 })
 type BenchModel = typeof BenchModel.Type
 
@@ -39,8 +38,7 @@ export const BenchMessage = UiSchema.TaggedEnum({
   Select: { id: Schema.Number },
   Remove: { id: Schema.Number },
   Show: { mode: Mode },
-  Slid: { value: Schema.Number },
-  Scrolled: { first: Schema.Number }
+  Slid: { value: Schema.Number }
 })
 type BenchMessage = typeof BenchMessage.Type
 
@@ -82,12 +80,12 @@ const table = (h: Rune.H<BenchMessage>, model: BenchModel) =>
     )
   )
 
-const list = (h: Rune.H<BenchMessage>, model: BenchModel) =>
+const list = (h: Rune.H<BenchMessage>) =>
   h.col.style({ grow: 1 }).children(
-    h.text.style({ id: "first" }).children(String(model.first)),
     VirtualList(h, {
-      props: { count: LIST_COUNT, itemSize: 24 },
-      onEmit: { Scrolled: ({ first }) => BenchMessage.Scrolled({ first }) },
+      // Exact sizes, and nothing listens to `Scrolled`: scrolling alone, not a view that
+      // follows it.
+      props: { count: LIST_COUNT, itemSize: 24, measure: false },
       view: (v) =>
         v.viewport(h.scroll.style({ id: "list", grow: 1 })).children(
           v.list(h.col).children(
@@ -124,7 +122,7 @@ const slider = (h: Rune.H<BenchMessage>, model: BenchModel) =>
   )
 
 export const Bench = Rune.component({ name: "Bench", model: BenchModel, message: BenchMessage }).make({
-  init: () => ({ rows: [], selected: 0, nextId: 1, seed: 42, mode: "table", value: 0, first: 0 }),
+  init: () => ({ rows: [], selected: 0, nextId: 1, seed: 42, mode: "table", value: 0 }),
   update: {
     Run: ($, { count }) => {
       const next = build($.model, count)
@@ -151,8 +149,7 @@ export const Bench = Rune.component({ name: "Bench", model: BenchModel, message:
     Select: ($, { id }) => $.evolve({ selected: () => id }),
     Remove: ($, { id }) => $.evolve({ rows: (rows) => rows.filter((row) => row.id !== id) }),
     Show: ($, { mode }) => $.evolve({ mode: () => mode }),
-    Slid: ($, { value }) => $.evolve({ value: () => value }),
-    Scrolled: ($, { first }) => (first === $.model.first ? $.model : $.evolve({ first: () => first }))
+    Slid: ($, { value }) => $.evolve({ value: () => value })
   },
   view: (h, model) =>
     h.col.style({ w: "full", h: "full", fill: "bg" }).children(
@@ -168,6 +165,6 @@ export const Bench = Rune.component({ name: "Bench", model: BenchModel, message:
         button(h, "show-slider", BenchMessage.Show({ mode: "slider" }))
       ),
       h.text.style({ id: "count" }).children(String(model.rows.length)),
-      model.mode === "table" ? table(h, model) : model.mode === "list" ? list(h, model) : slider(h, model)
+      model.mode === "table" ? table(h, model) : model.mode === "list" ? list(h) : slider(h, model)
     )
 })

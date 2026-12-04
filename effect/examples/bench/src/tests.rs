@@ -3,7 +3,7 @@ fn the_table_operations_leave_the_rows_they_promise() {
     for name in ["replace", "select", "swap", "remove", "append"] {
         let samples = super::samples(1, Some(name));
         assert_eq!(samples.len(), 1, "{name}");
-        assert_eq!(samples[0].times.len(), 1);
+        assert_eq!((samples[0].times.len(), samples[0].failed), (1, 0), "{name}");
     }
 }
 
