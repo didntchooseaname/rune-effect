@@ -71,7 +71,8 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
 | `view`, `col`, `row` | Flex containers (`view` and `col` stack vertically) |
 | `scroll` | Scrolling column (`scrollX`, `stickBottom`) |
 | `text`, `span` | A paragraph and styled runs inside it |
-| `input` | Single-line text field, controlled by `.value(...)` |
+| `input`, `textarea` | Single-line and growing multi-line fields (secure, spellchecked, IME), controlled by `.value(...)` and `.selection(...)` |
+| `icon`, `shape` | Icons and SVG, and drawn shapes |
 | `image` | A URL, path or bytes, with `fit` |
 | `spacer` | Flexible gap |
 | `window` | Draws its children in a window of their own while it is shown |
@@ -84,20 +85,23 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
 
 Style props, set with `.style({...})` and fully typed:
 
-| Group | Props |
+| Group | Props (examples) |
 | --- | --- |
-| Layout | `w` `h` (points, `"full"`, `"fit"`, `"40%"`), `minW` `maxW` `minH` `maxH`, `grow` `shrink` `aspect`, `pad` `px` `py` `pt` `pr` `pb` `pl`, `m` `mx` `my` `mt` `mr` `mb` `ml`, `gap` `align` `justify` `center` `wrap` `cols` |
-| Paint | `fill` `hover` `press` `border` `borderWidth` `radius` `opacity` `clip` `outline` `outlineWidth` |
-| Text | `color` `size` `weight` `lineHeight` `tracking` `mono` `italic` `noWrap` `truncate` `maxLines` `selectable` `textAlign` |
-| Accessibility | `role` `label` `help` `checked` `disabled` `selected` `focusable` |
-| Motion | `layout` `enter` `exit` (`"fade slide-up:12"`) `scale` `rotate` `pressScale` |
+| Layout | `w` `h` (points, `"full"`, `"fit"`, `"40%"`), min and max sizes, `grow` `shrink` `aspect`, padding and margin, `gap` `align` `alignSelf` `justify` `center` `wrap`, grids (`gridCols`, `gridPlace`, `gridCell`), `pin`, sticky edges (`stickyTop`, ...) |
+| Paint | `fill` `border` `borderWidth` `borderDash` `borderGradient` `radius` `gradient` `shadow` `clip` `outline` `opacity` |
+| Effects | `blur` `backdropBlur` `material` (system materials), WGSL `shader` with `shaderParams` |
+| Text | `color` `size` `weight` `mono` `italic` `maxLines` `truncate` `selectable` `textAlign` `justify` `highlights` `textCase` `textStroke` `textShadow` `textGradient`, rich `span`s with `underline` and `href` |
+| Interaction | `cursor` (every system cursor or a PNG), `hoverFill` `hoverBorder` `hoverGroup` `hoverDelays`, `gesture` |
+| Accessibility | `role` `label` `description` `help` `live` `actions` `checked` `disabled` `selected` and the rest of Rune's properties |
+| Focus and keys | `tabIndex` `focusRing` `focusWithinRing` `focusReturn` `focusFollows` `keyCapture` |
+| Motion | `layout` `enter` `exit` (`"fade slide-up:12"`) `spring` `loop` `matched` `enterDelay` `hoverTransition`, live `translate` `scale` `rotate` `opacity` |
 | Identity | `id`, the key headless tests find an element by |
 
 Colours are palette names that follow light and dark mode (`bg`, `card`, `card-border`, `text`, `text-secondary`, `separator`, `hover`, `press`, `accent`, ...) or `#rrggbb[aa]`.
 
-Events: `press`, `hover`, `focus`, `blur`, `keydown`, `contextmenu`, `layout`, `drag`, `drop`, `drophover` and `dragout` on every element; `input` and `submit` on fields; `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays; `link`, `select`, `toggle`, `sort`, `timeupdate`, `ended` and `error` on content; `window` on `window`.
+Events: `press`, `doublepress`, `middlepress`, `hover`, `pointermove`, `focus`, `blur`, `focuswithin`, `keydown`, `contextmenu`, `layout`, `drag`, `drop`, `drophover`, `dragout` and `action` on every element; `input`, `submit`, `select` and `paste` on fields; `rows` on virtual lists; `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays; `link`, `select`, `toggle`, `sort`, `timeupdate`, `ended` and `error` on content; `window` on `window`.
 
-Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
+Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `scrollToItem`, `act` (scroll to center or bottom, page, stop scrolling, select text, focus with a ring, ...), `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
 
 Desktop services, each a Command or Subscription with typed errors (`Unsupported` where a platform has no equivalent):
 
@@ -250,6 +254,7 @@ JavaScript runs only when the app's state changes. What moves every frame stays 
 | --- | --- |
 | Effect runtime in the embedded engine | Works |
 | Host, core elements, events, controlled inputs | Works |
+| Rune's element surface: 38 elements, 328 props, 34 events | Works |
 | Linux desktop | Works |
 | macOS and Windows desktop | Tests pass in CI |
 | Web (wasm) | Works with `bun run web` |
