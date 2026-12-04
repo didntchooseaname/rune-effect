@@ -41,6 +41,7 @@ impl Js {
         let engine = Engine::new(EngineOptions {
             clock: options.clock,
             locale: options.locale.clone(),
+            languages: options.languages.clone(),
             time_zone: options.time_zone.clone(),
             ..Default::default()
         })
@@ -172,6 +173,22 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
                 host_fn(move |ctx, _| {
                     let (promise, done) = h.promise(&ctx)?;
                     b.request(Request::Paste(done));
+                    Ok(promise.into_value())
+                }),
+            )?,
+        )?;
+    }
+    {
+        let (b, h) = (bridge.clone(), handle.clone());
+        rune.set(
+            "call",
+            Function::new(
+                ctx.clone(),
+                host_fn(move |ctx, args| {
+                    let (promise, done) = h.promise(&ctx)?;
+                    let op = args.0.first().and_then(|v| v.as_number()).unwrap_or(f64::NAN);
+                    let data = args.0.get(1).map(Data::from_js).unwrap_or_default();
+                    b.call(if op >= 0.0 && op.fract() == 0.0 { op as u32 } else { u32::MAX }, data, done);
                     Ok(promise.into_value())
                 }),
             )?,

@@ -3,6 +3,7 @@ import * as Component from "effect/ui/Component"
 import * as Renderer from "effect/ui/Renderer"
 import * as View from "effect/ui/View"
 import type { RuneNode } from "./internal/node.ts"
+import type { CallName } from "./internal/protocol.ts"
 
 export type { RuneNode } from "./internal/node.ts"
 
@@ -162,6 +163,42 @@ export interface Style {
   readonly form?: string | undefined
   /** What a named element submits: a string, one entry per string of an array, nothing when unset. */
   readonly formValue?: string | number | ReadonlyArray<string> | undefined
+  /** Files a drag starting on this element carries out to other apps (`dragout` tells how it ended). */
+  readonly dragFiles?: ReadonlyArray<string> | undefined
+}
+
+/** A native window's options: a `window` element's `window` style, or `RuneWindow.update`. */
+export interface WindowOptions {
+  readonly title?: string | undefined
+  /** The content size in points. */
+  readonly width?: number | undefined
+  readonly height?: number | undefined
+  readonly minWidth?: number | undefined
+  readonly minHeight?: number | undefined
+  readonly maxWidth?: number | undefined
+  readonly maxHeight?: number | undefined
+  /** The window's top-left in desktop points; centered without. */
+  readonly x?: number | undefined
+  readonly y?: number | undefined
+  readonly alwaysOnTop?: boolean | undefined
+  readonly fullScreen?: boolean | undefined
+  readonly maximized?: boolean | undefined
+  /** Set at open only. */
+  readonly resizable?: boolean | undefined
+  /** The system's frame and window controls; set at open only. */
+  readonly decorations?: boolean | undefined
+  /** A see-through window; set at open only. */
+  readonly transparent?: boolean | undefined
+  /** The system material behind the content (Windows 11: Mica and Acrylic; macOS: blur). */
+  readonly backdrop?: "none" | "mica" | "micaAlt" | "acrylic" | "blur" | undefined
+  readonly colorScheme?: "system" | "light" | "dark" | undefined
+  /** Keeps the display awake while the window shows. */
+  readonly keepAwake?: boolean | undefined
+}
+
+export interface WindowStyle extends Style {
+  /** Draws this element's children in a native window of their own while it is shown. */
+  readonly window?: WindowOptions | undefined
 }
 
 export interface TextStyle extends Style {
@@ -207,6 +244,7 @@ export interface TagStyleMap {
   readonly span: TextStyle
   readonly input: InputStyle
   readonly image: ImageStyle
+  readonly window: WindowStyle
 }
 
 export interface PressPayload {}
@@ -303,6 +341,36 @@ export interface PlacePayload {
   readonly align: "start" | "center" | "end"
 }
 
+/** What happened to a window: its `window` element hears it, and the main window's listeners. */
+export type WindowEventPayload =
+  & { readonly window: string }
+  & (
+    | { readonly type: "resize"; readonly width: number; readonly height: number }
+    | { readonly type: "scale"; readonly scale: number }
+    | { readonly type: "focus"; readonly focused: boolean }
+    | ({ readonly type: "placement" } & WindowPlacement)
+    /** The person asked to close it; `preventDefault` keeps it open. */
+    | { readonly type: "closerequest" }
+    | { readonly type: "close" }
+  )
+
+/** Where a window is: its top-left and content size in points, on a display of `scale`. */
+export interface WindowPlacement {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly scale: number
+  readonly maximized: boolean
+  readonly minimized: boolean
+  readonly fullScreen: boolean
+}
+
+/** How a drag out of the app ended. */
+export interface DragOutPayload {
+  readonly outcome: "copied" | "moved" | "linked" | "cancelled"
+}
+
 export interface Events {
   readonly press: PressPayload
   readonly hover: HoverPayload
@@ -319,6 +387,7 @@ export interface Events {
   readonly drop: DropPayload
   readonly drophover: DropHoverPayload
   readonly place: PlacePayload
+  readonly dragout: DragOutPayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
@@ -327,6 +396,7 @@ export type EventsOf<K extends string> = K extends "input" ? Events & {
   }
   : K extends "image" ? Events & { readonly load: LoadPayload }
   : K extends "span" ? {}
+  : K extends "window" ? Events & { readonly window: WindowEventPayload }
   : Events
 
 export interface Rect {
@@ -352,6 +422,10 @@ export class Host extends Context.Service<Host, {
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
+  /** Asks a host service; answers `{ ok }` or `{ error, message }`. */
+  readonly call: (op: CallName, args: unknown) => Promise<unknown>
+  /** The key of the window this root draws in: `main`, or a window of its own. */
+  readonly window: string
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {
@@ -453,7 +527,7 @@ export class TextElement<
   }
 }
 
-export const layoutTags = ["view", "row", "col", "scroll"] as const
+export const layoutTags = ["view", "row", "col", "scroll", "window"] as const
 export const textParents = ["text", "span"] as const
 export const voidTags = ["input", "spacer", "image"] as const
 

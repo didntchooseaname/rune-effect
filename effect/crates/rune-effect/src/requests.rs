@@ -19,6 +19,16 @@ pub(crate) enum Request {
     ScrollTo(NodeId, f32, f32, bool),
 }
 
+impl Request {
+    /// The element a request acts on, if any.
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        match self {
+            Request::Focus(id) | Request::ScrollIntoView(id) | Request::Measure(id, _) | Request::ScrollTo(id, ..) => Some(*id),
+            _ => None,
+        }
+    }
+}
+
 /// Tx calls that need the app's state type, picked when `view::<S>` first runs.
 pub(crate) struct Attach {
     measure: fn(&mut Tx, String, Completer),

@@ -45,6 +45,8 @@ pub struct EngineOptions {
     pub max_stack: usize,
     /// BCP 47 tag `Intl` and `navigator.language` default to.
     pub locale: String,
+    /// `navigator.languages`, most preferred first; `[locale]` when empty.
+    pub languages: Vec<String>,
     /// IANA zone or `±HH:MM` offset `Intl` defaults to; `None` reads `TZ`, then `/etc/localtime`.
     pub time_zone: Option<String>,
     pub log: Option<LogSink>,
@@ -59,6 +61,7 @@ impl Default for EngineOptions {
             memory_limit: 256 << 20,
             max_stack: 1 << 20,
             locale: "en-US".into(),
+            languages: Vec::new(),
             time_zone: None,
             log: None,
         }
@@ -88,6 +91,7 @@ pub(crate) struct Shared {
     interrupted: Cell<bool>,
     errors: RefCell<Vec<String>>,
     locale: String,
+    languages: Vec<String>,
 }
 
 impl Shared {
@@ -126,6 +130,7 @@ impl Engine {
             deadline: Cell::new(None),
             interrupted: Cell::new(false),
             errors: RefCell::new(Vec::new()),
+            languages: if options.languages.is_empty() { vec![options.locale.clone()] } else { options.languages },
             locale: options.locale,
         });
         let pending = Rc::new(Pending::default());

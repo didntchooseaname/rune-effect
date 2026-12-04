@@ -17,6 +17,7 @@ pub(crate) struct Bridge {
     /// `(event, payload) => answer bits` for window-level events.
     pub(crate) global: RefCell<Option<Callback>>,
     pub(crate) requests: RefCell<Vec<Request>>,
+    pub(crate) calls: RefCell<Vec<crate::system::Call>>,
 }
 
 fn id_of(n: f64) -> Option<NodeId> {
@@ -101,6 +102,14 @@ impl Bridge {
     pub(crate) fn scroll_to(&self, id: f64, x: f64, y: f64, smooth: bool) {
         if let Some(id) = id_of(id) {
             self.request(Request::ScrollTo(id, x as f32, y as f32, smooth));
+        }
+    }
+
+    /// Queues a host service call; an id that names none answers `unsupported`.
+    pub(crate) fn call(&self, op: u32, args: Data, done: Completer) {
+        match crate::protocol::Call::from_id(op) {
+            Some(op) => self.calls.borrow_mut().push(crate::system::Call { op, args, done }),
+            None => crate::system::fail(done, crate::system::Failure::Unsupported(format!("no host service {op}"))),
         }
     }
 

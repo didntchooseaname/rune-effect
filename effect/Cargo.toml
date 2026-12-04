@@ -11,6 +11,8 @@ repository = "https://github.com/didntchooseaname/rune-effect"
 [workspace.dependencies]
 # Rune from this fork (synced with anomalyco/rune by effect/tools/sync).
 rune = { path = "../crates/rune" }
+rune-i18n = { path = "../crates/rune-i18n" }
+rune-notify = { path = "../crates/rune-notify" }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "array-buffer", "classes", "properties", "macro", "loader"] }
 
 rune-effect = { path = "crates/rune-effect" }
