@@ -25,7 +25,7 @@ pub(crate) fn bundle(body: &str) -> &'static str {
          const el = (id, tag, parent, props, events) => {{\n\
            r.create(id, T[tag]);\n\
            for (const [k, v] of Object.entries(props)) r.prop(id, P[k], v);\n\
-           r.events(id, events.reduce((m, e) => m | (1 << E[e]), 0));\n\
+           r.events(id, events.reduce((m, e) => m + 2 ** E[e], 0));\n\
            r.insert(parent, id, -1);\n\
          }};\n\
          const png = new Uint8Array([{}]);\n\

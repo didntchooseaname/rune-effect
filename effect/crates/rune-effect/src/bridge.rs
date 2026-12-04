@@ -65,9 +65,9 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn events(&self, id: f64, mask: u32) {
+    pub(crate) fn events(&self, id: f64, mask: f64) {
         if let Some(id) = id_of(id) {
-            self.tree.borrow_mut().set_events(id, mask);
+            self.tree.borrow_mut().set_events(id, crate::protocol::mask_of(mask));
         }
     }
 

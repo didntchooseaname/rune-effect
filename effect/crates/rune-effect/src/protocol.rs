@@ -358,10 +358,19 @@ vocabulary! {
     }
 }
 
+/// The most events a vocabulary holds: a handler mask travels as a JavaScript number, whose
+/// integers are exact up to 2^53.
+pub const MAX_EVENTS: usize = 53;
+
 impl Event {
-    pub fn bit(self) -> u32 {
-        1 << self as u32
+    pub fn bit(self) -> u64 {
+        1 << self as u64
     }
+}
+
+/// An element's handler mask as the transport carries it: the sum of `2 ** id` over its events.
+pub fn mask_of(n: f64) -> u64 {
+    if n.is_finite() && n >= 0.0 && n < 2f64.powi(MAX_EVENTS as i32) { n as u64 } else { 0 }
 }
 
 pub mod answer {
@@ -383,7 +392,7 @@ pub fn protocol_ts() -> String {
     );
     table(&mut out, "tags", "Element tags by id.", Tag::ALL.iter().map(|t| t.name()));
     table(&mut out, "props", "Element props by id.", Prop::ALL.iter().map(|p| p.name()));
-    table(&mut out, "events", "Events by id (an element's handler mask sets bit `1 << id`).", Event::ALL.iter().map(|e| e.name()));
+    table(&mut out, "events", "Events by id (an element's handler mask adds `2 ** id`: the ids pass 31).", Event::ALL.iter().map(|e| e.name()));
     out.push_str(&format!(
         "/** Bits of a dispatch answer. */\nexport const answer = {{\n  handled: {},\n  prevented: {}\n}} as const\n\n\
          export type TagName = keyof typeof tags\nexport type PropName = keyof typeof props\nexport type EventName = keyof typeof events\n",
@@ -404,7 +413,9 @@ mod tests {
             assert_eq!(Prop::from_name(p.name()), Some(*p));
             assert_eq!(Prop::from_id(i as u32), Some(*p));
         }
-        assert!(Event::ALL.len() <= 32, "event masks are u32");
+        assert!(Event::ALL.len() <= MAX_EVENTS, "event masks are exact JavaScript integers");
+        assert_eq!(mask_of(2f64.powi(40) + 2.0), (1 << 40) | 2);
+        assert_eq!(mask_of(-1.0), 0);
     }
 
     #[test]

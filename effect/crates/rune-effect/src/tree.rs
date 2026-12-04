@@ -20,7 +20,7 @@ pub struct Node {
     pub children: Vec<NodeId>,
     pub props: Vec<(Prop, Data)>,
     pub unknown: Vec<(String, Data)>,
-    pub events: u32,
+    pub events: u64,
     pub version: u64,
 }
 
@@ -191,7 +191,7 @@ impl Tree {
         }
     }
 
-    pub fn set_events(&mut self, id: NodeId, mask: u32) {
+    pub fn set_events(&mut self, id: NodeId, mask: u64) {
         let Some(n) = self.nodes.get_mut(&id) else { return };
         if n.events != mask {
             n.events = mask;

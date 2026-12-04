@@ -304,7 +304,7 @@ export const props = {
   mirrorInRtl: 282,
 } as const
 
-/** Events by id (an element's handler mask sets bit `1 << id`). */
+/** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */
 export const events = {
   press: 0,
   hover: 1,

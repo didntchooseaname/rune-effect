@@ -4,6 +4,7 @@ export interface Transport {
   setText(id: number, text: string): void
   prop(id: number, prop: number, value: unknown): void
   propNamed(id: number, name: string, value: unknown): void
+  /** `mask` is the sum of `2 ** id` over the element's event ids, exact up to 53 events. */
   events(id: number, mask: number): void
   insert(parent: number, id: number, before: number): void
   remove(id: number): void

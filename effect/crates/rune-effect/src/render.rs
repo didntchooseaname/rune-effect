@@ -130,7 +130,7 @@ fn num(n: f32) -> Data {
 
 /// Events that report where things are: context menus, scrolling, layout, pointer moves,
 /// selections and dropped files.
-fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u32, tag: Tag) -> El {
+fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u64, tag: Tag) -> El {
     let has = |ev: Event| mask & ev.bit() != 0;
     if has(Event::ContextMenu) {
         e = e.on_secondary_press(move |s: &mut S, p: rune::PointerPress, tx: &mut Tx| {

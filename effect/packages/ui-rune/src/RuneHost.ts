@@ -127,10 +127,11 @@ export const makeHost = (transport: Transport): {
     nextOf: (n) => n.next,
     setEvents(n, handlers, dispatch, options) {
       n.events = { handlers, dispatch, options }
+      // A sum of powers of two rather than bits: event ids pass 31, and numbers stay exact to 2^53.
       let mask = 0
       for (const name in handlers) {
         const id = (eventIds as Record<string, number>)[name]
-        if (id !== undefined) mask |= 1 << id
+        if (id !== undefined) mask += 2 ** id
       }
       transport.events(n.id, mask)
     },
