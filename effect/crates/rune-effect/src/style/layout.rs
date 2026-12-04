@@ -1,6 +1,7 @@
-use rune::{Align, El, ScrollSpec};
+use rune::{Align, El, GridTrack, ScrollSpec};
 
 use rune_effect_js::Data;
+use super::values::{field, field_num, nums};
 use super::{Cx, Step, bad, flag, one_of, opt};
 use crate::protocol::Prop;
 
@@ -13,6 +14,8 @@ const LEFT: u8 = 8;
 pub(super) struct Pending {
     pad: Option<f32>,
     sides: u8,
+    gap: Option<f32>,
+    gaps: [Option<f32>; 2],
     center: bool,
     scroll_x: bool,
     stick_bottom: bool,
@@ -36,7 +39,28 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "[x, y]"),
         },
         Prop::Align => one_of(prop, v, &["start", "center", "end", "stretch"]),
-        Prop::Justify => one_of(prop, v, &["start", "center", "end", "between"]),
+        Prop::Justify => one_of(prop, v, &["start", "center", "end", "between", "around", "evenly"]),
+        Prop::AlignSelf => one_of(prop, v, &["auto", "start", "center", "end", "stretch"]),
+        Prop::GridCols => match v {
+            Data::List(l) if !l.is_empty() && l.len() <= 64 && l.iter().all(|t| track(t).is_some()) => Ok(()),
+            _ => bad(prop, v, "a list of tracks: points, \"<n>fr\" or { min, share }"),
+        },
+        Prop::GridPlace => match nums::<4>(v).or_else(|| nums::<2>(v).map(|[c, r]| [c, 1.0, r, 1.0])) {
+            Some(q) if q.iter().all(|n| *n >= 0.0) => Ok(()),
+            _ => bad(prop, v, "[column, row] or [column, columns, row, rows]"),
+        },
+        Prop::Pin => match v {
+            Data::Map(fields) if fields.iter().all(|(k, x)| matches!(&**k, "left" | "top" | "right" | "bottom") && (matches!(x, Data::Nil) || x.as_f32().is_some_and(|n| n.is_finite()))) => Ok(()),
+            _ => bad(prop, v, "{ left, top, right, bottom }"),
+        },
+        Prop::StuckFade => match nums::<2>(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "[lead, span]"),
+        },
+        Prop::WheelScrolls => match v {
+            Data::Str(_) => Ok(()),
+            _ => bad(prop, v, "an element id"),
+        },
         Prop::Side => one_of(prop, v, &["top", "bottom", "left", "right", "inline-start", "inline-end"]),
         Prop::AnchorAlign => one_of(prop, v, &["start", "center", "end"]),
         Prop::Dir => one_of(prop, v, &["ltr", "rtl", "auto"]),
@@ -49,7 +73,15 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Str(_) => Ok(()),
             _ => bad(prop, v, "an element id"),
         },
-        Prop::AnchorFit | Prop::Center | Prop::Wrap | Prop::ScrollX | Prop::StickBottom => flag(prop, v),
+        Prop::AnchorFit
+        | Prop::Center
+        | Prop::ScrollX
+        | Prop::StickBottom
+        | Prop::CenterY
+        | Prop::ScrollAnchor
+        | Prop::Hit
+        | Prop::RideTrailing
+        | Prop::Inert => flag(prop, v),
         _ => return None,
     })
 }
@@ -77,13 +109,11 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
         Prop::MaxW => opt(e, num, |e, n| e.max_w(n)),
         Prop::MaxH => opt(e, num, |e, n| e.max_h(n)),
         Prop::Grow => opt(e, num, |e, n| e.grow(n)),
-        Prop::Shrink => {
-            if num.unwrap_or(0.0) > 0.0 {
-                e.shrink()
-            } else {
-                e
-            }
-        }
+        Prop::Shrink => match num {
+            Some(1.0) => e.shrink(),
+            Some(n) if n > 0.0 => e.shrink_by(n),
+            _ => e,
+        },
         Prop::Aspect => opt(e, num.filter(|n| *n > 0.0), |e, n| e.aspect_ratio(n)),
         Prop::Pad => {
             p.pad = num;
@@ -120,7 +150,18 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
         Prop::Mr => opt(e, num, |e, n| e.mr(n)),
         Prop::Mb => opt(e, num, |e, n| e.mb(n)),
         Prop::Ml => opt(e, num, |e, n| e.ml(n)),
-        Prop::Gap => opt(e, num, |e, n| e.gap(n)),
+        Prop::Gap => {
+            p.gap = num;
+            e
+        }
+        Prop::RowGap => {
+            p.gaps[0] = num;
+            e
+        }
+        Prop::ColGap => {
+            p.gaps[1] = num;
+            e
+        }
         Prop::Align => match v.as_str() {
             Some("start") => e.items_start(),
             Some("center") => e.items_center(),
@@ -133,8 +174,59 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
             Some("center") => e.justify_center(),
             Some("end") => e.justify_end(),
             Some("between") => e.justify_between(),
+            Some("around") => e.justify_around(),
+            Some("evenly") => e.justify_evenly(),
             _ => e,
         },
+        Prop::AlignSelf => match v.as_str() {
+            Some("auto") => e.self_auto(),
+            Some("start") => e.self_start(),
+            Some("center") => e.self_center(),
+            Some("end") => e.self_end(),
+            Some("stretch") => e.self_stretch(),
+            _ => e,
+        },
+        Prop::CenterY if flag => e.center_y(),
+        Prop::AspectFit => opt(e, num.filter(|n| *n > 0.0), |e, n| e.aspect_fit(n)),
+        Prop::GridCols => match v {
+            Data::List(l) => e.grid_columns(&l.iter().filter_map(track).collect::<Vec<_>>()),
+            _ => e,
+        },
+        Prop::AutoFitCols => opt(e, num, |e, n| e.auto_fit_columns(n)),
+        Prop::AutoFillCols => opt(e, num, |e, n| e.auto_fill_columns(n)),
+        Prop::GridPlace => match nums::<4>(v).or_else(|| nums::<2>(v).map(|[c, r]| [c, 1.0, r, 1.0])) {
+            Some([c, cs, r, rs]) => e.grid_place(c as usize, cs as usize, r as usize, rs as usize),
+            None => e,
+        },
+        Prop::GridCell => opt(e, num.filter(|n| *n >= 0.0), |e, n| e.grid_cell(n as usize)),
+        Prop::Pin => {
+            let side = |k: &str| field_num(v, k);
+            if field(v, "left").or(field(v, "top")).or(field(v, "right")).or(field(v, "bottom")).is_some() {
+                e.pin(side("left"), side("top"), side("right"), side("bottom"))
+            } else {
+                e
+            }
+        }
+        Prop::StickyTop => opt(e, num, |e, n| e.sticky_top(n)),
+        Prop::StickyBottom => opt(e, num, |e, n| e.sticky_bottom(n)),
+        Prop::StickyLeft => opt(e, num, |e, n| e.sticky_left(n)),
+        Prop::StickyShowing => opt(e, num, |e, n| e.sticky_top_showing(n)),
+        Prop::StuckFade => opt(e, nums::<2>(v), |e, [lead, span]| e.stuck_fade(lead, span)),
+        Prop::StuckReveal => opt(e, num, |e, n| e.stuck_reveal(n)),
+        Prop::ScrollFade => opt(e, num.filter(|n| *n > 0.0), |e, n| e.scroll_edge_fade(n)),
+        Prop::ScrollMargin => opt(e, num, |e, n| e.scroll_margin(n)),
+        Prop::ScrollAnchor => {
+            if flag {
+                e.scroll_anchor()
+            } else {
+                e.no_scroll_anchor()
+            }
+        }
+        Prop::WheelScrolls => opt(e, v.as_str(), |e, k| e.wheel_scrolls(k)),
+        Prop::Hit if flag => e.hit(),
+        Prop::PaintOrder => opt(e, num, |e, n| e.paint_order(n.clamp(i16::MIN as f32, i16::MAX as f32) as i16)),
+        Prop::RideTrailing if flag => e.ride_trailing(),
+        Prop::Inert if flag => e.inert(),
         Prop::Center => {
             p.center = flag;
             e
@@ -232,7 +324,10 @@ pub(super) fn finish_box(mut e: El, p: &Pending) -> El {
     if p.center {
         e = e.center();
     }
-    e
+    match (p.gap, p.gaps) {
+        (gap, [None, None]) => opt(e, gap, |e, n| e.gap(n)),
+        (gap, [row, col]) => e.gaps(row.or(gap).unwrap_or(0.0), col.or(gap).unwrap_or(0.0)),
+    }
 }
 
 /// Anchoring and scrolling, which take the element's other settings as they are.
@@ -250,6 +345,22 @@ pub(super) fn finish_place(mut e: El, p: Pending) -> El {
         e = e.scroll(ScrollSpec { stick_bottom: true });
     }
     e
+}
+
+/// A grid column: points, `"<n>fr"` (a share of the width) or `{ min, share }`.
+fn track(v: &Data) -> Option<GridTrack> {
+    match v {
+        Data::Num(n) if n.is_finite() && *n >= 0.0 => Some(GridTrack::fixed(*n as f32)),
+        Data::Str(s) => {
+            let share: f32 = s.strip_suffix("fr")?.trim().parse().ok()?;
+            (share.is_finite() && share > 0.0).then(|| GridTrack::new(0.0, share))
+        }
+        Data::Map(_) => {
+            let (min, share) = (field_num(v, "min").unwrap_or(0.0), field_num(v, "share").unwrap_or(0.0));
+            (min >= 0.0 && share >= 0.0).then(|| GridTrack::new(min, share))
+        }
+        _ => None,
+    }
 }
 
 pub enum Size {
@@ -292,3 +403,7 @@ pub fn rect_of(v: &Data) -> Option<[f32; 4]> {
 pub fn rect_anchor_key([x, y, w, h]: [f32; 4]) -> String {
     format!("rune-effect-anchor {x} {y} {w} {h}")
 }
+
+#[cfg(test)]
+#[path = "layout_tests.rs"]
+mod tests;

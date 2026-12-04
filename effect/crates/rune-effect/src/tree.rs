@@ -46,6 +46,10 @@ pub struct Changes {
     pub values: Vec<NodeId>,
     pub focus: Vec<NodeId>,
     pub freed: Vec<NodeId>,
+    /// Fields whose `TextEdit` settings (masking, reveal) changed.
+    pub edits: Vec<NodeId>,
+    /// Fields whose `selection` changed.
+    pub selections: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -168,6 +172,8 @@ impl Tree {
             // Controlled props are re-sent after every patch.
             Prop::Value => self.changes.values.push(id),
             Prop::Focused if value == Data::Bool(true) => self.changes.focus.push(id),
+            Prop::Secure | Prop::Revealed if changed => self.changes.edits.push(id),
+            Prop::Selection if changed => self.changes.selections.push(id),
             _ => {}
         }
         if changed {
@@ -285,7 +291,7 @@ impl Tree {
     /// Whether the element keyed `key` (its `id` prop, or `ru<node id>` without one) is an input.
     pub fn is_input(&self, key: &str) -> bool {
         let unkeyed = key.strip_prefix("ru").and_then(|n| n.parse::<NodeId>().ok()).and_then(|id| self.nodes.get(&id));
-        let input = |n: &Node| n.tag() == Some(Tag::Input);
+        let input = |n: &Node| matches!(n.tag(), Some(Tag::Input | Tag::Textarea));
         if let Some(n) = unkeyed.filter(|n| n.prop(Prop::Id).is_none()) {
             return input(n);
         }

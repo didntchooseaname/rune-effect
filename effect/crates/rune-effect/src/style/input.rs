@@ -1,0 +1,90 @@
+use rune::{Autofill, El, InputMode};
+
+use rune_effect_js::Data;
+use super::{Cx, Step, bad, flag, one_of, opt, values};
+use crate::protocol::Prop;
+
+const INPUT_MODES: &[&str] = &["text", "email", "url", "search", "numeric", "decimal", "tel", "none"];
+
+const AUTOFILL: &[&str] = &[
+    "off",
+    "username",
+    "email",
+    "current-password",
+    "new-password",
+    "one-time-code",
+    "name",
+    "given-name",
+    "family-name",
+    "organization",
+    "tel",
+    "url",
+    "street-address",
+    "postal-code",
+];
+
+fn input_mode(s: &str) -> Option<InputMode> {
+    Some(match s {
+        "text" => InputMode::Text,
+        "email" => InputMode::Email,
+        "url" => InputMode::Url,
+        "search" => InputMode::Search,
+        "numeric" => InputMode::Numeric,
+        "decimal" => InputMode::Decimal,
+        "tel" => InputMode::Tel,
+        "none" => InputMode::None,
+        _ => return None,
+    })
+}
+
+fn autofill(s: &str) -> Option<Autofill> {
+    Some(match s {
+        "off" => Autofill::Off,
+        "username" => Autofill::Username,
+        "email" => Autofill::Email,
+        "current-password" => Autofill::CurrentPassword,
+        "new-password" => Autofill::NewPassword,
+        "one-time-code" => Autofill::OneTimeCode,
+        "name" => Autofill::Name,
+        "given-name" => Autofill::GivenName,
+        "family-name" => Autofill::FamilyName,
+        "organization" => Autofill::Organization,
+        "tel" => Autofill::Tel,
+        "url" => Autofill::Url,
+        "street-address" => Autofill::StreetAddress,
+        "postal-code" => Autofill::PostalCode,
+        _ => return None,
+    })
+}
+
+pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
+    let count = |want: &str| match v.as_f32() {
+        Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
+        _ => bad(prop, v, want),
+    };
+    Some(match prop {
+        Prop::MaxLength => count("a non-negative number of characters"),
+        Prop::Rows | Prop::MaxRows => count("a number of lines"),
+        Prop::InputMode => one_of(prop, v, INPUT_MODES),
+        Prop::Autofill => one_of(prop, v, AUTOFILL),
+        Prop::Selection => match values::nums::<2>(v) {
+            Some([a, b]) if a >= 0.0 && b >= 0.0 => Ok(()),
+            _ => bad(prop, v, "[start, end] in UTF-16 code units"),
+        },
+        Prop::PlaceholderColor => super::paint::color(prop, v),
+        Prop::Spellcheck | Prop::Revealed => flag(prop, v),
+        _ => return None,
+    })
+}
+
+pub(super) fn apply(e: El, _cx: &Cx, prop: Prop, v: &Data) -> Step {
+    Step::Done(match prop {
+        Prop::MaxLength => opt(e, v.as_f32().filter(|n| n.is_finite() && *n >= 0.0), |e, n| e.max_len(n as usize)),
+        Prop::Spellcheck => e.spellcheck(v.as_bool().unwrap_or(false)),
+        Prop::InputMode => opt(e, v.as_str().and_then(input_mode), |e, m| e.input_mode(m)),
+        Prop::Autofill => opt(e, v.as_str().and_then(autofill), |e, a| e.autofill(a)),
+        // The field reads these when it is built (`inputs`).
+        Prop::Revealed | Prop::Selection | Prop::Rows | Prop::MaxRows | Prop::PlaceholderColor => e,
+        _ => return Step::Pass(e),
+    })
+}

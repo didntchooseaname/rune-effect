@@ -1,5 +1,7 @@
 mod bridge;
 mod images;
+mod inputs;
+mod intern;
 mod keys;
 pub mod motion;
 mod placement;
@@ -8,7 +10,9 @@ pub mod protocol;
 mod quickjs;
 mod render;
 mod requests;
+mod rich;
 mod scrolls;
+mod shapes;
 pub mod style;
 pub mod tree;
 #[cfg(target_arch = "wasm32")]
@@ -297,7 +301,19 @@ impl EffectUi {
             return &mut self.scratch;
         }
         self.bridge.tree.borrow_mut().touch(id);
-        self.edits.entry(id).or_insert_with(|| TextEdit::new(""))
+        self.edit_entry(id)
+    }
+
+    /// The node's `TextEdit`, made with what its props ask the first time.
+    fn edit_entry(&mut self, id: NodeId) -> &mut TextEdit {
+        let tree = self.bridge.tree.borrow();
+        self.edits.entry(id).or_insert_with(|| {
+            let mut edit = TextEdit::new("");
+            if let Some(n) = tree.get(id) {
+                inputs::configure(&mut edit, n);
+            }
+            edit
+        })
     }
 
     /// An input's text changed: tells the app, then puts back a value the model didn't take
@@ -354,9 +370,21 @@ impl EffectUi {
                 Some(Data::Num(n)) => n.to_string(),
                 _ => String::new(),
             };
-            let edit = self.edits.entry(id).or_insert_with(|| TextEdit::new(""));
+            let edit = self.edit_entry(id);
             if edit.text != text {
                 edit.replace_text(text);
+            }
+        }
+        for id in changes.edits {
+            let tree = self.bridge.tree.borrow();
+            if let (Some(n), Some(edit)) = (tree.get(id), self.edits.get_mut(&id)) {
+                inputs::configure(edit, n);
+            }
+        }
+        for id in changes.selections {
+            let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Selection).cloned());
+            if let Some(want) = want {
+                inputs::select(self.edit_entry(id), &want);
             }
         }
         let Some(tx) = tx else { return };

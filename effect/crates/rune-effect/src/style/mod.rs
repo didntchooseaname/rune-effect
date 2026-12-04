@@ -6,12 +6,18 @@ use rune_effect_js::Data;
 use crate::protocol::Prop;
 
 mod a11y;
+mod effects;
+mod focus;
+mod input;
+mod interaction;
 mod layout;
 mod motion;
 mod paint;
 mod text;
+pub(crate) mod values;
 
 pub use a11y::role;
+pub(crate) use a11y::actions as a11y_actions;
 pub use layout::{Size, parse_size, rect_anchor_key, rect_of};
 pub use text::{text_style, weight};
 
@@ -84,6 +90,7 @@ enum Step {
 struct Pending {
     layout: layout::Pending,
     paint: paint::Pending,
+    effects: effects::Pending,
     text: text::Pending,
     a11y: a11y::Pending,
     motion: motion::Pending,
@@ -96,8 +103,12 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
     let checked = element(prop, v)
         .or_else(|| layout::check(prop, v))
         .or_else(|| paint::check(prop, v))
+        .or_else(|| effects::check(prop, v))
+        .or_else(|| interaction::check(prop, v))
         .or_else(|| text::check(prop, v))
+        .or_else(|| input::check(prop, v))
         .or_else(|| a11y::check(prop, v))
+        .or_else(|| focus::check(prop, v))
         .or_else(|| motion::check(prop, v));
     checked.unwrap_or_else(|| match v {
         Data::Num(n) if n.is_finite() => Ok(()),
@@ -120,6 +131,15 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         },
         Prop::Id | Prop::Placeholder | Prop::Value | Prop::Name | Prop::Form => string(prop, v),
         Prop::Layer | Prop::Secure | Prop::Focused | Prop::Hidden => flag(prop, v),
+        Prop::Paths => crate::shapes::check_paths(v),
+        Prop::ViewBox => match values::nums::<2>(v).or_else(|| v.as_f32().map(|n| [n, n])) {
+            Some([w, h]) if w > 0.0 && h > 0.0 => Ok(()),
+            _ => bad(prop, v, "a positive size, or [width, height]"),
+        },
+        Prop::Trim => match v.as_f32().map(|t| [0.0, t]).or_else(|| values::nums::<2>(v)) {
+            Some([a, b]) if a.is_finite() && b.is_finite() => Ok(()),
+            _ => bad(prop, v, "how far it is drawn (0 to 1), or [start, end]"),
+        },
         _ => return None,
     })
 }
@@ -132,32 +152,44 @@ pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     }
     e = layout::finish_box(e, &p.layout);
     e = a11y::finish(e, &p.a11y, &cx);
-    e = paint::finish(e, &p.paint, &cx);
-    e = text::finish(e, &p.text, &cx);
+    e = paint::finish(e, p.paint, &cx);
+    e = effects::finish(e, p.effects);
+    e = text::finish(e, p.text, &cx);
     e = motion::finish(e, p.motion, &cx);
     layout::finish_place(e, p.layout)
 }
 
+/// What applies once the element holds its children.
+pub fn after_children(e: El, props: &[(Prop, Data)], text: bool) -> El {
+    let e = effects::after_children(e, props);
+    if text { text::after_children(e, props) } else { e }
+}
+
+/// Tries each module in turn until one takes the prop.
+macro_rules! first {
+    ($e:expr, $($step:expr),+ $(,)?) => {{
+        let e = $e;
+        $(let e = match $step(e) {
+            Step::Done(e) => return e,
+            Step::Pass(e) => e,
+        };)+
+        e
+    }};
+}
+
 fn apply_one(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> El {
-    let e = match text::apply(e, &mut p.text, cx, prop, v) {
-        Step::Done(e) => return e,
-        Step::Pass(e) => e,
-    };
-    let e = match layout::apply(e, &mut p.layout, cx, prop, v) {
-        Step::Done(e) => return e,
-        Step::Pass(e) => e,
-    };
-    let e = match paint::apply(e, &mut p.paint, cx, prop, v) {
-        Step::Done(e) => return e,
-        Step::Pass(e) => e,
-    };
-    let e = match a11y::apply(e, &mut p.a11y, cx, prop, v) {
-        Step::Done(e) => return e,
-        Step::Pass(e) => e,
-    };
-    match motion::apply(e, &mut p.motion, cx, prop, v) {
-        Step::Done(e) | Step::Pass(e) => e,
-    }
+    first!(
+        e,
+        |e| text::apply(e, &mut p.text, cx, prop, v),
+        |e| input::apply(e, cx, prop, v),
+        |e| layout::apply(e, &mut p.layout, cx, prop, v),
+        |e| paint::apply(e, &mut p.paint, cx, prop, v),
+        |e| effects::apply(e, &mut p.effects, cx, prop, v),
+        |e| interaction::apply(e, cx, prop, v),
+        |e| a11y::apply(e, &mut p.a11y, cx, prop, v),
+        |e| focus::apply(e, cx, prop, v),
+        |e| motion::apply(e, &mut p.motion, cx, prop, v),
+    )
 }
 
 fn bad(prop: Prop, v: &Data, want: &str) -> Result<(), String> {
