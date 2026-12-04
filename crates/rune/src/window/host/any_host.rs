@@ -64,6 +64,12 @@ impl AnyHost for Host {
         false
     }
     fn finished(&self) -> bool { self.life.finished() }
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    fn has_dev_state(&self) -> bool { self.app.has_dev_state() }
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
+        self.in_turn(|h| h.app.save_dev_state())
+    }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
         self.shared
@@ -71,6 +77,10 @@ impl AnyHost for Host {
             .into_iter()
             .filter_map(|build| build(&self.overlay_defaults))
             .collect()
+    }
+    fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        self.app.take_pending_shared_windows()
     }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
@@ -138,7 +148,7 @@ impl AnyHost for Host {
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
-            .chain(dxgi_present_deadline(win, self.frame_presented.has_pending()))
+            .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable()))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
             .min()
     }
@@ -153,6 +163,7 @@ impl AnyHost for Host {
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
     fn vanish(&mut self) {
+        self.idle_inhibit.release();
         if let Some(w) = self.shown_win() { w.hide(); }
     }
     fn release_window_hook(&mut self) { self.notify_window_released(); }
@@ -162,6 +173,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
+            self.idle_inhibit.release();
             self.flush_wayland_external_links(None);
             self.notify_window_released();
             self.win = None;
@@ -194,6 +206,33 @@ impl AnyHost for Host {
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
         if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
+    }
+    fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_screen(pos) }
+    fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_last_screen() }
+    fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { self.host_app_drag_target_candidate(slot, sx, sy) }
+    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.host_deliver_cross_window_app_drag(sx, sy, release) }
+    fn clear_cross_window_app_drag_hover(&mut self) { self.host_clear_cross_window_app_drag_hover() }
+    fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) { self.host_track_covered_app_drag_move(pos) }
+    fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool { self.host_finish_covered_app_drag_release(outside, screen) }
+    fn wake_if_app_drag_pending(&mut self) { self.host_wake_if_app_drag_pending() }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn parked_gpu_info(&self) -> Option<crate::window::ParkedGpuInfo> {
+        self.parked_gpu.as_ref().map(|(gpu, _)| crate::window::ParkedGpuInfo {
+            gpu_id: std::sync::Arc::as_ptr(gpu) as usize,
+            strong_count: std::sync::Arc::strong_count(gpu),
+            invalid: gpu.is_lost() || self.gpu_loss_failed(),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn drop_parked_gpu(&mut self) {
+        if let Some((gpu, renderer)) = self.parked_gpu.take() {
+            drop(renderer);
+            if !gpu.is_lost() && std::sync::Arc::strong_count(&gpu) > 1 {
+                self.retire.retire_now(&gpu, crate::time::now());
+            } else {
+                self.retire.clear();
+            }
+        }
     }
 }
 
@@ -358,8 +397,10 @@ impl Host {
     }
 
     fn terminate_in_turn(&mut self) {
+        self.idle_inhibit.release();
         self.reset_frame_hold();
         self.shared.close_overlays();
+        self.app.close_shared_windows();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
         self.life.finish();
@@ -425,12 +466,13 @@ impl Host {
         if self.poll_gpu_loss() { return; }
         #[cfg(target_os = "macos")]
         if let Some(shadow) = self.win.as_ref().and_then(|w| w.native.shadow.as_ref()) { shadow.turn(); }
+        self.after_presented_new_turn();
         self.drain_frame_presented();
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &self.win { w.cursor.reassert(); }
         if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
         #[cfg(target_os = "windows")]
-        if let Some(w) = &self.win { w.native.cloak.lift_if_due(&w.window, crate::time::now()); }
+        if let Some(w) = &self.win { w.native.cloak.lift_if_due(&w.window, crate::time::now(), self.native_handle.is_concealed()); }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         self.watch_handover(crate::time::now());
         #[cfg(target_os = "windows")]
@@ -568,8 +610,9 @@ impl Host {
             self.poll_wayland_activation(event_loop, crate::time::now());
         }
         self.drain_frame_presented();
-        // Another window switched the font families (`Tx::set_font_families`).
-        if self.app.rt_mut().follow_font_families() && let Some(w) = &mut self.win {
+        // Another window switched the font families (`Tx::set_font_families`) or mutated shared state.
+        if (self.app.rt_mut().follow_font_families() || self.app.sync_shared_state()) && let Some(w) = &mut self.win {
+            w.timer_frame.no_longer_quiet();
             w.loop_frame.touched();
             w.request_redraw();
         }
@@ -690,11 +733,16 @@ impl Host {
     /// Drains any landed presentation timestamps on the active platform without blocking.
     pub(in crate::window) fn drain_frame_presented(&mut self) {
         #[cfg(target_os = "macos")]
-        self.frame_presented.drain();
+        {
+            let mut comps = Vec::new();
+            self.frame_presented.drain_with(|seq, at| comps.push((seq, at)));
+            self.apply_drawable_after_presented(&comps);
+        }
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.poll_wayland_present();
+        self.poll_window_after_presented_next_turn();
     }
 
     /// Drains landed completions, then drops orphaned in-flight presentation tracking after a
@@ -714,30 +762,28 @@ impl Host {
 
     #[cfg(target_os = "windows")]
     pub(in crate::window) fn poll_dxgi_present(&mut self) {
-        if !self.frame_presented.has_pending() {
-            if let Some(w) = self.win.as_mut() {
-                w.native.dxgi_present.clear_waiting();
-            }
+        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() {
+            if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
             return;
         }
         let Some(w) = self.win.as_mut() else { return };
         let Some(surface) = w.surface.as_ref() else { return };
         let hz = super::draw::display_hz(w);
-        w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, crate::time::now(), hz);
+        let mut after_comps = Vec::new();
+        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
+        self.apply_drawable_after_presented(&after_comps);
+        if stopped { self.resolve_dxgi_after_presented_without_clock(); }
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn poll_wayland_present(&mut self) {
-        if !self.wayland || !self.frame_presented.wanted() {
-            return;
-        }
-        let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) else {
-            return;
-        };
-        let mut completions = Vec::new();
-        wp.poll(&mut completions);
-        if !completions.is_empty() {
-            self.frame_presented.apply_completions(completions);
+        if !self.wayland || (!self.frame_presented.wanted() && !self.after_presented.has_pending_wayland_presentation()) { return; }
+        let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) else { return };
+        let mut outcomes = Vec::new();
+        wp.poll_outcomes(&mut outcomes);
+        if !outcomes.is_empty() {
+            self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
+            self.apply_wayland_after_presented(&outcomes);
         }
     }
 }

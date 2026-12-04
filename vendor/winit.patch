@@ -4725,3 +4725,1618 @@ index 34fb47608..9a339d990 100644
 +        assert_eq!(h.events, vec!["disabled", "key_down:z"]);
 +    }
  }
+diff --git a/src/platform_impl/linux/wayland/seat/keyboard/mod.rs b/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
+index f84c38673..f92a326ae 100644
+--- a/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
+@@ -1,8 +1,10 @@
+ //! The keyboard input handling.
+ 
+-use std::sync::Mutex;
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
++use ahash::AHashMap;
+ use calloop::timer::{TimeoutAction, Timer};
+ use calloop::{LoopHandle, RegistrationToken};
+ use tracing::warn;
+@@ -19,6 +21,7 @@ use crate::keyboard::ModifiersState;
+ use crate::platform_impl::common::xkb::Context;
+ use crate::platform_impl::wayland::event_loop::sink::EventSink;
+ use crate::platform_impl::wayland::state::WinitState;
++use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
+ use crate::platform_impl::wayland::{self, DeviceId, WindowId};
+ 
+ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+@@ -64,6 +67,10 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+             WlKeyboardEvent::Enter { surface, .. } => {
+                 let window_id = wayland::make_wid(&surface);
+ 
++                // Drop the repeat, if there were any, even when entering a surface winit does
++                // not own (such as a layer-shell overlay on the same Wayland connection).
++                stop_repeat(keyboard_state);
++
+                 // Mark the window as focused.
+                 let was_unfocused = match state.windows.get_mut().get(&window_id) {
+                     Some(window) => {
+@@ -72,15 +79,12 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+                         window.add_seat_focus(data.seat.id());
+                         was_unfocused
+                     },
+-                    None => return,
++                    None => {
++                        *data.window_id.lock().unwrap() = None;
++                        return;
++                    },
+                 };
+ 
+-                // Drop the repeat, if there were any.
+-                keyboard_state.current_repeat = None;
+-                if let Some(token) = keyboard_state.repeat_token.take() {
+-                    keyboard_state.loop_handle.remove(token);
+-                }
+-
+                 *data.window_id.lock().unwrap() = Some(window_id);
+ 
+                 // The keyboard focus is considered as general focus.
+@@ -101,10 +105,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+ 
+                 // NOTE: we should drop the repeat regardless whether it was for the present
+                 // window of for the window which just went gone.
+-                keyboard_state.current_repeat = None;
+-                if let Some(token) = keyboard_state.repeat_token.take() {
+-                    keyboard_state.loop_handle.remove(token);
+-                }
++                stop_repeat(keyboard_state);
+ 
+                 // NOTE: The check whether the window exists is essential as we might get a
+                 // nil surface, regardless of what protocol says.
+@@ -114,7 +115,15 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+                         window.remove_seat_focus(&data.seat.id());
+                         window.has_focus()
+                     },
+-                    None => return,
++                    None => {
++                        let mut current = data.window_id.lock().unwrap();
++                        if current.is_some_and(|id| {
++                            id == window_id || !state.windows.get_mut().contains_key(&id)
++                        }) {
++                            *current = None;
++                        }
++                        return;
++                    },
+                 };
+ 
+                 // We don't need to update it above, because the next `Enter` will overwrite
+@@ -134,10 +143,22 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+             WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+                 let key = key + 8;
+ 
++                // Rune: only deliver keys and arm repeat while one of winit's own live windows
++                // holds keyboard focus; foreign surfaces on the same Wayland connection (such as
++                // layer-shell overlays) manage their own repeat.
++                let Some(window_id) = focused_window_id(
++                    state.windows.get_mut(),
++                    state.window_requests.get_mut(),
++                    data,
++                ) else {
++                    stop_repeat(keyboard_state);
++                    return;
++                };
++
+                 key_input(
+                     keyboard_state,
+                     &mut state.events_sink,
+-                    data,
++                    window_id,
+                     key,
+                     ElementState::Pressed,
+                     false,
+@@ -152,22 +173,15 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+                     return;
+                 }
+ 
+-                keyboard_state.current_repeat = Some(key);
+-
+                 // NOTE terminate ongoing timer and start a new timer.
+-
+-                if let Some(token) = keyboard_state.repeat_token.take() {
+-                    keyboard_state.loop_handle.remove(token);
+-                }
++                stop_repeat(keyboard_state);
++                keyboard_state.current_repeat = Some(key);
+ 
+                 let timer = Timer::from_duration(delay);
+                 let wl_keyboard = wl_keyboard.clone();
+                 keyboard_state.repeat_token = keyboard_state
+                     .loop_handle
+                     .insert_source(timer, move |_, _, state| {
+-                        // Required to handle the wakeups from the repeat sources.
+-                        state.dispatched_events = true;
+-
+                         let data = wl_keyboard.data::<KeyboardData>().unwrap();
+                         let seat_state = match state.seats.get_mut(&data.seat.id()) {
+                             Some(seat_state) => seat_state,
+@@ -179,17 +193,36 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+                             None => return TimeoutAction::Drop,
+                         };
+ 
++                        // Rune: stop repeating once the focused window is gone or unfocused
++                        // instead of waking the loop indefinitely waiting for a release that
++                        // will not arrive.
++                        let focused_window = focused_window_id(
++                            state.windows.get_mut(),
++                            state.window_requests.get_mut(),
++                            data,
++                        );
++
+                         // NOTE: The removed on event source is batched, but key change to `None`
+                         // is instant.
+-                        let repeat_keycode = match keyboard_state.current_repeat {
+-                            Some(repeat_keycode) => repeat_keycode,
+-                            None => return TimeoutAction::Drop,
+-                        };
++                        let (repeat_keycode, window_id) =
++                            match (keyboard_state.current_repeat, focused_window) {
++                                (Some(repeat_keycode), Some(window_id)) => {
++                                    (repeat_keycode, window_id)
++                                },
++                                _ => {
++                                    keyboard_state.current_repeat = None;
++                                    keyboard_state.repeat_token = None;
++                                    return TimeoutAction::Drop;
++                                },
++                            };
++
++                        // Required to handle the wakeups from the repeat sources.
++                        state.dispatched_events = true;
+ 
+                         key_input(
+                             keyboard_state,
+                             &mut state.events_sink,
+-                            data,
++                            window_id,
+                             repeat_keycode,
+                             ElementState::Pressed,
+                             true,
+@@ -198,7 +231,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+                         // NOTE: the gap could change dynamically while repeat is going.
+                         match keyboard_state.repeat_info {
+                             RepeatInfo::Repeat { gap, .. } => TimeoutAction::ToDuration(gap),
+-                            RepeatInfo::Disable => TimeoutAction::Drop,
++                            RepeatInfo::Disable => {
++                                keyboard_state.current_repeat = None;
++                                keyboard_state.repeat_token = None;
++                                TimeoutAction::Drop
++                            },
+                         }
+                     })
+                     .ok();
+@@ -206,23 +243,26 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+             WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Released), .. } => {
+                 let key = key + 8;
+ 
+-                key_input(
+-                    keyboard_state,
+-                    &mut state.events_sink,
++                if let Some(window_id) = focused_window_id(
++                    state.windows.get_mut(),
++                    state.window_requests.get_mut(),
+                     data,
+-                    key,
+-                    ElementState::Released,
+-                    false,
+-                );
++                ) {
++                    key_input(
++                        keyboard_state,
++                        &mut state.events_sink,
++                        window_id,
++                        key,
++                        ElementState::Released,
++                        false,
++                    );
++                }
+ 
+                 if keyboard_state.repeat_info != RepeatInfo::Disable
+                     && keyboard_state.xkb_context.keymap_mut().unwrap().key_repeats(key)
+                     && Some(key) == keyboard_state.current_repeat
+                 {
+-                    keyboard_state.current_repeat = None;
+-                    if let Some(token) = keyboard_state.repeat_token.take() {
+-                        keyboard_state.loop_handle.remove(token);
+-                    }
++                    stop_repeat(keyboard_state);
+                 }
+             },
+             WlKeyboardEvent::Modifiers {
+@@ -238,7 +278,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+                 seat_state.modifiers = xkb_state.modifiers().into();
+ 
+                 // HACK: part of the workaround from `WlKeyboardEvent::Enter`.
+-                let window_id = match *data.window_id.lock().unwrap() {
++                let window_id = match focused_window_id(
++                    state.windows.get_mut(),
++                    state.window_requests.get_mut(),
++                    data,
++                ) {
+                     Some(window_id) => window_id,
+                     None => {
+                         seat_state.modifiers_pending = true;
+@@ -254,10 +298,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
+             WlKeyboardEvent::RepeatInfo { rate, delay } => {
+                 keyboard_state.repeat_info = if rate == 0 {
+                     // Stop the repeat once we get a disable event.
+-                    keyboard_state.current_repeat = None;
+-                    if let Some(repeat_token) = keyboard_state.repeat_token.take() {
+-                        keyboard_state.loop_handle.remove(repeat_token);
+-                    }
++                    stop_repeat(keyboard_state);
+                     RepeatInfo::Disable
+                 } else {
+                     let gap = Duration::from_micros(1_000_000 / rate as u64);
+@@ -358,19 +399,44 @@ impl KeyboardData {
+     }
+ }
+ 
++fn stop_repeat(keyboard_state: &mut KeyboardState) {
++    keyboard_state.current_repeat = None;
++    if let Some(token) = keyboard_state.repeat_token.take() {
++        keyboard_state.loop_handle.remove(token);
++    }
++}
++
++fn focused_window_id(
++    windows: &AHashMap<WindowId, Arc<Mutex<WindowState>>>,
++    window_requests: &AHashMap<WindowId, Arc<WindowRequests>>,
++    data: &KeyboardData,
++) -> Option<WindowId> {
++    let mut window_id = data.window_id.lock().unwrap();
++    match *window_id {
++        Some(id)
++            if windows.contains_key(&id)
++                && !window_requests
++                    .get(&id)
++                    .is_some_and(|req| req.closed.load(Ordering::Relaxed)) =>
++        {
++            Some(id)
++        },
++        Some(_) => {
++            *window_id = None;
++            None
++        },
++        None => None,
++    }
++}
++
+ fn key_input(
+     keyboard_state: &mut KeyboardState,
+     event_sink: &mut EventSink,
+-    data: &KeyboardData,
++    window_id: WindowId,
+     keycode: u32,
+     state: ElementState,
+     repeat: bool,
+ ) {
+-    let window_id = match *data.window_id.lock().unwrap() {
+-        Some(window_id) => window_id,
+-        None => return,
+-    };
+-
+     let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+     if let Some(mut key_context) = keyboard_state.xkb_context.key_context() {
+         let event = key_context.process_key_event(keycode, state, repeat);
+diff --git a/src/keyboard.rs b/src/keyboard.rs
+index 7b406f0..a0eb287 100644
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -1699,6 +1699,18 @@ bitflags! {
+         const ALT = 0b100 << 6;
+         /// This is the "windows" key on PC and "command" key on Mac.
+         const SUPER = 0b100 << 9;
++        /// The "Caps Lock" key is active (toggled on).
++        const CAPS_LOCK = 0b100 << 12;
++        /// The "Num Lock" key is active (toggled on).
++        const NUM_LOCK = 0b100 << 15;
++        /// The "Scroll Lock" key is active (toggled on).
++        const SCROLL_LOCK = 0b100 << 18;
++        /// The "AltGraph" (`AltGr` / `ISO_Level3_Shift`) key is active.
++        const ALT_GRAPH = 0b100 << 21;
++        /// The "Hyper" modifier is active (Linux XKB `Hyper` / DOM `"Hyper"`, distinct from `SUPER`).
++        const HYPER = 0b100 << 24;
++        /// Linux XKB virtual `Meta` modifier is active on a distinct bit from `ALT` and `SUPER`.
++        const XKB_META = 0b100 << 27;
+     }
+ }
+ 
+@@ -1722,6 +1734,36 @@ impl ModifiersState {
+     pub fn super_key(&self) -> bool {
+         self.intersects(Self::SUPER)
+     }
++
++    /// Returns `true` if Caps Lock is active.
++    pub fn caps_lock(&self) -> bool {
++        self.intersects(Self::CAPS_LOCK)
++    }
++
++    /// Returns `true` if Num Lock is active.
++    pub fn num_lock(&self) -> bool {
++        self.intersects(Self::NUM_LOCK)
++    }
++
++    /// Returns `true` if Scroll Lock is active.
++    pub fn scroll_lock(&self) -> bool {
++        self.intersects(Self::SCROLL_LOCK)
++    }
++
++    /// Returns `true` if AltGraph (`AltGr` / `ISO_Level3_Shift`) is active.
++    pub fn alt_graph(&self) -> bool {
++        self.intersects(Self::ALT_GRAPH)
++    }
++
++    /// Returns `true` if the Hyper modifier is active.
++    pub fn hyper_key(&self) -> bool {
++        self.intersects(Self::HYPER)
++    }
++
++    /// Returns `true` if Linux XKB's virtual Meta modifier is active on a bit distinct from Alt/Super.
++    pub fn xkb_meta_key(&self) -> bool {
++        self.intersects(Self::XKB_META)
++    }
+ }
+ 
+ /// The state of the particular modifiers key.
+diff --git a/src/platform_impl/linux/common/xkb/keymap.rs b/src/platform_impl/linux/common/xkb/keymap.rs
+index 67aac5c..500b896 100644
+--- a/src/platform_impl/linux/common/xkb/keymap.rs
++++ b/src/platform_impl/linux/common/xkb/keymap.rs
+@@ -598,8 +598,8 @@ pub fn keysym_to_key(keysym: u32) -> Key {
+         keysyms::Caps_Lock => NamedKey::CapsLock,
+         // keysyms::Shift_Lock => NamedKey::ShiftLock,
+ 
+-        // keysyms::Meta_L => NamedKey::Meta,
+-        // keysyms::Meta_R => NamedKey::Meta,
++        keysyms::Meta_L => NamedKey::Meta,
++        keysyms::Meta_R => NamedKey::Meta,
+         keysyms::Alt_L => NamedKey::Alt,
+         keysyms::Alt_R => NamedKey::Alt,
+         keysyms::Super_L => NamedKey::Super,
+warning: in the working copy of 'a/src/platform_impl/linux/common/xkb/state.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'b/src/platform_impl/linux/common/xkb/state.rs', LF will be replaced by CRLF the next time Git touches it
+diff --git a/src/platform_impl/linux/common/xkb/state.rs b/src/platform_impl/linux/common/xkb/state.rs
+index 27c055a..0927eb6 100644
+--- a/src/platform_impl/linux/common/xkb/state.rs
++++ b/src/platform_impl/linux/common/xkb/state.rs
+@@ -15,17 +15,108 @@ use crate::platform_impl::common::xkb::keymap::XkbKeymap;
+ use crate::platform_impl::common::xkb::XKBXH;
+ use crate::platform_impl::common::xkb::{make_string_with, XKBH};
+ 
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
++struct ResolvedModMasks {
++    alt: xkb::xkb_mod_mask_t,
++    super_mod: xkb::xkb_mod_mask_t,
++    hyper: xkb::xkb_mod_mask_t,
++    meta: xkb::xkb_mod_mask_t,
++    alt_graph: xkb::xkb_mod_mask_t,
++    scroll_lock: xkb::xkb_mod_mask_t,
++}
++
++impl ResolvedModMasks {
++    fn from_keymap(keymap: &XkbKeymap) -> Self {
++        let probe = unsafe { (XKBH.xkb_state_new)(keymap.as_ptr()) };
++        let mask_for = |name: &[u8]| -> Option<xkb::xkb_mod_mask_t> {
++            let idx =
++                unsafe { (XKBH.xkb_keymap_mod_get_index)(keymap.as_ptr(), name.as_ptr() as *const c_char) };
++            if idx == xkb::XKB_MOD_INVALID {
++                return None;
++            }
++            if idx < 8 {
++                return Some(1u32 << idx);
++            }
++            if probe.is_null() {
++                return None;
++            }
++            let Some(vmod_bit) = 1u32.checked_shl(idx) else {
++                return Some(0);
++            };
++            // Probe forward: depress the virtual modifier's own bit and read back its
++            // effective real-modifier mask. Works on every libxkbcommon release (1.5–1.7
++            // return 0 from xkb_state_mod_index_is_active for every virtual modifier).
++            let effective = unsafe {
++                (XKBH.xkb_state_update_mask)(probe, vmod_bit, 0, 0, 0, 0, 0);
++                (XKBH.xkb_state_serialize_mods)(
++                    probe,
++                    xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
++                )
++            };
++            Some(effective & 0xff)
++        };
++        let raw_alt = mask_for(b"Alt\0");
++        let raw_super = mask_for(b"Super\0");
++        let raw_hyper = mask_for(b"Hyper\0");
++        let raw_meta = mask_for(b"Meta\0");
++        let raw_level3 = mask_for(b"LevelThree\0");
++        let raw_scroll_lock = mask_for(b"ScrollLock\0");
++        let mod1 = mask_for(xkb::XKB_MOD_NAME_ALT).unwrap_or(0);
++        let mod4 = mask_for(xkb::XKB_MOD_NAME_LOGO).unwrap_or(0);
++        let mod5 = mask_for(b"Mod5\0").unwrap_or(0);
++        if !probe.is_null() {
++            unsafe { (XKBH.xkb_state_unref)(probe) };
++        }
++        let alt = match raw_alt {
++            Some(m) => m,
++            None => {
++                if mod1 != 0 && raw_meta == Some(mod1) { 0 } else { mod1 }
++            }
++        };
++        let super_mod = match raw_super {
++            Some(m) => m,
++            None => {
++                if mod4 != 0 && (raw_hyper == Some(mod4) || raw_meta == Some(mod4)) {
++                    0
++                } else {
++                    mod4
++                }
++            }
++        };
++        let hyper = raw_hyper.unwrap_or(0) & !super_mod & !alt;
++        let meta = raw_meta.unwrap_or(0) & !alt & !super_mod & !hyper;
++        let alt_graph = match raw_level3 {
++            Some(m) => m,
++            None => {
++                if mod5 != 0 && (raw_hyper == Some(mod5) || raw_meta == Some(mod5)) {
++                    0
++                } else {
++                    mod5
++                }
++            }
++        };
++        let scroll_lock = raw_scroll_lock.unwrap_or(0);
++        Self { alt, super_mod, hyper, meta, alt_graph, scroll_lock }
++    }
++
++    #[inline]
++    fn active(mask: xkb::xkb_mod_mask_t, effective: xkb::xkb_mod_mask_t) -> bool {
++        mask != 0 && (effective & mask) == mask
++    }
++}
++
+ #[derive(Debug)]
+ pub struct XkbState {
+     state: NonNull<xkb_state>,
+     modifiers: ModifiersState,
++    mod_masks: ResolvedModMasks,
+ }
+ 
+ impl XkbState {
+     #[cfg(wayland_platform)]
+     pub fn new_wayland(keymap: &XkbKeymap) -> Option<Self> {
+         let state = NonNull::new(unsafe { (XKBH.xkb_state_new)(keymap.as_ptr()) })?;
+-        Some(Self::new_inner(state))
++        Some(Self::new_inner(state, keymap))
+     }
+ 
+     #[cfg(x11_platform)]
+@@ -34,12 +125,13 @@ impl XkbState {
+             (XKBXH.xkb_x11_state_new_from_device)(keymap.as_ptr(), xcb, keymap._core_keyboard_id)
+         };
+         let state = NonNull::new(state)?;
+-        Some(Self::new_inner(state))
++        Some(Self::new_inner(state, keymap))
+     }
+ 
+-    fn new_inner(state: NonNull<xkb_state>) -> Self {
++    fn new_inner(state: NonNull<xkb_state>, keymap: &XkbKeymap) -> Self {
+         let modifiers = ModifiersState::default();
+-        let mut this = Self { state, modifiers };
++        let mod_masks = ResolvedModMasks::from_keymap(keymap);
++        let mut this = Self { state, modifiers, mod_masks };
+         this.reload_modifiers();
+         this
+     }
+@@ -125,12 +217,22 @@ impl XkbState {
+ 
+     /// Reload the modifiers.
+     fn reload_modifiers(&mut self) {
++        let effective = unsafe {
++            (XKBH.xkb_state_serialize_mods)(
++                self.state.as_ptr(),
++                xkb_state_component::XKB_STATE_MODS_EFFECTIVE,
++            )
++        };
+         self.modifiers.ctrl = self.mod_name_is_active(xkb::XKB_MOD_NAME_CTRL);
+-        self.modifiers.alt = self.mod_name_is_active(xkb::XKB_MOD_NAME_ALT);
++        self.modifiers.alt = ResolvedModMasks::active(self.mod_masks.alt, effective);
+         self.modifiers.shift = self.mod_name_is_active(xkb::XKB_MOD_NAME_SHIFT);
+         self.modifiers.caps_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_CAPS);
+-        self.modifiers.logo = self.mod_name_is_active(xkb::XKB_MOD_NAME_LOGO);
++        self.modifiers.logo = ResolvedModMasks::active(self.mod_masks.super_mod, effective);
++        self.modifiers.hyper = ResolvedModMasks::active(self.mod_masks.hyper, effective);
++        self.modifiers.meta = ResolvedModMasks::active(self.mod_masks.meta, effective);
+         self.modifiers.num_lock = self.mod_name_is_active(xkb::XKB_MOD_NAME_NUM);
++        self.modifiers.scroll_lock = ResolvedModMasks::active(self.mod_masks.scroll_lock, effective);
++        self.modifiers.alt_graph = ResolvedModMasks::active(self.mod_masks.alt_graph, effective);
+     }
+ 
+     /// Check if the modifier is active within xkb.
+@@ -175,6 +277,14 @@ pub struct ModifiersState {
+     pub logo: bool,
+     /// The "Num lock" key
+     pub num_lock: bool,
++    /// The "Scroll lock" key
++    pub scroll_lock: bool,
++    /// The "AltGraph" (`ISO_Level3_Shift` / `LevelThree` / `Mod5`) modifier
++    pub alt_graph: bool,
++    /// The XKB virtual `Hyper` modifier (`Mod3` or `Mod4` when distinct from `Super`)
++    pub hyper: bool,
++    /// The XKB virtual `Meta` modifier when mapped to a bit distinct from `Alt` and `Super`
++    pub meta: bool,
+ }
+ 
+ impl From<ModifiersState> for crate::keyboard::ModifiersState {
+@@ -184,6 +294,12 @@ impl From<ModifiersState> for crate::keyboard::ModifiersState {
+         to_mods.set(crate::keyboard::ModifiersState::CONTROL, mods.ctrl);
+         to_mods.set(crate::keyboard::ModifiersState::ALT, mods.alt);
+         to_mods.set(crate::keyboard::ModifiersState::SUPER, mods.logo);
++        to_mods.set(crate::keyboard::ModifiersState::CAPS_LOCK, mods.caps_lock);
++        to_mods.set(crate::keyboard::ModifiersState::NUM_LOCK, mods.num_lock);
++        to_mods.set(crate::keyboard::ModifiersState::SCROLL_LOCK, mods.scroll_lock);
++        to_mods.set(crate::keyboard::ModifiersState::ALT_GRAPH, mods.alt_graph);
++        to_mods.set(crate::keyboard::ModifiersState::HYPER, mods.hyper);
++        to_mods.set(crate::keyboard::ModifiersState::XKB_META, mods.meta);
+         to_mods
+     }
+ }
+diff --git a/src/platform_impl/web/web_sys/event.rs b/src/platform_impl/web/web_sys/event.rs
+index ddd1257..097c8e7 100644
+--- a/src/platform_impl/web/web_sys/event.rs
++++ b/src/platform_impl/web/web_sys/event.rs
+@@ -210,6 +210,21 @@ pub fn keyboard_modifiers(event: &KeyboardEvent) -> ModifiersState {
+     if event.meta_key() {
+         state |= ModifiersState::SUPER;
+     }
++    if event.get_modifier_state("CapsLock") {
++        state |= ModifiersState::CAPS_LOCK;
++    }
++    if event.get_modifier_state("NumLock") {
++        state |= ModifiersState::NUM_LOCK;
++    }
++    if event.get_modifier_state("ScrollLock") {
++        state |= ModifiersState::SCROLL_LOCK;
++    }
++    if event.get_modifier_state("AltGraph") {
++        state |= ModifiersState::ALT_GRAPH;
++    }
++    if event.get_modifier_state("Hyper") {
++        state |= ModifiersState::HYPER;
++    }
+ 
+     state
+ }
+@@ -229,6 +244,21 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
+     if event.meta_key() {
+         state |= ModifiersState::SUPER;
+     }
++    if event.get_modifier_state("CapsLock") {
++        state |= ModifiersState::CAPS_LOCK;
++    }
++    if event.get_modifier_state("NumLock") {
++        state |= ModifiersState::NUM_LOCK;
++    }
++    if event.get_modifier_state("ScrollLock") {
++        state |= ModifiersState::SCROLL_LOCK;
++    }
++    if event.get_modifier_state("AltGraph") {
++        state |= ModifiersState::ALT_GRAPH;
++    }
++    if event.get_modifier_state("Hyper") {
++        state |= ModifiersState::HYPER;
++    }
+ 
+     state
+ }
+diff --git a/src/platform_impl/macos/event.rs b/src/platform_impl/macos/event.rs
+index 9b7f35b02..a92d08617 100644
+--- a/src/platform_impl/macos/event.rs
++++ b/src/platform_impl/macos/event.rs
+@@ -331,6 +331,11 @@ pub(super) fn event_mods(event: &NSEvent) -> Modifiers {
+     pressed_mods.set(ModifiersKeys::LSUPER, flags.contains(NX_DEVICELCMDKEYMASK));
+     pressed_mods.set(ModifiersKeys::RSUPER, flags.contains(NX_DEVICERCMDKEYMASK));
+ 
++    state.set(
++        ModifiersState::CAPS_LOCK,
++        flags.contains(NSEventModifierFlags::NSEventModifierFlagCapsLock),
++    );
++
+     Modifiers { state, pressed_mods }
+ }
+ 
+diff --git a/src/platform_impl/windows/keyboard_layout.rs b/src/platform_impl/windows/keyboard_layout.rs
+index 6b4488b58..c4aa8c1bd 100644
+--- a/src/platform_impl/windows/keyboard_layout.rs
++++ b/src/platform_impl/windows/keyboard_layout.rs
+@@ -64,6 +64,10 @@ fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
+     unsafe { (GetKeyState(vkey as i32) & (1 << 15)) == (1 << 15) }
+ }
+ 
++fn key_toggled(vkey: VIRTUAL_KEY) -> bool {
++    unsafe { (GetKeyState(vkey as i32) & 0x01) != 0 }
++}
++
+ const NUMPAD_VKEYS: [VIRTUAL_KEY; 16] = [
+     VK_NUMPAD0,
+     VK_NUMPAD1,
+@@ -292,6 +296,10 @@ impl LayoutCache {
+         mods.set(ModifiersState::CONTROL, key_pressed(VK_CONTROL) && !filter_out_altgr);
+         mods.set(ModifiersState::ALT, key_pressed(VK_MENU) && !filter_out_altgr);
+         mods.set(ModifiersState::SUPER, key_pressed(VK_LWIN) || key_pressed(VK_RWIN));
++        mods.set(ModifiersState::CAPS_LOCK, key_toggled(VK_CAPITAL));
++        mods.set(ModifiersState::NUM_LOCK, key_toggled(VK_NUMLOCK));
++        mods.set(ModifiersState::SCROLL_LOCK, key_toggled(VK_SCROLL));
++        mods.set(ModifiersState::ALT_GRAPH, filter_out_altgr);
+         mods
+     }
+ 
+diff --git a/src/platform_impl/linux/wayland/seat/mod.rs b/src/platform_impl/linux/wayland/seat/mod.rs
+index 1ecf2dbd5..eed59800c 100644
+--- a/src/platform_impl/linux/wayland/seat/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/mod.rs
+@@ -9,6 +9,7 @@ use sctk::reexports::client::backend::ObjectId;
+ use sctk::reexports::client::protocol::wl_seat::WlSeat;
+ use sctk::reexports::client::protocol::wl_touch::WlTouch;
+ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
++use sctk::reexports::protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
+ use sctk::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
+ use sctk::reexports::protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3;
+ 
+@@ -24,6 +25,7 @@ mod pointer;
+ mod text_input;
+ mod touch;
+ 
++pub use pointer::pointer_gestures::{PinchGestureData, PointerGesturesState};
+ pub use pointer::relative_pointer::RelativePointerState;
+ pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
+ pub use text_input::{TextInputState, ZwpTextInputV3Ext};
+@@ -49,6 +51,9 @@ pub struct WinitSeatState {
+     /// The relative pointer bound on the seat.
+     relative_pointer: Option<ZwpRelativePointerV1>,
+ 
++    /// The pointer pinch gesture bound on the seat.
++    pinch_gesture: Option<ZwpPointerGesturePinchV1>,
++
+     /// The keyboard bound on the seat.
+     keyboard_state: Option<KeyboardState>,
+ 
+@@ -122,6 +127,14 @@ impl SeatHandler for WinitState {
+                     )
+                 });
+ 
++                seat_state.pinch_gesture = self.pointer_gestures.as_ref().map(|manager| {
++                    manager.get_pinch_gesture(
++                        themed_pointer.pointer(),
++                        queue_handle,
++                        PinchGestureData::new(),
++                    )
++                });
++
+                 let themed_pointer = Arc::new(themed_pointer);
+ 
+                 // Register cursor surface.
+@@ -167,6 +180,15 @@ impl SeatHandler for WinitState {
+                 }
+             },
+             SeatCapability::Pointer => {
++                if let Some(pinch_gesture) = seat_state.pinch_gesture.take() {
++                    pointer::pointer_gestures::cancel_pinch_gesture(
++                        &mut self.events_sink,
++                        self.windows.get_mut(),
++                        &pinch_gesture,
++                    );
++                    pinch_gesture.destroy();
++                }
++
+                 if let Some(relative_pointer) = seat_state.relative_pointer.take() {
+                     relative_pointer.destroy();
+                 }
+@@ -210,6 +232,11 @@ impl SeatHandler for WinitState {
+         _queue_handle: &QueueHandle<Self>,
+         seat: WlSeat,
+     ) {
++        if let Some(pinch_gesture) =
++            self.seats.get_mut(&seat.id()).and_then(|seat| seat.pinch_gesture.take())
++        {
++            self.destroy_pinch_gesture(pinch_gesture);
++        }
+         // Rune: `zwp_text_input_v3` belongs to the `wl_seat`, not to any individual capability,
+         // so keep it alive across capability changes and destroy it only when the seat is removed.
+         if let Some(text_input) = self.seats.remove(&seat.id()).and_then(|seat| seat.text_input) {
+@@ -221,6 +248,15 @@ impl SeatHandler for WinitState {
+ }
+ 
+ impl WinitState {
++    fn destroy_pinch_gesture(&mut self, pinch_gesture: ZwpPointerGesturePinchV1) {
++        pointer::pointer_gestures::cancel_pinch_gesture(
++            &mut self.events_sink,
++            self.windows.get_mut(),
++            &pinch_gesture,
++        );
++        pinch_gesture.destroy();
++    }
++
+     fn on_text_input_destroy(&mut self, text_input: &ZwpTextInputV3) {
+         for window in self.windows.get_mut().values() {
+             window.lock().unwrap().text_input_left(text_input);
+diff --git a/src/platform_impl/linux/wayland/seat/pointer/mod.rs b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
+index 88a3e5b40..d9b8448d5 100644
+--- a/src/platform_impl/linux/wayland/seat/pointer/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
+@@ -33,6 +33,7 @@ use crate::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, Wind
+ use crate::platform_impl::wayland::state::WinitState;
+ use crate::platform_impl::wayland::{self, DeviceId, WindowId};
+ 
++pub mod pointer_gestures;
+ pub mod relative_pointer;
+ 
+ impl PointerHandler for WinitState {
+diff --git a/src/platform_impl/linux/wayland/seat/pointer/pointer_gestures.rs b/src/platform_impl/linux/wayland/seat/pointer/pointer_gestures.rs
+new file mode 100644
+index 000000000..7535088d8
+--- /dev/null
++++ b/src/platform_impl/linux/wayland/seat/pointer/pointer_gestures.rs
+@@ -0,0 +1,299 @@
++//! Touchpad pointer gestures (`zwp_pointer_gestures_v1`).
++
++use std::ops::Deref;
++use std::sync::{Arc, Mutex};
++
++use ahash::AHashMap;
++use sctk::compositor::SurfaceData;
++use sctk::globals::GlobalData;
++use sctk::reexports::client::globals::{BindError, GlobalList};
++use sctk::reexports::client::{delegate_dispatch, Connection, Dispatch, Proxy, QueueHandle};
++use sctk::reexports::protocols::wp::pointer_gestures::zv1::client::{
++    zwp_pointer_gesture_pinch_v1::{self, ZwpPointerGesturePinchV1},
++    zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
++};
++
++use crate::event::{TouchPhase, WindowEvent};
++use crate::platform_impl::wayland::event_loop::sink::EventSink;
++use crate::platform_impl::wayland::state::WinitState;
++use crate::platform_impl::wayland::window::WindowState;
++use crate::platform_impl::wayland::{self, DeviceId, WindowId};
++
++/// Wrapper around the Wayland `zwp_pointer_gestures_v1` global.
++pub struct PointerGesturesState {
++    manager: ZwpPointerGesturesV1,
++}
++
++impl PointerGesturesState {
++    /// Bind `zwp_pointer_gestures_v1` (v1..=v3).
++    pub fn new(
++        globals: &GlobalList,
++        queue_handle: &QueueHandle<WinitState>,
++    ) -> Result<Self, BindError> {
++        let manager = globals.bind(queue_handle, 1..=3, GlobalData)?;
++        Ok(Self { manager })
++    }
++}
++
++impl Deref for PointerGesturesState {
++    type Target = ZwpPointerGesturesV1;
++
++    fn deref(&self) -> &Self::Target {
++        &self.manager
++    }
++}
++
++impl Drop for PointerGesturesState {
++    fn drop(&mut self) {
++        if self.manager.version() >= 2 {
++            self.manager.release();
++        }
++    }
++}
++
++#[derive(Debug, Default)]
++enum PinchState {
++    #[default]
++    Idle,
++    Active {
++        window_id: WindowId,
++        prev_scale: f64,
++        rotated: bool,
++    },
++}
++
++/// Per-pointer pinch gesture state attached as user data on `ZwpPointerGesturePinchV1`.
++#[derive(Debug, Default)]
++pub struct PinchGestureData {
++    state: Mutex<PinchState>,
++}
++
++impl PinchGestureData {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// Ends any active pinch gesture and returns `(window_id, rotated)`.
++    pub fn take_active(&self) -> Option<(WindowId, bool)> {
++        match std::mem::take(&mut *self.state.lock().unwrap()) {
++            PinchState::Active { window_id, rotated, .. } => Some((window_id, rotated)),
++            PinchState::Idle => None,
++        }
++    }
++}
++
++/// Converts Wayland's cumulative pinch `scale` (relative to `begin`, initially `1.0`) into an
++/// incremental magnification delta `scale / prev_scale - 1.0` matching macOS `PinchGesture`.
++pub(crate) fn pinch_scale_delta(prev_scale: &mut f64, scale: f64) -> Option<f64> {
++    if !scale.is_finite() || scale <= 0.0 {
++        return None;
++    }
++    let delta = scale / *prev_scale - 1.0;
++    if !delta.is_finite() {
++        return None;
++    }
++    *prev_scale = scale;
++    Some(delta)
++}
++
++/// Converts Wayland's incremental clockwise rotation in degrees into winit's counterclockwise
++/// `RotationGesture` delta in degrees.
++pub(crate) fn pinch_rotation_delta(rotation_cw_deg: f64) -> Option<f32> {
++    if !rotation_cw_deg.is_finite() || rotation_cw_deg == 0.0 {
++        return None;
++    }
++    let ccw = -(rotation_cw_deg as f32);
++    (ccw.is_finite() && ccw != 0.0).then_some(ccw)
++}
++
++/// Emits `TouchPhase::Cancelled` for an active pinch (and rotation, if started) when its
++/// `wl_pointer` or `wl_seat` disappears mid-gesture.
++pub(crate) fn cancel_pinch_gesture(
++    events_sink: &mut EventSink,
++    windows: &AHashMap<WindowId, Arc<Mutex<WindowState>>>,
++    pinch_gesture: &ZwpPointerGesturePinchV1,
++) {
++    let Some(data) = pinch_gesture.data::<PinchGestureData>() else {
++        return;
++    };
++    let Some((window_id, rotated)) = data.take_active() else {
++        return;
++    };
++    if !windows.contains_key(&window_id) {
++        return;
++    }
++    let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
++    events_sink.push_window_event(
++        WindowEvent::PinchGesture { device_id, delta: 0.0, phase: TouchPhase::Cancelled },
++        window_id,
++    );
++    if rotated {
++        events_sink.push_window_event(
++            WindowEvent::RotationGesture { device_id, delta: 0.0, phase: TouchPhase::Cancelled },
++            window_id,
++        );
++    }
++}
++
++impl Dispatch<ZwpPointerGesturesV1, GlobalData, WinitState> for PointerGesturesState {
++    fn event(
++        _state: &mut WinitState,
++        _proxy: &ZwpPointerGesturesV1,
++        _event: <ZwpPointerGesturesV1 as Proxy>::Event,
++        _data: &GlobalData,
++        _conn: &Connection,
++        _qhandle: &QueueHandle<WinitState>,
++    ) {
++    }
++}
++
++impl Dispatch<ZwpPointerGesturePinchV1, PinchGestureData, WinitState> for PointerGesturesState {
++    fn event(
++        state: &mut WinitState,
++        _proxy: &ZwpPointerGesturePinchV1,
++        event: <ZwpPointerGesturePinchV1 as Proxy>::Event,
++        data: &PinchGestureData,
++        _conn: &Connection,
++        _qhandle: &QueueHandle<WinitState>,
++    ) {
++        let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
++        match event {
++            zwp_pointer_gesture_pinch_v1::Event::Begin { surface, .. } => {
++                if let Some((prev_window_id, rotated)) = data.take_active() {
++                    if state.windows.get_mut().contains_key(&prev_window_id) {
++                        state.events_sink.push_window_event(
++                            WindowEvent::PinchGesture {
++                                device_id,
++                                delta: 0.0,
++                                phase: TouchPhase::Cancelled,
++                            },
++                            prev_window_id,
++                        );
++                        if rotated {
++                            state.events_sink.push_window_event(
++                                WindowEvent::RotationGesture {
++                                    device_id,
++                                    delta: 0.0,
++                                    phase: TouchPhase::Cancelled,
++                                },
++                                prev_window_id,
++                            );
++                        }
++                    }
++                }
++
++                // Only deliver gestures targeting a live winit main window surface (ignoring
++                // foreign surfaces sharing the display and CSD decoration subsurfaces).
++                let parent_surface = match surface.data::<SurfaceData>() {
++                    Some(surface_data) => surface_data.parent_surface().unwrap_or(&surface),
++                    None => return,
++                };
++                if parent_surface != &surface {
++                    return;
++                }
++                let window_id = wayland::make_wid(&surface);
++                if !state.windows.get_mut().contains_key(&window_id) {
++                    return;
++                }
++
++                *data.state.lock().unwrap() =
++                    PinchState::Active { window_id, prev_scale: 1.0, rotated: false };
++                state.events_sink.push_window_event(
++                    WindowEvent::PinchGesture { device_id, delta: 0.0, phase: TouchPhase::Started },
++                    window_id,
++                );
++            },
++            zwp_pointer_gesture_pinch_v1::Event::Update { scale, rotation, .. } => {
++                let mut guard = data.state.lock().unwrap();
++                let PinchState::Active { window_id, ref mut prev_scale, ref mut rotated } = *guard
++                else {
++                    return;
++                };
++                if !state.windows.get_mut().contains_key(&window_id) {
++                    *guard = PinchState::Idle;
++                    return;
++                }
++                let pinch_delta = pinch_scale_delta(prev_scale, scale);
++                let rot_event = pinch_rotation_delta(rotation).map(|delta| {
++                    let phase = if !*rotated {
++                        *rotated = true;
++                        TouchPhase::Started
++                    } else {
++                        TouchPhase::Moved
++                    };
++                    (delta, phase)
++                });
++                drop(guard);
++
++                if let Some(delta) = pinch_delta {
++                    state.events_sink.push_window_event(
++                        WindowEvent::PinchGesture { device_id, delta, phase: TouchPhase::Moved },
++                        window_id,
++                    );
++                }
++                if let Some((delta, phase)) = rot_event {
++                    state.events_sink.push_window_event(
++                        WindowEvent::RotationGesture { device_id, delta, phase },
++                        window_id,
++                    );
++                }
++            },
++            zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } => {
++                let Some((window_id, rotated)) = data.take_active() else {
++                    return;
++                };
++                if !state.windows.get_mut().contains_key(&window_id) {
++                    return;
++                }
++                let phase = if cancelled != 0 { TouchPhase::Cancelled } else { TouchPhase::Ended };
++                state.events_sink.push_window_event(
++                    WindowEvent::PinchGesture { device_id, delta: 0.0, phase },
++                    window_id,
++                );
++                if rotated {
++                    state.events_sink.push_window_event(
++                        WindowEvent::RotationGesture { device_id, delta: 0.0, phase },
++                        window_id,
++                    );
++                }
++            },
++            _ => (),
++        }
++    }
++}
++
++delegate_dispatch!(WinitState: [ZwpPointerGesturesV1: GlobalData] => PointerGesturesState);
++delegate_dispatch!(WinitState: [ZwpPointerGesturePinchV1: PinchGestureData] => PointerGesturesState);
++
++#[cfg(test)]
++mod tests {
++    use super::{pinch_rotation_delta, pinch_scale_delta};
++
++    #[test]
++    fn pinch_scale_delta_telescopes_and_ignores_invalid_scales() {
++        let mut prev = 1.0;
++        let d1 = pinch_scale_delta(&mut prev, 1.5).unwrap();
++        assert!((d1 - 0.5).abs() < 1e-12);
++        let d2 = pinch_scale_delta(&mut prev, 2.0).unwrap();
++        assert!((d2 - (2.0 / 1.5 - 1.0)).abs() < 1e-12);
++        // Invalid scale values must be ignored without corrupting prev_scale.
++        assert!(pinch_scale_delta(&mut prev, 0.0).is_none());
++        assert!(pinch_scale_delta(&mut prev, -0.5).is_none());
++        assert!(pinch_scale_delta(&mut prev, f64::NAN).is_none());
++        assert!(pinch_scale_delta(&mut prev, f64::INFINITY).is_none());
++        assert_eq!(prev, 2.0);
++        let d3 = pinch_scale_delta(&mut prev, 1.0).unwrap();
++        assert!((d3 - (-0.5)).abs() < 1e-12);
++        let total = (1.0 + d1) * (1.0 + d2) * (1.0 + d3);
++        assert!((total - 1.0).abs() < 1e-12);
++    }
++
++    #[test]
++    fn pinch_rotation_delta_negates_cw_to_ccw_and_skips_zero_or_non_finite() {
++        assert_eq!(pinch_rotation_delta(0.0), None);
++        assert_eq!(pinch_rotation_delta(f64::NAN), None);
++        assert_eq!(pinch_rotation_delta(f64::INFINITY), None);
++        assert_eq!(pinch_rotation_delta(12.5), Some(-12.5));
++        assert_eq!(pinch_rotation_delta(-7.25), Some(7.25));
++    }
++}
+diff --git a/src/platform_impl/linux/wayland/state.rs b/src/platform_impl/linux/wayland/state.rs
+index 33d49f099..e3e02aff9 100644
+--- a/src/platform_impl/linux/wayland/state.rs
++++ b/src/platform_impl/linux/wayland/state.rs
+@@ -26,8 +26,8 @@ use sctk::subcompositor::SubcompositorState;
+ use crate::platform_impl::wayland::event_loop::sink::EventSink;
+ use crate::platform_impl::wayland::output::MonitorHandle;
+ use crate::platform_impl::wayland::seat::{
+-    PointerConstraintsState, RelativePointerState, TextInputState, WinitPointerData,
+-    WinitPointerDataExt, WinitSeatState,
++    PointerConstraintsState, PointerGesturesState, RelativePointerState, TextInputState,
++    WinitPointerData, WinitPointerDataExt, WinitSeatState,
+ };
+ use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+ use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
+@@ -101,6 +101,9 @@ pub struct WinitState {
+     /// Relative pointer.
+     pub relative_pointer: Option<RelativePointerState>,
+ 
++    /// Touchpad pointer gestures (`zwp_pointer_gestures_v1`).
++    pub pointer_gestures: Option<PointerGesturesState>,
++
+     /// Pointer constraints to handle pointer locking and confining.
+     pub pointer_constraints: Option<Arc<PointerConstraintsState>>,
+ 
+@@ -209,6 +212,7 @@ impl WinitState {
+             text_input_state: TextInputState::new(globals, queue_handle).ok(),
+ 
+             relative_pointer: RelativePointerState::new(globals, queue_handle).ok(),
++            pointer_gestures: PointerGesturesState::new(globals, queue_handle).ok(),
+             pointer_constraints: PointerConstraintsState::new(globals, queue_handle)
+                 .map(Arc::new)
+                 .ok(),
+diff --git a/src/platform_impl/linux/mod.rs b/src/platform_impl/linux/mod.rs
+index 0369552a..88d8e566 100644
+--- a/src/platform_impl/linux/mod.rs
++++ b/src/platform_impl/linux/mod.rs
+@@ -788,6 +788,14 @@ impl<T: 'static> EventLoop<T> {
+                 return Err(EventLoopError::Os(os_error!(OsError::XNotSupported(err.clone()))))
+             },
+         };
++        // X11 keyboards need libxkbcommon-x11 beside libxkbcommon, which distributions package
++        // apart: an error naming it, not a panic in xkbcommon-dl.
++        if xkbcommon_dl::x11::xkbcommon_x11_option().is_none() {
++            return Err(EventLoopError::Os(os_error!(OsError::Misc(
++                "libxkbcommon-x11.so.0 could not be loaded; X11 needs it (Debian and Ubuntu: the \
++                 libxkbcommon-x11-0 package)"
++            ))));
++        }
+ 
+         Ok(EventLoop::X(x11::EventLoop::new(xconn)))
+     }
+diff --git a/src/platform_impl/windows/event_loop.rs b/src/platform_impl/windows/event_loop.rs
+index 0a1c7c179..37606be8a 100644
+--- a/src/platform_impl/windows/event_loop.rs
++++ b/src/platform_impl/windows/event_loop.rs
+@@ -55,12 +55,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+     WMSZ_TOPRIGHT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
+-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+-    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
+-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
+-    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
+-    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
++    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
++    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
++    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT,
++    WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
++    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND,
++    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
++    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+ };
+ 
+@@ -1818,7 +1819,7 @@ unsafe fn public_window_callback_inner(
+             }
+         },
+ 
+-        WM_LBUTTONDOWN => {
++        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+             use crate::event::ElementState::Pressed;
+             use crate::event::MouseButton::Left;
+             use crate::event::WindowEvent::MouseInput;
+@@ -1850,7 +1851,7 @@ unsafe fn public_window_callback_inner(
+             result = ProcResult::Value(0);
+         },
+ 
+-        WM_RBUTTONDOWN => {
++        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
+             use crate::event::ElementState::Pressed;
+             use crate::event::MouseButton::Right;
+             use crate::event::WindowEvent::MouseInput;
+@@ -1882,7 +1883,7 @@ unsafe fn public_window_callback_inner(
+             result = ProcResult::Value(0);
+         },
+ 
+-        WM_MBUTTONDOWN => {
++        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+             use crate::event::ElementState::Pressed;
+             use crate::event::MouseButton::Middle;
+             use crate::event::WindowEvent::MouseInput;
+@@ -1914,7 +1915,7 @@ unsafe fn public_window_callback_inner(
+             result = ProcResult::Value(0);
+         },
+ 
+-        WM_XBUTTONDOWN => {
++        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+             use crate::event::ElementState::Pressed;
+             use crate::event::MouseButton::{Back, Forward, Other};
+             use crate::event::WindowEvent::MouseInput;
+@@ -2714,3 +2715,132 @@ fn get_pointer_move_kind(
+         PointerMoveKind::None
+     }
+ }
++
++#[cfg(test)]
++mod mouse_dblclk_tests {
++    use std::cell::RefCell;
++
++    use super::*;
++    use crate::event::{ElementState, MouseButton};
++    use crate::window::WindowAttributes;
++
++    struct ClearHandlerGuard<'a>(&'a EventLoopRunner<UserEventPlaceholder>);
++
++    impl Drop for ClearHandlerGuard<'_> {
++        fn drop(&mut self) {
++            self.0.clear_event_handler();
++        }
++    }
++
++    fn test_window_data() -> (WindowData, Rc<RefCell<Vec<(ElementState, MouseButton)>>>) {
++        let runner = Rc::new(EventLoopRunner::new(0));
++        let events = Rc::new(RefCell::new(Vec::new()));
++        let userdata = WindowData {
++            window_state: Arc::new(Mutex::new(WindowState::new(
++                &WindowAttributes::default(),
++                1.0,
++                Theme::Light,
++                None,
++            ))),
++            event_loop_runner: runner,
++            key_event_builder: KeyEventBuilder::default(),
++            _file_drop_handler: None,
++            userdata_removed: Cell::new(false),
++            recurse_depth: Cell::new(0),
++        };
++        (userdata, events)
++    }
++
++    #[test]
++    fn double_click_messages_emit_pressed_and_capture_mouse() {
++        let (userdata, events) = test_window_data();
++        let captured = Rc::clone(&events);
++        unsafe {
++            userdata.event_loop_runner.set_event_handler(move |event| {
++                if let Event::WindowEvent {
++                    event: WindowEvent::MouseInput { state, button, .. },
++                    ..
++                } = event
++                {
++                    captured.borrow_mut().push((state, button));
++                }
++            });
++        }
++        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
++
++        let cases = [
++            (WM_LBUTTONDBLCLK, WM_LBUTTONUP, 0usize, MouseButton::Left),
++            (WM_RBUTTONDBLCLK, WM_RBUTTONUP, 0usize, MouseButton::Right),
++            (WM_MBUTTONDBLCLK, WM_MBUTTONUP, 0usize, MouseButton::Middle),
++            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 1usize << 16, MouseButton::Back),
++            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 2usize << 16, MouseButton::Forward),
++            (WM_XBUTTONDBLCLK, WM_XBUTTONUP, 3usize << 16, MouseButton::Other(3)),
++        ];
++
++        for (dblclk_msg, up_msg, wparam, expected_button) in cases {
++            events.borrow_mut().clear();
++
++            let down_res =
++                unsafe { public_window_callback_inner(0, dblclk_msg, wparam, 0, &userdata) };
++            assert_eq!(down_res, 0);
++            assert_eq!(userdata.window_state_lock().mouse.capture_count, 1);
++            assert_eq!(*events.borrow(), vec![(ElementState::Pressed, expected_button)]);
++
++            let up_res = unsafe { public_window_callback_inner(0, up_msg, wparam, 0, &userdata) };
++            assert_eq!(up_res, 0);
++            assert_eq!(userdata.window_state_lock().mouse.capture_count, 0);
++            assert_eq!(
++                *events.borrow(),
++                vec![
++                    (ElementState::Pressed, expected_button),
++                    (ElementState::Released, expected_button),
++                ]
++            );
++        }
++    }
++
++    #[test]
++    fn cs_dblclks_triple_click_sequence_produces_three_balanced_pairs() {
++        let (userdata, events) = test_window_data();
++        let captured = Rc::clone(&events);
++        unsafe {
++            userdata.event_loop_runner.set_event_handler(move |event| {
++                if let Event::WindowEvent {
++                    event: WindowEvent::MouseInput { state, button, .. },
++                    ..
++                } = event
++                {
++                    captured.borrow_mut().push((state, button));
++                }
++            });
++        }
++        let _guard = ClearHandlerGuard(&userdata.event_loop_runner);
++
++        let sequence = [
++            (WM_LBUTTONDOWN, 1u32),
++            (WM_LBUTTONUP, 0u32),
++            (WM_LBUTTONDBLCLK, 1u32),
++            (WM_LBUTTONUP, 0u32),
++            (WM_LBUTTONDOWN, 1u32),
++            (WM_LBUTTONUP, 0u32),
++        ];
++
++        for (msg, expected_capture) in sequence {
++            let res = unsafe { public_window_callback_inner(0, msg, 0, 0, &userdata) };
++            assert_eq!(res, 0);
++            assert_eq!(userdata.window_state_lock().mouse.capture_count, expected_capture);
++        }
++
++        assert_eq!(
++            *events.borrow(),
++            vec![
++                (ElementState::Pressed, MouseButton::Left),
++                (ElementState::Released, MouseButton::Left),
++                (ElementState::Pressed, MouseButton::Left),
++                (ElementState::Released, MouseButton::Left),
++                (ElementState::Pressed, MouseButton::Left),
++                (ElementState::Released, MouseButton::Left),
++            ]
++        );
++    }
++}
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index 0450f5e2f..0aefd4de5 100644
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -395,8 +395,7 @@ declare_class!(
+         }
+ 
+         #[method(insertText:replacementRange:)]
+-        fn insert_text(&self, string: &NSObject, _replacement_range: NSRange) {
+-            // TODO: Use _replacement_range, requires changing the event to report surrounding text.
++        fn insert_text(&self, string: &NSObject, replacement_range: NSRange) {
+             trace_scope!("insertText:replacementRange:");
+ 
+             // SAFETY: This method is guaranteed to get either a `NSString` or a `NSAttributedString`.
+@@ -411,15 +410,34 @@ declare_class!(
+             };
+ 
+             // Rune: clear marked text immediately on commit as required by `NSTextInputClient`,
+-            // and let `MacosIme` forward a follow-up `insertText:` (e.g. Space ending a Telex word
+-            // or punctuation after a Korean syllable) in the same `keyDown:`.
++            // commit direct inserts outside `keyDown:` (Emoji & Symbols picker, dictation),
++            // honor `replacement_range` when committing, and let `MacosIme` forward a follow-up
++            // `insertText:` (e.g. Space ending a Telex word or punctuation after a Korean syllable)
++            // in the same `keyDown:`.
+             let has_marked_text = unsafe { self.hasMarkedText() };
+-            if self.with_ime(|ime| ime.insert_text(has_marked_text, &string))
+-                == InsertTextAction::CommitMarked
++            let action = self.with_ime(|ime| ime.insert_text(has_marked_text, &string));
++            if matches!(action, InsertTextAction::CommitMarked | InsertTextAction::CommitDirect)
++                && replacement_range.location != NSNotFound as NSUInteger
+             {
+-                *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
+-                self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+-                self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
++                super::ime_text::TEXT.with_borrow(|t| if let Some((text, _)) = t {
++                    let a = super::ime_text::byte_of(text, replacement_range.location);
++                    let b = super::ime_text::byte_of(
++                        text,
++                        replacement_range.location.saturating_add(replacement_range.length),
++                    );
++                    super::ime_text::REPLACEMENT.with_borrow_mut(|r| *r = Some(a..b));
++                });
++            }
++            match action {
++                InsertTextAction::CommitMarked => {
++                    *self.ivars().marked_text.borrow_mut() = NSMutableAttributedString::new();
++                    self.queue_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)));
++                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
++                },
++                InsertTextAction::CommitDirect => {
++                    self.queue_event(WindowEvent::Ime(Ime::Commit(string)));
++                },
++                InsertTextAction::None => {},
+             }
+         }
+ 
+diff --git a/src/platform_impl/macos_ime.rs b/src/platform_impl/macos_ime.rs
+index 9a339d990..b7285c3b6 100644
+--- a/src/platform_impl/macos_ime.rs
++++ b/src/platform_impl/macos_ime.rs
+@@ -22,9 +22,14 @@ pub(crate) enum ImeState {
+ /// Phase within a single `keyDown:` -> `interpretKeyEvents:` call.
+ #[derive(Debug, Eq, PartialEq, Clone, Copy, Default)]
+ enum KeyDownPhase {
++    /// Outside `keyDown:` (e.g. Emoji & Symbols picker, dictation, press-and-hold popover click,
++    /// or another external `NSTextInputClient` insert).
+     #[default]
+     Idle,
+ 
++    /// Inside `keyDown:` -> `interpretKeyEvents:`, before any marked-text commit.
++    Active,
++
+     /// Marked text was committed via `insertText:replacementRange:` during this `keyDown:`.
+     /// Stays set even if `unmarkText` or empty `setMarkedText:` subsequently transitions
+     /// `ImeState` to `Ground` within the same `interpretKeyEvents:` call.
+@@ -36,6 +41,9 @@ enum KeyDownPhase {
+ pub(crate) enum InsertTextAction {
+     /// Commit the marked text: clear `marked_text`, emit empty `Ime::Preedit`, emit `Ime::Commit`.
+     CommitMarked,
++    /// Commit directly inserted text outside `keyDown:` with no marked text (for example from
++    /// the Emoji & Symbols picker or dictation): emit `Ime::Commit` without changing IME state.
++    CommitDirect,
+     /// Do not emit an IME event; any follow-up key forwarding is recorded on the state machine.
+     None,
+ }
+@@ -85,7 +93,7 @@ impl MacosIme {
+     /// Called at the start of `keyDown:` before `interpretKeyEvents:`.
+     /// Returns the `ImeState` prior to `interpretKeyEvents:`.
+     pub(crate) fn begin_key_down(&mut self) -> ImeState {
+-        self.key_down_phase = KeyDownPhase::Idle;
++        self.key_down_phase = KeyDownPhase::Active;
+         self.forward_key_to_app = false;
+         self.state
+     }
+@@ -120,19 +128,40 @@ impl MacosIme {
+ 
+     /// Called from `insertText:replacementRange:` before clearing `marked_text`.
+     pub(crate) fn insert_text(&mut self, has_marked_text: bool, text: &str) -> InsertTextAction {
+-        let is_control = text.chars().next().is_some_and(|c| c.is_control());
++        let has_control = text.chars().any(char::is_control);
+ 
+-        if has_marked_text && self.is_enabled() && !is_control {
+-            self.state = ImeState::Committed;
+-            self.key_down_phase = KeyDownPhase::Committed;
++        if has_marked_text && self.is_enabled() && !has_control {
++            if self.key_down_phase == KeyDownPhase::Idle {
++                // External commit outside `keyDown:` (for example clicking a candidate or picking
++                // an emoji while marked text is active): return directly to `Ground` so the next
++                // `keyDown:` is not treated as part of this commit and swallowed.
++                self.state = ImeState::Ground;
++            } else {
++                self.state = ImeState::Committed;
++                self.key_down_phase = KeyDownPhase::Committed;
++            }
+             return InsertTextAction::CommitMarked;
+         }
+ 
++        // Outside `keyDown:` with no marked text (Emoji & Symbols picker, dictation,
++        // press-and-hold popover click, text services): commit non-empty, non-control text
++        // directly without perturbing IME state or the next keypress.
++        if self.key_down_phase == KeyDownPhase::Idle
++            && !has_marked_text
++            && !text.is_empty()
++            && !has_control
++        {
++            if self.state == ImeState::Committed {
++                self.state = ImeState::Ground;
++            }
++            return InsertTextAction::CommitDirect;
++        }
++
+         // After committing marked text in the same `keyDown:`, a follow-up `insertText:` with
+         // non-empty, non-control text (such as Space ending a Vietnamese Telex word, or ASCII
+         // punctuation/digits after a Korean syllable) means the input method committed the
+         // preedit and let AppKit deliver the triggering key. Forward it as `KeyboardInput`.
+-        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !is_control {
++        if self.key_down_phase == KeyDownPhase::Committed && !text.is_empty() && !has_control {
+             self.forward_key_to_app = true;
+         }
+ 
+@@ -145,7 +174,9 @@ impl MacosIme {
+             return;
+         }
+ 
+-        self.forward_key_to_app = true;
++        if self.key_down_phase != KeyDownPhase::Idle {
++            self.forward_key_to_app = true;
++        }
+ 
+         if has_marked_text && self.state == ImeState::Preedit {
+             // Leave preedit so that we also report the key-up for this key.
+@@ -220,11 +251,16 @@ mod tests {
+         }
+ 
+         fn insert_text(&mut self, text: &str) {
+-            let action = self.ime.insert_text(self.has_marked(), text);
+-            if action == InsertTextAction::CommitMarked {
+-                self.marked.clear();
+-                self.events.push("preedit:".to_owned());
+-                self.events.push(format!("commit:{text}"));
++            match self.ime.insert_text(self.has_marked(), text) {
++                InsertTextAction::CommitMarked => {
++                    self.marked.clear();
++                    self.events.push("preedit:".to_owned());
++                    self.events.push(format!("commit:{text}"));
++                },
++                InsertTextAction::CommitDirect => {
++                    self.events.push(format!("commit:{text}"));
++                },
++                InsertTextAction::None => {},
+             }
+         }
+ 
+@@ -582,14 +618,15 @@ mod tests {
+         h.key_down("x", |h| h.insert_text("x"));
+         assert_eq!(h.events, vec!["disabled", "key_down:x"]);
+ 
+-        // External insertText: commit outside keyDown: clears marked text; next key disables IME.
++        // External insertText: commit outside keyDown: clears marked text and returns to Ground;
++        // next key disables IME.
+         h.set_input_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese");
+         h.key_down("k", |h| h.set_marked_text("か"));
+         h.events.clear();
+         h.set_input_source("com.apple.keylayout.ABC");
+         h.insert_text("蚊");
+         assert_eq!(h.events, vec!["preedit:", "commit:蚊"]);
+-        assert_eq!(h.ime.state(), ImeState::Committed);
++        assert_eq!(h.ime.state(), ImeState::Ground);
+         assert!(!h.has_marked());
+         h.events.clear();
+ 
+@@ -629,4 +666,82 @@ mod tests {
+         h.key_down("z", |h| h.insert_text("z"));
+         assert_eq!(h.events, vec!["disabled", "key_down:z"]);
+     }
++
++    #[test]
++    fn external_insert_without_marked_text_commits_emoji_and_keeps_next_key_normal() {
++        let mut h = Harness::default();
++        assert_eq!(h.ime.state(), ImeState::Disabled);
++
++        // Emoji & Symbols picker calls insertText: outside keyDown: with no marked text.
++        // Cover single-scalar emoji, skin-tone modifier, VS16 sequence, ZWJ family, flag tags,
++        // and non-emoji symbols.
++        for sample in ["👍", "👍🏽", "❤️", "👨‍👩‍👧", "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "⌘", "→"] {
++            h.events.clear();
++            h.insert_text(sample);
++            assert_eq!(h.events, vec![format!("commit:{sample}")], "sample {sample:?}");
++            assert_eq!(h.ime.state(), ImeState::Disabled);
++        }
++
++        // Empty and control strings outside keyDown: are ignored and emit nothing.
++        h.events.clear();
++        for ignored in ["", "\r", "\n", "\t", "\u{1b}", "\u{7f}", "\0", "👍\n"] {
++            assert_eq!(h.ime.insert_text(false, ignored), InsertTextAction::None, "{ignored:?}");
++        }
++        assert!(h.events.is_empty());
++
++        // Plain typing immediately after a picker insert still arrives once as KeyboardInput
++        // (never double-committed and never swallowed), with its matching keyUp.
++        h.key_down("a", |h| h.insert_text("a"));
++        h.key_up("a");
++        assert_eq!(h.events, vec!["key_down:a", "key_up:a"]);
++        assert_eq!(h.ime.state(), ImeState::Disabled);
++
++        // Dead keys and CJK composition still work normally after picker inserts, and picking
++        // another emoji in Ground leaves Ground intact without disturbing the next key.
++        h.events.clear();
++        h.key_down("Opt+E", |h| h.set_marked_text("´"));
++        h.key_down("e", |h| h.insert_text("é"));
++        h.key_up("e");
++        assert_eq!(h.events, vec!["enabled", "preedit:´", "preedit:", "commit:é", "key_up:e"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++
++        h.events.clear();
++        h.insert_text("👍");
++        assert_eq!(h.events, vec!["commit:👍"]);
++        assert_eq!(h.ime.state(), ImeState::Ground);
++
++        h.events.clear();
++        h.key_down("b", |h| h.insert_text("b"));
++        h.key_up("b");
++        assert_eq!(h.events, vec!["key_down:b", "key_up:b"]);
++    }
++
++    #[test]
++    fn external_commit_with_marked_text_and_in_key_down_insert_behave_cleanly() {
++        let mut h = Harness::default();
++
++        // Inside keyDown:, insertText: without marked text must never direct-commit (otherwise
++        // normal keys would commit twice: once via Ime::Commit and once via KeyboardInput).
++        h.key_down("a", |h| {
++            assert_eq!(h.ime.insert_text(false, "a"), InsertTextAction::None);
++            assert_eq!(h.ime.insert_text(false, "👍"), InsertTextAction::None);
++        });
++        assert_eq!(h.events, vec!["key_down:a"]);
++
++        // External insertText: while marked text is active (e.g. clicking an emoji or candidate
++        // without changing input source) commits marked text, returns to Ground, and must not
++        // swallow the very next keyDown:.
++        h.events.clear();
++        h.key_down("Opt+E", |h| h.set_marked_text("´"));
++        h.events.clear();
++        h.insert_text("👍");
++        assert_eq!(h.events, vec!["preedit:", "commit:👍"]);
++        assert!(!h.has_marked());
++        assert_eq!(h.ime.state(), ImeState::Ground);
++
++        h.events.clear();
++        h.key_down("x", |h| h.insert_text("x"));
++        h.key_up("x");
++        assert_eq!(h.events, vec!["key_down:x", "key_up:x"]);
++    }
+ }
+diff --git a/src/platform/macos.rs b/src/platform/macos.rs
+index b34708fbd..a67043572 100644
+--- a/src/platform/macos.rs
++++ b/src/platform/macos.rs
+@@ -428,10 +428,11 @@ pub trait EventLoopBuilderExtMacOS {
+     /// ```
+     fn with_default_menu(&mut self, enable: bool) -> &mut Self;
+ 
+-    /// Used to prevent the application from automatically activating when launched if
+-    /// another application is already active.
++    /// Used to prevent the application from automatically activating when launched.
+     ///
+     /// The default behavior is to ignore other applications and activate when launched.
++    /// When set to `false`, `applicationDidFinishLaunching:` skips both
++    /// `window_activation_hack` and `activateIgnoringOtherApps:`.
+     fn with_activate_ignoring_other_apps(&mut self, ignore: bool) -> &mut Self;
+ 
+     /// Whether a bundled app with no activation policy of its own gets `NewEvents(Init)` and
+diff --git a/src/platform_impl/macos/app_state.rs b/src/platform_impl/macos/app_state.rs
+index b65f38187..628959d6e 100644
+--- a/src/platform_impl/macos/app_state.rs
++++ b/src/platform_impl/macos/app_state.rs
+@@ -172,9 +172,11 @@ impl ApplicationDelegate {
+             }
+         }
+ 
+-        window_activation_hack(&app);
+-        #[allow(deprecated)]
+-        app.activateIgnoringOtherApps(self.ivars().activate_ignoring_other_apps);
++        if self.ivars().activate_ignoring_other_apps {
++            window_activation_hack(&app);
++            #[allow(deprecated)]
++            app.activateIgnoringOtherApps(true);
++        }
+ 
+         // `will_finish_launching` did the rest already.
+         if !self.ivars().init_dispatched.get() {

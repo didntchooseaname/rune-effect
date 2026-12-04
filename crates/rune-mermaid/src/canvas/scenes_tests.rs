@@ -157,3 +157,54 @@ fn rest_keeps_only_what_the_last_commit_used() {
     assert_eq!(c.len(), 0);
     assert_eq!(c.bytes(), 0);
 }
+
+#[test]
+fn a_cold_multiline_burst_caps_builds_and_caches_the_line_before() {
+    reset();
+    let style = DiagramStyle::neutral(true);
+    let mut src = String::from("flowchart TD\n");
+    for i in 0..30 {
+        src.push_str(&format!("  N{i}[Node {i}] --> N{}[Node {}]\n", i + 1, i + 1));
+    }
+    src.push_str("  N30 --> Tail");
+    growing(&src, &style, None).unwrap();
+    assert_eq!(BUILDS.get(), 2, "cold 32-line burst must only build before + last, never replay all 32 lines");
+    // Subsequent tokens arriving on the last line reuse the cached line before and cost 1 build.
+    let before = BUILDS.get();
+    src.push_str(" --> Extra");
+    growing(&src, &style, None).unwrap();
+    assert_eq!(BUILDS.get() - before, 1, "subsequent token on last line reuses cached prefix");
+}
+
+#[test]
+fn newer_font_epoch_replaces_stale_same_source_and_growing_prefix_without_cross_epoch_hits() {
+    let style = DiagramStyle::neutral(true);
+    let mut c = Cache::default();
+    let old_line = Lookup::with_epoch("flowchart LR", &style, None, true, 10);
+    let old_prefix = Lookup::with_epoch("flowchart LR\n  A", &style, None, true, 10);
+    let new_line = Lookup::with_epoch("flowchart LR", &style, None, true, 11);
+    let new_full = Lookup::with_epoch("flowchart LR\n  A --> B", &style, None, true, 11);
+
+    c.insert(&old_line, none());
+    c.insert(&old_prefix, none());
+    // Lookups stay strictly font_epoch-isolated.
+    assert!(c.get(&new_line).is_none());
+    // Inserting the newer-epoch entries supersedes both the same-source entry and the outgrown prefix.
+    c.insert(&new_line, none());
+    c.insert(&new_full, none());
+    assert_eq!(c.len(), 2);
+    assert!(c.contains(&new_line));
+    assert!(c.contains(&new_full));
+    assert!(!c.contains(&old_line));
+    assert!(!c.contains(&old_prefix));
+}
+
+#[test]
+fn settled_epoch_allows_unchanged_and_cold_init_only() {
+    assert_eq!(settled_epoch(0, 0), Some(0));
+    assert_eq!(settled_epoch(5, 5), Some(5));
+    assert_eq!(settled_epoch(0, 1), Some(1));
+    assert_eq!(settled_epoch(1, 2), None);
+    assert_eq!(settled_epoch(0, 2), None);
+    assert_eq!(settled_epoch(1 << 63, (1 << 63) + 1), None);
+}

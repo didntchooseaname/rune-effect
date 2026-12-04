@@ -101,6 +101,8 @@ impl TextEdit {
             let added = count_newlines(s.as_bytes());
             self.text.replace_range(a..b, s);
             self.blocks.resize(self.blocks.len() + added - removed, Block::Paragraph);
+            self.shift_display_transforms_for_replace(a, b, ins_len);
+            self.record_group_shift(a, del_len, ins_len);
             self.anchor = a + ins_len;
             self.focus = self.anchor;
             self.cancel_composition();
@@ -223,6 +225,8 @@ impl TextEdit {
         }
         self.marks = updated_marks;
         self.text.replace_range(a..b, s);
+        self.shift_display_transforms_for_replace(a, b, ins_len);
+        self.record_group_shift(a, del_len, ins_len);
         self.anchor = a + ins_len;
         self.focus = self.anchor;
         self.cancel_composition();
@@ -235,7 +239,7 @@ impl TextEdit {
         if a < b {
             // Replacing a selection inherits marks that covered the first character of the selection.
             let line_idx = self.line_of_byte(a);
-            if self.blocks.get(line_idx) == Some(&Block::Code) {
+            if matches!(self.blocks.get(line_idx), Some(Block::Code | Block::Rule)) {
                 Vec::new()
             } else {
                 self.marks

@@ -22,6 +22,13 @@ pub(super) mod text_layout;
 pub(super) mod watch;
 pub(super) mod why;
 
+/// Drag-read state captured during a view build (`Cx::is_app_dragging` / `Cx::active_app_drag`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AppDragCommitRead {
+    pub(super) mask: u8,
+    pub(super) drag: Option<(crate::AppDragId, Option<[f32; 2]>)>,
+}
+
 /// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
 /// `stick_bottom` viewports.
 #[repr(u8)]
@@ -50,10 +57,14 @@ pub(crate) struct CommitState {
     state_unchanged: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
     commit_why: u16,
+    /// Commit kind applied on this frame, drained by the trace writer (`"animate"`, `"unprompted"`, etc.).
+    last_commit_kind: Option<&'static str>,
     pub(crate) commits: u64,
     /// Commits whose cause was not purely `CommitWhy::VIRTUAL` (the initial commit counts).
     pub(crate) non_virtual_commits: u64,
     commit_gen: u64,
+    /// The [`crate::text::TextSystem::text_epoch`] that laid out the committed tree.
+    pub(in crate::runtime) text_epoch: u64,
     /// The memo pass the current commit's first view build was. Memos none of its builds used
     /// go once it applies.
     memo_since: u64,
@@ -100,6 +111,8 @@ pub(crate) struct CommitState {
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
     feedback: layout_read::Feedback,
+    /// Opt-in per-window panic recovery state (`App::recover_panics`).
+    pub(crate) panic: panic_recovery::PanicRecovery,
 }
 
 impl CommitState {
@@ -115,6 +128,7 @@ impl CommitState {
             commits: 0,
             non_virtual_commits: 0,
             commit_gen: 0,
+            text_epoch: 0,
             dirty: true,
             relayout: false,
             viewport_stepped: false,
@@ -122,6 +136,7 @@ impl CommitState {
             state_unchanged: false,
             reuse: Default::default(),
             commit_why: 0,
+            last_commit_kind: None,
             watch: Default::default(),
             key_warnings: None,
             defaults: Default::default(),
@@ -142,6 +157,7 @@ impl CommitState {
             mounted_seen: HashSet::default(),
             mounted_gen: 0,
             feedback: Default::default(),
+            panic: Default::default(),
             #[cfg(debug_assertions)]
             last_commit_clock: f64::NEG_INFINITY,
         }
@@ -208,6 +224,12 @@ impl CommitState {
     #[inline]
     pub(in crate::runtime) fn commit_gen(&self) -> u64 {
         self.commit_gen
+    }
+    pub(in crate::runtime) fn note_commit_kind(&mut self, kind: &'static str) {
+        self.last_commit_kind = Some(kind);
+    }
+    pub(crate) fn take_commit_kind(&mut self) -> Option<&'static str> {
+        self.last_commit_kind.take()
     }
 
     #[cfg(test)]
@@ -506,6 +528,7 @@ impl Pass {
 pub(super) struct Measurement<'a> {
     pub(super) app: &'a dyn ViewDriver,
     pub(super) env: Env,
+    pub(super) window_key: Option<Rc<str>>,
     pub(super) viewport: (f32, f32),
     pub(super) window_size: (f32, f32),
     pub(super) content_sizing: crate::ContentSizing,
@@ -519,11 +542,14 @@ pub(super) struct Measurement<'a> {
     pub(super) keyboard_inset: f32,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
     pub(super) renderer_kind: crate::RendererKind,
     /// Caption buttons drawn over the view's root.
     pub(super) caption: Option<crate::titlebar::Caption>,
+    /// Interior resize bands drawn over the view's root for Wayland `DecorationMode::Server`.
+    pub(super) server_resize_edges: Option<crate::titlebar::linux::Sides>,
     pub(super) system_accent: crate::SystemAccent,
     pub(super) system_contrast: Option<crate::SystemContrast>,
     pub(super) system_increased_contrast: bool,
@@ -578,8 +604,12 @@ pub(super) struct Measurement<'a> {
     pub(super) wm_state_read: bool,
     pub(super) primary_pointer: cx::PrimaryPointer,
     pub(super) primary_pointer_read: bool,
+    pub(super) app_drag_pointer: Option<[f32; 2]>,
+    pub(super) app_drag_read: u8,
     pub(super) layout_seen: layout_read::LayoutRects,
     pub(super) layout_reads: layout_read::LayoutReads,
+    pub(super) panic: &'a mut panic_recovery::PanicRecovery,
+    pub(super) clock: f64,
 }
 
 /// Owned result of completed measurement. Scene mutation consumes this once; retries never
@@ -597,6 +627,7 @@ pub(super) struct Measured {
     pub(super) window_size_read: Option<bool>,
     pub(super) wm_state_read: Option<bool>,
     pub(super) primary_pointer_read: Option<bool>,
+    pub(super) app_drag_read: Option<AppDragCommitRead>,
     pub(super) layout_reads: layout_read::LayoutReads,
     pub(super) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
     pub(super) memo_reused: Vec<memo_reuse::ReusedSpan>,
@@ -671,6 +702,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         self.prune_text_selection();
+        self.flush_pending_panic_hook(app);
         budget.end(self.commit.watch.cause);
     }
 
@@ -708,6 +740,7 @@ pub(super) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
     let w = style.size().width;
     if w.is_auto() || w == Dimension::percent(1.0) {
         style.set_width(Dimension::max_content());
+        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
         if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
     }
     style.set_flex_shrink(0.0);

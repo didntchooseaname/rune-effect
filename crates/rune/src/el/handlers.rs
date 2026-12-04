@@ -294,6 +294,7 @@ pub struct Drag {
     /// view selects by words on 2 and lines on 3, and extends by them as the drag moves.
     pub clicks: u32,
     pub(crate) cancelled: bool,
+    pub(crate) escaped: bool,
     /// Resolved layout flow of the dragged element (`Flow::Rtl`).
     pub(crate) rtl: bool,
     /// The pointer in window points.
@@ -306,9 +307,18 @@ pub struct Drag {
 
 impl Drag {
     /// On `Phase::Up`: the gesture ended without a drop (Escape, the window lost focus, or the
-    /// pointer was taken away). Put back whatever the drag moved.
+    /// pointer was taken away). Put back whatever the drag moved. Use [`Drag::escaped`] to
+    /// distinguish an Escape cancellation from one the system or another interaction took away.
     pub fn cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    /// On `Phase::Up`: Escape cancelled the gesture. [`Drag::cancelled`] is true as well. A
+    /// gesture cancelled any other way (focus loss, a lost or cancelled touch, a modal, a
+    /// second press, a scroll or drag-axis claim, `cancel_pointer`) is not escaped, so a view
+    /// that closes on Escape can tell them apart: the Escape itself never reaches a key handler.
+    pub fn escaped(&self) -> bool {
+        self.escaped
     }
 
     /// Which window edge started this gesture inside [`El::on_edge_drag`], or `None` inside
@@ -602,6 +612,27 @@ impl El {
         self.handlers.pointer_lock = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
         #[cfg(debug_assertions)]
         { self.handlers.sites.pointer_lock = Some(std::panic::Location::caller()); }
+        self
+    }
+
+    /// Marks this element's handlers and text edits as local to the active window in shared-state
+    /// windows ([`App::shared_window`](crate::App::shared_window), [`Tx::open_shared_window`])
+    /// and sibling web islands ([`WebIsland`](crate::WebIsland)).
+    ///
+    /// When `true`, running a handler or edit bound to this element—or to a descendant that does
+    /// not override it with `local_only(false)`—commits this window's own view normally without
+    /// bumping the shared revision or waking peer windows. This lets `Tx`-less handlers such as
+    /// [`El::on_edit`], [`El::on_press`], [`El::on_hover`], and [`El::on_double_press`] (as well
+    /// as typing, caret moves, pastes, and IME edits in a [`text_input`](crate::text_input)) stay
+    /// local to the active window just like calling [`Tx::local_only`].
+    ///
+    /// Pass `false` on a descendant inside a `local_only(true)` subtree to restore shared-window
+    /// invalidation for that control.
+    pub fn local_only(mut self, local_only: bool) -> Self {
+        self.handlers.local_only = Some(local_only);
+        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            input.local_only = local_only;
+        }
         self
     }
 }
