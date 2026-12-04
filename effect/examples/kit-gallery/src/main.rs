@@ -26,3 +26,5 @@ mod menus_tests;
 mod overlays_tests;
 #[cfg(test)]
 mod pickers_tests;
+#[cfg(test)]
+mod surface_tests;

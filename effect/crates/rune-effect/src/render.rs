@@ -1,11 +1,12 @@
-use rune::{El, Tx, col, row, spacer, text, text_input};
+use rune::{El, Tx, col, row, spacer};
 
 use rune_effect_js::Data;
 use crate::keys::key_payload;
 use crate::protocol::{Event, Prop, Tag, answer};
+use crate::rich::Rich;
 use crate::style::{self, Env};
 use crate::tree::{Kind, Node, NodeId, ROOT, Tree};
-use crate::{EffectUi, HostState, content};
+use crate::{EffectUi, HostState, content, inputs, shapes};
 
 pub fn key_of(n: &Node, id: NodeId) -> String {
     match n.prop(Prop::Id) {
@@ -48,8 +49,8 @@ pub(crate) fn surface<S: HostState>(ui: &EffectUi, env: &Env, top: NodeId, state
 
 pub(crate) fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env, state: Option<&S>) -> El {
     let Some(n) = tree.get(id) else { return spacer() };
-    // Inputs and editors read live TextEdit state, so they are never memoized.
-    if n.tag().is_some_and(|t| t == Tag::Input || content::is_editor(t)) {
+    // Fields and editors read live TextEdit state, so they are never memoized.
+    if n.tag().is_some_and(|t| matches!(t, Tag::Input | Tag::Textarea) || content::is_editor(t)) {
         return build::<S>(tree, ui, id, n, env, state);
     }
     // A memo id becomes its root's key.
@@ -58,22 +59,24 @@ pub(crate) fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &E
 
 fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &Env, state: Option<&S>) -> El {
     let tag = match &n.kind {
-        Kind::Text(t) => return text(t.as_str()).font(env.text).color(env.text_color()),
+        Kind::Text(t) => return rune::text(t.as_str()).font(env.text).color(env.text_color()),
         Kind::Element(tag) => *tag,
     };
     // Kept in the mirror with its state, but not drawn: it takes no room, input or focus.
     if n.prop(Prop::Hidden) == Some(&Data::Bool(true)) {
         return rune::el().key(key_of(n, id));
     }
-    let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input | Tag::RichText);
+    let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input | Tag::Textarea | Tag::RichText);
     let mut e = match tag {
         Tag::View | Tag::Col | Tag::Window => col(),
         Tag::Row => row(),
         Tag::Scroll => col().scroll(rune::ScrollSpec::default()),
         Tag::Spacer => spacer(),
-        Tag::Text | Tag::Span => text(tree.text_of(id)),
-        Tag::Input => input::<S>(ui, id, n, env),
+        Tag::Text | Tag::Span => text::<S>(tree, id, env),
+        Tag::Input | Tag::Textarea => inputs::element::<S>(ui, id, n, env),
         Tag::Image => ui.images.borrow_mut().element(id, n),
+        Tag::Icon => shapes::icon(n, env),
+        Tag::Shape => shapes::element(n, env),
         _ => {
             let shown = n.children.iter().filter(|&&c| !tree.is_layered(c) && !tree.is_window(c));
             let children = shown.map(|&c| node::<S>(tree, ui, c, env, state)).collect();
@@ -92,18 +95,21 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     if tag == Tag::Scroll {
         e = crate::virtuals::viewport(e, tree, id, &ui.virtuals);
     }
+    let leaf = matches!(tag, Tag::Text | Tag::Span | Tag::Input | Tag::Textarea | Tag::Icon | Tag::Shape);
     if n.prop(Prop::Virtual).is_some() {
         e = crate::virtuals::list::<S>(e, tree, ui, id, n, env);
-    } else if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) && !content::is_content(tag) {
+    } else if !leaf && !content::is_content(tag) {
         for &child in &n.children {
             if !tree.is_layered(child) && !tree.is_window(child) {
                 e = e.child(node::<S>(tree, ui, child, env, state));
             }
         }
     }
+    e = style::after_children(e, &n.props, is_text);
+    // A gesture takes the element's drag; the handlers get the events it leaves.
     let (mut e, events) = crate::gesture::attach::<S>(e, tree, id, n);
-    e = handlers::<S>(e, id, events, tag, n.prop(Prop::Modal) == Some(&Data::Bool(true)));
-    e = observers::<S>(e, ui, id, n.events);
+    e = handlers::<S>(e, id, n, events, tag);
+    e = observers::<S>(e, ui, id, n.events, tag);
     e = crate::system::clipboard::drag_out::<S>(e, id, n);
     let key = key_of(n, id);
     // Reading the placement makes the memo rebuild when a flip changes it.
@@ -113,20 +119,29 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     {
         ui.placements.borrow_mut().observe(id, side, align);
     }
+    if tag == Tag::Textarea {
+        return inputs::grow(e.key(key.clone()), n, &key);
+    }
     e.key(key)
 }
 
-fn input<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
-    let style = style::text_style(&n.props, env);
-    let edit = ui.edits.get(&id).unwrap_or(&ui.scratch);
-    let mut e = text_input(edit, style).on_edit(move |s: &mut S| s.effect_ui_mut().edit_mut(id));
-    if let Some(Data::Str(p)) = n.prop(Prop::Placeholder) {
-        e = e.placeholder(p.to_string(), env.color("text-secondary").unwrap_or(env.text_color()));
+/// A `text` (or a lone `span`) with what its spans mark; a span with `href` or a `press`
+/// handler is a link in it.
+fn text<S: HostState>(tree: &Tree, id: NodeId, env: &Env) -> El {
+    let rich = Rich::of(tree, id, env);
+    let links = rich.has_links();
+    let e = rich.element();
+    if !links {
+        return e;
     }
-    if n.prop(Prop::Secure) == Some(&Data::Bool(true)) {
-        e = e.secure();
-    }
-    e.spellcheck(n.prop(Prop::Spellcheck) == Some(&Data::Bool(true)))
+    e.on_link(move |s: &mut S, link: &str, tx: &mut Tx| {
+        let Ok(span) = link.parse::<NodeId>() else { return };
+        if s.effect_ui().wants(span, Event::Press) {
+            dispatch(s, span, Event::Press, Data::Nil, tx);
+        } else if let Some(href) = s.effect_ui().with_tree(|t| t.get(span).and_then(|n| n.prop(Prop::Href)?.as_str().map(str::to_owned))) {
+            let _ = tx.open_url(&href);
+        }
+    })
 }
 
 fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
@@ -137,8 +152,9 @@ fn num(n: f32) -> Data {
     Data::Num(n.into())
 }
 
-/// Events that report where things are: context menus, scrolling, layout and dropped files.
-fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u32) -> El {
+/// Events that report where things are: context menus, scrolling, layout, pointer moves,
+/// selections and dropped files.
+fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u64, tag: Tag) -> El {
     let has = |ev: Event| mask & ev.bit() != 0;
     if has(Event::ContextMenu) {
         e = e.on_secondary_press(move |s: &mut S, p: rune::PointerPress, tx: &mut Tx| {
@@ -167,11 +183,53 @@ fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u32) -> E
             dispatch(s, id, Event::DropHover, Data::map([("inside", Data::Bool(inside))]), tx);
         });
     }
+    if has(Event::PointerMove) {
+        e = e.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut Tx| {
+            let payload = Data::map([
+                ("x", num(p.x)),
+                ("y", num(p.y)),
+                ("width", num(p.w)),
+                ("height", num(p.h)),
+                ("windowX", num(p.window_x)),
+                ("windowY", num(p.window_y)),
+                ("pressing", Data::Bool(p.pressing)),
+            ]);
+            dispatch(s, id, Event::PointerMove, payload, tx);
+        });
+    }
+    if has(Event::Select) && !content::is_content(tag) {
+        e = if matches!(tag, Tag::Input | Tag::Textarea) {
+            e.on_input_selection(move |s: &mut S, tx: &mut Tx| {
+                let payload = s.effect_ui().edits.get(&id).map(inputs::selection);
+                if let Some(payload) = payload {
+                    dispatch(s, id, Event::Select, payload, tx);
+                }
+            })
+        } else {
+            e.on_selection_change(move |s: &mut S, change: &rune::SelectionChange, tx: &mut Tx| {
+                let text = change.selection().map_or(Data::str(""), |sel| Data::str(sel.text()));
+                dispatch(s, id, Event::Select, Data::map([("text", text)]), tx);
+            })
+        };
+    }
+    if has(Event::Paste) {
+        e = if matches!(tag, Tag::Input | Tag::Textarea) {
+            e.on_input_paste(move |s: &mut S, content: &rune::ClipboardContent, tx: &mut Tx| {
+                dispatch(s, id, Event::Paste, Data::map([("text", Data::str(content.text()))]), tx) & answer::PREVENTED != 0
+            })
+        } else {
+            e.on_paste(move |s: &mut S, text: &str, tx: &mut Tx| {
+                dispatch(s, id, Event::Paste, Data::map([("text", Data::str(text))]), tx);
+            })
+        };
+    }
     e
 }
 
-fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: bool) -> El {
+fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) -> El {
     let has = |ev: Event| mask & ev.bit() != 0;
+    let modal = n.prop(Prop::Modal) == Some(&Data::Bool(true));
+    let editable = matches!(tag, Tag::Input | Tag::Textarea);
     let reason = |r: &str| Data::map([("reason", Data::str(r))]);
     if modal && has(Event::Dismiss) {
         e = e.modal_tx(true, move |s: &mut S, tx: &mut Tx| {
@@ -198,7 +256,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
             dispatch(s, id, Event::Step, Data::map([("delta", Data::Num(delta.into()))]), tx);
         });
         // Home and End step a slider to its ends; a text field's editor keeps them.
-        if tag != Tag::Input {
+        if !editable {
             e = e.on_step_limit(move |s: &mut S, max: bool, tx: &mut Tx| {
                 let delta = if max { f64::INFINITY } else { f64::NEG_INFINITY };
                 dispatch(s, id, Event::Step, Data::map([("delta", Data::Num(delta))]), tx);
@@ -220,6 +278,16 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
             dispatch(s, id, Event::Press, Data::Nil, tx);
         });
     }
+    if has(Event::DoublePress) {
+        e = e.on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, id, Event::DoublePress, Data::Nil, tx);
+        });
+    }
+    if has(Event::MiddlePress) {
+        e = e.on_middle_press(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, id, Event::MiddlePress, Data::Nil, tx);
+        });
+    }
     if has(Event::Hover) {
         e = e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
             dispatch(s, id, Event::Hover, Data::map([("inside", Data::Bool(inside))]), tx);
@@ -233,24 +301,47 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
             }
         });
     }
+    if has(Event::FocusWithin) {
+        e = e.on_focus_within_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
+            dispatch(s, id, Event::FocusWithin, Data::map([("inside", Data::Bool(inside))]), tx);
+        });
+    }
+    if has(Event::Action) {
+        for (name, label) in n.prop(Prop::Actions).map(style::a11y_actions).unwrap_or_default() {
+            let payload = Data::map([("name", Data::str(&name))]);
+            e = e.a11y_action(name, label, move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, id, Event::Action, payload.clone(), tx);
+            });
+        }
+    }
     // Editors send `keydown` from their own field.
     if has(Event::KeyDown) && !content::is_editor(tag) {
-        let editable = tag == Tag::Input;
         let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
             let payload = key_payload(ev, tx.key_repeat(), editable);
             dispatch(s, id, Event::KeyDown, payload, tx) & answer::PREVENTED != 0
         };
-        // A text field's editor takes keys before `on_key`; `keydown` sees them first, as in the DOM.
-        e = if tag == Tag::Input { e.on_input_key(key) } else { e.on_key(key) };
+        // A text field's editor takes keys before `on_key`; `keydown` sees them first, as in the
+        // DOM. `keyCapture` hears keys bound for what is focused inside first, and a `keyLayer`
+        // (an open popup) those of the element that keeps focus outside it.
+        let on = |p: Prop| n.prop(p) == Some(&Data::Bool(true));
+        e = if editable {
+            e.on_input_key(key)
+        } else if on(Prop::KeyLayer) {
+            e.key_layer(key)
+        } else if on(Prop::KeyCapture) {
+            e.on_key_preview(key)
+        } else {
+            e.on_key(key)
+        };
     }
-    if tag == Tag::Input {
+    if editable {
         e = e.on_input_change(move |s: &mut S, tx: &mut Tx| s.effect_ui_mut().input_changed(id, tx));
-        if has(Event::Submit) {
-            e = e.on_submit(move |s: &mut S, tx: &mut Tx| {
-                let value = s.effect_ui().edit_text(id);
-                dispatch(s, id, Event::Submit, Data::map([("value", Data::str(&value))]), tx);
-            });
-        }
+    }
+    if tag == Tag::Input && has(Event::Submit) {
+        e = e.on_submit(move |s: &mut S, tx: &mut Tx| {
+            let value = s.effect_ui().edit_text(id);
+            dispatch(s, id, Event::Submit, Data::map([("value", Data::str(&value))]), tx);
+        });
     }
     e
 }

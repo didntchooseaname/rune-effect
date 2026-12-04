@@ -177,6 +177,33 @@ export const ScrollTo: Command.Factory<
   ({ ref, smooth, x, y }) => found(ref, (host, node) => host.scrollTo(node, x, y, smooth))
 )
 
+const ActSchema = Schema.Union([
+  Schema.TaggedStruct("scrollCenter", {}),
+  Schema.TaggedStruct("scrollToBottom", { smooth: Schema.optional(Schema.Boolean) }),
+  Schema.TaggedStruct("scrollPage", { pages: Schema.Number }),
+  Schema.TaggedStruct("stopScroll", {}),
+  Schema.TaggedStruct("keepOnScreen", {}),
+  Schema.TaggedStruct("focus", { ring: Schema.optional(Schema.Boolean) }),
+  Schema.TaggedStruct("focusWhenShown", {}),
+  Schema.TaggedStruct("selectAll", {}),
+  Schema.TaggedStruct("selectText", { start: Schema.Number, end: Schema.Number }),
+  Schema.TaggedStruct("clearSelection", {})
+])
+
+export const Act: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly act: Rune.Act }, Found> = Command.make(
+  "RuneCommand.act",
+  { args: { ref: Renderer.Ref, act: ActSchema } },
+  ({ act, ref }) => found(ref, (host, node) => host.act(node, act))
+)
+
+/**
+ * Asks the element `ref` names to scroll (`scrollCenter`, `scrollToBottom`, `scrollPage`,
+ * `stopScroll`, `keepOnScreen`), take focus (`focus` with its ring, `focusWhenShown`) or select
+ * its text (`selectAll`, `selectText`, `clearSelection`).
+ */
+export const act = <Msg>(ref: Renderer.Ref<any>, act: Rune.Act, f: (result: Found) => Msg) =>
+  Command.map(Act.make({ ref, act }), f)
+
 /**
  * Scrolls the viewport `ref` names to `x`, `y`, clamped to its content; instant unless `smooth`.
  * An axis given as `NaN` stays where it is, and the other moves instantly.

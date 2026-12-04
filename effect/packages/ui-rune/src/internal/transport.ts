@@ -8,6 +8,7 @@ export interface Transport {
   /** Sets a live prop (`liveProps`): once bound it moves without a rebuild. */
   live(id: number, prop: number, value: unknown): void
   propNamed(id: number, name: string, value: unknown): void
+  /** `mask` is the sum of `2 ** id` over the element's event ids, exact up to 53 events. */
   events(id: number, mask: number): void
   insert(parent: number, id: number, before: number): void
   remove(id: number): void
@@ -26,6 +27,8 @@ export interface Transport {
   announce(text: string, assertive: boolean): void
   listen(listener: (event: string, payload: unknown) => number): void
   scrollTo(id: number, x: number, y: number, smooth: boolean): void
+  /** Asks the element to scroll, take focus or select: `action` names it, `arg` holds its options. */
+  act(id: number, action: string, arg: unknown): void
   /**
    * Scrolls the virtual list `id` to item `index` (its end for -1), placed by `align` (`start`,
    * `center`, `end` or `nearest`), whether or not that item is drawn.
@@ -113,6 +116,7 @@ export const recording = () => {
       global = f
     },
     scrollTo: record("scrollTo"),
+    act: record("act"),
     scrollToItem: record("scrollToItem"),
     call(op, args) {
       const name = callNames[op]!

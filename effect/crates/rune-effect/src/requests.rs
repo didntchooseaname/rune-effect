@@ -2,6 +2,7 @@ use rune::{LiveRegion, Tx};
 use rune_effect_js::Data;
 
 use crate::HostState;
+use crate::acts::{self, Act};
 use crate::js::Completer;
 use crate::tree::{NodeId, Tree};
 
@@ -17,6 +18,7 @@ pub(crate) enum Request {
     Title(String),
     Quit,
     ScrollTo(NodeId, f32, f32, bool),
+    Act(NodeId, Act),
     ScrollToItem { list: NodeId, index: Option<usize>, align: crate::virtuals::Align, smooth: bool },
     /// Run by `content::run_call`, with the host's state.
     Content(crate::content::Call),
@@ -26,7 +28,9 @@ impl Request {
     /// The element a request acts on, if any.
     pub(crate) fn node(&self) -> Option<NodeId> {
         match self {
-            Request::Focus(id) | Request::ScrollIntoView(id) | Request::Measure(id, _) | Request::ScrollTo(id, ..) => Some(*id),
+            Request::Focus(id) | Request::ScrollIntoView(id) | Request::Measure(id, _) | Request::ScrollTo(id, ..) | Request::Act(id, _) => {
+                Some(*id)
+            }
             Request::ScrollToItem { list, .. } => Some(*list),
             _ => None,
         }
@@ -110,6 +114,11 @@ pub(crate) fn run(
             },
             Request::ScrollToItem { list, index, align, smooth } => {
                 crate::virtuals::scroll_to_item(tree, virtuals, list, index, align, smooth, tx);
+            }
+            Request::Act(id, act) => {
+                if let Some(k) = key(id) {
+                    acts::run(act, k, tx);
+                }
             }
             Request::Content(call) => waiting.push(Request::Content(call)),
         }

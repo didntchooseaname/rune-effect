@@ -130,7 +130,7 @@ const isAttached = (element: TestHost.TestElement): boolean => {
 const isFocusable = (element: TestHost.TestElement): boolean => {
   const { disabled, focusable } = element.props
   if (disabled === true && focusable !== true) return false
-  return element.tag === "input" || focusable === true
+  return element.tag === "input" || element.tag === "textarea" || focusable === true
 }
 
 const handles = (element: TestHost.TestElement, event: string) => Object.hasOwn(element.handlers, event)
@@ -276,6 +276,10 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
     scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth),
     scrollToItem: (node, index, align, smooth) => call("scrollToItem", id(node), index, align, smooth),
     formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement),
+    act: (node, act) => {
+      call("act", id(node), act._tag)
+      if (act._tag === "focus" || act._tag === "focusWhenShown") focus.focus(node as unknown as TestHost.TestElement)
+    },
     call: (op, args) => {
       call("call", op, args)
       const answer = recorder.answers.get(op)
@@ -341,7 +345,7 @@ const steps = (driver: Play.Driver, run: Run) => {
     key: string,
     details?: KeyDetails
   ): boolean => {
-    const payload = keyPayload(key, details, from?.tag === "input")
+    const payload = keyPayload(key, details, from?.tag === "input" || from?.tag === "textarea")
     if (from === undefined) {
       const heard = toWindow(action, "keydown", payload)
       return (!heard.prevented && builtIn(action, key, details)) || heard.heard
@@ -353,7 +357,9 @@ const steps = (driver: Play.Driver, run: Run) => {
   }
   const field = (action: Play.Action, locator: Locator.Locator, step: string): TestHost.TestElement => {
     const node = action.find(locator)
-    if (node.tag !== "input") throw new Error(`RunePlay.${step}: ${locator.description} is ${describe(node)}, not an input`)
+    if (node.tag !== "input" && node.tag !== "textarea") {
+      throw new Error(`RunePlay.${step}: ${locator.description} is ${describe(node)}, not an input`)
+    }
     return node
   }
   const own = (

@@ -132,10 +132,11 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
     nextOf: (n) => n.next,
     setEvents(n, handlers, dispatch, options) {
       n.events = { handlers, dispatch, options }
+      // A sum of powers of two rather than bits: event ids pass 31, and numbers stay exact to 2^53.
       let mask = 0
       for (const name in handlers) {
         const id = (eventIds as Record<string, number>)[name]
-        if (id !== undefined) mask |= 1 << id
+        if (id !== undefined) mask += 2 ** id
       }
       transport.events(n.id, mask)
     },
@@ -198,6 +199,12 @@ const makeContext = (transport: Transport, window?: { readonly key: string; read
       scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth),
       scrollToItem: (node, index, align, smooth) => transport.scrollToItem(node.id, index, align, smooth),
       formData: (node) => formEntries(runeTree, node),
+      act: (node, act) =>
+        transport.act(
+          node.id,
+          act._tag,
+          act._tag === "scrollPage" ? act.pages : act._tag === "selectText" ? [act.start, act.end] : act
+        ),
       call: (op, args) => transport.call((calls as Record<string, number>)[op] ?? -1, args),
       window: window?.key ?? "main",
       content: (op, node, args) => transport.content(op, node?.id ?? -1, args)

@@ -41,7 +41,7 @@ export const formEntries = <N>(tree: FormTree<N>, form: N): Array<readonly [stri
       } else if (value !== undefined && value !== null) {
         const t = text(value)
         if (t !== undefined) out.push([name, t])
-      } else if (tree.tag(node) === "input") {
+      } else if (tree.tag(node) === "input" || tree.tag(node) === "textarea") {
         out.push([name, text(tree.prop(node, "value")) ?? ""])
       }
     }

@@ -244,7 +244,7 @@ pub(crate) fn drag_through<S: HostState>(s: &mut S, owner: NodeId, d: &mut Drag,
 
 /// Attaches the drag of an element with a gesture, or of a focusable child of a slider's control
 /// (which takes the press itself); returns the events left for the usual handlers.
-pub(crate) fn attach<S: HostState>(mut e: rune::El, tree: &crate::tree::Tree, id: NodeId, n: &crate::tree::Node) -> (rune::El, u32) {
+pub(crate) fn attach<S: HostState>(mut e: rune::El, tree: &crate::tree::Tree, id: NodeId, n: &crate::tree::Node) -> (rune::El, u64) {
     let drags = n.events & Event::Drag.bit() != 0;
     if let (true, Some(k)) = (drags, n.prop(Prop::Gesture).and_then(kind)) {
         e = e.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| drag(s, id, d, tx));

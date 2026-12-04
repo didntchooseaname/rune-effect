@@ -1,7 +1,10 @@
+mod acts;
 mod bridge;
 mod content;
 mod gesture;
 mod images;
+mod inputs;
+mod intern;
 mod keys;
 mod lives;
 pub mod motion;
@@ -11,7 +14,9 @@ pub mod protocol;
 mod quickjs;
 mod render;
 mod requests;
+mod rich;
 mod scrolls;
+mod shapes;
 pub mod style;
 mod system;
 pub mod tree;
@@ -406,11 +411,24 @@ impl EffectUi {
     }
 
     pub(crate) fn edit_mut(&mut self, id: NodeId) -> &mut TextEdit {
-        let Some(tag) = self.bridge.tree.borrow().get(id).map(tree::Node::tag) else {
+        if self.bridge.tree.borrow().get(id).is_none() {
             return &mut self.scratch;
-        };
+        }
         self.bridge.tree.borrow_mut().touch(id);
-        self.edits.entry(id).or_insert_with(|| content::new_edit(tag))
+        self.edit_entry(id)
+    }
+
+    /// The node's `TextEdit`, made for its tag, and for a field with what its props ask.
+    fn edit_entry(&mut self, id: NodeId) -> &mut TextEdit {
+        let nodes = self.bridge.tree.borrow();
+        self.edits.entry(id).or_insert_with(|| {
+            let n = nodes.get(id);
+            let mut edit = content::new_edit(n.and_then(tree::Node::tag));
+            if let Some(n) = n.filter(|n| inputs::is_field(n)) {
+                inputs::configure(&mut edit, n);
+            }
+            edit
+        })
     }
 
     /// An input's text changed: tells the app, then puts back a value the model didn't take
@@ -472,7 +490,7 @@ impl EffectUi {
                 Some(Data::Num(n)) => n.to_string(),
                 _ => String::new(),
             };
-            let edit = self.edits.entry(id).or_insert_with(|| content::new_edit(tag));
+            let edit = self.edit_entry(id);
             content::set_value(tag, edit, &text);
         }
         let mut synced = changes.content;
@@ -480,6 +498,19 @@ impl EffectUi {
         synced.dedup();
         for id in synced {
             content::sync(self, id);
+        }
+        // Editors keep their own selection (`content::sync`); fields take theirs here.
+        for id in changes.edits {
+            let tree = self.bridge.tree.borrow();
+            if let (Some(n), Some(edit)) = (tree.get(id).filter(|n| inputs::is_field(n)), self.edits.get_mut(&id)) {
+                inputs::configure(edit, n);
+            }
+        }
+        for id in changes.selections {
+            let want = self.bridge.tree.borrow().get(id).filter(|n| inputs::is_field(n)).and_then(|n| n.prop(Prop::Selection).cloned());
+            if let Some(want) = want {
+                inputs::select(self.edit_entry(id), &want);
+            }
         }
         let Some(tx) = tx else { return };
         if let Some(a) = self.sys_attach.get() {

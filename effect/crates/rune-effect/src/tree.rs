@@ -20,7 +20,7 @@ pub struct Node {
     pub children: Vec<NodeId>,
     pub props: Vec<(Prop, Data)>,
     pub unknown: Vec<(String, Data)>,
-    pub events: u32,
+    pub events: u64,
     pub version: u64,
 }
 
@@ -46,6 +46,10 @@ pub struct Changes {
     pub values: Vec<NodeId>,
     pub focus: Vec<NodeId>,
     pub freed: Vec<NodeId>,
+    /// Fields whose `TextEdit` settings (masking, reveal) changed.
+    pub edits: Vec<NodeId>,
+    /// Fields whose `selection` changed.
+    pub selections: Vec<NodeId>,
     /// Content elements created or whose props changed (`content::sync`).
     pub content: Vec<NodeId>,
 }
@@ -200,6 +204,8 @@ impl Tree {
             // Controlled props are re-sent after every patch.
             Prop::Value => self.changes.values.push(id),
             Prop::Focused if value == Data::Bool(true) => self.changes.focus.push(id),
+            Prop::Secure | Prop::Revealed if changed => self.changes.edits.push(id),
+            Prop::Selection if changed => self.changes.selections.push(id),
             _ => {}
         }
         if changed {
@@ -217,7 +223,7 @@ impl Tree {
         }
     }
 
-    pub fn set_events(&mut self, id: NodeId, mask: u32) {
+    pub fn set_events(&mut self, id: NodeId, mask: u64) {
         let Some(n) = self.nodes.get_mut(&id) else { return };
         if n.events != mask {
             n.events = mask;
@@ -358,7 +364,7 @@ impl Tree {
     /// or an editor.
     pub fn is_input(&self, key: &str) -> bool {
         let unkeyed = key.strip_prefix("ru").and_then(|n| n.parse::<NodeId>().ok()).and_then(|id| self.nodes.get(&id));
-        let input = |n: &Node| n.tag().is_some_and(|t| t == Tag::Input || crate::content::is_editor(t));
+        let input = |n: &Node| n.tag().is_some_and(|t| matches!(t, Tag::Input | Tag::Textarea) || crate::content::is_editor(t));
         if let Some(n) = unkeyed.filter(|n| n.prop(Prop::Id).is_none()) {
             return input(n);
         }

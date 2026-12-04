@@ -45,11 +45,83 @@ export type Role =
   | "alertdialog" | "slider" | "spinbutton" | "textbox" | "searchbox" | "progressbar" | "meter"
   | "dialog" | "combobox" | "tooltip" | "toolbar" | "tree" | "treeitem" | "grid" | "row" | "gridcell"
   | "separator" | "navigation" | "main" | "form" | "article" | "banner" | "complementary"
-  | "contentinfo" | "log" | "marquee" | "note" | "figure" | "scrollbar"
+  | "contentinfo" | "log" | "marquee" | "note" | "figure" | "scrollbar" | "text" | "icon" | "image"
+  | "paragraph" | "label" | "mark" | "code" | "blockquote" | "document" | "table" | "rowgroup" | "cell"
+  | "columnheader" | "rowheader" | "treegrid" | "search" | "feed" | "terminal" | "canvas" | "window"
+  | "toggle" | "segmented" | "segment" | "swatch" | "section-header" | "list-marker" | "presentation"
 
-export type Cursor = "default" | "pointer" | "text" | "grab" | "grabbing" | "move" | "crosshair" | "wait" | "copy" | "cell"
+export type CursorName =
+  | "default" | "pointer" | "text" | "grab" | "grabbing" | "not-allowed" | "move" | "all-scroll"
+  | "col-resize" | "row-resize" | "ew-resize" | "ns-resize" | "nwse-resize" | "nesw-resize" | "n-resize"
+  | "e-resize" | "s-resize" | "w-resize" | "alias" | "copy" | "crosshair" | "cell" | "zoom-in" | "zoom-out"
+  | "help" | "progress" | "wait" | "none"
+
+/** An app's own cursor: a PNG drawn at 2x (a 64 px PNG is a 32 pt cursor) and its hot spot in points. */
+export interface CursorImage {
+  readonly png: Uint8Array
+  readonly hot?: readonly [number, number] | undefined
+}
+
+export type Cursor = CursorName | CursorImage
 
 export type Transition = string
+
+/**
+ * How a change animates: `"instant"`, seconds of a CSS `ease` tween, `"<easing>:<secs>"`
+ * (`linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`) or `"spring:<secs>[:<bounce>]"`.
+ */
+export type Curve = number | "instant" | `${"linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "spring"}:${string}`
+
+/** Gradient stops: colours spread evenly, or `[position, colour]` pairs (1 to 16). */
+export type Stops = ReadonlyArray<Color | readonly [number, Color]>
+
+/** A box shadow as CSS draws it: offsets, `blur` and `spread` in points. */
+export interface Shadow {
+  readonly x?: number | undefined
+  readonly y?: number | undefined
+  readonly blur?: number | undefined
+  readonly spread?: number | undefined
+  readonly color?: Color | undefined
+  readonly inset?: boolean | undefined
+}
+
+export interface Ring {
+  readonly width?: number | undefined
+  readonly offset?: number | undefined
+  readonly color?: Color | undefined
+  readonly radius?: number | undefined
+}
+
+/** A grid column: points, `"<n>fr"` (a share of the width) or `{ min, share }`. */
+export type GridTrack = number | `${number}fr` | { readonly min?: number | undefined; readonly share?: number | undefined }
+
+/** A platform material behind the element (blur, tint and saturation of what is under it). */
+export type Material =
+  | "glass"
+  | "popover"
+  | "sidebar"
+  | {
+    readonly kind: "glass" | "popover" | "sidebar"
+    readonly tint?: Color | undefined
+    readonly tintOpacity?: number | undefined
+    readonly luminosity?: number | undefined
+    readonly saturation?: number | undefined
+  }
+
+/** A line under, through or over text: `true` in its colour, or a colour. */
+export type Line = boolean | Color
+
+/** Per-channel curves: what `motion` takes. */
+export interface Motion {
+  readonly frame?: Curve | undefined
+  readonly opacity?: Curve | undefined
+  readonly offset?: Curve | undefined
+  readonly scale?: Curve | undefined
+  readonly rotate?: Curve | undefined
+  readonly blur?: Curve | undefined
+  readonly brightness?: Curve | undefined
+  readonly matched?: Curve | undefined
+}
 
 export interface Style {
     readonly id?: string | undefined
@@ -77,20 +149,144 @@ export interface Style {
   readonly mb?: number | undefined
   readonly ml?: number | undefined
   readonly gap?: number | undefined
+  readonly rowGap?: number | undefined
+  readonly colGap?: number | undefined
   readonly align?: "start" | "center" | "end" | "stretch" | undefined
-  readonly justify?: "start" | "center" | "end" | "between" | undefined
+  readonly alignSelf?: "auto" | "start" | "center" | "end" | "stretch" | undefined
+  readonly justify?: "start" | "center" | "end" | "between" | "around" | "evenly" | undefined
   readonly center?: boolean | undefined
-  readonly wrap?: boolean | undefined
+  /** Centres children on the cross axis only. */
+  readonly centerY?: boolean | undefined
+  /**
+   * Wraps children onto more lines, or a text onto more lines: `"anywhere"` breaks inside words,
+   * `"greedy"` keeps earlier lines still while the text grows.
+   */
+  readonly wrap?: boolean | "anywhere" | "greedy" | undefined
   readonly cols?: number | undefined
+  /** Lays children out in these columns (CSS `grid-template-columns`), rows as tall as they need. */
+  readonly gridCols?: ReadonlyArray<GridTrack> | undefined
+  /** As many equal columns of at least this width as fit (`repeat(auto-fit, minmax(w, 1fr))`). */
+  readonly autoFitCols?: number | undefined
+  /** As `autoFitCols`, keeping empty trailing columns (`auto-fill`). */
+  readonly autoFillCols?: number | undefined
+  /** `[column, row]` or `[column, columns, row, rows]` in a `gridCols` grid, 0-based. */
+  readonly gridPlace?: readonly [number, number] | readonly [number, number, number, number] | undefined
+  /** The column of a `cols` row this child sits in; children in one cell overlap. */
+  readonly gridCell?: number | undefined
+  /** Out of flow, pinned to edges of the parent; pinning opposite edges stretches it. */
+  readonly pin?: { readonly left?: number; readonly top?: number; readonly right?: number; readonly bottom?: number } | undefined
+  /** Keeps its aspect ratio inside the room it is given, as `object-fit: contain`. */
+  readonly aspectFit?: number | undefined
+  /** Sticks this far from the top of the scroll view around it once scrolled past. */
+  readonly stickyTop?: number | undefined
+  readonly stickyBottom?: number | undefined
+  readonly stickyLeft?: number | undefined
+  /** A top sticky element that shows this many points of itself while stuck. */
+  readonly stickyShowing?: number | undefined
+  readonly stuckShadow?: Shadow | ReadonlyArray<Shadow> | undefined
+  /** `[lead, span]`: fades in over `span` points of scrolling, `lead` points after sticking. */
+  readonly stuckFade?: readonly [number, number] | undefined
+  readonly stuckReveal?: number | undefined
+  /** Fades the scrolled content out over this many points at the edges. */
+  readonly scrollFade?: number | undefined
+  /** Room kept around this element when it is scrolled into view. */
+  readonly scrollMargin?: number | undefined
+  /** Keeps what is in view still when content above it changes size (`false` turns it off). */
+  readonly scrollAnchor?: boolean | undefined
+  /** The id of the scroll view the wheel over this element scrolls. */
+  readonly wheelScrolls?: string | undefined
+  /** An empty element that still takes the pointer (for its cursor, say). */
+  readonly hit?: boolean | undefined
+  /** Draws later (higher) or earlier than its siblings, without moving in layout. */
+  readonly paintOrder?: number | undefined
+  /** Keeps its place against its parent's trailing edge while the parent's width animates. */
+  readonly rideTrailing?: boolean | undefined
+  /** Draws, but the pointer and keyboard pass through it and what it holds, as HTML's `inert`. */
+  readonly inert?: boolean | undefined
   readonly fill?: Color | undefined
   readonly hover?: Color | undefined
   readonly press?: Color | undefined
   readonly border?: Color | undefined
-  readonly borderWidth?: number | undefined
+  /** One width, or `[top, right, bottom, left]`. */
+  readonly borderWidth?: number | readonly [number, number, number, number] | undefined
+  /** `[dash, gap]` or `[dash, gap, phase]` in points. */
+  readonly borderDash?: number | readonly [number, number] | readonly [number, number, number] | undefined
+  /** `[top, bottom]` colours of a border fading between them. */
+  readonly borderGradient?: readonly [Color, Color] | undefined
   readonly radius?: number | undefined
+  /** `[top-left, top-right, bottom-right, bottom-left]` radii. */
+  readonly corners?: number | readonly [number, number, number, number] | undefined
+  /** Continuous (squircle) corners. */
+  readonly continuousCorners?: boolean | undefined
   /** A live value, as `translate`. */
   readonly opacity?: number | undefined
-  readonly clip?: boolean | number | undefined
+  /** Clips to the element, to a radius, or to `[top-left, top-right, bottom-right, bottom-left]` radii. */
+  readonly clip?: boolean | number | readonly [number, number, number, number] | undefined
+  /** `[left, top, right, bottom]`: what it holds fades out over these widths at its edges. */
+  readonly clipFade?: readonly [number, number, number, number] | undefined
+  /** `[x, y, inner, outer]` circles cut out of it, soft between the radii. */
+  readonly cutouts?: ReadonlyArray<readonly [number, number, number, number]> | undefined
+  /** Painted over the fill: linear at `angle`, radial with `radial`, conic from `conic` degrees. */
+  readonly gradient?: Stops | undefined
+  /** Degrees, CSS's convention (0 bottom to top, 90 left to right, 180 the default). */
+  readonly angle?: number | undefined
+  /** Radius in points, or `[rx, ry]`. */
+  readonly radial?: number | readonly [number, number] | undefined
+  /** Degrees a conic gradient starts from, clockwise from 12 o'clock. */
+  readonly conic?: number | undefined
+  /** The centre of a radial or conic gradient, 0 to 1 across the element (0.5 by default). */
+  readonly cx?: number | undefined
+  readonly cy?: number | undefined
+  /** One shadow or several, the first on top as in CSS. */
+  readonly shadow?: Shadow | ReadonlyArray<Shadow> | undefined
+  /** Gaussian blur of what it draws, in points. */
+  readonly blur?: number | undefined
+  /** Blurs what is behind it, in points. */
+  readonly backdropBlur?: number | undefined
+  readonly material?: Material | undefined
+  readonly brightness?: number | undefined
+  /** Fades each thing it draws on its own, without a layer (static disabled looks). */
+  readonly dim?: number | undefined
+  /** Fades it as one layer, as CSS `opacity`, without animating. */
+  readonly layerOpacity?: number | undefined
+  /** Adds overlaid children's colours while they cross-fade, with no dip midway. */
+  readonly dissolve?: boolean | undefined
+  /** Keeps what it draws in a layer of its own. */
+  readonly cache?: boolean | undefined
+  readonly pixelSnap?: boolean | undefined
+  /** Draws a one-point line half as tall, as a device-pixel hairline. */
+  readonly hairline?: boolean | undefined
+  /**
+   * A WGSL fragment shader run over what the element draws (`fs_main`, or `{ source, entry }`),
+   * with Rune's prelude (`rune_sample`, `rune_param`, `u_rune.time`). It draws unshaded when the
+   * shader doesn't compile or shaders can't run.
+   */
+  readonly shader?: string | { readonly source: string; readonly entry?: string | undefined } | undefined
+  /** Up to 64 numbers the shader reads with `rune_param(i)`. */
+  readonly shaderParams?: ReadonlyArray<number> | undefined
+  /** Runs the shader every frame with `u_rune.time` moving. */
+  readonly shaderClock?: boolean | undefined
+  /** Replaces the fill while hovered. */
+  readonly hoverFill?: Color | undefined
+  readonly pressFill?: Color | undefined
+  readonly hoverBorder?: Color | undefined
+  readonly pressBorder?: Color | undefined
+  readonly hoverBrightness?: number | undefined
+  readonly pressBrightness?: number | undefined
+  readonly pressOffset?: readonly [number, number] | undefined
+  /** Text and icons inside draw in this colour while pressed. */
+  readonly pressColor?: Color | undefined
+  /** Hovering this element hovers the hover looks inside it; a name shares the hover across elements. */
+  readonly hoverGroup?: boolean | string | undefined
+  /** The colour text and icons inside take while the hover group is hovered. */
+  readonly hoverGroupColor?: Color | undefined
+  /** Hidden until its hover group is hovered. */
+  readonly revealOnHover?: boolean | undefined
+  /** `[rest, hovered]` opacities in its hover group. */
+  readonly groupOpacity?: readonly [number, number] | undefined
+  readonly hoverAlone?: boolean | undefined
+  /** `[enter, leave]` seconds the pointer rests before `hover` reports. */
+  readonly hoverDelays?: readonly [number, number] | undefined
   readonly outline?: Color | undefined
   readonly outlineWidth?: number | undefined
   readonly role?: Role | undefined
@@ -199,6 +395,128 @@ export interface Style {
   readonly form?: string | undefined
   /** What a named element submits: a string, one entry per string of an array, nothing when unset. */
   readonly formValue?: string | number | ReadonlyArray<string> | undefined
+  /** A longer description assistive technology reads after the label. */
+  readonly description?: string | undefined
+  /** How assistive technology names the role, such as "slide" for a group. */
+  readonly roleDescription?: string | undefined
+  readonly busy?: boolean | undefined
+  readonly invalid?: boolean | undefined
+  readonly required?: boolean | undefined
+  readonly multiselectable?: boolean | undefined
+  /** How a column header sorts its table. */
+  readonly sorted?: "ascending" | "descending" | "none" | undefined
+  /** The value read out instead of the number, as `aria-valuetext`. */
+  readonly valueText?: string | undefined
+  readonly autoComplete?: "none" | "inline" | "list" | "both" | undefined
+  /** The id of an element this one owns though it sits elsewhere. */
+  readonly owns?: string | undefined
+  /** Left out of the accessibility tree; it still draws and takes input. */
+  readonly a11yHidden?: boolean | undefined
+  /** How changes to it are announced. */
+  readonly live?: "off" | "polite" | "assertive" | undefined
+  /** Its place in its set, from 1, and the set's size. */
+  readonly posInSet?: number | undefined
+  readonly setSize?: number | undefined
+  /** The number an ordered list starts at. */
+  readonly listStart?: number | undefined
+  readonly testId?: string | undefined
+  readonly rowCount?: number | undefined
+  readonly colCount?: number | undefined
+  /** 1-based coordinates in a table, grid or tree grid. */
+  readonly rowIndex?: number | undefined
+  readonly colIndex?: number | undefined
+  readonly rowSpan?: number | undefined
+  readonly colSpan?: number | undefined
+  /** The shortcut that does what this control does, as the platform writes it (`"Ctrl+S"`). */
+  readonly keyShortcuts?: string | undefined
+  /** Actions assistive technology offers on it, reported by the `action` event. */
+  readonly actions?: ReadonlyArray<string | { readonly name: string; readonly label?: string | undefined }> | undefined
+  /** Keeps its text out of a web page's selection. */
+  readonly unselectable?: boolean | undefined
+  /** The URL a link goes to, for its menu and assistive technology. */
+  readonly href?: string | undefined
+  readonly helpSide?: "top" | "bottom" | "left" | "right" | undefined
+  /** Keeps the tooltip shown. */
+  readonly helpOpen?: boolean | undefined
+  /** Seconds the pointer rests before the tooltip shows. */
+  readonly helpDelay?: number | undefined
+  /** Keycaps after the tooltip's text: `"mod"` (Command or Ctrl), `"shift"`, `"alt"`, `"ctrl"` or a key. */
+  readonly helpKeys?: ReadonlyArray<string> | undefined
+  /** The id of the element inside (or elsewhere) the tooltip points at. */
+  readonly helpAnchor?: string | undefined
+  /** Shows `help` only while the text is cut short. */
+  readonly helpWhenTruncated?: boolean | undefined
+  /** The order Tab visits it in, before elements without one. */
+  readonly tabIndex?: number | undefined
+  /** Focusable from the keyboard only; a press leaves focus where it is. */
+  readonly keyboardFocusOnly?: boolean | undefined
+  /** A press focuses it; on a focus group, moving focus selects. */
+  readonly focusFollows?: boolean | undefined
+  /** The ring keyboard focus draws, or `false` for none. */
+  readonly focusRing?: false | Ring | undefined
+  /** A ring while focus is anywhere inside; `visible` only for keyboard focus, `flat` drops shadows and hover. */
+  readonly focusWithinRing?: (Ring & { readonly visible?: boolean | undefined; readonly flat?: boolean | undefined }) | undefined
+  readonly focusFill?: Color | undefined
+  readonly focusBorder?: Color | undefined
+  /** A menu or list row's highlight, shared by keyboard focus and the pointer. */
+  readonly focusHighlight?: Color | undefined
+  /** Return in a field inside its window presses it. */
+  readonly defaultButton?: boolean | undefined
+  readonly pressOnReturn?: boolean | undefined
+  /** The id of the trigger focus returns to when this element goes away. */
+  readonly focusReturn?: string | undefined
+  /** A press on it leaves the focused field focused. */
+  readonly preserveFocus?: boolean | undefined
+  /** Scrolls its selected child into view. */
+  readonly revealSelected?: boolean | undefined
+  readonly pressFocusesBelow?: boolean | undefined
+  readonly hoverPassesBelow?: boolean | undefined
+  /** Presses as the pointer goes down rather than up. */
+  readonly pressOnDown?: boolean | undefined
+  /** Points the pointer moves before a drag starts. */
+  readonly dragThreshold?: number | undefined
+  /** The axis a touch drag claims, leaving the other to scrolling. */
+  readonly dragAxis?: "x" | "y" | undefined
+  /** `keydown` hears keys before the focused element inside it. */
+  readonly keyCapture?: boolean | undefined
+  /** An open popup's keys: `keydown` hears them first while focus stays outside it (on a combobox's field). */
+  readonly keyLayer?: boolean | undefined
+  /** Drawn mirrored in a right-to-left layout, as a back arrow is. */
+  readonly mirrorInRtl?: boolean | undefined
+  /** One curve, or `[enter, exit]`. */
+  readonly hoverTransition?: Curve | readonly [Curve, Curve] | undefined
+  /** One curve, or `[down, up]`. */
+  readonly pressTransition?: Curve | readonly [Curve, Curve] | undefined
+  /** `true` springs scale changes with a bounce, or the bounce of a half-second spring (0 to 1). */
+  readonly bounce?: boolean | number | undefined
+  /**
+   * A motion loop: `"spin:<secs>"`, `"slide:<secs>:<dx>:<dy>"`, `"blink:<secs>:<low>"` or
+   * `"pulse:<secs>:<low>:<high>"`. On a `video` or `audio`, `true` loops playback.
+   */
+  readonly loop?: string | boolean | undefined
+  readonly loopTimes?: number | undefined
+  /** Flies from the element with the same `matched` id that leaves as this one comes. */
+  readonly matched?: string | undefined
+  readonly matchedCrop?: boolean | undefined
+  /** Seconds before its entrance starts. */
+  readonly enterDelay?: number | undefined
+  /** Lands changes at once. */
+  readonly instant?: boolean | undefined
+  /** `"<secs>[:<bounce>]"`: the spring its layout changes move on. */
+  readonly spring?: string | undefined
+  /** `[x, y]` points it draws moved by, without moving in layout. */
+  readonly offset?: readonly [number, number] | undefined
+  readonly timeScale?: number | undefined
+  /** How children leave when removed, whatever they last asked: a transition such as `"fade"`. */
+  readonly childExit?: Transition | undefined
+  /** Curves for each channel. */
+  readonly motion?: Motion | undefined
+  readonly selectionGroup?: boolean | undefined
+  /** `false` turns text selection off inside. */
+  readonly selectionEnabled?: boolean | undefined
+  readonly selectionColor?: Color | undefined
+  readonly caretColor?: Color | undefined
+  readonly caretBlink?: boolean | undefined
   /** Files a drag starting on this element carries out to other apps (`dragout` tells how it ended). */
   readonly dragFiles?: ReadonlyArray<string> | undefined
 }
@@ -288,10 +606,71 @@ export interface TextStyle extends Style {
   readonly mono?: boolean | undefined
   readonly italic?: boolean | undefined
   readonly noWrap?: boolean | undefined
-  readonly truncate?: boolean | undefined
+  /** Cuts it short with "…" at its end, middle or start. */
+  readonly truncate?: boolean | "end" | "middle" | "start" | undefined
+  /** One line, faded out at its end when it overflows; a number is the fade's width in em. */
+  readonly truncateFade?: boolean | number | undefined
   readonly maxLines?: number | undefined
   readonly selectable?: boolean | undefined
-  readonly textAlign?: "start" | "center" | "end" | undefined
+  /** `justify` spreads lines but the last; `justify-fit` picks every break of a paragraph together. */
+  readonly textAlign?: "start" | "center" | "end" | "justify" | "justify-fit" | undefined
+  /** Where the lines sit in a taller box. */
+  readonly alignY?: "start" | "center" | "end" | undefined
+  /** Draws it in capitals or lower case, keeping the authored text. */
+  readonly textCase?: "upper" | "lower" | undefined
+  /** The first line's indent, in points. */
+  readonly indent?: number | undefined
+  /** Every line but the first is indented this much. */
+  readonly hangingIndent?: number | undefined
+  readonly textStroke?: { readonly width: number; readonly color: Color } | undefined
+  readonly textShadow?: TextShadow | ReadonlyArray<TextShadow> | undefined
+  /** The glyphs painted with a gradient at `angle`. */
+  readonly textGradient?: Stops | undefined
+  /** Lays out each line on its own, so long texts reshape only what changed. */
+  readonly byLine?: boolean | undefined
+  /** Lays each paragraph out in its own direction. */
+  readonly dirByParagraph?: boolean | undefined
+  /** Ranges painted behind the text, in UTF-16 code units. */
+  readonly highlights?: ReadonlyArray<Highlight> | undefined
+  /** Marks every match of a string, ignoring ASCII case. */
+  readonly highlightText?: string | { readonly text: string; readonly color?: Color | undefined; readonly fg?: Color | undefined } | undefined
+  /** CSS OpenType features, such as `"'ss01' 1"`. */
+  readonly features?: string | undefined
+  /** Tabular figures. */
+  readonly tabular?: boolean | undefined
+  /** CSS OpenType variations, such as `"'wght' 550"`. */
+  readonly variations?: string | undefined
+  /** `"sans"`, `"mono"`, `"system-mono"`, a family name or a CSS family list. */
+  readonly family?: string | undefined
+  readonly opticalSize?: number | undefined
+  readonly underline?: Line | undefined
+  readonly strike?: Line | undefined
+  readonly overline?: Line | undefined
+  /** Rounds its height to whole device pixels. */
+  readonly roundedLines?: boolean | undefined
+}
+
+export interface TextShadow {
+  readonly x?: number | undefined
+  readonly y?: number | undefined
+  readonly blur?: number | undefined
+  readonly color?: Color | undefined
+}
+
+export interface Highlight {
+  readonly start: number
+  readonly end: number
+  readonly color?: Color | undefined
+  readonly fg?: Color | undefined
+  readonly radius?: number | undefined
+}
+
+/** A span styles its range of the text it is in; with `href` or a `press` handler it is a link. */
+export interface SpanStyle extends TextStyle {
+  /** Padding of its `fill` behind the text. */
+  readonly pad?: number | undefined
+  /** On a span: a ring of this colour around its range (`outlineWidth` wide), and `noWrap` keeps it on one line. */
+  readonly outline?: Color | undefined
 }
 
 export interface ScrollStyle extends Style {
@@ -302,9 +681,30 @@ export interface ScrollStyle extends Style {
 
 export interface InputStyle extends TextStyle {
   readonly placeholder?: string | undefined
+  readonly placeholderColor?: Color | undefined
   readonly secure?: boolean | undefined
+  /** Shows a secure field's characters, keeping its other protections. */
+  readonly revealed?: boolean | undefined
+  /** The most characters it takes. */
+  readonly maxLength?: number | undefined
   /** Underlines misspelled words; the field's menu offers suggestions. */
   readonly spellcheck?: boolean | undefined
+  /** The software keyboard it asks for. */
+  readonly inputMode?: "text" | "email" | "url" | "search" | "numeric" | "decimal" | "tel" | "none" | undefined
+  /** What the platform may fill it with. */
+  readonly autofill?:
+    | "off" | "username" | "email" | "current-password" | "new-password" | "one-time-code" | "name"
+    | "given-name" | "family-name" | "organization" | "tel" | "url" | "street-address" | "postal-code"
+    | undefined
+  /** Selects `[start, end]` (UTF-16 code units, as `selectionStart`) when it changes. */
+  readonly selection?: readonly [number, number] | undefined
+}
+
+export interface TextareaStyle extends InputStyle {
+  /** Lines tall at least. */
+  readonly minRows?: number | undefined
+  /** Grows with its text up to this many lines, then scrolls. */
+  readonly maxRows?: number | undefined
 }
 
 export interface ImageStyle extends Style {
@@ -312,6 +712,51 @@ export interface ImageStyle extends Style {
   readonly src?: string | Uint8Array | undefined
   /** `contain` letterboxes, `cover` crops, `fill` (the default) stretches. */
   readonly fit?: "contain" | "cover" | "fill" | undefined
+  /** Multiplies the picture by this colour. */
+  readonly tint?: Color | undefined
+  /** `nearest` keeps pixels crisp when scaled. */
+  readonly imageFilter?: "linear" | "nearest" | undefined
+}
+
+export interface IconStyle extends Style {
+  /**
+   * SVG markup: a root `<svg viewBox>` element, or the inner elements of a square box `viewBox`
+   * points wide (24 by default). One-colour icons draw in `color`; icons naming their own colours
+   * keep them.
+   */
+  readonly src?: string | Uint8Array | undefined
+  /** Points square (16 by default). */
+  readonly size?: number | undefined
+  readonly viewBox?: number | undefined
+  readonly color?: Color | undefined
+  /** Scales the strokes of a stroked icon. */
+  readonly iconStroke?: number | undefined
+  /** Draws every part in `color`, even those naming their own. */
+  readonly iconOneColor?: boolean | undefined
+  /** Degrees the picture turns inside its box. */
+  readonly iconRotation?: number | undefined
+}
+
+/** One piece of a `shape`: path data, points or a rect, filled and/or stroked. */
+export interface ShapePiece {
+  readonly d?: string | undefined
+  readonly points?: ReadonlyArray<readonly [number, number]> | undefined
+  readonly rect?: readonly [number, number, number, number] | undefined
+  readonly radius?: number | undefined
+  readonly fill?: Color | undefined
+  readonly stroke?: Color | undefined
+  readonly width?: number | undefined
+  readonly cap?: "round" | "butt" | undefined
+  readonly rule?: "nonzero" | "evenodd" | undefined
+}
+
+export interface ShapeStyle extends Style {
+  /** At most 256 pieces, in the element's points or in `viewBox` units. */
+  readonly paths?: ReadonlyArray<ShapePiece> | undefined
+  /** `[width, height]` the coordinates span, stretched to the element's size. */
+  readonly viewBox?: number | readonly [number, number] | undefined
+  /** How far the strokes are drawn (0 to 1), or `[start, end]`. */
+  readonly trim?: number | readonly [number, number] | undefined
 }
 
 export interface TagStyleMap extends ContentStyleMap {
@@ -321,9 +766,12 @@ export interface TagStyleMap extends ContentStyleMap {
   readonly scroll: ScrollStyle
   readonly spacer: Style
   readonly text: TextStyle
-  readonly span: TextStyle
+  readonly span: SpanStyle
   readonly input: InputStyle
+  readonly textarea: TextareaStyle
   readonly image: ImageStyle
+  readonly icon: IconStyle
+  readonly shape: ShapeStyle
   readonly window: WindowStyle
 }
 
@@ -445,6 +893,18 @@ export interface PlacePayload {
   readonly align: "start" | "center" | "end"
 }
 
+/** The pointer over the element: `x`, `y` from its top-left, `windowX`, `windowY` in the window. */
+export interface PointerMovePayload {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly windowX: number
+  readonly windowY: number
+  /** A button is held. */
+  readonly pressing: boolean
+}
+
 /** What happened to a window: its `window` element hears it, and the main window's listeners. */
 export type WindowEventPayload =
   & { readonly window: string }
@@ -475,11 +935,42 @@ export interface DragOutPayload {
   readonly outcome: "copied" | "moved" | "linked" | "cancelled"
 }
 
+/** Focus came into the element or what it holds (`inside`), or left them. */
+export interface FocusWithinPayload {
+  readonly inside: boolean
+}
+
+/** A field's selection in UTF-16 code units, and its text unless the field is secure. */
+export interface FieldSelectPayload {
+  readonly start: number
+  readonly end: number
+  readonly text?: string | undefined
+}
+
+/** What is selected of a selectable text (empty once the selection leaves it). */
+export interface TextSelectPayload {
+  readonly text: string
+}
+
+/** Text pasted into the element; preventing its default keeps it out of a field. */
+export interface PastePayload {
+  readonly text: string
+}
+
+/** A custom accessibility action (`actions`) was asked for. */
+export interface ActionPayload {
+  readonly name: string
+}
+
 export interface Events {
   readonly press: PressPayload
+  readonly doublepress: PressPayload
+  readonly middlepress: PressPayload
   readonly hover: HoverPayload
+  readonly pointermove: PointerMovePayload
   readonly focus: FocusPayload
   readonly blur: BlurPayload
+  readonly focuswithin: FocusWithinPayload
   readonly keydown: KeyPayload
   readonly step: StepPayload
   readonly setvalue: SetValuePayload
@@ -493,16 +984,23 @@ export interface Events {
   readonly place: PlacePayload
   readonly dragout: DragOutPayload
   readonly rows: RowsPayload
+  readonly paste: PastePayload
+  readonly action: ActionPayload
+  /** The text selection changed inside the element. */
+  readonly select: TextSelectPayload
 }
 
-export type EventsOf<K extends string> = K extends "input" ? Events & {
-    readonly input: ValuePayload
-    readonly submit: ValuePayload
-  }
+export type FieldEvents = Omit<Events, "select"> & {
+  readonly input: ValuePayload
+  readonly select: FieldSelectPayload
+}
+
+export type EventsOf<K extends string> = K extends "input" ? FieldEvents & { readonly submit: ValuePayload }
+  : K extends "textarea" ? FieldEvents
   : K extends "image" ? Events & { readonly load: LoadPayload }
-  : K extends "span" ? {}
+  : K extends "span" ? { readonly press: PressPayload }
   : K extends "window" ? Events & { readonly window: WindowEventPayload }
-  : K extends keyof ContentEvents ? Events & ContentEvents[K]
+  : K extends keyof ContentEvents ? Omit<Events, keyof ContentEvents[K]> & ContentEvents[K]
   : Events
 
 export interface Rect {
@@ -532,6 +1030,8 @@ export class Host extends Context.Service<Host, {
   readonly scrollToItem: (node: RuneNode, index: number, align: ScrollAlign, smooth: boolean) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
+  /** Asks `node` to scroll, take focus or select (see `RuneCommand.act`). */
+  readonly act: (node: RuneNode, act: Act) => void
   /** Asks a host service; answers `{ ok }` or `{ error, message }`. */
   readonly call: (op: CallName, args: unknown) => Promise<unknown>
   /** The key of the window this root draws in: `main`, or a window of its own. */
@@ -539,6 +1039,29 @@ export class Host extends Context.Service<Host, {
   /** A `RuneContent` call (`seek`, `format`, `find`...), about `node` or none; rejects with why it failed. */
   readonly content: (op: string, node: RuneNode | undefined, args: unknown) => Promise<unknown>
 }>()("@effect/ui-rune/Rune/Host") {}
+
+/** What `RuneCommand.act` asks of an element. */
+export type Act =
+  /** Scrolls the element to the middle of the scroll view around it. */
+  | { readonly _tag: "scrollCenter" }
+  /** Scrolls a scroll view to its end. */
+  | { readonly _tag: "scrollToBottom"; readonly smooth?: boolean | undefined }
+  /** Scrolls a scroll view by whole pages, back when negative. */
+  | { readonly _tag: "scrollPage"; readonly pages: number }
+  /** Stops a scroll view's momentum or scrolling animation. */
+  | { readonly _tag: "stopScroll" }
+  /** Scrolls the views around the element as little as keeps it on screen. */
+  | { readonly _tag: "keepOnScreen" }
+  /** Focuses the element, with its ring as from the keyboard when `ring`. */
+  | { readonly _tag: "focus"; readonly ring?: boolean | undefined }
+  /** Focuses the element once it is drawn, as when it comes in with the same change. */
+  | { readonly _tag: "focusWhenShown" }
+  /** Selects all of a selectable text. */
+  | { readonly _tag: "selectAll" }
+  /** Selects `[start, end]` (UTF-16 code units) of a selectable text. */
+  | { readonly _tag: "selectText"; readonly start: number; readonly end: number }
+  /** Clears the window's text selection. */
+  | { readonly _tag: "clearSelection" }
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
@@ -592,12 +1115,20 @@ export class VoidElement<
     return this.prop("focused", focused) as any
   }
 
-  value(this: VoidElement<Msg, R, E, Node, "input" | "codeEditor" | "richText" | "colorPicker", Options>, value: string): this {
+  value(
+    this: VoidElement<Msg, R, E, Node, "input" | "textarea" | "codeEditor" | "richText" | "colorPicker", Options>,
+    value: string
+  ): this {
     return this.prop("value", value) as any
   }
 
-  placeholder(this: VoidElement<Msg, R, E, Node, "input", Options>, placeholder: string | undefined): this {
+  placeholder(this: VoidElement<Msg, R, E, Node, "input" | "textarea", Options>, placeholder: string | undefined): this {
     return this.prop("placeholder", placeholder) as any
+  }
+
+  /** Selects `[start, end]` of a field (UTF-16 code units) when it changes. */
+  selection(this: VoidElement<Msg, R, E, Node, "input" | "textarea", Options>, selection: readonly [number, number] | undefined): this {
+    return this.prop("selection", selection) as any
   }
 }
 
@@ -641,7 +1172,7 @@ export class TextElement<
 
 export const layoutTags = ["view", "row", "col", "scroll", "window"] as const
 export const textParents = ["text", "span"] as const
-export const voidTags = ["input", "spacer", "image"] as const
+export const voidTags = ["input", "textarea", "spacer", "image", "icon", "shape"] as const
 
 export type LayoutTag = typeof layoutTags[number]
 export type TextParentTag = typeof textParents[number]

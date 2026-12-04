@@ -1,0 +1,76 @@
+use rune::{Key, KeyEvent, Mods};
+
+use crate::tests::{js, runtime, settle};
+
+/// `txt(id, parent, s)` adds a text node.
+const TXT: &str = "const txt = (id, parent, s) => { r.createText(id, s); r.insert(parent, id, -1) };\n";
+
+fn info(rt: &rune::Runtime<crate::EffectUi>, key: &str) -> rune::ElementInfo {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("no `{key}`"))
+}
+
+fn key(rt: &mut rune::Runtime<crate::EffectUi>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    settle(rt);
+}
+
+#[test]
+fn spans_style_their_ranges_of_one_text() {
+    let rt = runtime(&format!(
+        r##"{TXT}el(1, "text", 0, {{ id: "line", w: 300, underline: true }}, []);
+        txt(2, 1, "Plain, ");
+        el(3, "span", 1, {{ weight: "bold", color: "accent", strike: true }}, []);
+        txt(4, 3, "bold");
+        txt(5, 1, " and ");
+        el(6, "span", 1, {{ mono: true, fill: "#ffd60a", dir: "ltr", family: "mono", features: "'zero' 1" }}, []);
+        txt(7, 6, "code0");"##
+    ));
+    let text = info(&rt, "line").text.unwrap_or_default();
+    assert_eq!(text.replace(['\u{2066}', '\u{2069}'], ""), "Plain, bold and code0");
+    assert!(text.contains("\u{2066}code0\u{2069}"), "the left-to-right span is isolated: {text:?}");
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("ru3")), "a span is part of its text, not an element");
+}
+
+#[test]
+fn a_span_with_a_press_handler_is_a_link_that_enter_presses() {
+    let mut rt = runtime(&format!(
+        r#"{TXT}el(1, "text", 0, {{ id: "line", w: 300 }}, []);
+        txt(2, 1, "Read the ");
+        el(3, "span", 1, {{ color: "accent", underline: true, label: "Documentation" }}, ["press"]);
+        txt(4, 3, "docs");
+        txt(5, 1, " or ");
+        el(6, "span", 1, {{ href: "https://example.com/" }}, []);
+        txt(7, 6, "the site");"#
+    ));
+    assert!(rt.accessibility_json().to_string().contains("Documentation"), "the link is named");
+    key(&mut rt, Key::Tab);
+    key(&mut rt, Key::Enter);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'press').map((e) => e.id).join(',')"), "3");
+    key(&mut rt, Key::Tab);
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.take_url_requests(), ["https://example.com/"], "a link without a handler opens its href");
+}
+
+#[test]
+fn highlights_mark_ranges_and_matches_without_moving_the_text() {
+    let rt = runtime(&format!(
+        r##"{TXT}el(1, "text", 0, {{ id: "plain", w: 300 }}, []);
+        txt(2, 1, "Dark mode follows the system's dark setting");
+        el(3, "text", 0, {{ id: "marked", w: 300, highlightText: {{ text: "DARK", color: "#ffd60a" }},
+          highlights: [{{ start: 0, end: 4, color: "accent", fg: "white" }}] }}, []);
+        txt(4, 3, "Dark mode follows the system's dark setting");"##
+    ));
+    assert_eq!(info(&rt, "plain").rect[2..], info(&rt, "marked").rect[2..]);
+}
+
+#[test]
+fn utf16_highlight_offsets_land_on_characters() {
+    let rich = {
+        let rt = runtime(&format!(
+            r#"{TXT}el(1, "text", 0, {{ id: "emoji", w: 300, highlights: [{{ start: 2, end: 4 }}] }}, []);
+            txt(2, 1, "\u{{1f600}}ab");"#
+        ));
+        info(&rt, "emoji").text
+    };
+    assert_eq!(rich.as_deref(), Some("\u{1f600}ab"));
+}
