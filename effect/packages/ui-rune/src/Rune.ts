@@ -442,6 +442,10 @@ export interface Style {
   readonly dragAxis?: "x" | "y" | undefined
   /** `keydown` hears keys before the focused element inside it. */
   readonly keyCapture?: boolean | undefined
+  /** An open popup's keys: `keydown` hears them first while focus stays outside it (on a combobox's field). */
+  readonly keyLayer?: boolean | undefined
+  /** Drawn mirrored in a right-to-left layout, as a back arrow is. */
+  readonly mirrorInRtl?: boolean | undefined
   /** One curve, or `[enter, exit]`. */
   readonly hoverTransition?: Curve | readonly [Curve, Curve] | undefined
   /** One curve, or `[down, up]`. */
@@ -549,6 +553,8 @@ export interface Highlight {
 export interface SpanStyle extends TextStyle {
   /** Padding of its `fill` behind the text. */
   readonly pad?: number | undefined
+  /** On a span: a ring of this colour around its range (`outlineWidth` wide), and `noWrap` keeps it on one line. */
+  readonly outline?: Color | undefined
 }
 
 export interface ScrollStyle extends Style {
@@ -844,7 +850,32 @@ export class Host extends Context.Service<Host, {
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
+  /** Asks `node` to scroll, take focus or select (see `RuneCommand.act`). */
+  readonly act: (node: RuneNode, act: Act) => void
 }>()("@effect/ui-rune/Rune/Host") {}
+
+/** What `RuneCommand.act` asks of an element. */
+export type Act =
+  /** Scrolls the element to the middle of the scroll view around it. */
+  | { readonly _tag: "scrollCenter" }
+  /** Scrolls a scroll view to its end. */
+  | { readonly _tag: "scrollToBottom"; readonly smooth?: boolean | undefined }
+  /** Scrolls a scroll view by whole pages, back when negative. */
+  | { readonly _tag: "scrollPage"; readonly pages: number }
+  /** Stops a scroll view's momentum or scrolling animation. */
+  | { readonly _tag: "stopScroll" }
+  /** Scrolls the views around the element as little as keeps it on screen. */
+  | { readonly _tag: "keepOnScreen" }
+  /** Focuses the element, with its ring as from the keyboard when `ring`. */
+  | { readonly _tag: "focus"; readonly ring?: boolean | undefined }
+  /** Focuses the element once it is drawn, as when it comes in with the same change. */
+  | { readonly _tag: "focusWhenShown" }
+  /** Selects all of a selectable text. */
+  | { readonly _tag: "selectAll" }
+  /** Selects `[start, end]` (UTF-16 code units) of a selectable text. */
+  | { readonly _tag: "selectText"; readonly start: number; readonly end: number }
+  /** Clears the window's text selection. */
+  | { readonly _tag: "clearSelection" }
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {

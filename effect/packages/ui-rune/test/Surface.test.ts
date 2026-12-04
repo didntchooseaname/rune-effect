@@ -2,7 +2,7 @@ import { describe, expect, it, layer } from "@effect/vitest"
 import { Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { TestHost } from "effect/ui/testing"
-import { Rune } from "../src/index.ts"
+import { Rune, RuneCommand } from "../src/index.ts"
 import { answer, tags } from "../src/internal/protocol.ts"
 import { RuneLocator, RunePlay, RuneTest } from "../src/testing/index.ts"
 
@@ -126,6 +126,54 @@ describe("Rune surface", () => {
       expect((yield* t.emitTo(notes, "paste", { text: "hello" })) & answer.prevented).toBe(0)
       expect((yield* t.emitTo(notes, "paste", { text: "a secret" })) & answer.prevented).toBe(answer.prevented)
       expect(t.text("log")).toBe("Pasted")
+    }).pipe(Effect.scoped))
+})
+
+const ActMessage = UiSchema.TaggedEnum({ PressedDown: {}, PressedSelect: {}, Done: { found: Schema.Boolean } })
+
+const list = Rune.ref("list")
+const words = Rune.ref("words")
+
+const Acts = Rune.component({
+  name: "Acts",
+  model: Schema.Struct({ found: Schema.Array(Schema.Boolean) }),
+  message: ActMessage
+}).make({
+  init: () => ({ found: [] }),
+  update: {
+    PressedDown: ($) =>
+      $.run(
+        RuneCommand.act(list, { _tag: "scrollPage", pages: 1 }, (r) => ActMessage.Done({ found: r.found })),
+        RuneCommand.act(list, { _tag: "scrollToBottom", smooth: true }, (r) => ActMessage.Done({ found: r.found }))
+      ),
+    PressedSelect: ($) => $.run(RuneCommand.act(words, { _tag: "selectText", start: 0, end: 4 }, (r) => ActMessage.Done({ found: r.found }))),
+    Done: ($, { found }) => $.evolve({ found: (f) => [...f, found] })
+  },
+  view: (h, model) =>
+    h.col.children(
+      h.scroll.style({ id: "list", h: 100 }).ref(list).children(h.view.style({ h: 400 })),
+      h.text.style({ id: "words", selectable: true }).ref(words).children("café au lait"),
+      h.row.style({ id: "down" }).on("press", ActMessage.PressedDown()),
+      h.row.style({ id: "select" }).on("press", ActMessage.PressedSelect()),
+      h.text.style({ id: "found" }).children(model.found.join(","))
+    )
+})
+
+describe("RuneCommand.act", () => {
+  it.effect("asks the element to scroll and select", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Acts, {})
+      const list = t.find("list")!
+      const words = t.find("words")!
+      yield* t.press("down")
+      yield* t.press("select")
+      const acts = t.ops.filter((op) => op[0] === "act")
+      expect(acts).toEqual([
+        ["act", list, "scrollPage", 1],
+        ["act", list, "scrollToBottom", { _tag: "scrollToBottom", smooth: true }],
+        ["act", words, "selectText", [0, 4]]
+      ])
+      expect(t.text("found")).toBe("true,true,true")
     }).pipe(Effect.scoped))
 })
 

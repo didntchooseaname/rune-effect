@@ -1,0 +1,59 @@
+use rune_effect_js::Data;
+
+use super::{Act, parse};
+use crate::tests::{js, last, rect, runtime, settle};
+use crate::tree::Tree;
+
+const LIST: &str = r#"
+el(1, "scroll", 0, { id: "list", w: 200, h: 100 }, ["scroll"]);
+el(2, "col", 1, { w: 200, h: 1000 }, []);
+el(3, "text", 0, { id: "words", w: 300, selectable: true }, []);
+r.createText(4, "café au lait"); r.insert(3, 4, -1);
+el(5, "view", 0, { id: "button", w: 40, h: 20, focusable: true }, ["focus"]);
+"#;
+
+fn act(rt: &mut rune::Runtime<crate::EffectUi>, id: u32, action: &str, arg: &str) {
+    let call = format!("globalThis.__rune.act({id}, {action:?}, {arg})");
+    rt.state.engine().enter(|ctx| ctx.eval::<(), _>(call)).expect("acts");
+    settle(rt);
+}
+
+#[test]
+fn acts_parse_their_options() {
+    let tree = Tree::default();
+    assert_eq!(parse(&tree, 0, "scrollPage", &Data::Num(-2.0)), Ok(Act::ScrollPage(-2)));
+    assert!(parse(&tree, 0, "scrollPage", &Data::Num(0.5)).is_err());
+    assert_eq!(parse(&tree, 0, "scrollToBottom", &Data::map([("smooth", Data::Bool(true))])), Ok(Act::ScrollToBottom { smooth: true }));
+    assert!(parse(&tree, 0, "explode", &Data::Nil).is_err());
+}
+
+#[test]
+fn a_scroll_view_scrolls_to_its_end_and_by_pages() {
+    let mut rt = runtime(LIST);
+    act(&mut rt, 1, "scrollToBottom", "{}");
+    assert_eq!(js(&rt, &last("scroll", "y")), "900");
+    act(&mut rt, 1, "scrollPage", "-1");
+    let y: f32 = js(&rt, &last("scroll", "y")).parse().expect("a number");
+    assert!(y < 900.0, "a page back: {y}");
+}
+
+#[test]
+fn a_text_selects_by_utf16_range_and_clears() {
+    let mut rt = runtime(LIST);
+    act(&mut rt, 3, "selectText", "[0, 4]");
+    assert_eq!(rt.selected_text().as_deref(), Some("caf\u{e9}"));
+    act(&mut rt, 0, "clearSelection", "{}");
+    assert_eq!(rt.selected_text(), None);
+    act(&mut rt, 3, "selectAll", "{}");
+    assert_eq!(rt.selected_text().as_deref(), Some("caf\u{e9} au lait"));
+    assert!(rect(&rt, "words")[2] > 0.0);
+}
+
+#[test]
+fn focus_with_a_ring_reaches_the_element() {
+    let mut rt = runtime(LIST);
+    act(&mut rt, 5, "focus", "{ ring: true }");
+    let button = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("button")).expect("button");
+    assert!(button.focused && button.focus_visible);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'focus').length"), "1");
+}

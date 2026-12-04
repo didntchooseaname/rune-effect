@@ -149,6 +149,7 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     native!("scrollTo", |b, id: f64, x: f64, y: f64, smooth: bool| b.scroll_to(id, x, y, smooth));
     native!("openUrl", |b, url: String| b.request(Request::OpenUrl(url)));
     native!("announce", |b, text: String, assertive: bool| b.request(Request::Announce(text, assertive)));
+    native!("act", |b, id: f64, action: String, arg: Value<'_>| b.act(id, action, Data::from_js(&arg)));
     {
         let (b, h) = (bridge.clone(), handle.clone());
         rune.set(

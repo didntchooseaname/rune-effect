@@ -104,6 +104,16 @@ impl Bridge {
         }
     }
 
+    /// Asks an element to scroll, take focus or select (`acts`).
+    pub(crate) fn act(&self, id: f64, action: String, arg: Data) {
+        let Some(id) = id_of(id) else { return };
+        let parsed = crate::acts::parse(&self.tree.borrow(), id, &action, &arg);
+        match parsed {
+            Ok(act) => self.request(Request::Act(id, act)),
+            Err(e) => self.tree.borrow_mut().warnings.push(format!("node {id}: {e}")),
+        }
+    }
+
     /// Resolves `done` with the node's rect, or `undefined` for an id that names no node.
     pub(crate) fn measure(&self, id: f64, done: Completer) {
         match id_of(id) {

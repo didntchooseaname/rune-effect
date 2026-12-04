@@ -198,7 +198,13 @@ const makeContext = (transport: Transport): {
       openUrl: (url) => transport.openUrl(url),
       announce: (text, assertive) => transport.announce(text, assertive),
       scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth),
-      formData: (node) => formEntries(runeTree, node)
+      formData: (node) => formEntries(runeTree, node),
+      act: (node, act) =>
+        transport.act(
+          node.id,
+          act._tag,
+          act._tag === "scrollPage" ? act.pages : act._tag === "selectText" ? [act.start, act.end] : act
+        )
     }),
     Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport)),
     Context.add(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody)

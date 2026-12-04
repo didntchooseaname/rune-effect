@@ -1,3 +1,4 @@
+mod acts;
 mod bridge;
 mod images;
 mod inputs;

@@ -341,6 +341,12 @@ pub fn effect_scroll_to(id: f64, x: f64, y: f64, smooth: bool) {
 }
 
 #[wasm_bindgen]
+pub fn effect_act(id: f64, action: String, arg: JsValue) {
+    with(|b| b.act(id, action, from_js(&arg, 0)));
+    wake();
+}
+
+#[wasm_bindgen]
 pub fn effect_copy(text: String) {
     request(Request::Copy(text));
 }

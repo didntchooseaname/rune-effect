@@ -22,6 +22,8 @@ export interface Transport {
   announce(text: string, assertive: boolean): void
   listen(listener: (event: string, payload: unknown) => number): void
   scrollTo(id: number, x: number, y: number, smooth: boolean): void
+  /** Asks the element to scroll, take focus or select: `action` names it, `arg` holds its options. */
+  act(id: number, action: string, arg: unknown): void
 }
 
 export interface Rect {
@@ -85,7 +87,8 @@ export const recording = () => {
     listen(f) {
       global = f
     },
-    scrollTo: record("scrollTo")
+    scrollTo: record("scrollTo"),
+    act: record("act")
   }
   return {
     transport,

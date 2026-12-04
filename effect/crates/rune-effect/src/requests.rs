@@ -2,6 +2,7 @@ use rune::{LiveRegion, Tx};
 use rune_effect_js::Data;
 
 use crate::HostState;
+use crate::acts::{self, Act};
 use crate::js::Completer;
 use crate::tree::{NodeId, Tree};
 
@@ -17,6 +18,7 @@ pub(crate) enum Request {
     Title(String),
     Quit,
     ScrollTo(NodeId, f32, f32, bool),
+    Act(NodeId, Act),
 }
 
 /// Tx calls that need the app's state type, picked when `view::<S>` first runs.
@@ -83,6 +85,11 @@ pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static A
             Request::ScrollTo(id, x, y, smooth) => {
                 if let Some(k) = key(id) {
                     if smooth { tx.scroll_to(k, x, y) } else { tx.scroll_to_instant(k, x, y) }
+                }
+            }
+            Request::Act(id, act) => {
+                if let Some(k) = key(id) {
+                    acts::run(act, k, tx);
                 }
             }
         }

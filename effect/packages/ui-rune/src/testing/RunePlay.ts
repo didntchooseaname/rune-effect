@@ -256,7 +256,11 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
     openUrl: (url) => call("openUrl", url),
     announce: (text, assertive) => call("announce", text, assertive),
     scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth),
-    formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement)
+    formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement),
+    act: (node, act) => {
+      call("act", id(node), act._tag)
+      if (act._tag === "focus" || act._tag === "focusWhenShown") focus.focus(node as unknown as TestHost.TestElement)
+    }
   }
 }
 
