@@ -24,21 +24,21 @@ export const idOf = (node: Locator.Node): string | undefined => {
 }
 
 /**
- * The element's role: its `role` style prop, or the one Rune gives it: `textbox` for an input,
- * `img` for an image and `button` for an element with a `press` handler.
+ * The element's role: its `role` style prop, or the one Rune gives it: `textbox` for an input
+ * or a textarea, `img` for an image or an icon and `button` for an element with a `press` handler.
  */
 export const roleOf = (node: Locator.Node): string | undefined => {
   const role = prop(node, "role")
   if (typeof role === "string") return role
-  if (node.tag === "input") return "textbox"
-  if (node.tag === "image") return "img"
+  if (node.tag === "input" || node.tag === "textarea") return "textbox"
+  if (node.tag === "image" || node.tag === "icon") return "img"
   const handlers = (node as { readonly handlers?: object }).handlers
   return has(handlers, "press") ? "button" : undefined
 }
 
 /**
  * The element's accessible name: its `label`, else the text of the elements its `labelledBy`
- * names, else, for anything but an input, its text. Whitespace is collapsed.
+ * names, else, for anything but a field, its text. Whitespace is collapsed.
  */
 export const nameOf = (node: Locator.Node, root?: Locator.Node): string => {
   const label = prop(node, "label")
@@ -48,7 +48,7 @@ export const nameOf = (node: Locator.Node, root?: Locator.Node): string => {
     const named = by.split(/\s+/).flatMap((id) => Locator.elements(root).filter((n) => idOf(n) === id))
     if (named.length > 0) return words(named.map(Locator.textOf).join(" "))
   }
-  return node.tag === "input" ? "" : words(Locator.textOf(node))
+  return node.tag === "input" || node.tag === "textarea" ? "" : words(Locator.textOf(node))
 }
 
 /** A field's value: what the view set, or what a step typed into it. */
