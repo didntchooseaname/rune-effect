@@ -272,10 +272,12 @@ impl EffectUi {
                 None => return Some(Call { op, args, done }),
                 Some(a) => (a.formats)(tx, done),
             },
-            Op::ClipboardReadFormat => match (attach, text(&args, "mime")) {
-                (None, _) => return Some(Call { op, args, done }),
-                (Some(a), Some(mime)) => (a.read_format)(tx, mime.to_owned(), done),
-                (Some(_), None) => fail(done, Failure::Failed("`clipboardReadFormat` needs a `mime`".into())),
+            Op::ClipboardReadFormat => match attach {
+                None => return Some(Call { op, args, done }),
+                Some(a) => match text(&args, "mime") {
+                    Some(mime) => (a.read_format)(tx, mime.to_owned(), done),
+                    None => fail(done, Failure::Failed("`clipboardReadFormat` needs a `mime`".into())),
+                },
             },
             Op::ClipboardClearSecret => {
                 tx.clear_secret_clipboard();
