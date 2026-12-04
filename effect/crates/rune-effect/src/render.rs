@@ -53,7 +53,6 @@ fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env) -> El {
 fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
     let tag = match &n.kind {
         Kind::Text(t) => return text(t.as_str()).font(env.text).color(env.text_color()),
-        Kind::Container => return spacer(),
         Kind::Element(tag) => *tag,
     };
     // Kept in the mirror with its state, but not drawn: it takes no room, input or focus.

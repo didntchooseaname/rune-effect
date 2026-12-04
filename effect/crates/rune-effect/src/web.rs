@@ -252,16 +252,6 @@ pub fn effect_create_text(id: f64, text: String) {
 }
 
 #[wasm_bindgen]
-pub fn effect_create_container(id: f64) {
-    with(|b| b.create_container(id));
-}
-
-#[wasm_bindgen]
-pub fn effect_release_container(id: f64) {
-    with(|b| b.release_container(id));
-}
-
-#[wasm_bindgen]
 pub fn effect_set_text(id: f64, text: String) {
     with(|b| b.set_text(id, text));
 }

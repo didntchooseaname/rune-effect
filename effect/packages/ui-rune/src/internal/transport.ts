@@ -1,8 +1,6 @@
 export interface Transport {
   create(id: number, tag: number): void
   createText(id: number, text: string): void
-  createContainer(id: number): void
-  releaseContainer(id: number): void
   setText(id: number, text: string): void
   prop(id: number, prop: number, value: unknown): void
   propNamed(id: number, name: string, value: unknown): void
@@ -55,8 +53,6 @@ export const recording = () => {
   const transport: Transport = {
     create: record("create"),
     createText: record("createText"),
-    createContainer: record("createContainer"),
-    releaseContainer: record("releaseContainer"),
     setText: record("setText"),
     prop: record("prop"),
     propNamed: record("propNamed"),

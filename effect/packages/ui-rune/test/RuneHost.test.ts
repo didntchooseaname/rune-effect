@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Exit, Layer, Schema, Scope } from "effect"
-import { UiSchema } from "effect/ui"
+import { Component, UiSchema } from "effect/ui"
 import { Rune, RuneHost } from "../src/index.ts"
 import { answer, events, props, tags } from "../src/internal/protocol.ts"
 import { recording } from "../src/internal/transport.ts"
@@ -77,37 +77,60 @@ describe("RuneHost", () => {
       expect(rec.ops).toContainEqual(["remove", created[0]])
     }))
 
-  it.effect("releases each keep-alive container once it is emptied", () =>
+  it("hides nodes under a hidden ancestor and nodes off the tree", () => {
+    const { host, root } = RuneHost.makeHost(recording().transport)
+    const box = host.createElement("view", {})
+    const label = host.createElement("text", {})
+    host.insertBefore(root, box, undefined)
+    host.insertBefore(box, label, undefined)
+    expect(host.visible?.(label)).toBe(true)
+    host.setProp(box, "hidden", true)
+    expect(host.visible?.(label)).toBe(false)
+    host.setProp(box, "hidden", false)
+    host.remove(box)
+    expect(host.visible?.(label)).toBe(false)
+  })
+
+  it.effect("keeps a bound child's Model while the view leaves it out and releases its nodes", () =>
     Effect.gen(function*() {
-      const rec = recording()
-      yield* RuneHost.mountEffect(Shelf, {}, { transport: rec.transport })
-      yield* settle
-      const toggle = rec.ops.find((op) => op[0] === "create" && op[2] === tags.row)![1] as number
-      for (let i = 0; i < 3; i++) {
-        rec.send(toggle, "press")
-        yield* settle
-      }
-      const made = rec.ops.filter((op) => op[0] === "createContainer").map((op) => op[1])
-      const released = rec.ops.filter((op) => op[0] === "releaseContainer").map((op) => op[1])
-      expect(made).toHaveLength(2)
-      expect(released).toEqual([made[0]])
+      const t = yield* RuneTest.mount(Shelf, {})
+      yield* t.press("kept-add")
+      yield* t.press("kept-add")
+      expect(t.text("kept-count")).toBe("2")
+      const removed = t.ops.length
+      yield* t.press("toggle")
+      expect(t.find("kept-count")).toBeUndefined()
+      expect(t.ops.slice(removed)).toContainEqual(["remove", expect.any(Number)])
+      yield* t.press("toggle")
+      expect(t.text("kept-count")).toBe("2")
     }).pipe(Effect.scoped))
 })
 
-const Kept = Rune.component({ name: "Kept", model: Schema.Null, message: Schema.Never }).make({
-  init: () => null,
-  update: ($) => $.model,
-  view: (h) => h.text("kept")
+const KeptMessage = UiSchema.TaggedEnum({ PressedAdd: {} })
+
+const Kept = Rune.component({ name: "Kept", model: Schema.Number, message: KeptMessage }).make({
+  init: () => 0,
+  update: ($) => $.model + 1,
+  view: (h, count) =>
+    h.row.children(
+      h.text.style({ id: "kept-count" }).children(String(count)),
+      h.row.style({ id: "kept-add" }).on("press", KeptMessage.PressedAdd()).children(h.text("Add"))
+    )
 })
 
 const ShelfMessage = UiSchema.TaggedEnum({ PressedToggle: {} })
 
-const Shelf = Rune.component({ name: "Shelf", model: Schema.Boolean, message: ShelfMessage }).make({
+const Shelf = Rune.component({
+  name: "Shelf",
+  model: Schema.Boolean,
+  message: ShelfMessage,
+  children: () => ({ kept: Component.child(Kept, { key: "kept" }) })
+}).make({
   init: () => true,
   update: ($) => !$.model,
   view: (h, shown) =>
     h.col.children(
-      h.row.on("press", ShelfMessage.PressedToggle()).children(h.text("Toggle")),
-      h.keepAlive((s) => shown && Kept(s, { key: "kept" }))
+      h.row.style({ id: "toggle" }).on("press", ShelfMessage.PressedToggle()).children(h.text("Toggle")),
+      shown && h.children.kept()
     )
 })

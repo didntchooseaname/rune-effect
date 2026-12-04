@@ -133,8 +133,6 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     }
     native!("create", |b, id: f64, tag: u32| b.create(id, tag));
     native!("createText", |b, id: f64, text: String| b.create_text(id, text));
-    native!("createContainer", |b, id: f64| b.create_container(id));
-    native!("releaseContainer", |b, id: f64| b.release_container(id));
     native!("setText", |b, id: f64, text: String| b.set_text(id, text));
     native!("prop", |b, id: f64, prop: u32, value: Value<'_>| b.prop(id, prop, Data::from_js(&value)));
     native!("propNamed", |b, id: f64, name: String, value: Value<'_>| b.prop_named(id, name, Data::from_js(&value)));
