@@ -4,23 +4,78 @@
 
 use rune::{Phase, PointerEvent, ScrollPos};
 
-use super::{ARROW_STEP, Bar, PAGE_DELAY, PAGE_EVERY, offset_along, thumb_along};
+use super::{ARROW_STEP, Bar, PAGE_DELAY, PAGE_EVERY, Track, offset_along, thumb_along};
 use crate::grip::Grip;
+
+/// How long the thumb rests before the next move counts as a fine nudge (100 ms).
+pub(super) const NUDGE_REST: f64 = 0.1;
 
 /// What a press on the bar holds: the thumb, caught `grab` points below its top, the track,
 /// paging toward the pointer (-1 up/start, 1 down/end), or an end arrow stepping one line.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum BarPress {
-    Thumb { grab: f32 },
+    Thumb {
+        grab: f32,
+        /// Raw linear thumb target and clock from the prior timestamp (base for fine nudges).
+        prev_to: f32,
+        prev_at: f64,
+        /// Raw linear thumb target and clock from the latest move along the scroll axis.
+        cur_to: f32,
+        cur_at: f64,
+    },
     Pages { toward: i32 },
     Arrow { toward: i32 },
 }
 
-fn scroll_page(target: &str, at: ScrollPos, x: bool, toward: i32, tx: &mut rune::Tx) {
-    if x {
-        let step = (at.viewport[0] * 0.9).max(1.0);
-        let to = (at.offset[0] + step * toward as f32).clamp(0.0, at.max[0]);
-        tx.scroll_bar_to(target, to, at.offset[1]);
+/// Quarter-row steered offset for a continuous thumb drag or fine nudge.
+///
+/// - When `pitch <= 0.0`, or at exact ends (`0.0` or `max`), returns `to`.
+/// - After resting `dt >= 100 ms`, moves by the exact raw delta `to - last_to` from `shown`,
+///   preserving any sub-row offset the prior drag left so fine 1 px nudges don't trigger a
+///   catch-up jump.
+/// - During continuous dragging, steps under `0.5 * pitch` move to `to` linearly; larger steps
+///   move `(round(|to - shown| / pitch - 0.25) + 0.25) * pitch` in the drag direction so every
+///   step reads as a quarter row forward while staying within half a row of `to`.
+pub(super) fn steer_drag(shown: f32, to: f32, last_to: f32, dt: f64, max: f32, pitch: f32) -> f32 {
+    if pitch <= 0.0 || to <= 0.0 || to >= max {
+        return to;
+    }
+    if dt >= NUDGE_REST {
+        return (shown + (to - last_to)).clamp(0.0, max);
+    }
+    let delta = to - shown;
+    if delta.abs() < 0.5 * pitch {
+        return to;
+    }
+    let step = ((delta.abs() / pitch - 0.25).round() + 0.25) * pitch;
+    (shown + step.copysign(delta)).clamp(0.0, max)
+}
+
+/// Quarter-row steered page step when `0.9 * visible` holds at least one row of `pitch`;
+/// `None` falls back to the linear `0.9 * visible` page step.
+pub(super) fn page_step(visible: f32, pitch: f32) -> Option<f32> {
+    let raw = visible * 0.9;
+    if pitch > 0.0 && raw >= pitch {
+        Some(((raw / pitch - 0.25).round() + 0.25) * pitch)
+    } else {
+        None
+    }
+}
+
+fn scroll_page(target: &str, at: ScrollPos, t: Track, toward: i32, tx: &mut rune::Tx) {
+    let a = t.along();
+    // Rows under `track_offset(top, ..)` (such as a sticky header) are not in view; page by the
+    // visible span below `top` so a page does not jump past unseen rows.
+    let visible = (at.viewport[a] - t.top).max(0.0);
+    let step = page_step(visible, t.row_pitch)
+        .or_else(|| (t.x || t.top > 0.0).then(|| (visible * 0.9).max(1.0)));
+    if let Some(step) = step {
+        let to = (at.offset[a] + step * toward as f32).clamp(0.0, at.max[a]);
+        if t.x {
+            tx.scroll_bar_to(target, to, at.offset[1]);
+        } else {
+            tx.scroll_bar_to(target, at.offset[0], to);
+        }
     } else {
         tx.scroll_bar_page(target, toward);
     }
@@ -103,7 +158,15 @@ impl Bar {
                 && (0.0..=style.strip()).contains(&across)
                 && if toward < 0 { (0.0..t.arrow).contains(&along) } else { (strip_len - t.arrow..=strip_len).contains(&along) }
         };
-        let press = match d.phase {
+        let now = tx.clock();
+        let scroll_to = |to: f32, tx: &mut rune::Tx| {
+            if t.x {
+                tx.scroll_bar_to(target, to, at.offset[1]);
+            } else {
+                tx.scroll_bar_to(target, at.offset[0], to);
+            }
+        };
+        match d.phase {
             Phase::Down => {
                 let press = if !t.thumb_only && t.arrow > 0.0 && along < t.arrow {
                     BarPress::Arrow { toward: -1 }
@@ -112,7 +175,8 @@ impl Bar {
                 } else {
                     let on_thumb = t.thumb_only || (top..=top + h).contains(&y);
                     // Following Chromium (`Scrollbar::MouseDown`), a track press on either axis
-                    // pages toward itself (90% of the viewport), or jumps there under
+                    // pages toward itself (90% of the visible viewport below `track_offset`'s top),
+                    // or jumps there under
                     // `system_scroller_jumps` / the platform jump modifier (Shift on Windows and
                     // `ScrollBarStyle::windows`, Option/Alt elsewhere). A press on the thumb holds
                     // it where it was caught; a jump centres it there.
@@ -124,7 +188,9 @@ impl Bar {
                     if !on_thumb && jumps == jump_mod {
                         BarPress::Pages { toward: if y < top { -1 } else { 1 } }
                     } else {
-                        BarPress::Thumb { grab: if on_thumb { y - top } else { h / 2.0 } }
+                        let grab = if on_thumb { y - top } else { h / 2.0 };
+                        let to = offset_along(at, len, y - grab, t.min_thumb, a, t.pixels);
+                        BarPress::Thumb { grab, prev_to: to, prev_at: now, cur_to: to, cur_at: now }
                     }
                 };
                 self.step(|g| g.press(press, Some(d.window_point())));
@@ -132,57 +198,76 @@ impl Bar {
                 self.widen();
                 match press {
                     BarPress::Pages { toward } => {
-                        scroll_page(target, at, t.x, toward, tx);
+                        scroll_page(target, at, t, toward, tx);
                         tx.drag_repeat_after(PAGE_DELAY);
-                        return;
                     }
                     BarPress::Arrow { toward } => {
                         scroll_step(target, at, t.x, toward, tx);
                         tx.drag_repeat_after(PAGE_DELAY);
-                        return;
                     }
-                    BarPress::Thumb { .. } => press,
+                    BarPress::Thumb { cur_to, .. } => scroll_to(cur_to, tx),
                 }
             }
             Phase::Up => {
                 if self.step(Grip::release).is_some() {
                     self.released();
                 }
-                return;
             }
-            Phase::Move => match self.step(|g| g.moved(d.window_point()).copied()) {
-                Some(press) => press,
-                None => return,
-            },
-        };
-        let grab = match press {
-            BarPress::Thumb { grab } => grab,
-            BarPress::Pages { toward } => {
-                // Paging goes on while held, until the thumb reaches the pointer.
-                if tx.drag_repeat() {
-                    tx.drag_repeat_after(PAGE_EVERY);
-                    if (toward < 0 && y < top) || (toward > 0 && y > top + h) {
-                        scroll_page(target, at, t.x, toward, tx);
+            Phase::Move => {
+                let mut target_offset = None;
+                let press = self.step(|g| match g.moved(d.window_point()) {
+                    Some(BarPress::Thumb { grab, prev_to, prev_at, cur_to, cur_at }) => {
+                        let to = offset_along(at, len, y - *grab, t.min_thumb, a, t.pixels);
+                        if t.row_pitch <= 0.0 {
+                            *prev_to = to;
+                            *prev_at = now;
+                            *cur_to = to;
+                            *cur_at = now;
+                            target_offset = Some(to);
+                        } else if (to - *cur_to).abs() > 1e-6 {
+                            if now > *cur_at {
+                                *prev_to = *cur_to;
+                                *prev_at = *cur_at;
+                                *cur_at = now;
+                            }
+                            *cur_to = to;
+                            let dt = now - *prev_at;
+                            target_offset = Some(steer_drag(at.offset[a], to, *prev_to, dt, at.max[a], t.row_pitch));
+                        }
+                        Some(BarPress::Thumb {
+                            grab: *grab,
+                            prev_to: *prev_to,
+                            prev_at: *prev_at,
+                            cur_to: *cur_to,
+                            cur_at: *cur_at,
+                        })
                     }
-                }
-                return;
-            }
-            BarPress::Arrow { toward } => {
-                // Line stepping repeats while held over the arrow button.
-                if tx.drag_repeat() {
-                    tx.drag_repeat_after(PAGE_EVERY);
-                    if on_arrow(toward) {
-                        scroll_step(target, at, t.x, toward, tx);
+                    Some(other) => Some(*other),
+                    None => None,
+                });
+                match press {
+                    Some(BarPress::Thumb { .. }) => {
+                        if let Some(to) = target_offset {
+                            scroll_to(to, tx);
+                        }
                     }
+                    // Paging goes on while held, until the thumb reaches the pointer.
+                    Some(BarPress::Pages { toward }) if tx.drag_repeat() => {
+                        tx.drag_repeat_after(PAGE_EVERY);
+                        if (toward < 0 && y < top) || (toward > 0 && y > top + h) {
+                            scroll_page(target, at, t, toward, tx);
+                        }
+                    }
+                    // Line stepping repeats while held over the arrow button.
+                    Some(BarPress::Arrow { toward }) if tx.drag_repeat() => {
+                        tx.drag_repeat_after(PAGE_EVERY);
+                        if on_arrow(toward) {
+                            scroll_step(target, at, t.x, toward, tx);
+                        }
+                    }
+                    _ => {}
                 }
-                return;
             }
-        };
-        let to = offset_along(at, len, y - grab, t.min_thumb, a, t.pixels);
-        if t.x {
-            tx.scroll_bar_to(target, to, at.offset[1]);
-        } else {
-            tx.scroll_bar_to(target, at.offset[0], to);
         }
     }
 }

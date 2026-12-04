@@ -6,14 +6,22 @@
 //! windows with async fallbacks enabled dispatch a background job and return immediately;
 //! headless runs, snapshots, and `measure` stay synchronous and deterministic.
 
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+use parley::fontique::Attributes;
+
 use crate::TextSystem;
 use crate::fonts::fallback;
 
 use super::async_load::PreloadedFont;
 #[cfg(not(target_arch = "wasm32"))]
 use super::async_load::FallbackJob;
-#[cfg(windows)]
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 use super::async_load::WINDOWS_TEXT_SYMBOLS;
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+use super::windows_fast_path::{
+    self, MsyhEffect, MsyhEvent, MsyhWeights, SegoeEffect, SegoeEvent, SegoeStyles, step_msyh,
+    step_segoe,
+};
 use super::{
     load_preloaded, present_families, system_fonts_enabled,
 };
@@ -95,6 +103,15 @@ fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> {
 }
 
 impl TextSystem {
+    pub(super) fn apply_cached_cjk_entries(&mut self, entries: Vec<PreloadedFont>) -> bool {
+        let files_before = self.font_files.len();
+        let changed = self.register_cjk_entries(entries) || self.font_files.len() > files_before;
+        if changed {
+            self.drop_shaped();
+        }
+        changed
+    }
+
     pub(super) fn load_script_fallback_maybe_async(&mut self, index: usize, ch: char, locale: Option<&str>) {
         let needs_mono = self.mono_scripts.is_none()
             && matches!(fallback::SCRIPT_FONTS[index].script, b"Arab" | b"Hebr");
@@ -105,11 +122,17 @@ impl TextSystem {
             Some(Vec::new())
         };
         if let (Some(entries), Some(mono_entries)) = (cached_script, cached_mono) {
-            self.register_script_entries(index, entries);
+            let files_before = self.font_files.len();
+            let mut changed = self.register_script_entries(index, entries);
             if needs_mono {
                 load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, mono_entries);
-                self.mono_scripts = Some(present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MONO_SCRIPT_FAMILIES));
+                let present = present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MONO_SCRIPT_FAMILIES);
+                changed |= !present.is_empty();
+                self.mono_scripts = Some(present);
                 self.fallbacks.async_load.mark_mono_scripts_loaded();
+            }
+            if changed || self.font_files.len() > files_before {
+                self.drop_shaped();
             }
             return;
         }
@@ -124,32 +147,115 @@ impl TextSystem {
             });
             return;
         }
-        super::register_script_fallbacks(
+        let files_before = self.font_files.len();
+        let fonts = &fallback::SCRIPT_FONTS[index];
+        // The whole family, so a medium label takes its Semibold and a heading its Bold.
+        let files = super::platform::fallback_family_files(&[ch], locale);
+        let added = super::load_files(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             &mut self.font_files,
-            &fallback::SCRIPT_FONTS[index],
-            ch,
-            locale,
+            files.into_iter().take(16),
         );
+        self.append_script_fallbacks(fonts.script, &added);
+        let mut changed = !added.is_empty();
         if needs_mono {
-            self.mono_scripts = Some(super::load_families(
+            let present = super::load_families(
                 &mut self.font_cx.collection,
                 &mut self.family_aliases,
                 &mut self.font_files,
                 fallback::MONO_SCRIPT_FAMILIES,
-            ));
+            );
+            changed |= !present.is_empty();
+            self.mono_scripts = Some(present);
             self.fallbacks.async_load.mark_mono_scripts_loaded();
+        }
+        if changed || self.font_files.len() > files_before {
+            self.drop_shaped();
         }
     }
 
-    pub(super) fn load_cjk_fallback_maybe_async(&mut self, cjk: Vec<char>, locale: Option<&str>, cjk_done: bool) {
+    pub(super) fn load_cjk_fallback_maybe_async(
+        &mut self,
+        #[cfg_attr(not(any(windows, all(test, not(target_arch = "wasm32")))), allow(unused_mut))]
+        mut cjk: Vec<char>,
+        locale: Option<&str>,
+        cjk_done: bool,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))] cjk_weights: MsyhWeights,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))] attributes: Attributes,
+    ) {
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let win_fast = self
+            .windows_fast_path_dir()
+            .filter(|_| windows_fast_path::is_simplified_chinese_locale(locale));
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let msyh_effect = win_fast.as_ref().map(|_| {
+            step_msyh(&mut self.fallbacks.windows_fast.msyh, MsyhEvent::Request(cjk_weights))
+        });
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        if matches!(msyh_effect, Some(MsyhEffect::HoldBack)) {
+            return;
+        }
         self.fallbacks.asked.extend(cjk.iter().copied());
         if !cjk_done {
             self.fallbacks.cjk.push(locale.map(str::to_owned));
         }
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        if let Some(fonts_dir) = win_fast {
+            match msyh_effect {
+                Some(MsyhEffect::Load(needed_msyh)) => {
+                    if let Some(entries) =
+                        windows_fast_path::try_cached_msyh_entries_in(&fonts_dir, needed_msyh)
+                    {
+                        self.apply_msyh_entries_and_filter(
+                            entries,
+                            needed_msyh,
+                            &mut cjk,
+                            attributes,
+                        );
+                        if cjk.is_empty() {
+                            return;
+                        }
+                    } else if self.fallbacks.async_load.is_enabled() {
+                        step_msyh(
+                            &mut self.fallbacks.windows_fast.msyh,
+                            MsyhEvent::Enqueue(needed_msyh),
+                        );
+                        self.fallbacks.async_load.enqueue(FallbackJob::Cjk {
+                            chars: cjk,
+                            locale: locale.map(str::to_owned),
+                            msyh_weights: needed_msyh,
+                            windows_fonts_dir: Some(fonts_dir),
+                        });
+                        return;
+                    } else {
+                        let entries =
+                            windows_fast_path::load_msyh_entries_in(&fonts_dir, needed_msyh);
+                        self.apply_msyh_entries_and_filter(
+                            entries,
+                            needed_msyh,
+                            &mut cjk,
+                            attributes,
+                        );
+                        if cjk.is_empty() {
+                            return;
+                        }
+                    }
+                }
+                Some(MsyhEffect::AlreadyLoaded) if self.fallbacks.windows_fast.msyh.used() => {
+                    // Another Simplified Chinese locale key (e.g. `zh-SG` after `zh-CN`) can
+                    // arrive while YaHei is already loaded: filter covered characters before
+                    // falling through to DirectWrite.
+                    self.filter_covered_system_cjk(&mut cjk, attributes);
+                    if cjk.is_empty() {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(entries) = try_cached_fallback_entries(&cjk, locale, 16) {
-            self.register_cjk_entries(entries);
+            self.apply_cached_cjk_entries(entries);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -157,21 +263,24 @@ impl TextSystem {
             self.fallbacks.async_load.enqueue(FallbackJob::Cjk {
                 chars: cjk,
                 locale: locale.map(str::to_owned),
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                msyh_weights: MsyhWeights::NONE,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_fonts_dir: None,
             });
             return;
         }
+        let files_before = self.font_files.len();
         let files = super::platform::fallback_family_files(&cjk, locale);
-        let families = (self.families.0.clone(), self.families.1.clone());
-        let prev = self.fallbacks.cjk_families.len();
-        super::register_system_cjk(
+        let added = super::load_files(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             &mut self.font_files,
-            files,
-            (&families.0, &families.1),
-            &mut self.fallbacks.cjk_families,
+            files.into_iter().take(16),
         );
-        self.sync_system_cjk_from(prev);
+        if self.record_system_cjk_ids(added) || self.font_files.len() > files_before {
+            self.drop_shaped();
+        }
     }
 
     #[cfg(not(windows))]
@@ -201,6 +310,9 @@ impl TextSystem {
         #[cfg(not(all(unix, not(target_vendor = "apple"))))]
         let ready = cached_entries.is_some();
         if ready && let Some(entries) = cached_entries {
+            let files_before = self.font_files.len();
+            let sym_before = self.symbol_families.len();
+            let emoji_before = self.emoji;
             self.fallbacks.symbols = true;
             self.fallbacks.async_load.mark_symbols_loaded();
             load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
@@ -219,6 +331,12 @@ impl TextSystem {
                     self.add_fallback_emoji_preloaded(&family, emoji_entries);
                 }
             }
+            if self.font_files.len() > files_before
+                || self.symbol_families.len() > sym_before
+                || self.emoji != emoji_before
+            {
+                self.drop_shaped();
+            }
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -231,8 +349,17 @@ impl TextSystem {
             }
             return false;
         }
+        let files_before = self.font_files.len();
+        let sym_before = self.symbol_families.len();
+        let emoji_before = self.emoji;
         self.load_symbol_families();
         self.fallbacks.async_load.mark_symbols_loaded();
+        if self.font_files.len() > files_before
+            || self.symbol_families.len() > sym_before
+            || self.emoji != emoji_before
+        {
+            self.drop_shaped();
+        }
         true
     }
 
@@ -255,6 +382,9 @@ impl TextSystem {
             #[cfg(windows)]
             let names = SYMBOL_FAMILIES;
             if let Some(entries) = try_cached_family_entries(names) {
+                let files_before = self.font_files.len();
+                let sym_before = self.symbol_families.len();
+                let emoji_before = self.emoji;
                 self.fallbacks.asked.insert('\u{FE0F}');
                 self.fallbacks.async_load.mark_emoji_loaded();
                 #[cfg(target_vendor = "apple")]
@@ -266,6 +396,12 @@ impl TextSystem {
                 }
                 #[cfg(windows)]
                 self.add_symbol_entries(entries);
+                if self.font_files.len() > files_before
+                    || self.symbol_families.len() > sym_before
+                    || self.emoji != emoji_before
+                {
+                    self.drop_shaped();
+                }
                 return true;
             }
             if self.fallbacks.async_load.is_enabled() {
@@ -274,12 +410,21 @@ impl TextSystem {
                 }
                 return false;
             }
+            let files_before = self.font_files.len();
+            let sym_before = self.symbol_families.len();
+            let emoji_before = self.emoji;
             self.fallbacks.asked.insert('\u{FE0F}');
             #[cfg(windows)]
             self.add_symbol_files(super::direct_write::family_files(SYMBOL_FAMILIES));
             #[cfg(target_vendor = "apple")]
             self.load_emoji_family();
             self.fallbacks.async_load.mark_emoji_loaded();
+            if self.font_files.len() > files_before
+                || self.symbol_families.len() > sym_before
+                || self.emoji != emoji_before
+            {
+                self.drop_shaped();
+            }
             true
         }
     }
@@ -292,9 +437,15 @@ impl TextSystem {
             return false;
         }
         if let Some(entries) = try_cached_family_entries(fallback::MATH_FAMILIES) {
+            let files_before = self.font_files.len();
             load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
-            self.math = Some(present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MATH_FAMILIES));
+            let present = present_families(&mut self.font_cx.collection, &self.family_aliases, fallback::MATH_FAMILIES);
+            let changed = !present.is_empty() || self.font_files.len() > files_before;
+            self.math = Some(present);
             self.fallbacks.async_load.mark_math_loaded();
+            if changed {
+                self.drop_shaped();
+            }
             return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -304,40 +455,117 @@ impl TextSystem {
             }
             return false;
         }
-        self.math = Some(super::load_families(
+        let files_before = self.font_files.len();
+        let present = super::load_families(
             &mut self.font_cx.collection,
             &mut self.family_aliases,
             &mut self.font_files,
             fallback::MATH_FAMILIES,
-        ));
+        );
+        let changed = !present.is_empty() || self.font_files.len() > files_before;
+        self.math = Some(present);
         self.fallbacks.async_load.mark_math_loaded();
+        if changed {
+            self.drop_shaped();
+        }
         true
     }
 
     pub(super) fn load_missing_chars_maybe_async(
         &mut self,
-        missing: Vec<char>,
+        #[cfg_attr(not(any(windows, all(test, not(target_arch = "wasm32")))), allow(unused_mut))]
+        mut missing: Vec<char>,
         locale: Option<&str>,
-        #[cfg(windows)] windows_text_symbols: bool,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))] segoe_styles: SegoeStyles,
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))] attributes: Attributes,
     ) {
-        #[cfg(windows)]
-        if windows_text_symbols {
-            self.fallbacks.text_symbols = true;
-        }
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let win_fast_dir = self.windows_fast_path_dir();
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+        let windows_text_symbols = if let Some(fonts_dir) = win_fast_dir.as_ref() {
+            let needs_text_symbols = windows_fast_path::needs_windows_text_symbols(&missing);
+            let effect = step_segoe(
+                &mut self.fallbacks.windows_fast.segoe,
+                SegoeEvent::Request {
+                    styles: segoe_styles,
+                    needs_text_symbols,
+                    text_symbols_loaded: self.fallbacks.text_symbols,
+                },
+            );
+            match effect {
+                SegoeEffect::HoldBack => return,
+                SegoeEffect::Load { styles: needed_segoe, allow_text_symbols } => {
+                    if let Some(entries) =
+                        windows_fast_path::try_cached_segoe_entries_in(fonts_dir, needed_segoe)
+                    {
+                        self.apply_segoe_entries_and_filter(
+                            entries,
+                            needed_segoe,
+                            &mut missing,
+                            attributes,
+                        );
+                        if missing.is_empty() {
+                            return;
+                        }
+                    } else if self.fallbacks.async_load.is_enabled() {
+                        self.fallbacks.asked.extend(missing.iter().copied());
+                        step_segoe(
+                            &mut self.fallbacks.windows_fast.segoe,
+                            SegoeEvent::Enqueue {
+                                styles: needed_segoe,
+                                with_text_symbols: allow_text_symbols,
+                            },
+                        );
+                        self.fallbacks.async_load.enqueue(FallbackJob::MissingChars {
+                            chars: missing,
+                            locale: locale.map(str::to_owned),
+                            windows_text_symbols: allow_text_symbols,
+                            windows_segoe_styles: needed_segoe,
+                            windows_fonts_dir: Some(fonts_dir.clone()),
+                        });
+                        return;
+                    } else {
+                        let entries =
+                            windows_fast_path::load_segoe_entries_in(fonts_dir, needed_segoe);
+                        self.apply_segoe_entries_and_filter(
+                            entries,
+                            needed_segoe,
+                            &mut missing,
+                            attributes,
+                        );
+                        if missing.is_empty() {
+                            return;
+                        }
+                    }
+                }
+                SegoeEffect::AlreadyLoaded | SegoeEffect::Settled { .. } => {}
+            }
+            let text_symbols = !self.fallbacks.text_symbols
+                && !self.fallbacks.windows_fast.segoe.text_symbols_pending()
+                && windows_fast_path::needs_windows_text_symbols(&missing);
+            if text_symbols {
+                self.fallbacks.text_symbols = true;
+            }
+            text_symbols
+        } else {
+            false
+        };
         self.fallbacks.asked.extend(missing.iter().copied());
         let cached_chars = try_cached_fallback_entries(&missing, locale, usize::MAX);
-        #[cfg(windows)]
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let cached_text = if windows_text_symbols {
             try_cached_family_entries(&WINDOWS_TEXT_SYMBOLS)
         } else {
             Some(Vec::new())
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         let ready = cached_chars.is_some() && cached_text.is_some();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, all(test, not(target_arch = "wasm32")))))]
         let ready = cached_chars.is_some();
         if ready && let Some(entries) = cached_chars {
-            #[cfg(windows)]
+            let files_before = self.font_files.len();
+            let sym_before = self.symbol_families.len();
+            #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
             if windows_text_symbols && let Some(text_entries) = cached_text {
                 self.add_symbol_entries(text_entries);
                 let (mut text, rest): (Vec<_>, Vec<_>) = self
@@ -348,6 +576,9 @@ impl TextSystem {
                 self.symbol_families = text.into_iter().chain(rest).collect();
             }
             self.add_symbol_entries(entries);
+            if self.symbol_families.len() > sym_before || self.font_files.len() > files_before {
+                self.drop_shaped();
+            }
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -355,14 +586,20 @@ impl TextSystem {
             self.fallbacks.async_load.enqueue(FallbackJob::MissingChars {
                 chars: missing,
                 locale: locale.map(str::to_owned),
-                #[cfg(windows)]
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
                 windows_text_symbols,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_segoe_styles: SegoeStyles::NONE,
+                #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+                windows_fonts_dir: win_fast_dir,
             });
             return;
         }
-        #[cfg(windows)]
+        let files_before = self.font_files.len();
+        let sym_before = self.symbol_families.len();
+        #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         if windows_text_symbols {
-            self.add_symbol_files(super::direct_write::family_files(&WINDOWS_TEXT_SYMBOLS));
+            self.add_symbol_files(super::platform::family_files(&WINDOWS_TEXT_SYMBOLS));
             let (mut text, rest): (Vec<_>, Vec<_>) = self
                 .symbol_families
                 .drain(..)
@@ -371,6 +608,9 @@ impl TextSystem {
             self.symbol_families = text.into_iter().chain(rest).collect();
         }
         self.add_symbol_files(super::platform::fallback_family_files(&missing, locale));
+        if self.symbol_families.len() > sym_before || self.font_files.len() > files_before {
+            self.drop_shaped();
+        }
     }
 
     pub(crate) fn load_system_mono_maybe_async(&mut self) -> &[String] {
@@ -382,6 +622,7 @@ impl TextSystem {
             return self.system_mono.as_deref().unwrap_or_default();
         }
         if let Some((preferred_family, entries)) = try_cached_system_mono() {
+            let files_before = self.font_files.len();
             let added = load_preloaded(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files, entries);
             let mut names = Vec::new();
             if let Some(family) = preferred_family {
@@ -404,8 +645,12 @@ impl TextSystem {
                 }
             }
             names.retain(|name| self.family_aliases.resolve_id(&mut self.font_cx.collection, name).is_some());
+            let changed = !names.is_empty() || self.font_files.len() > files_before;
             self.system_mono = Some(names);
             self.fallbacks.async_load.mark_system_mono_loaded();
+            if changed {
+                self.drop_shaped();
+            }
             return self.system_mono.as_deref().unwrap_or_default();
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -416,9 +661,14 @@ impl TextSystem {
             return &[];
         }
         let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+        let files_before = self.font_files.len();
         let names = super::load_system_mono(&mut self.font_cx.collection, &mut self.family_aliases, &mut self.font_files);
+        let changed = !names.is_empty() || self.font_files.len() > files_before;
         self.system_mono = Some(names);
         self.fallbacks.async_load.mark_system_mono_loaded();
+        if changed {
+            self.drop_shaped();
+        }
         self.system_mono.as_deref().unwrap_or_default()
     }
 
@@ -438,6 +688,7 @@ impl TextSystem {
                 parley::FontFamilyName::Generic(_) => None,
             })
             .collect();
+        let mut changed = false;
         for name in names {
             if self.family_aliases.resolve_id(&mut self.font_cx.collection, &name).is_some()
                 || !self.installed.insert(name.to_lowercase())
@@ -445,13 +696,15 @@ impl TextSystem {
                 continue;
             }
             if let Some(entries) = try_cached_family_entries(&[name.as_str()]) {
+                let files_before = self.font_files.len();
                 let added = load_preloaded(
                     &mut self.font_cx.collection,
                     &mut self.family_aliases,
                     &mut self.font_files,
                     entries,
                 );
-                self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
+                let aliased = self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
+                changed |= !added.is_empty() || aliased || self.font_files.len() > files_before;
                 continue;
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -459,13 +712,19 @@ impl TextSystem {
                 self.fallbacks.async_load.enqueue(FallbackJob::InstalledFamily { name });
                 continue;
             }
+            let files_before = self.font_files.len();
             let added = super::load_files(
                 &mut self.font_cx.collection,
                 &mut self.family_aliases,
                 &mut self.font_files,
                 super::installed_family_files(&name),
             );
-            self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
+            let aliased = self.family_aliases.record_requested(&mut self.font_cx.collection, &name, &added);
+            changed |= !added.is_empty() || aliased || self.font_files.len() > files_before;
+        }
+        if changed {
+            self.sync_cjk_fallbacks();
+            self.drop_shaped();
         }
     }
 }

@@ -12,6 +12,7 @@ impl RuntimeCore {
             r_exact,
             origin_pt,
             shape_size,
+            direct_turn,
             rigid,
             snaps,
             radii,
@@ -22,7 +23,10 @@ impl RuntimeCore {
             fade,
             cover,
             scale_motion,
+            still_exact,
+            moving_to_one,
             gliding,
+            pos_gliding,
             ..
         } = *b;
         let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
@@ -42,8 +46,13 @@ impl RuntimeCore {
             // snap all four edges independently in window space like box fills when at rest and
             // unscaled with pixel snapping enabled.
             let still = cover.is_none() && scale_motion == ScaleMotion::Still && !gliding && (sc - 1.0).abs() < 1e-5;
+            let settled_snap = still || (cover.is_none() && moving_to_one && !pos_gliding && (sc - 1.0).abs() <= 1e-5);
             let at = if snaps && still {
                 [on_grid(r_exact[0], rigid[0]), on_grid(r_exact[1], rigid[1])]
+            } else if snaps && cover.is_none() && moving_to_one && !pos_gliding && let Some(se) = still_exact {
+                let dx = on_grid(se[0], rigid[0]) - se[0];
+                let dy = on_grid(se[1], rigid[1]) - se[1];
+                [r_exact[0] + dx * sc, r_exact[1] + dy * sc]
             } else {
                 [r[0] + (w - w_exact) * 0.5, r[1] + (h - h_exact) * 0.5]
             };
@@ -51,7 +60,7 @@ impl RuntimeCore {
                 Some([vw, vh]) => ([r[0], r[1]], [w / vw, h / vh]),
                 None => (at, [k_px, k_px]),
             };
-            let rect_snap = if snaps && still {
+            let rect_snap = if snaps && settled_snap {
                 paint::shape::RectSnap::Window {
                     origin_pt: shape.view_box.is_none().then_some(origin_pt),
                     s,
@@ -70,11 +79,11 @@ impl RuntimeCore {
             if let Some(t) = self.scene.get(node_id, P_TRIM) {
                 // A presence draw traces the trimmed span on from its start.
                 let end = t.x + (t.y - t.x) * draw;
-                push_shape(&mut self.instances, &shape.trimmed(t.x, end), origin, k, k_px, rect_snap, o, srgb, clip, fade);
+                push_shape(&mut self.instances, &shape.trimmed(t.x, end), origin, k, k_px, rect_snap, direct_turn, o, srgb, clip, fade);
             } else if draw < 1.0 {
-                push_shape(&mut self.instances, &shape.drawn(draw), origin, k, k_px, rect_snap, o, srgb, clip, fade);
+                push_shape(&mut self.instances, &shape.drawn(draw), origin, k, k_px, rect_snap, direct_turn, o, srgb, clip, fade);
             } else {
-                push_shape(&mut self.instances, &shape, origin, k, k_px, rect_snap, o, srgb, clip, fade);
+                push_shape(&mut self.instances, &shape, origin, k, k_px, rect_snap, direct_turn, o, srgb, clip, fade);
             }
         }
         let n = &self.tree.nodes[i];

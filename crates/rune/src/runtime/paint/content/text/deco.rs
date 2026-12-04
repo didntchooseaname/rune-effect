@@ -25,7 +25,7 @@ fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: boo
 impl RuntimeCore {
     pub(super) fn paint_block_and_line_fills(&mut self, leaf: &TextLeaf) {
         let &TextLeaf {
-            i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, glide, clip, fade, ..
+            i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
         } = leaf;
         let (Some(spec), Some(laid)) = (&self.tree.nodes[i].text, &self.tree.nodes[i].text_layout) else { return };
         let flow = laid.view();
@@ -35,7 +35,7 @@ impl RuntimeCore {
             return;
         }
         let text_paint = TextPaint {
-            spec, layout: flow, origin: rest_origin, x: (x0 - glide[0], x1 - glide[0]), s, tk, raster,
+            spec, layout: flow, origin: rest_origin, still_origin, x: (x0 - glide[0], x1 - glide[0]), s, tk, raster,
             scale_motion, glide, color, o, srgb, clip, fade,
         };
         if blocks {
@@ -54,7 +54,15 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid)) = (&n.text, &n.text_layout) else { return };
         let flow = laid.view();
-        let base_d_origin = if scale_motion == ScaleMotion::Still && tk == 1.0 { base_rest } else { [0.0, 0.0] };
+        // Decorations at `raster != 1.0` (inside a still zoomed ancestor) scale from `[0, 0]`
+        // as before; at `raster == 1.0`, `still_origin` matches `Still && tk == 1.0` on landing.
+        let base_d_origin = if scale_motion == ScaleMotion::Still && tk == 1.0 {
+            base_rest
+        } else if let Some(so) = leaf.still_origin && scale_motion == ScaleMotion::Moving && (raster - 1.0).abs() <= 1e-5 {
+            so
+        } else {
+            [0.0, 0.0]
+        };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let drawn_len = n.elided.map_or(spec.content.len(), |e| e.drawn_len(spec.content.len()));
         self.paint.deco_scratch.clear();
@@ -224,22 +232,31 @@ impl RuntimeCore {
             self.instances.push(inst);
         }
         let pill_fg_default = spec.cold.pill_colors.and_then(|(_, fg)| fg).unwrap_or(color);
+        let el_icon_anim_rate = n.vis.icon_anim_rate;
         let node_id = n.id;
+        let el_icon_playback = self
+            .scene
+            .get(node_id, P_ICON_PROGRESS)
+            .map(crate::AnimPlayback::progress)
+            .unwrap_or(n.vis.icon_playback);
         for idx in 0..self.paint.pill_icons_scratch.len() {
-            let (icon, px, at, fg) = self.paint.pill_icons_scratch[idx];
-            let pill_fg = fg.unwrap_or(pill_fg_default);
+            let pi = self.paint.pill_icons_scratch[idx];
+            let pill_fg = pi.fg.unwrap_or(pill_fg_default);
+            let rate = pi.rate.unwrap_or(el_icon_anim_rate);
+            let playback = pi.playback.unwrap_or(el_icon_playback);
+            let scope_id = super::icon::pill_icon_scope(node_id, pi.start);
             let at = [
-                base_rest[0] + (at[0] - base_d_origin[0]) * tk + glide[0],
-                base_rest[1] + (at[1] - base_d_origin[1]) * tk + glide[1],
+                base_rest[0] + (pi.at[0] - base_d_origin[0]) * tk + glide[0],
+                base_rest[1] + (pi.at[1] - base_d_origin[1]) * tk + glide[1],
             ];
-            let drawn = px as f32 * tk;
-            let px_r = (px as f32 * raster).round().max(1.0) as u32;
+            let drawn = pi.px as f32 * tk;
+            let px_r = (pi.px as f32 * raster).round().max(1.0) as u32;
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                 t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
             }
-            .inline(icon, px_r, drawn, at, pill_fg);
+            .inline(pi.icon, px_r, drawn, at, pill_fg, rate, playback, scope_id);
         }
         self.paint.pill_icons_scratch.clear();
         let mut inline_image_wake: Option<f64> = None;
@@ -321,13 +338,16 @@ impl RuntimeCore {
             }
             let Some(icon) = pill.icon else { continue };
             let pill_fg = pill.fg.unwrap_or(color);
+            let rate = pill.icon_anim_rate.unwrap_or(el_icon_anim_rate);
+            let playback = pill.icon_playback.unwrap_or(el_icon_playback);
+            let scope_id = super::icon::pill_icon_scope(node_id, pill.start);
             let px_r = (px[0] * raster).round().max(1.0) as u32;
             IconPaint {
                 text: &mut self.text, paint: &mut self.paint, instances: &mut self.instances,
                 reduced_motion: self.reduced_motion, live_visible: self.frame.live.visible(),
                 t: self.t, time_scale: self.time_scale, node_id, o, srgb, clip, fade,
             }
-            .inline(icon, px_r, drawn[0], at, pill_fg);
+            .inline(icon, px_r, drawn[0], at, pill_fg, rate, playback, scope_id);
         }
         self.paint.bare_all_scratch.clear();
         leaf.inline_image_wake = inline_image_wake;

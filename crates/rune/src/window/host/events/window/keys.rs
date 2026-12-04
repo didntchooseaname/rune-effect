@@ -42,7 +42,13 @@ impl Host {
     pub(super) fn on_modifiers_changed(&mut self, m: winit::event::Modifiers) {
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
-        if app.modifiers(&mut self.mods, m.state()) {
+        #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_mut))]
+        let mut redraw = app.modifiers(&mut self.mods, m.state());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.wayland && app.rt().dragging_files() {
+            redraw |= app.rt_mut().update_drag_mods(crate::window::map_mods(self.mods));
+        }
+        if redraw {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }
@@ -53,8 +59,11 @@ impl Host {
         let app = &mut *self.app;
         let (chrome, titlebar) = (self.chrome, self.titlebar);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
-            crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
+        if self.wayland {
+            crate::platform::wayland::pointer::note_window_focus(&l.window, focused);
+            if crate::platform::wayland::serial::wire::has_listeners() {
+                crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
+            }
         }
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
@@ -109,10 +118,31 @@ impl Host {
         // the window menu's Alt+Space, posted rather than run inside the key's message.
         let suppress = self.ime.step_dead_key(&event);
         let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
-        let unhandled = crate::native_menu::take_unhandled(logical.as_ref()).or_else(|| {
-            logical.as_ref().filter(|ev| ev.is_window_menu_chord() && chrome::has_window_menu(&l.window))
-                .map(|_| crate::runtime::Unhandled::WindowMenu)
-        });
+        #[cfg(target_os = "windows")]
+        let win_menu_accel = if pressed && !suppress && !event.repeat {
+            let physical = match event.physical_key {
+                winit::keyboard::PhysicalKey::Code(code) => Some(code),
+                _ => None,
+            };
+            match self.menus.match_accelerator(physical, logical.as_ref(), map_mods(self.mods)) {
+                Some((run, false)) => {
+                    run();
+                    return;
+                }
+                Some((run, true)) => Some(crate::runtime::Unhandled::Menu(run)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let win_menu_accel: Option<crate::runtime::Unhandled> = None;
+        let unhandled = win_menu_accel
+            .or_else(|| crate::native_menu::take_unhandled(logical.as_ref()))
+            .or_else(|| {
+                logical.as_ref().filter(|ev| ev.is_window_menu_chord() && chrome::has_window_menu(&l.window))
+                    .map(|_| crate::runtime::Unhandled::WindowMenu)
+            });
         if app.keyboard(&event, self.mods, unhandled, suppress)
             && !self.dispatch_immediate_keyboard(event_loop)
         {

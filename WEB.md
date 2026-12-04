@@ -26,7 +26,7 @@ The script prints the raw and gzip wasm sizes. Configure gzip or Brotli on the s
 to get the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]
 ```
 
 The script builds with the toolchain's own cargo (`rustup which cargo`), not a `cargo` wrapper
@@ -57,7 +57,8 @@ watch mode the script writes `reload.js`, which polls `.stamp` in the same folde
 when a build changes it, and the generated page cache-busts `app.js` and `app_bg.wasm`. A
 failed build leaves the page as it was. Each build stages its files in `.next` and renames them
 into place, so a page loading mid-build gets one build's `app.js` and `app_bg.wasm`. Reloading
-resets the app's state.
+resets the app's state unless the app opts in with `App::dev_state(save, restore)`, which carries
+opaque bytes across `--dev --watch` reloads via `sessionStorage` (no-op in release builds).
 
 ## Your own page
 
@@ -90,25 +91,22 @@ pub fn start() {
 
 From your app's workspace, run `path/to/rune/scripts/web-build.sh your-package`. The script
 selects one cdylib, or one binary if there is no cdylib. `--example NAME` selects a Cargo
-example. Disable Rune's `hot` and `native-file-dialog` features on wasm. Move native
-filesystem, process and thread dependencies behind target conditions in your app too.
+example. `--features LIST` and `--no-default-features` go to the app's build as cargo takes
+them, so an app can turn off for the web what a browser can't do. Disable Rune's `hot` and
+`native-file-dialog` features on wasm. Move native filesystem, process and thread dependencies
+behind target conditions in your app too.
 Use `rune::time::Instant` for deadlines passed to Rune; it is `std::time::Instant` on native.
 
-## Luau scripts
+## PsychoScript scripts
 
-An app that hosts Luau with `rune-luau` builds for the web too: Luau's C++ compiles with
-[WASI SDK](https://github.com/WebAssembly/wasi-sdk) (33 or newer) against WASI libc, using
-WebAssembly exception handling. Unpack the SDK and point `WASI_SDK_PATH` at it; `web-build.sh`
-then sets the C and C++ compilers for the wasm target, and `rune-luau` links the SDK's C runtime
-and defines the WASI calls libc makes inside the module, so the page loads like any other
-Rune app. Luau runs as its interpreter there.
+An app that hosts JavaScript with `rune-psychoscript` builds for `wasm32-unknown-unknown`
+directly with no C/C++ toolchain or WASI SDK: `psychoscript` is pure Rust, so the page loads
+like any other Rune web app.
 
 ```sh
-WASI_SDK_PATH=$HOME/wasi-sdk-34.0 scripts/web-build.sh luau-panel --out target/web-luau
-node examples/luau-panel/web-proof.mjs target/web-luau target/web-luau-proof
+scripts/web-build.sh psychoscript-panel --out target/web-psychoscript
+node examples/psychoscript-panel/web-proof.mjs target/web-psychoscript target/web-psychoscript-proof
 ```
-
-Browsers with exception handling run it: current Chrome, Edge, Firefox and Safari.
 
 ## Mount in a page
 
@@ -138,6 +136,16 @@ quitting mounts once that one has gone, so a route can swap apps in the same tic
 let handle = app.handle();           // keep it with the route
 App::new(spec).canvas_id("route-canvas").full_viewport().try_run()?; // after handle.quit()
 ```
+
+### Multiple islands on one page
+
+A single Rune app can also draw into several `<canvas>` elements on the same DOM page, sharing
+one winit event loop and (on WebGPU) one GPU device, while keeping per-canvas listeners,
+`ResizeObserver`, focus/IME proxies, and `[data-rune-a11y]` mirrors isolated:
+
+- **Shared state (`S`):** call `app.web_island("board", board_view)` (or `app.web_island_with(WebIsland::new(...))`, or dynamically `handle.mount_web_island(...)`). Mutating `S` in any island—or via `AppHandle::update`—automatically invalidates and schedules redraws on sibling islands sharing `S`.
+- **Independent state:** pass `WindowSpec::new("board", board_spec).canvas_id("board")` to `app.window(...)`, call `rune::web::mount_island("board", App::new(board_spec))`, or start another inline `App::new(board_spec).canvas_id("board").try_run()?`.
+- **Clean unmount:** call `IslandHandle::unmount()` to release that island's DOM listeners, `ResizeObserver`, canvas surface, borrowed canvas attributes, and `[data-rune-a11y]` mirror without disturbing sibling islands.
 
 ## Two canvases while starting
 
@@ -343,7 +351,19 @@ browser cannot promise native clipboard-history exclusion or conditional timed c
 `rune::clipboard::revision()` returns `None` on the web because browsers expose no clipboard
 change counter.
 
-Files pasted into, or dropped on the canvas while, a Rune text field has the keyboard reach that
+For cross-target drop zones on both desktop and web, attach `El::on_drop_file_handles` (with
+`El::accepts_extensions`, `El::on_drop_hover`, `El::on_drop_move`, `El::on_drop_rejected_file_handles`,
+`El::drop_feedback`, and `Tx::drop_point`). On the web, canvas `dragenter`/`dragover`/`dragleave`/`drop`
+events hit-test `on_drop_file_handles` targets whether or not a text field is focused, delivering
+`FileHandle` values with `name()`, `extension()`, `mime()`, `size()`, async `read()`, and `js_file()`.
+Because browsers hide dropped file names until `drop`, targets with `accepts_extensions`
+optimistically accept during `dragover` and filter by file name when the drop lands; hit-tested
+drop targets take precedence over focused text-field file paste, falling back to paste only when
+no drop target claims the drop. (`El::on_drop_files` stays desktop-only because browsers expose no
+filesystem paths.)
+
+Files pasted into a focused Rune text field — or dropped on the canvas while a Rune text field has
+the keyboard and no `on_drop_file_handles` target claims the drop — reach that
 field's `on_input_paste` (or a root `on_paste_content`) as `ClipboardContent::web_files`: up to
 `rune::clipboard::MAX_WEB_FILES` browser `File` handles with a name, type and size, no path,
 and no bytes read. `WebFile::read(max)` reads the ones the app takes, and `WebFile::js_file`
@@ -438,19 +458,32 @@ work runs on main-thread 8 ms timer slices instead of fibers) or outside task wo
 all browsers should skip `#[wasm_bindgen(jspi)]` and `start_runners()` and use the `spawn_local` +
 `AppHandle::update` pattern above instead.
 
+## Media playback
+
+The default `web-video` feature enables `Player::url`, `Player::request`, and `Player::audio`.
+`El::video` draws decoded video on WebGPU or WebGL2. Audio playback does not need a view or
+a GPU. Browsers can require a click or key press to start audible playback.
+
+Use a same-origin URL or a host that allows anonymous CORS. HTML media elements cannot send
+custom HTTP headers. If you use `MediaRequest::header`, the player reports `PlayerState::Failed`.
+
+To omit the browser media backend and the video shader, set `default-features = false` without
+adding `web-video`.
+
 ## Scope and verification
 
 By default this target needs WebGPU; enable the opt-in `webgl` feature to fall back to WebGL2
 when WebGPU is unavailable (a page made with `--html` stays readable without either). It has no
 overlays,
-extra windows, native menus, drag-out, native audio/video, built-in HTTP client (see
-[HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
+extra windows, native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
+built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
 Full-window apps start on the CPU 2D canvas and hand over to WebGPU/WebGL2 by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU or WebGL2, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).
 The document title follows `AppSpec::title`, hidden tabs report `is_visible() == false`,
 and `App::on_frame_drawn` runs on the browser's main thread after each drawn CPU or GPU frame
-(never on unchanged or skipped frames), matching desktop windows.
+(never on unchanged or skipped frames), matching desktop windows; `App::on_frame_encoded` reports
+each of those frames as `Drawn`.
 
 The functional proof uses headless Chromium and Playwright:
 
@@ -474,6 +507,34 @@ same-field focus stability, continuous-input coalescing and visibility regressio
 Its mobile DPR check exercises the Safari-style CSS-size fallback because Chromium device
 emulation does not scale `devicePixelContentBoxSize`. This is not a real iPhone keyboard,
 dictation, autocorrect or Safari WebGPU test; those still need device verification.
+
+### Driving the mirror from Playwright
+
+In app mode the `[data-rune-a11y]` mirror is click-through (`pointer-events: none`) by default so
+`canvas[data-rune-canvas]` stays the single owner of pointer input, cursors, drags, selection and
+context menus. To run an existing Playwright suite with standard `click()`, `dblclick()`,
+`click({ button: 'right' })`, `hover()`, `check()`, `fill()`, `inputValue()` and `toHaveValue()`
+actionability checks unchanged, opt in before the wasm loads (without rebuilding the app) or via
+`App::web_automation(true)`:
+
+```js
+await page.addInitScript(() => {
+  globalThis.RUNE_AUTOMATION = true;
+});
+```
+
+When `RUNE_AUTOMATION` is enabled (any truthy value other than `"0"`, `"false"` or `"off"`),
+mirrored controls expose `pointer-events: auto` over their layout rectangles, forward pointer and
+secondary-button events to `canvas[data-rune-canvas]` without double-firing `a11y_press`, and
+render mirrored text fields as `<input>` / `<textarea>` elements with synced values (secure
+password fields keep their DOM value empty) and a direct value-replacement path so `fill()`,
+`inputValue()` and `toHaveValue()` work even on unfocused fields.
+
+When running without `RUNE_AUTOMATION`, read assertions against the mirror (`toBeVisible()`,
+`toHaveText()`, `getByRole()`, accessible names, `aria-*` states and `getByTestId()`) work
+directly, while interactions bypass the canvas hit-test with `click({ force: true })` or
+`dispatchEvent('click')` and enter text by focusing the control first and typing with
+`page.keyboard.type(...)`.
 
 The shell follows PLAN's winit-first approach, retaining winit 0.30's rAF and ResizeObserver
 implementation. Unlike research/11's proposed custom shell, it adds a document-aware

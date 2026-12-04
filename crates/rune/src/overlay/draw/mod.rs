@@ -20,6 +20,9 @@ struct PreparedOverlayFrame {
     encoder: wgpu::CommandEncoder,
     target_format: wgpu::TextureFormat,
     size: (u32, u32),
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    present_input: Option<crate::window::damage::PresentInput>,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 struct OverlayFrame<'a> {
@@ -64,6 +67,7 @@ impl OverlayCore {
         {
             let closed = match self.surface.live_mut().map(|l| &mut l.backing) {
                 Some(Backing::Layer(layer)) => layer.drain().map(|kind| (kind, layer.close_reason().map(str::to_owned))),
+                #[cfg(x11)]
                 Some(Backing::Xwayland(surface)) => {
                     surface.drain();
                     None
@@ -86,7 +90,6 @@ impl OverlayCore {
     }
 
     /// One input event a layer or XWayland surface read on its own connection.
-
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::overlay) fn surface_input(&mut self, app: &mut dyn OverlayApp, input: crate::platform::layer_shell::Input) {
         use crate::platform::layer_shell::Input;
@@ -100,6 +103,10 @@ impl OverlayCore {
             }
             Input::Leave => {
                 self.native_pointer_leave(app);
+                return;
+            }
+            Input::Cancel => {
+                self.dispatch_pointer(app, pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
                 return;
             }
             Input::Button(down) => {
@@ -119,6 +126,22 @@ impl OverlayCore {
             }
             Input::Wheel(wheel) => {
                 if !self.native_surface_wheel(app, wheel) { return; }
+            }
+            Input::Pinch { delta, phase } => {
+                if self.pointer_owner.is_injected() { return; }
+                if crate::input::host_events::magnify(app.rt_mut(), delta, phase) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
+            Input::Rotate { degrees, phase } => {
+                if self.pointer_owner.is_injected() { return; }
+                if crate::input::host_events::rotate(app.rt_mut(), degrees, phase) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
             }
             Input::Focus(focused) => {
                 app.window_focus(focused);
@@ -162,13 +185,26 @@ impl OverlayCore {
                 }
                 return;
             }
-            Input::Physical(event, fallback) => {
+            Input::KeyModifierState(state) => {
+                app.rt_mut().set_key_modifier_state(state);
+                return;
+            }
+            Input::Physical(event, fallback, logical_modifier) => {
+                let drag_mods = match event {
+                    crate::PhysicalInput::Modifiers(mods) if app.rt().dragging_files() => Some(mods),
+                    _ => None,
+                };
                 let keep = matches!(event, crate::PhysicalInput::Key { pressed: true, .. }) || app.rt().wants_key_up();
                 let media_keys = app.rt().media_keys();
-                if app.physical_with_fallback(
+                let mut queued = app.physical_with_modifier(
                     event,
                     fallback.filter(|ev| keep && (media_keys || !matches!(ev.key, crate::Key::Media(_)))),
-                ) {
+                    logical_modifier,
+                );
+                if let Some(mods) = drag_mods {
+                    queued |= app.rt_mut().update_drag_mods(mods);
+                }
+                if queued {
                     self.dirty = true;
                     if !self.dispatch_immediate_keyboard(app) { self.release_frame_hold(); }
                 }
@@ -184,6 +220,17 @@ impl OverlayCore {
                 return;
             }
             Input::Ime(_) => return,
+            Input::OutsidePress(button) => {
+                self.deliver_outside_press(app, button);
+                return;
+            }
+            Input::FileDrop(step) => {
+                if self.files.dispatch_steps(app.rt_mut(), vec![step], |_| None, |_| None) {
+                    self.dirty = true;
+                    self.release_frame_hold();
+                }
+                return;
+            }
         }
         self.dirty = true;
         self.release_frame_hold();
@@ -195,6 +242,21 @@ impl OverlayCore {
     pub(in crate::overlay) fn open_popup(&mut self, app: &mut dyn OverlayApp) {
         let window = (self.presence.shown() && !self.presence.occluded()).then(|| self.live_window().cloned()).flatten();
         if app.popup_open(&mut self.popup, window.as_ref(), true) { self.dirty = true; }
+    }
+
+    /// Publishes whether keyboard focus is inside a secure field to a live or pending Wayland
+    /// layer surface so its exclusive-keyboard stall watchdog never releases keys mid-password.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    pub(in crate::overlay) fn sync_layer_secure_focus(&mut self, rt: &RuntimeCore) {
+        let secure = rt.has_secure_focus();
+        match self.surface.live_mut() {
+            Some(Live { backing: Backing::Layer(layer), .. }) => layer.set_secure_focus(secure),
+            _ => {
+                if let Some(layer) = self.pending_layer.layer_mut() {
+                    layer.set_secure_focus(secure);
+                }
+            }
+        }
     }
 
     /// Syncs OS IME allowance and cursor area for overlays that accept on-demand keyboard focus.
@@ -213,10 +275,11 @@ impl OverlayCore {
             }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             Backing::Layer(layer) => {
+                layer.set_secure_focus(app.rt().has_secure_focus());
                 let focused = layer.has_keyboard_focus();
                 sync_layer_ime(app.rt_mut(), &mut self.ime, focused, |step| layer.sync_ime(step))
             }
-            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            #[cfg(x11)]
             Backing::Xwayland(_) => false,
         }
     }
@@ -252,6 +315,7 @@ impl OverlayCore {
         if missed == crate::window::Missed::Unconfigured {
             if built {
                 self.take_window_requests(app.rt_mut());
+                self.sync_drop_feedback(app.rt_mut());
                 self.clipboard.flush_core(app.rt_mut());
             }
             crate::haptics::flush_live(app.rt_mut(), false);
@@ -268,6 +332,7 @@ impl OverlayCore {
     /// A timer frame that would draw what's on screen: what a drawn frame does besides drawing.
     fn unchanged_frame(&mut self, app: &mut dyn OverlayApp) -> bool {
         self.take_window_requests(app.rt_mut());
+        self.sync_drop_feedback(app.rt_mut());
         self.clipboard.flush_core(app.rt_mut());
         crate::haptics::flush_live(app.rt_mut(), true);
         let ime_queued = self.sync_ime(app);
@@ -320,7 +385,7 @@ impl OverlayCore {
             self.reset_frame_hold();
             if let Some(live) = self.surface.live_mut() {
                 live.presented_once = false;
-                live.damage.reset();
+                live.reset_damage();
                 if let Some(pacing) = &mut live.pacing { pacing.stop(); }
             }
             app.set_live_visible(false);

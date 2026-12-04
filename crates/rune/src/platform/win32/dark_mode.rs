@@ -58,21 +58,13 @@ pub(crate) const fn menu_theme_for_window(
     backdrop_dark: Option<bool>,
     system_dark: bool,
 ) -> MenuTheme {
-    match effective_scheme {
-        crate::ColorScheme::System => match backdrop_dark {
-            Some(dark) if dark != system_dark => {
-                if dark { MenuTheme::Dark } else { MenuTheme::Light }
-            }
-            _ => MenuTheme::System,
-        },
-        crate::ColorScheme::Dark => match backdrop_dark {
-            Some(false) => MenuTheme::Light,
-            _ => MenuTheme::Dark,
-        },
-        crate::ColorScheme::Light => match backdrop_dark {
-            Some(true) => MenuTheme::Dark,
-            _ => MenuTheme::Light,
-        },
+    let dark = effective_scheme.surface_dark(backdrop_dark, system_dark);
+    if matches!(effective_scheme, crate::ColorScheme::System) && dark == system_dark {
+        MenuTheme::System
+    } else if dark {
+        MenuTheme::Dark
+    } else {
+        MenuTheme::Light
     }
 }
 
@@ -434,10 +426,13 @@ unsafe extern "system" fn theme_subclass(
     if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
         crate::system_material::windows::notify_wm_setting_change();
     }
-    // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
     if refresh_theme {
-        with_system_theme_query_and_flush(|| unsafe { DefSubclassProc(hwnd, message, wparam, lparam) })
+        with_system_theme_query_and_flush(|| {
+            // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
+            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+        })
     } else {
+        // SAFETY: forwards the message to the next procedure in this window's subclass chain (winit).
         unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
     }
 }

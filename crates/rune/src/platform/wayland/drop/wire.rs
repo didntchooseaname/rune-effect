@@ -5,7 +5,8 @@
 //! windows (KWin only delivers drags to a client's first data device per seat), watches its
 //! private event queue with zero idle polling via `watch::WaylandWatch`, reads `text/uri-list`
 //! pipes and writes outgoing `wl_data_source.send` pipes on bounded cancellable worker threads,
-//! and destroys every proxy before winit closes `wl_display`.
+//! and destroys every proxy before winit closes `wl_display`. On compositors without data-control
+//! (GNOME), the same device carries the clipboard (`hold_clipboard`, `ClipboardCmd`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -32,7 +33,7 @@ use super::machine::{
     SelectedAction, State, SurfaceId, URI_LIST_MIME, WindowMap, WindowToken,
 };
 use crate::platform::wayland::drain_queue;
-use crate::platform::wayland::pipe::unix::{CancelToken, DoneFlag, SignalOnDrop, THREAD_JOIN_BOUND, join_bounded, make_pipe, read_fd_bounded};
+use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
 use super::watch::{WakePool, WaylandWatch, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
 use crate::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
@@ -43,6 +44,10 @@ use crate::platform::wayland::serial;
 use crate::platform::wayland::drag_source::wire::{Done, DragSourceWire};
 use crate::runtime::Waker;
 use crate::window::FileStep;
+
+mod clipboard;
+use clipboard::{ClipboardWorker, OwnedClipboard};
+pub(crate) use clipboard::{ClipboardCmd, ClipboardHold, has_clipboard, hold_clipboard, pump_clipboard, send_clipboard};
 
 thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
@@ -146,6 +151,37 @@ pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
     }).unwrap_or(false)
 }
 
+/// Syncs `window`'s hovered [`crate::DropFeedback`] to `wl_data_offer.accept` / `set_actions`.
+pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&crate::DropFeedback>) {
+    let Some(fb) = feedback else { return };
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
+    let (actions, preferred) = machine::wayland_actions_from_feedback(fb);
+    let accepted = !fb.accepted_operations().is_empty();
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(c) = map.get_mut(&display_ptr) else { return };
+        let Some(token) = c.state.windows.token(surface_id) else { return };
+        for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
+            c.state.step_seat(seat, Event::SetFeedback { surface: surface_id, token, accepted, actions, preferred });
+        }
+        if c.state.needs_flush { c.state.needs_flush = false; c.queue.flush().ok(); }
+    });
+}
+
+/// Resolves or cancels a pending Wayland v3 `Ask` drop on `window` (`Tx::finish_drop`).
+pub(crate) fn finish_drop(window: &winit::window::Window, action: Option<crate::DragOperation>) {
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
+    CONTROLLERS.with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(c) = map.get_mut(&display_ptr) else { return };
+        let Some(token) = c.state.windows.token(surface_id) else { return };
+        for seat in c.state.seats.keys().copied().collect::<Vec<_>>() {
+            c.state.step_seat(seat, Event::FinishAsk { surface: surface_id, token, action });
+        }
+        if c.state.needs_flush { c.state.needs_flush = false; c.queue.flush().ok(); }
+    });
+}
+
 /// Pumps the display's shared Wayland data-device queue and worker replies, then drains any
 /// `FileStep`s queued for `window`, plus whether the display connection failed. Returns empty off
 /// Wayland or when no controller is bound.
@@ -177,25 +213,6 @@ struct WorkerReply {
     outcome: ReadOutcome,
 }
 
-struct ActiveReader {
-    cancel: Arc<CancelToken>,
-    done: DoneFlag,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl ActiveReader {
-    fn cancel_and_join(self) {
-        self.cancel.cancel();
-        self.join();
-    }
-
-    fn join(mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = join_bounded(thread, &self.done, THREAD_JOIN_BOUND);
-        }
-    }
-}
-
 struct SeatDevice {
     seat: WlSeat,
     device: WlDataDevice,
@@ -214,6 +231,12 @@ struct QueueState {
     reply_tx: mpsc::Sender<WorkerReply>,
     wakers: WakePool,
     drag_source: DragSourceWire,
+    /// Every live offer's MIME types, for the clipboard's reads.
+    mimes: HashMap<OfferId, Vec<String>>,
+    /// Each seat's current selection offer.
+    selection: HashMap<u32, OfferId>,
+    clipboard: Option<OwnedClipboard>,
+    clipboard_workers: Vec<ClipboardWorker>,
     needs_flush: bool,
     tearing_down: bool,
 }
@@ -231,6 +254,10 @@ impl QueueState {
             reply_tx,
             wakers,
             drag_source: DragSourceWire::new(),
+            mimes: HashMap::new(),
+            selection: HashMap::new(),
+            clipboard: None,
+            clipboard_workers: Vec::new(),
             needs_flush: false,
             tearing_down: false,
         }
@@ -263,6 +290,9 @@ impl QueueState {
         for offer_id in seat_dev.pending.drain_ids() {
             self.destroy_offer(offer_id);
         }
+        if let Some(offer_id) = self.selection.remove(&name) {
+            self.destroy_offer(offer_id);
+        }
         let backend = conn.backend();
         if seat_dev.device.version() >= 2 {
             seat_dev.device.release();
@@ -287,6 +317,7 @@ impl QueueState {
 
     fn destroy_offer(&mut self, offer_id: OfferId) {
         self.offer_seat.remove(&offer_id);
+        self.mimes.remove(&offer_id);
         if let Some(offer) = self.offers.remove(&offer_id) {
             offer.destroy();
             self.needs_flush = true;
@@ -301,12 +332,11 @@ impl QueueState {
                         wl_offer.accept(serial, mime.map(str::to_owned));
                     }
                 }
-                Effect::SetActions { offer, copy } => {
+                Effect::SetActions { offer, actions, preferred } => {
                     if let Some(wl_offer) = self.offers.get(&offer)
                         && wl_offer.version() >= 3
                     {
-                        let action = if copy { DndAction::Copy } else { DndAction::None };
-                        wl_offer.set_actions(action, action);
+                        wl_offer.set_actions(DndAction::from_bits_truncate(actions), DndAction::from_bits_truncate(preferred));
                     }
                 }
                 Effect::StartRead { offer, attempt, phase } => {
@@ -358,28 +388,24 @@ impl QueueState {
         self.needs_flush = true;
 
         let cancel = Arc::new(cancel);
-        let worker_cancel = cancel.clone();
-        let (done, signal_done) = DoneFlag::new();
         let reply_tx = self.reply_tx.clone();
         let wakers = self.wakers.clone();
-        let timeout = phase.timeout();
-        match std::thread::Builder::new()
-            .name("rune-wayland-drop-read".into())
-            .spawn(move || {
-                let _signal = SignalOnDrop(signal_done);
-                if let Some(outcome) = read_fd_bounded(read_fd, &worker_cancel, MAX_URI_LIST_BYTES, timeout)
-                    && reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok()
-                {
+        if let Some(reader) = ActiveReader::spawn(
+            "rune-wayland-drop-read",
+            read_fd,
+            cancel,
+            MAX_URI_LIST_BYTES,
+            phase.timeout(),
+            move |outcome| {
+                if reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok() {
                     wakers.wake();
                 }
-            }) {
-            Ok(thread) => {
-                self.readers.insert(attempt, ActiveReader { cancel, done, thread: Some(thread) });
-            }
-            Err(_) => {
-                self.reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome: ReadOutcome::Error }).ok();
-                self.wakers.wake();
-            }
+            },
+        ) {
+            self.readers.insert(attempt, reader);
+        } else {
+            self.reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome: ReadOutcome::Error }).ok();
+            self.wakers.wake();
         }
     }
 }
@@ -506,20 +532,7 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
             wl_data_device::Event::Drop => {
                 state.step_seat(seat_name, Event::Drop);
             }
-            wl_data_device::Event::Selection { id: Some(offer) } => {
-                // Rune uses arboard for clipboard; destroy clipboard offers immediately so proxies do not leak.
-                let offer_id = offer.id().protocol_id();
-                if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
-                    seat_dev.pending.take(offer_id);
-                }
-                state.offer_seat.remove(&offer_id);
-                if let Some(stored) = state.offers.remove(&offer_id) {
-                    stored.destroy();
-                } else {
-                    offer.destroy();
-                }
-                state.needs_flush = true;
-            }
+            wl_data_device::Event::Selection { id } => state.on_selection(seat_name, id),
             _ => {}
         }
     }
@@ -550,6 +563,7 @@ impl Dispatch<WlDataOffer, ()> for QueueState {
                 if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
                     seat_dev.pending.add_mime(offer_id, &mime_type);
                 }
+                state.mimes.entry(offer_id).or_default().push(mime_type);
             }
             wl_data_offer::Event::Action { dnd_action } => {
                 let action = match dnd_action {
@@ -561,18 +575,35 @@ impl Dispatch<WlDataOffer, ()> for QueueState {
                 }
                 state.step_seat(seat_name, Event::OfferAction { offer: offer_id, action });
             }
-            wl_data_offer::Event::SourceActions { .. } | _ => {}
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                let bits = match source_actions {
+                    WEnum::Value(a) => a.bits(),
+                    WEnum::Unknown(v) => v,
+                };
+                let actions = machine::drag_operations_from_wayland_mask(bits);
+                if let Some(seat_dev) = state.seats.get_mut(&seat_name) {
+                    seat_dev.pending.set_source_actions(offer_id, actions);
+                }
+                state.step_seat(seat_name, Event::OfferSourceActions { offer: offer_id, actions });
+            }
+            _ => {}
         }
     }
 }
 
 struct Controller {
+    display_ptr: usize,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
     state: QueueState,
     reply_rx: mpsc::Receiver<WorkerReply>,
     watch: Option<WaylandWatch>,
+    /// Windows holding the device for the clipboard, by their wake tokens.
+    clipboard_holds: Vec<WindowToken>,
+    /// The last hold's token, above `WindowMap`'s, which count up from 1.
+    clipboard_token: WindowToken,
+    clipboard_rx: Option<mpsc::Receiver<ClipboardCmd>>,
 }
 
 impl Controller {
@@ -600,7 +631,18 @@ impl Controller {
         state.needs_flush = false;
         queue.flush().ok();
         let watch = WaylandWatch::spawn(conn.clone(), wakers);
-        Some(Self { conn, globals: Some(globals), queue, state, reply_rx, watch })
+        Some(Self {
+            display_ptr: display_ptr as usize,
+            conn,
+            globals: Some(globals),
+            queue,
+            state,
+            reply_rx,
+            watch,
+            clipboard_holds: Vec::new(),
+            clipboard_token: 1 << 63,
+            clipboard_rx: None,
+        })
     }
 
     fn register(&mut self, surface: SurfaceId, wake: Waker) -> WindowToken {
@@ -626,7 +668,7 @@ impl Controller {
     }
 
     fn is_empty(&self) -> bool {
-        self.state.windows.is_empty()
+        self.state.windows.is_empty() && self.clipboard_holds.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -690,6 +732,11 @@ impl Controller {
                 outcome: reply.outcome,
             });
         }
+        self.state.reap_clipboard_workers();
+        let cmds: Vec<ClipboardCmd> = self.clipboard_rx.as_ref().map(|rx| rx.try_iter().take(64).collect()).unwrap_or_default();
+        for cmd in cmds {
+            self.run_clipboard(cmd);
+        }
         let flush_err = if self.state.needs_flush {
             self.state.needs_flush = false;
             self.queue.flush().is_err()
@@ -716,30 +763,24 @@ impl Drop for Controller {
         // Stop and join the reader thread before draining or destroying proxies.
         self.watch = None;
         self.state.tearing_down = true;
+        self.unlink_clipboard();
+        self.state.drop_clipboard(false);
+        let workers = std::mem::take(&mut self.state.clipboard_workers);
+        workers.iter().for_each(ClipboardWorker::cancel);
+        workers.into_iter().for_each(ClipboardWorker::cancel_and_join);
         self.state.drag_source.on_shutdown(&self.conn, &self.state.wakers, &mut self.state.needs_flush);
-        let readers: Vec<ActiveReader> = self.state.readers.drain().map(|(_, r)| r).collect();
-        for reader in &readers {
-            reader.cancel.cancel();
-        }
-        for reader in readers {
-            reader.join();
-        }
+        ActiveReader::cancel_and_join_all(self.state.readers.drain().map(|(_, r)| r));
         let _ = drain_queue(&mut self.queue, &mut self.state);
-        let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();
-        for seat_name in seat_names {
+        for seat_name in self.state.seats.keys().copied().collect::<Vec<_>>() {
             self.state.remove_seat(seat_name, &self.conn);
         }
-        for (_, offer) in self.state.offers.drain() {
-            offer.destroy();
-        }
+        for (_, offer) in self.state.offers.drain() { offer.destroy(); }
         self.state.offer_seat.clear();
+        self.state.selection.clear();
+        self.state.mimes.clear();
         let backend = self.conn.backend();
-        if let Some(manager) = self.state.manager.take() {
-            backend.destroy_object(&manager.id()).ok();
-        }
-        if let Some(globals) = self.globals.take() {
-            destroy_globals(&self.conn, globals);
-        }
+        if let Some(manager) = self.state.manager.take() { backend.destroy_object(&manager.id()).ok(); }
+        if let Some(globals) = self.globals.take() { destroy_globals(&self.conn, globals); }
         let _ = drain_queue(&mut self.queue, &mut self.state);
         self.queue.flush().ok();
     }
