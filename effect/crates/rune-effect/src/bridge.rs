@@ -82,9 +82,9 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn events(&self, id: f64, mask: u32) {
+    pub(crate) fn events(&self, id: f64, mask: f64) {
         if let Some(id) = id_of(id) {
-            self.tree.borrow_mut().set_events(id, mask);
+            self.tree.borrow_mut().set_events(id, crate::protocol::mask_of(mask));
         }
     }
 
@@ -118,6 +118,16 @@ impl Bridge {
     pub(crate) fn scroll_to(&self, id: f64, x: f64, y: f64, smooth: bool) {
         if let Some(id) = id_of(id) {
             self.request(Request::ScrollTo(id, x as f32, y as f32, smooth));
+        }
+    }
+
+    /// Asks an element to scroll, take focus or select (`acts`).
+    pub(crate) fn act(&self, id: f64, action: String, arg: Data) {
+        let Some(id) = id_of(id) else { return };
+        let parsed = crate::acts::parse(&self.tree.borrow(), id, &action, &arg);
+        match parsed {
+            Ok(act) => self.request(Request::Act(id, act)),
+            Err(e) => self.tree.borrow_mut().warnings.push(format!("node {id}: {e}")),
         }
     }
 

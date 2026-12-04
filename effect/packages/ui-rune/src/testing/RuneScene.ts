@@ -65,7 +65,7 @@ const extend = <C extends AnyComponent>(scene: Scene.Steps<C>): Steps<C> => {
     type: (locator, value) => fire(locator, "input", { value }),
     submit: (locator, value) => fire(locator, "submit", { value: value ?? RuneLocator.valueOf(scene.get(locator)) }),
     keydown: (locator, key, details) =>
-      fire(locator, "keydown", keyPayload(key, details, scene.get(locator).tag === "input")),
+      fire(locator, "keydown", keyPayload(key, details, ["input", "textarea"].includes(scene.get(locator).tag ?? ""))),
     focus: (locator) => fire(locator, "focus", {}),
     blur: (locator) => fire(locator, "blur", {}),
     hover: (locator, inside = true) => fire(locator, "hover", { inside }),

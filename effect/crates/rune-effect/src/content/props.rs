@@ -25,7 +25,7 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Str(_) | Data::Num(_) => Some(Ok(())),
             _ => bad("a string"),
         },
-        Prop::Streaming | Prop::LineNumbers | Prop::SoftWrap | Prop::Spellcheck | Prop::Split | Prop::Playing | Prop::Loop | Prop::Muted | Prop::Striped => {
+        Prop::Streaming | Prop::LineNumbers | Prop::SoftWrap | Prop::Spellcheck | Prop::Split | Prop::Playing | Prop::Muted | Prop::Striped => {
             match v {
                 Data::Bool(_) => Some(Ok(())),
                 _ => bad("a boolean"),

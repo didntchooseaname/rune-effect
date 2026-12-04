@@ -60,6 +60,9 @@ vocabulary! {
         Card = "card",
         ColorPicker = "colorPicker",
         SplitPane = "splitPane",
+        Textarea = "textarea",
+        Icon = "icon",
+        Shape = "shape",
     }
 }
 
@@ -221,6 +224,178 @@ vocabulary! {
         Virtual = "virtual",
         Index = "index",
         Gesture = "gesture",
+        GridCols = "gridCols",
+        AutoFitCols = "autoFitCols",
+        AutoFillCols = "autoFillCols",
+        GridPlace = "gridPlace",
+        GridCell = "gridCell",
+        Pin = "pin",
+        AlignSelf = "alignSelf",
+        RowGap = "rowGap",
+        ColGap = "colGap",
+        CenterY = "centerY",
+        AspectFit = "aspectFit",
+        StickyTop = "stickyTop",
+        StickyBottom = "stickyBottom",
+        StickyLeft = "stickyLeft",
+        StickyShowing = "stickyShowing",
+        StuckShadow = "stuckShadow",
+        StuckFade = "stuckFade",
+        StuckReveal = "stuckReveal",
+        ScrollFade = "scrollFade",
+        ScrollMargin = "scrollMargin",
+        ScrollAnchor = "scrollAnchor",
+        WheelScrolls = "wheelScrolls",
+        Hit = "hit",
+        PaintOrder = "paintOrder",
+        RideTrailing = "rideTrailing",
+        Inert = "inert",
+        Corners = "corners",
+        ContinuousCorners = "continuousCorners",
+        BorderDash = "borderDash",
+        BorderGradient = "borderGradient",
+        Gradient = "gradient",
+        Angle = "angle",
+        Radial = "radial",
+        Conic = "conic",
+        Cx = "cx",
+        Cy = "cy",
+        Shadow = "shadow",
+        Blur = "blur",
+        BackdropBlur = "backdropBlur",
+        Material = "material",
+        Brightness = "brightness",
+        Dim = "dim",
+        LayerOpacity = "layerOpacity",
+        Dissolve = "dissolve",
+        ClipFade = "clipFade",
+        Cutouts = "cutouts",
+        Cache = "cache",
+        PixelSnap = "pixelSnap",
+        Hairline = "hairline",
+        Shader = "shader",
+        ShaderParams = "shaderParams",
+        ShaderClock = "shaderClock",
+        Tint = "tint",
+        ImageFilter = "imageFilter",
+        HoverFill = "hoverFill",
+        PressFill = "pressFill",
+        HoverBorder = "hoverBorder",
+        PressBorder = "pressBorder",
+        HoverBrightness = "hoverBrightness",
+        PressBrightness = "pressBrightness",
+        PressOffset = "pressOffset",
+        PressColor = "pressColor",
+        HoverGroup = "hoverGroup",
+        HoverGroupColor = "hoverGroupColor",
+        RevealOnHover = "revealOnHover",
+        GroupOpacity = "groupOpacity",
+        HoverAlone = "hoverAlone",
+        HoverDelays = "hoverDelays",
+        IconStroke = "iconStroke",
+        IconOneColor = "iconOneColor",
+        IconRotation = "iconRotation",
+        ViewBox = "viewBox",
+        Paths = "paths",
+        Trim = "trim",
+        AlignY = "alignY",
+        TextCase = "textCase",
+        Indent = "indent",
+        HangingIndent = "hangingIndent",
+        TextStroke = "textStroke",
+        TextShadow = "textShadow",
+        TextGradient = "textGradient",
+        TruncateFade = "truncateFade",
+        ByLine = "byLine",
+        DirByParagraph = "dirByParagraph",
+        SelectionColor = "selectionColor",
+        CaretColor = "caretColor",
+        CaretBlink = "caretBlink",
+        SelectionGroup = "selectionGroup",
+        SelectionEnabled = "selectionEnabled",
+        Highlights = "highlights",
+        HighlightText = "highlightText",
+        Features = "features",
+        Tabular = "tabular",
+        Variations = "variations",
+        Family = "family",
+        OpticalSize = "opticalSize",
+        Underline = "underline",
+        Strike = "strike",
+        Overline = "overline",
+        RoundedLines = "roundedLines",
+        Href = "href",
+        MaxLength = "maxLength",
+        Revealed = "revealed",
+        InputMode = "inputMode",
+        Autofill = "autofill",
+        MinRows = "minRows",
+        MaxRows = "maxRows",
+        PlaceholderColor = "placeholderColor",
+        RoleDescription = "roleDescription",
+        Busy = "busy",
+        Invalid = "invalid",
+        Required = "required",
+        Multiselectable = "multiselectable",
+        Sorted = "sorted",
+        ValueText = "valueText",
+        AutoComplete = "autoComplete",
+        Owns = "owns",
+        A11yHidden = "a11yHidden",
+        Live = "live",
+        PosInSet = "posInSet",
+        SetSize = "setSize",
+        ListStart = "listStart",
+        TestId = "testId",
+        RowCount = "rowCount",
+        ColCount = "colCount",
+        RowIndex = "rowIndex",
+        ColIndex = "colIndex",
+        RowSpan = "rowSpan",
+        ColSpan = "colSpan",
+        KeyShortcuts = "keyShortcuts",
+        Actions = "actions",
+        Unselectable = "unselectable",
+        HelpSide = "helpSide",
+        HelpOpen = "helpOpen",
+        HelpDelay = "helpDelay",
+        HelpKeys = "helpKeys",
+        HelpAnchor = "helpAnchor",
+        HelpWhenTruncated = "helpWhenTruncated",
+        TabIndex = "tabIndex",
+        KeyboardFocusOnly = "keyboardFocusOnly",
+        FocusFollows = "focusFollows",
+        FocusRing = "focusRing",
+        FocusWithinRing = "focusWithinRing",
+        FocusFill = "focusFill",
+        FocusBorder = "focusBorder",
+        FocusHighlight = "focusHighlight",
+        DefaultButton = "defaultButton",
+        PressOnReturn = "pressOnReturn",
+        FocusReturn = "focusReturn",
+        PreserveFocus = "preserveFocus",
+        RevealSelected = "revealSelected",
+        PressFocusesBelow = "pressFocusesBelow",
+        HoverPassesBelow = "hoverPassesBelow",
+        PressOnDown = "pressOnDown",
+        DragThreshold = "dragThreshold",
+        DragAxis = "dragAxis",
+        KeyCapture = "keyCapture",
+        HoverTransition = "hoverTransition",
+        PressTransition = "pressTransition",
+        Bounce = "bounce",
+        LoopTimes = "loopTimes",
+        Matched = "matched",
+        MatchedCrop = "matchedCrop",
+        EnterDelay = "enterDelay",
+        Instant = "instant",
+        Spring = "spring",
+        Offset = "offset",
+        TimeScale = "timeScale",
+        ChildExit = "childExit",
+        Motion = "motion",
+        KeyLayer = "keyLayer",
+        MirrorInRtl = "mirrorInRtl",
     }
 }
 
@@ -264,6 +439,12 @@ vocabulary! {
         Ended = "ended",
         Error = "error",
         Rows = "rows",
+        DoublePress = "doublepress",
+        MiddlePress = "middlepress",
+        PointerMove = "pointermove",
+        FocusWithin = "focuswithin",
+        Paste = "paste",
+        Action = "action",
     }
 }
 
@@ -298,10 +479,19 @@ vocabulary! {
     }
 }
 
+/// The most events a vocabulary holds: a handler mask travels as a JavaScript number, whose
+/// integers are exact up to 2^53.
+pub const MAX_EVENTS: usize = 53;
+
 impl Event {
-    pub fn bit(self) -> u32 {
-        1 << self as u32
+    pub fn bit(self) -> u64 {
+        1 << self as u64
     }
+}
+
+/// An element's handler mask as the transport carries it: the sum of `2 ** id` over its events.
+pub fn mask_of(n: f64) -> u64 {
+    if n.is_finite() && n >= 0.0 && n < 2f64.powi(MAX_EVENTS as i32) { n as u64 } else { 0 }
 }
 
 pub mod answer {
@@ -323,7 +513,7 @@ pub fn protocol_ts() -> String {
     );
     table(&mut out, "tags", "Element tags by id.", Tag::ALL.iter().map(|t| t.name()));
     table(&mut out, "props", "Element props by id.", Prop::ALL.iter().map(|p| p.name()));
-    table(&mut out, "events", "Events by id (an element's handler mask sets bit `1 << id`).", Event::ALL.iter().map(|e| e.name()));
+    table(&mut out, "events", "Events by id (an element's handler mask adds `2 ** id`: the ids pass 31).", Event::ALL.iter().map(|e| e.name()));
     table(&mut out, "calls", "Host services by id, for `call`.", Call::ALL.iter().map(|c| c.name()));
     let live: Vec<String> = Prop::LIVE.iter().map(|p| (*p as u16).to_string()).collect();
     out.push_str(&format!("/** Props sent as live values. */\nexport const liveProps: ReadonlySet<number> = new Set([{}])\n\n", live.join(", ")));
@@ -347,7 +537,9 @@ mod tests {
             assert_eq!(Prop::from_name(p.name()), Some(*p));
             assert_eq!(Prop::from_id(i as u32), Some(*p));
         }
-        assert!(Event::ALL.len() <= 32, "event masks are u32");
+        assert!(Event::ALL.len() <= MAX_EVENTS, "event masks are exact JavaScript integers");
+        assert_eq!(mask_of(2f64.powi(40) + 2.0), (1 << 40) | 2);
+        assert_eq!(mask_of(-1.0), 0);
     }
 
     #[test]

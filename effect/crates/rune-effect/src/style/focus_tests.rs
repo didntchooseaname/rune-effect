@@ -1,0 +1,91 @@
+use rune::{Key, KeyEvent, Mods, PointerButton};
+
+use crate::tests::{js, last, runtime, settle};
+
+fn focused(rt: &rune::Runtime<crate::EffectUi>) -> Vec<String> {
+    rt.elements().into_iter().filter(|e| e.focused).filter_map(|e| e.key).collect()
+}
+
+fn key(rt: &mut rune::Runtime<crate::EffectUi>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    settle(rt);
+}
+
+fn count(rt: &rune::Runtime<crate::EffectUi>, event: &str) -> String {
+    js(rt, &format!("log.filter((e) => e.event === {event:?}).length"))
+}
+
+#[test]
+fn tab_index_orders_tab_stops() {
+    let mut rt = runtime(
+        r#"el(1, "view", 0, { id: "a", w: 20, h: 20, focusable: true, tabIndex: 2 }, []);
+        el(2, "view", 0, { id: "b", w: 20, h: 20, focusable: true, tabIndex: 1 }, []);"#,
+    );
+    key(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt), ["b"]);
+    key(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt), ["a"]);
+}
+
+#[test]
+fn focus_within_reports_focus_entering_and_leaving_a_group() {
+    let mut rt = runtime(
+        r#"el(1, "col", 0, { id: "group", w: 100, focusWithinRing: { width: 1, offset: -1, color: "accent", flat: true } }, ["focuswithin"]);
+        el(2, "view", 1, { id: "inner", w: 20, h: 20, focusable: true, focusRing: { width: 2, color: "accent", radius: 6 } }, []);
+        el(3, "view", 0, { id: "outer", w: 20, h: 20, focusable: true, focusRing: false }, []);"#,
+    );
+    key(&mut rt, Key::Tab);
+    assert_eq!(js(&rt, &last("focuswithin", "inside")), "true");
+    key(&mut rt, Key::Tab);
+    assert_eq!(focused(&rt), ["outer"]);
+    assert_eq!(js(&rt, &last("focuswithin", "inside")), "false");
+}
+
+#[test]
+fn key_capture_hears_keys_before_the_focused_child() {
+    let mut rt = runtime(
+        r#"el(1, "col", 0, { id: "shell", w: 100, keyCapture: true }, ["keydown"]);
+        el(2, "view", 1, { id: "child", w: 20, h: 20, focusable: true }, ["keydown"]);
+        r.register((id, event, payload) => { log.push({ id, event, payload }); return id === 1 && payload.key === "Escape" ? 3 : 1 });"#,
+    );
+    key(&mut rt, Key::Tab);
+    key(&mut rt, Key::Escape);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'keydown').map((e) => e.id).join(',')"), "1", "the shell took it first");
+}
+
+#[test]
+fn double_middle_and_pointer_moves_reach_their_handlers() {
+    let mut rt = runtime(r#"el(1, "view", 0, { id: "pad", w: 100, h: 100, dragThreshold: 6, pressOnDown: false }, ["press", "doublepress", "middlepress", "pointermove"]);"#);
+    let (x, y) = rt.find("pad").expect("pad");
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert_eq!(count(&rt, "doublepress"), "1");
+    rt.button_down(x, y, PointerButton::Middle);
+    rt.button_up(x, y, PointerButton::Middle);
+    settle(&mut rt);
+    assert_eq!(count(&rt, "middlepress"), "1");
+    rt.pointer_move(x + 10.0, y + 5.0);
+    settle(&mut rt);
+    let [left, top, _, _] = crate::tests::rect(&rt, "pad");
+    assert_eq!(js(&rt, &last("pointermove", "x")), (x + 10.0 - left).to_string());
+    assert_eq!(js(&rt, &last("pointermove", "windowY")), (y + 5.0).to_string());
+    assert_eq!(js(&rt, &last("pointermove", "y")), (y + 5.0 - top).to_string());
+}
+
+#[test]
+fn a_default_button_takes_return_from_a_field() {
+    let mut rt = runtime(
+        r#"el(1, "input", 0, { id: "field", w: 100 }, []);
+        el(2, "view", 0, { id: "ok", w: 40, h: 20, role: "button", label: "OK", defaultButton: true }, ["press"]);"#,
+    );
+    let (x, y) = rt.find("field").expect("field");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert_eq!(count(&rt, "press"), "1");
+}
