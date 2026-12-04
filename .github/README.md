@@ -232,6 +232,18 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 - `effect/crates/rune-effect-js` embeds QuickJS-ng with the web globals Effect relies on, driven by Rune's clock, with a time budget and a heap limit.
 - `effect/crates/rune-effect` mirrors the tree in Rust and builds Rune elements, rebuilding only the subtrees that changed.
 
+## Performance
+
+JavaScript runs only when the app's state changes. What moves every frame stays in Rust:
+
+- Animations (`enter`, `exit`, `layout`, springs) are played by Rune.
+- `VirtualList` and `VirtualGrid` sit on Rune's `virtual_rows`: scrolling runs no JavaScript, and the app is asked for rows only when the range it needs moves.
+- `translate`, `opacity`, `scale`, `rotate` and fractional sizes are live values, updated without rebuilding the view.
+- A `gesture` prop runs a drag in Rust and reports only its start, steps and end; the kit's Slider, SortableList, Drawer and ScrollArea use it.
+- Only the subtrees that changed are rebuilt, and the bundle loads as precompiled bytecode.
+
+`effect/examples/bench` measures table operations (create, replace, update, swap, remove, append, clear) and continuous scrolling and dragging, headless, with `cargo run --profile perf -p example-bench`.
+
 ## Status
 
 | Area | State |
