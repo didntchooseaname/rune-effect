@@ -437,6 +437,11 @@ vocabulary! {
         MaxSize = "maxSize",
         Precision = "precision",
         PillStyle = "pillStyle",
+        ArrivesWhole = "arrivesWhole",
+        FoldGlide = "foldGlide",
+        FoldFeather = "foldFeather",
+        RowFace = "rowFace",
+        WholeRows = "wholeRows",
     }
 }
 
@@ -491,6 +496,7 @@ vocabulary! {
         AtBottom = "atbottom",
         FarFromBottom = "farfrombottom",
         Zoom = "zoom",
+        GrowthSettled = "growthsettled",
     }
 }
 

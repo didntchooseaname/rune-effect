@@ -566,6 +566,19 @@ export interface Style {
   readonly caretBrowsing?: boolean | undefined
   /** Keeps where left-to-right layout puts it inside a right-to-left parent. */
   readonly unmirrored?: boolean | undefined
+  /**
+   * A row of a vertical `virtual` list (a growth stack) that arrives complete, as a sent message:
+   * its height glides on the stack's spring alone. `streaming` marks one still arriving.
+   */
+  readonly arrivesWhole?: boolean | undefined
+  /** A growth row that folds open and shut on this spring (`"<secs>[:<bounce>]"`) of its own. */
+  readonly foldGlide?: string | undefined
+  /** How deep, in points, a `foldGlide` row's moving edge feathers. */
+  readonly foldFeather?: number | undefined
+  /** The face of a growth row: rows with the same face hold the seam between them through a reorder. */
+  readonly rowFace?: string | undefined
+  /** Rounds each row's height to a whole point, as a browser's virtualizer measures rows. */
+  readonly wholeRows?: boolean | undefined
 }
 
 /** A CSS easing name, or a cubic Bézier `[x1, y1, x2, y2]`. */
@@ -1150,6 +1163,8 @@ export interface Events {
   readonly visible: VisiblePayload
   readonly atbottom: AtBottomPayload
   readonly farfrombottom: FarFromBottomPayload
+  /** A row of a vertical `virtual` list finished gliding to its height. */
+  readonly growthsettled: PressPayload
 }
 
 export type FieldEvents = Omit<Events, "select"> & {

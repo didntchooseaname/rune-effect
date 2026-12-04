@@ -156,3 +156,32 @@ fn a_followed_panel_moves_with_the_pointer_and_reports_its_start_and_end() {
     assert_eq!(phases, "down move up");
     assert_eq!(rt.find("panel").map(|p| p.1), Some(y), "it goes back on release");
 }
+
+/// A four-row list whose rows ask for their growth: the second folds on its own spring.
+const GROWING: &str = r#"
+el(1, "scroll", 0, { id: "viewport", w: 200, h: 200 }, []);
+el(2, "col", 1, { id: "list", virtual: { count: 4, size: 20 }, wholeRows: true }, []);
+el(3, "col", 2, { id: "row-0", index: 0, h: 20, arrivesWhole: true, rowFace: "message" }, ["growthsettled"]);
+el(4, "col", 2, { id: "row-1", index: 1, h: 20, foldGlide: "0.3:0", foldFeather: 6 }, ["growthsettled"]);
+el(5, "col", 2, { id: "row-2", index: 2, h: 20, streaming: true }, []);
+el(6, "col", 2, { id: "row-3", index: 3, h: 20 }, []);
+"#;
+
+#[test]
+fn growth_rows_glide_and_report_when_they_settle() {
+    let mut rt = settled(GROWING);
+    assert_eq!(rect(&rt, "row-1")[3], 20.0);
+    let before = count(&rt, "growthsettled");
+    let grow = format!("__rune.prop(4, {}, 80); __rune.commit();", crate::protocol::Prop::H as u16);
+    rt.state.engine().enter(|ctx| ctx.eval::<(), _>(grow)).expect("grows");
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "row-1")[3], 80.0, "the fold landed");
+    assert!(count(&rt, "growthsettled") > before, "the row said when it settled");
+    let bad = |p: crate::protocol::Prop, v: rune_effect_js::Data| assert!(crate::style::check(p, &v).is_err(), "{} took {v:?}", p.name());
+    bad(crate::protocol::Prop::FoldGlide, rune_effect_js::Data::str("slow"));
+    bad(crate::protocol::Prop::FoldFeather, rune_effect_js::Data::Num(-1.0));
+    bad(crate::protocol::Prop::RowFace, rune_effect_js::Data::str(""));
+}

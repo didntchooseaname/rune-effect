@@ -78,6 +78,18 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             v if is_fade(v, false) => Ok(()),
             _ => bad(prop, v, "a width, or { width, feather, fullAt, linear, endOnly, belowSticky, end }"),
         },
+        Prop::FoldGlide => match v.as_str().map(super::values::spring) {
+            Some(Ok(_)) => Ok(()),
+            _ => bad(prop, v, "a spring such as \"0.3:0\" (seconds, bounce)"),
+        },
+        Prop::FoldFeather => match v.as_f32() {
+            Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
+            _ => bad(prop, v, "a depth in points"),
+        },
+        Prop::RowFace => match v {
+            Data::Str(s) if !s.is_empty() && s.len() <= 256 => Ok(()),
+            _ => bad(prop, v, "a name"),
+        },
         Prop::FarFromBottom => match v {
             Data::Num(n) if n.is_finite() && *n >= 0.0 => Ok(()),
             Data::Map(_) if field_num(v, "min").is_some_and(|n| n >= 0.0) && field(v, "frame").is_none_or(|f| matches!(f, Data::Str(_))) => Ok(()),
@@ -94,7 +106,9 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::Inert
         | Prop::MirrorInRtl
         | Prop::TextByteOrder
-        | Prop::Unmirrored => flag(prop, v),
+        | Prop::Unmirrored
+        | Prop::ArrivesWhole
+        | Prop::WholeRows => flag(prop, v),
         _ => return None,
     })
 }
@@ -269,6 +283,7 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
         Prop::RideBottom => opt(e, num.filter(|n| n.is_finite()), |e, n| e.ride_bottom(n)),
         Prop::TextByteOrder => e.text_byte_order(flag),
         Prop::Unmirrored if flag => e.unmirrored(),
+        Prop::WholeRows if flag => e.whole_rows(),
         Prop::ScrollMargin => opt(e, num, |e, n| e.scroll_margin(n)),
         Prop::ScrollAnchor => {
             if flag {

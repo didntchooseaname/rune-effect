@@ -414,6 +414,11 @@ export const props = {
   maxSize: 363,
   precision: 364,
   pillStyle: 365,
+  arrivesWhole: 366,
+  foldGlide: 367,
+  foldFeather: 368,
+  rowFace: 369,
+  wholeRows: 370,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */
@@ -457,6 +462,7 @@ export const events = {
   atbottom: 36,
   farfrombottom: 37,
   zoom: 38,
+  growthsettled: 39,
 } as const
 
 /** Host services by id, for `call`. */

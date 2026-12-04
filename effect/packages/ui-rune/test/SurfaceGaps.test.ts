@@ -18,6 +18,7 @@ const Heard = UiSchema.TaggedEnum({
   Pill: { pill: Schema.String },
   LinkHover: { inside: Schema.Boolean },
   LinkMenu: { x: Schema.Number },
+  Settled: {},
   PressedCarets: {},
   PressedPill: {},
   PressedFind: {},
@@ -54,6 +55,7 @@ const Gaps = Rune.component({
     Pill: ($, m) => $.evolve({ log: log(`pill:${m.pill}`) }),
     LinkHover: ($, m) => $.evolve({ log: log(`link:${m.inside}`) }),
     LinkMenu: ($, m) => $.evolve({ log: log(`menu:${m.x}`) }),
+    Settled: ($) => $.evolve({ log: log("settled") }),
     PressedCarets: ($) =>
       $.run(
         RuneContent.carets(
@@ -97,8 +99,16 @@ const Gaps = Rune.component({
         .on("atbottom", (p) => Heard.Bottom({ atBottom: p.atBottom }))
         .on("farfrombottom", (p) => Heard.Far({ far: p.far }))
         .children(
-          h.view.style({ id: "row", h: 400, helpRows: ["Send", { text: "Send later", keys: ["mod", "Enter"] }] })
+          h.view.style({
+            id: "row",
+            h: 400,
+            helpRows: ["Send", { text: "Send later", keys: ["mod", "Enter"] }],
+            arrivesWhole: true,
+            foldGlide: "0.3:0",
+            rowFace: "message"
+          })
             .on("visible", (p) => Heard.Seen({ visible: p.visible }))
+            .on("growthsettled", Heard.Settled())
         ),
       h.view.style({
         id: "pane",
@@ -176,8 +186,9 @@ describe("the rest of Rune's surface", () => {
       yield* t.emitTo(t.find("docs")!, "hover", { inside: true })
       yield* t.emitTo(t.find("docs")!, "contextmenu", { x: 12, y: 4 })
       yield* t.emitTo(t.find("thumb")!, "error", { message: "unsupported" })
+      yield* t.emitTo(t.find("row")!, "growthsettled")
       expect(t.text("log")).toBe(
-        "bottom:true far:false visible:true background zoom:in closed:close pill:user:ada link:true menu:12 failed:unsupported"
+        "bottom:true far:false visible:true background zoom:in closed:close pill:user:ada link:true menu:12 failed:unsupported settled"
       )
     }).pipe(Effect.scoped))
 
