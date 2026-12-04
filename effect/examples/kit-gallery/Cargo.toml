@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 rune.workspace = true
-rune-effect.workspace = true
+rune-effect = { workspace = true, features = ["markdown", "math", "mermaid"] }
 rune-effect-platform.workspace = true
 
 [build-dependencies]

@@ -105,6 +105,12 @@ impl Bridge {
         }
     }
 
+    /// A `RuneContent` call; `id` is -1 for one about no element.
+    pub(crate) fn content(&self, op: String, id: f64, args: Data, done: Completer) {
+        let id = id_of(id).filter(|&id| self.tree.borrow().get(id).is_some());
+        self.request(Request::Content(crate::content::Call { op, id, args, done }));
+    }
+
     /// Queues a host service call; an id that names none answers `unsupported`.
     pub(crate) fn call(&self, op: u32, args: Data, done: Completer) {
         match crate::protocol::Call::from_id(op) {

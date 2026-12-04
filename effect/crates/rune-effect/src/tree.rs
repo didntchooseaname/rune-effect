@@ -46,6 +46,8 @@ pub struct Changes {
     pub values: Vec<NodeId>,
     pub focus: Vec<NodeId>,
     pub freed: Vec<NodeId>,
+    /// Content elements created or whose props changed (`content::sync`).
+    pub content: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -122,6 +124,9 @@ impl Tree {
         if tag == Tag::Window {
             self.windows.insert(id);
         }
+        if crate::content::is_content(tag) {
+            self.changes.content.push(id);
+        }
     }
 
     pub fn create_text(&mut self, id: NodeId, text: String) {
@@ -145,6 +150,9 @@ impl Tree {
 
     pub fn set_prop(&mut self, id: NodeId, prop: Prop, value: Data) {
         let Some(n) = self.nodes.get_mut(&id) else { return self.warn(format!("setProp on unknown node {id}")) };
+        if n.tag().is_some_and(crate::content::is_content) {
+            self.changes.content.push(id);
+        }
         let i = n.props.binary_search_by_key(&prop, |(k, _)| *k);
         let changed = match (i, &value) {
             (Ok(i), Data::Nil) => {
@@ -307,10 +315,11 @@ impl Tree {
         }
     }
 
-    /// Whether the element keyed `key` (its `id` prop, or `ru<node id>` without one) is an input.
+    /// Whether the element keyed `key` (its `id` prop, or `ru<node id>` without one) is an input
+    /// or an editor.
     pub fn is_input(&self, key: &str) -> bool {
         let unkeyed = key.strip_prefix("ru").and_then(|n| n.parse::<NodeId>().ok()).and_then(|id| self.nodes.get(&id));
-        let input = |n: &Node| n.tag() == Some(Tag::Input);
+        let input = |n: &Node| n.tag().is_some_and(|t| t == Tag::Input || crate::content::is_editor(t));
         if let Some(n) = unkeyed.filter(|n| n.prop(Prop::Id).is_none()) {
             return input(n);
         }

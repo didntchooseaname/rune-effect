@@ -17,6 +17,8 @@ pub(crate) enum Request {
     Title(String),
     Quit,
     ScrollTo(NodeId, f32, f32, bool),
+    /// Run by `content::run_call`, with the host's state.
+    Content(crate::content::Call),
 }
 
 impl Request {
@@ -95,6 +97,7 @@ pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static A
                     if smooth { tx.scroll_to(k, x, y) } else { tx.scroll_to_instant(k, x, y) }
                 }
             }
+            Request::Content(call) => waiting.push(Request::Content(call)),
         }
     }
     waiting

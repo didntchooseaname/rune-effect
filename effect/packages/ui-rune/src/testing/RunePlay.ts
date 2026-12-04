@@ -93,6 +93,8 @@ export interface RunePlay<Model, Msg, Events, Props = never> extends Play.Play<M
   setClipboard(content: string | { readonly failure: string }): void
   /** What the clipboard holds. */
   clipboard(): string
+  /** Answers `RuneContent` calls (seek, format, find, spelling, recording); they also land in `calls`. */
+  answerContent(answer: ContentAnswer): void
   /** Sets the rect `RuneCommand.measure` answers for the one element `locator` matches. */
   setRect(locator: Locator.Locator, rect: Rune.Rect): void
   /**
@@ -211,7 +213,11 @@ interface Recorder {
   clipboard: string
   failure: string | undefined
   readonly answers: Map<string, (args: any) => unknown>
+  content: ContentAnswer
 }
+
+/** Answers a `RuneContent` call: its op, the target's `id` and its args. A throw rejects it. */
+export type ContentAnswer = (op: string, id: string | undefined, args: unknown) => unknown
 
 interface Run {
   readonly focus: Focus
@@ -279,7 +285,16 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
         return Promise.resolve({ error: "failed", message: e instanceof Error ? e.message : String(e) })
       }
     },
-    window: "main"
+    window: "main",
+    content: (op, node, args) => {
+      const target = node === undefined ? undefined : id(node)
+      call(op, target, args)
+      try {
+        return Promise.resolve(recorder.content(op, target, args))
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
   }
 }
 
@@ -463,6 +478,9 @@ const steps = (driver: Play.Driver, run: Run) => {
       } else recorder.failure = content.failure
     },
     clipboard: () => recorder.clipboard,
+    answerContent(answer: ContentAnswer) {
+      recorder.content = answer
+    },
     setRect(locator: Locator.Locator, rect: Rune.Rect) {
       recorder.rects.set(Locator.get(container, locator), rect)
     },
@@ -499,7 +517,7 @@ const start = (start: Play.Start, caller: Function) =>
       const state: Run = {
         focus: new Focus(),
         window: makeWindow(),
-        recorder: { calls: [], rects: new WeakMap(), clipboard: "", failure: undefined, answers: new Map() }
+        recorder: { calls: [], rects: new WeakMap(), clipboard: "", failure: undefined, answers: new Map(), content: () => undefined }
       }
       return yield* run.pipe(
         Effect.provideService(Run, state),
