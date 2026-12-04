@@ -202,13 +202,13 @@ export const Menu = Rune.component({
   },
   reads: {
     parent: {
-      owner: "self",
+      provider: "self",
       optional: true,
       report: (_model, props) => ({ item: props.parentItem ?? "", open: props.open }),
       onChange: (parent) => MenuMessage.ChangedParent({ parent })
     },
     menubar: {
-      owner: MenubarKey,
+      provider: MenubarKey,
       optional: true,
       report: (model, props) => ({ open: props.open, trigger: props.parentItem !== undefined ? null : model.trigger }),
       onChange: (menubar) => MenuMessage.ChangedMenubar({ current: menubar.current })

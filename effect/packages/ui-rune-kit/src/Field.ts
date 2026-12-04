@@ -29,7 +29,7 @@ export const Field = Rune.component({
   props: FieldProps,
   model: Schema.Struct({ touched: Schema.Boolean, focused: Schema.Boolean }),
   message: FieldMessage,
-  reads: { fieldset: { owner: Fieldset, optional: true } }
+  reads: { fieldset: { provider: Fieldset, optional: true } }
 }).make({
   init: () => ({ touched: false, focused: false }),
   update: {
