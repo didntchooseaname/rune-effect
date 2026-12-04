@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rune::{El, Image, ImageCache, SurfaceFit, Waker};
+use rune::{El, Image, ImageCache, PixelsWrap, SurfaceFit, Waker};
 use rune_effect_js::Data;
 
 use crate::protocol::Prop;
@@ -9,6 +9,18 @@ use crate::tree::{Node, NodeId};
 
 /// SVG sources rasterize at this many device pixels per point.
 const SCALE: f32 = 2.0;
+
+/// `imageWrap`: where one copy of the picture sits, and how copies fill the rest.
+pub(crate) fn wrap_of(v: &Data) -> Option<([f32; 4], PixelsWrap)> {
+    let rect = crate::style::values::field(v, "rect").and_then(crate::style::values::nums::<4>).filter(|r| r[2] > 0.0 && r[3] > 0.0)?;
+    let wrap = match crate::style::values::field(v, "mode").map(Data::as_str) {
+        None | Some(Some("repeat")) => PixelsWrap::Repeat,
+        Some(Some("mirror")) => PixelsWrap::Mirror,
+        Some(Some("extend")) => PixelsWrap::Extend,
+        _ => return None,
+    };
+    Some((rect, wrap))
+}
 
 struct Entry {
     src: Data,
@@ -50,6 +62,12 @@ impl Images {
         let size_pt = side(Prop::W).max(side(Prop::H)).max(16.0);
         let e = rune::el();
         let Some(image) = n.prop(Prop::Src).and_then(|src| self.image(id, src, size_pt)) else { return e };
+        if let Some(tile) = n.prop(Prop::Tile).and_then(crate::style::values::nums::<2>) {
+            return e.pixels_tile(image.pixels(), tile);
+        }
+        if let Some((rect, wrap)) = n.prop(Prop::ImageWrap).and_then(wrap_of) {
+            return e.pixels_wrap(image.pixels(), rect, wrap);
+        }
         match n.prop(Prop::Fit).and_then(Data::as_str) {
             Some("contain") => e.pixels_fit(image.pixels(), SurfaceFit::Fit),
             Some("cover") => e.pixels_fit(image.pixels(), SurfaceFit::Fill),

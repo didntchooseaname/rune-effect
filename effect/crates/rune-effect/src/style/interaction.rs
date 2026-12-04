@@ -38,7 +38,12 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Str(s) if !s.is_empty() => Ok(()),
             _ => bad(prop, v, "a boolean or a group name"),
         },
-        Prop::RevealOnHover | Prop::HoverAlone => flag(prop, v),
+        Prop::GroupFocusWithin => match v {
+            Data::Str(s) if !s.is_empty() => Ok(()),
+            _ => bad(prop, v, "the id of an ancestor"),
+        },
+        Prop::GroupTransition | Prop::HoverTransitionWithin => super::motion::pair(v).map(|_| ()),
+        Prop::RevealOnHover | Prop::HoverAlone | Prop::HoverGroupPointer | Prop::HoverTracksBounds => flag(prop, v),
         _ => return None,
     })
 }
@@ -69,6 +74,11 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::RevealOnHover if flag => e.group_opacity(0.0, 1.0),
         Prop::GroupOpacity => opt(e, values::nums::<2>(v), |e, [rest, hovered]| e.group_opacity(rest, hovered)),
         Prop::HoverAlone if flag => e.hover_alone(),
+        Prop::HoverGroupPointer if flag => e.hover_group_pointer(),
+        Prop::GroupFocusWithin => opt(e, v.as_str().filter(|s| !s.is_empty()), |e, k| e.group_focus_within(k)),
+        Prop::GroupTransition => opt(e, super::motion::pair(v).ok(), |e, (a, b)| e.group_motion(a, b)),
+        Prop::HoverTransitionWithin => opt(e, super::motion::pair(v).ok(), |e, (a, b)| e.hover_motion_within(a, b)),
+        Prop::HoverTracksBounds if flag => e.hover_tracks_bounds(),
         Prop::HoverDelays => opt(e, values::nums::<2>(v), |e, [a, b]| e.hover_delays(Duration::from_secs_f32(a), Duration::from_secs_f32(b))),
         _ => return Step::Pass(e),
     })

@@ -72,7 +72,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "[start, end] in UTF-16 code units"),
         },
         Prop::PlaceholderColor => super::paint::color(prop, v),
-        Prop::Spellcheck | Prop::Revealed => flag(prop, v),
+        Prop::Spellcheck | Prop::Revealed | Prop::LineHomeEnd | Prop::RevealCaretOnFocus | Prop::AnimateEditLayout => flag(prop, v),
         _ => return None,
     })
 }
@@ -83,6 +83,9 @@ pub(super) fn apply(e: El, _cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::Spellcheck => e.spellcheck(v.as_bool().unwrap_or(false)),
         Prop::InputMode => opt(e, v.as_str().and_then(input_mode), |e, m| e.input_mode(m)),
         Prop::Autofill => opt(e, v.as_str().and_then(autofill), |e, a| e.autofill(a)),
+        Prop::LineHomeEnd => e.line_home_end(v.as_bool().unwrap_or(false)),
+        Prop::RevealCaretOnFocus => e.reveal_caret_on_focus(v.as_bool().unwrap_or(false)),
+        Prop::AnimateEditLayout if v.as_bool() == Some(true) => e.animate_edit_layout(),
         // The field reads these when it is built (`inputs`).
         Prop::Revealed | Prop::Selection | Prop::MinRows | Prop::MaxRows | Prop::PlaceholderColor => e,
         _ => return Step::Pass(e),

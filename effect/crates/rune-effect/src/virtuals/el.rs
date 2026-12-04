@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use rune::{El, GrowthSpec};
+use rune::{El, GrowthSpec, Tx};
 use rune_effect_js::Data;
 
 use super::{Axis, Shape, SharedVirtuals};
-use crate::protocol::{Prop, Tag};
+use crate::protocol::{Event, Prop, Tag};
 use crate::style::Env;
 use crate::tree::{Node, NodeId, Tree};
 use crate::{EffectUi, HostState};
@@ -90,7 +90,8 @@ fn row<S: HostState>(s: &S, list: NodeId, i: usize, env: &Env, horizontal: bool)
     let ui = s.effect_ui();
     let tree = ui.bridge.tree.borrow();
     let (Some(n), Some(spec)) = (tree.get(list), tree.get(list).and_then(|n| n.prop(Prop::Virtual))) else { return rune::spacer() };
-    let inner = match child_at(&tree, n, i) {
+    let child = child_at(&tree, n, i);
+    let inner = match child {
         Some(child) => crate::render::node::<S>(&tree, ui, child, env, Some(s)),
         // Rows Rune mounts before the app draws them hold their room.
         None => {
@@ -98,7 +99,41 @@ fn row<S: HostState>(s: &S, list: NodeId, i: usize, env: &Env, horizontal: bool)
             if horizontal { rune::el().w(size).h_full() } else { rune::el().h(size).w_full() }
         }
     };
-    if horizontal { rune::row().h_full().child(inner) } else { rune::col().w_full().child(inner) }
+    if horizontal {
+        return rune::row().h_full().child(inner);
+    }
+    let wrapper = rune::col().w_full().child(inner);
+    match child.and_then(|c| Some((c, tree.get(c)?))) {
+        Some((c, row)) => growth_row::<S>(wrapper, c, row),
+        None => wrapper,
+    }
+}
+
+/// A vertical list is a growth stack whose rows are these wrappers: they take what the app's row
+/// asks of its growth.
+fn growth_row<S: HostState>(mut e: El, id: NodeId, n: &Node) -> El {
+    let on = |p: Prop| n.prop(p) == Some(&Data::Bool(true));
+    if on(Prop::Streaming) {
+        e = e.streaming(true);
+    }
+    if on(Prop::ArrivesWhole) {
+        e = e.arrives_whole();
+    }
+    if let Some(spring) = n.prop(Prop::FoldGlide).and_then(Data::as_str).and_then(|s| crate::style::values::spring(s).ok()) {
+        e = e.fold_glide(spring);
+        if let Some(pt) = n.prop(Prop::FoldFeather).and_then(Data::as_f32).filter(|pt| pt.is_finite()) {
+            e = e.fold_feather(pt);
+        }
+    }
+    if let Some(face) = n.prop(Prop::RowFace).and_then(Data::as_str).and_then(crate::intern::str) {
+        e = e.joined_row_face(face);
+    }
+    if n.events & Event::GrowthSettled.bit() != 0 {
+        e = e.on_growth_settled_tx(move |s: &mut S, tx: &mut Tx| {
+            s.effect_ui_mut().dispatch_handler(id, Event::GrowthSettled, Data::Nil, tx);
+        });
+    }
+    e
 }
 
 /// A list element whose `virtual` prop describes its items: Rune builds the rows it mounts

@@ -64,6 +64,26 @@ fn highlights_mark_ranges_and_matches_without_moving_the_text() {
 }
 
 #[test]
+fn a_pill_span_draws_as_one_chip_of_its_text() {
+    let narrow = |pill: &str| {
+        let rt = runtime(&format!(
+            r##"{TXT}el(1, "text", 0, {{ id: "line", w: 300 }}, []);
+            txt(2, 1, "ask ");
+            el(3, "span", 1, {{ {pill} }}, []);
+            txt(4, 3, "@reviewer");
+            txt(5, 1, " to look");"##
+        ));
+        info(&rt, "line")
+    };
+    let (plain, pill) = (narrow(""), narrow(r##"pillStyle: { fill: "#0000ff40", color: "accent" }"##));
+    let text = pill.text.unwrap_or_default();
+    assert!(text.contains("\u{2068}@reviewer\u{2069}"), "the chip's label is isolated: {text:?}");
+    assert_eq!(Some(text.replace(['\u{2068}', '\u{2069}'], "")), plain.text, "the label stays text");
+    assert_eq!(pill.rect[2], 300.0);
+    assert!(crate::style::check(crate::protocol::Prop::PillStyle, &rune_effect_js::Data::map([("glow", rune_effect_js::Data::str("red"))])).is_err());
+}
+
+#[test]
 fn utf16_highlight_offsets_land_on_characters() {
     let rich = {
         let rt = runtime(&format!(

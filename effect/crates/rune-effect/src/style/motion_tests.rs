@@ -37,3 +37,15 @@ fn motion_values_are_checked() {
     bad(Prop::ChildExit, Data::str("explode"));
     bad(Prop::Bounce, Data::Num(1.0));
 }
+
+#[test]
+fn travel_props_build_and_are_checked() {
+    let rt = runtime(
+        r#"el(1, "view", 0, { id: "pill", w: 40, h: 20, matched: "seg", matchedInPlace: true, holdLandingWidth: true, widthLeads: true, lead: ["0.3:0.1", "0.4"] }, []);"#,
+    );
+    assert_eq!(info(&rt, "pill").rect[2], 40.0);
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    bad(Prop::Lead, Data::str("0.3"));
+    bad(Prop::Lead, Data::List(vec![Data::str("0.3"), Data::str("fast")]));
+    bad(Prop::MatchedInPlace, Data::Num(1.0));
+}

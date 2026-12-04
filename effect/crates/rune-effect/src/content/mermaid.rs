@@ -6,8 +6,22 @@ use rune_effect_js::Data;
 
 use super::Build;
 use super::props::text as text_prop;
-use crate::HostState;
 use crate::protocol::{Event, Prop};
+use crate::{EffectUi, HostState};
+
+/// `RuneContent.mermaidSvg`: `{ source, dark, bare }` to a self-contained SVG document, in the
+/// window's appearance unless `dark` says; `bare` leaves out the card around it.
+pub(crate) fn svg(ui: &EffectUi, args: &Data) -> Result<Data, String> {
+    let source = args.get("source").and_then(Data::as_str).ok_or("mermaidSvg needs a `source`")?;
+    let dark = args.get("dark").and_then(Data::as_bool).unwrap_or_else(|| ui.seen.get().is_some_and(|s| s.dark));
+    let style = ui.content.markdown.style(dark);
+    let svg = if args.get("bare").and_then(Data::as_bool) == Some(true) {
+        rune_kit::mermaid::try_svg_bare(source, style)
+    } else {
+        rune_kit::mermaid::try_svg(source, style)
+    };
+    svg.map(|s| Data::str(&s)).map_err(|e| e.to_string())
+}
 
 pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {
     let source = text_prop(b.n, Prop::Source).unwrap_or_default();

@@ -1,10 +1,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use rune::{CursorImage, Icon};
+use rune::{Beat, CursorImage, Icon, ShadowBeat};
 
-// Rune takes icon bodies, font names, OpenType settings and cursor pictures as `&'static`.
-// Each distinct value an app sends is leaked once and reused, up to these totals.
+// Rune takes icon bodies, font names, OpenType settings, cursor pictures and keyframes as
+// `&'static`. Each distinct value an app sends is leaked once and reused, up to these totals.
 const MAX_ENTRIES: usize = 1024;
 const MAX_BYTES: usize = 8 << 20;
 
@@ -13,6 +13,8 @@ struct Pool {
     strs: HashSet<&'static str>,
     icons: HashMap<(&'static str, u32), &'static Icon>,
     cursors: Vec<(&'static [u8], [u32; 2], CursorImage)>,
+    beats: HashMap<String, &'static [Beat]>,
+    shadow_beats: HashMap<String, &'static [ShadowBeat]>,
     entries: usize,
     bytes: usize,
 }
@@ -81,6 +83,38 @@ pub(crate) fn cursor(png: &[u8], hot: [f32; 2]) -> Option<CursorImage> {
         let image = CursorImage::png(bytes, hot);
         p.cursors.push((bytes, key, image));
         Some(image)
+    })
+}
+
+/// Keyframes that live as long as the process, shared by equal tracks.
+pub(crate) fn beats(beats: Vec<Beat>) -> Option<&'static [Beat]> {
+    let key = format!("{beats:?}");
+    POOL.with_borrow_mut(|p| {
+        if let Some(b) = p.beats.get(&key) {
+            return Some(*b);
+        }
+        if !p.room(key.len() + std::mem::size_of_val(beats.as_slice())) {
+            return None;
+        }
+        let leaked: &'static [Beat] = Box::leak(beats.into_boxed_slice());
+        p.beats.insert(key, leaked);
+        Some(leaked)
+    })
+}
+
+/// Box-shadow keyframes, as `beats`.
+pub(crate) fn shadow_beats(beats: Vec<ShadowBeat>) -> Option<&'static [ShadowBeat]> {
+    let key = format!("{beats:?}");
+    POOL.with_borrow_mut(|p| {
+        if let Some(b) = p.shadow_beats.get(&key) {
+            return Some(*b);
+        }
+        if !p.room(key.len() + std::mem::size_of_val(beats.as_slice())) {
+            return None;
+        }
+        let leaked: &'static [ShadowBeat] = Box::leak(beats.into_boxed_slice());
+        p.shadow_beats.insert(key, leaked);
+        Some(leaked)
     })
 }
 

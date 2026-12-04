@@ -13,6 +13,7 @@ mod interaction;
 mod layout;
 mod motion;
 mod paint;
+mod sequence;
 mod text;
 pub(crate) mod values;
 
@@ -112,7 +113,8 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         .or_else(|| input::check(prop, v))
         .or_else(|| a11y::check(prop, v))
         .or_else(|| focus::check(prop, v))
-        .or_else(|| motion::check(prop, v));
+        .or_else(|| motion::check(prop, v))
+        .or_else(|| sequence::check(prop, v));
     checked.unwrap_or_else(|| match v {
         Data::Num(n) if n.is_finite() => Ok(()),
         _ => bad(prop, v, "a finite number"),
@@ -127,6 +129,14 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "a URL, a file path or bytes"),
         },
         Prop::Fit => one_of(prop, v, &["contain", "cover", "fill"]),
+        Prop::Tile => match values::nums::<2>(v) {
+            Some([w, h]) if w > 0.0 && h > 0.0 => Ok(()),
+            _ => bad(prop, v, "[width, height] of one copy"),
+        },
+        Prop::ImageWrap => match crate::images::wrap_of(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "{ rect: [x, y, width, height], mode: repeat | mirror | extend }"),
+        },
         Prop::FormValue => match v {
             Data::Str(_) | Data::Num(_) => Ok(()),
             Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
@@ -206,6 +216,7 @@ fn apply_one(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> El {
         |e| a11y::apply(e, &mut p.a11y, cx, prop, v),
         |e| focus::apply(e, cx, prop, v),
         |e| motion::apply(e, &mut p.motion, cx, prop, v),
+        |e| sequence::apply(e, prop, v),
     )
 }
 

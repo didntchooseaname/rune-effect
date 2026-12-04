@@ -12,8 +12,9 @@
  * a `dismiss` handler, and a Space presses the focused element. Tab navigation, focus groups and
  * a field's own editing keys are not simulated: use `focus`, `type` and `fire`.
  *
- * A click behind an open `modal` element goes to the modal's `dismiss` as an outside press, and
- * every other element with a `dismiss` handler hears a click outside it, as Rune's popups do.
+ * A click behind an open `modal` element goes to the modal's `dismiss` as an outside press (unless
+ * its `modalClickOutside` is `false`, which refuses it), and every other element with a `dismiss`
+ * handler hears a click outside it, as Rune's popups do.
  * `Rune.Host` is a recorder: `calls` lists what Commands asked of it, `setRect` answers
  * `RuneCommand.measure` and `setClipboard` fills or breaks the clipboard.
  */
@@ -381,7 +382,7 @@ const steps = (driver: Play.Driver, run: Run) => {
       const path = ancestors(node)
       const modal = topModal(container)
       if (modal !== undefined && !path.includes(modal)) {
-        if (!handles(modal, "dismiss")) {
+        if (!handles(modal, "dismiss") || modal.props.modalClickOutside === false) {
           throw new Error(`RunePlay.${step}: ${locator.description} is behind ${describe(modal)}, an open modal`)
         }
         action.send(modal, "dismiss", { reason: "outside" })
@@ -395,7 +396,8 @@ const steps = (driver: Play.Driver, run: Run) => {
       const into = path.find(isFocusable)
       // Moving focus counts as handling the click, as a field takes focus without a handler.
       if (into !== undefined && focus.focus(into, via(action))) action.heard(true)
-      const pressed = action.send(node, "press", {})
+      // A pane or scrim hears a press as `backgroundpress` when no control takes it.
+      const pressed = action.send(node, "press", {}) ?? action.send(node, "backgroundpress", {})
       if (pressed === undefined && into === undefined) {
         throw new Error(`RunePlay.${step}: nothing handles "press" at ${locator.description}, and nothing focusable holds it`)
       }

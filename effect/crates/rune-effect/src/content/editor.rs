@@ -1,7 +1,7 @@
 //! What code and rich text editors share with inputs: their value, as the app sees it, and a
 //! controlled selection.
 
-use rune::{TextEdit, Tx};
+use rune::{Caret, TextEdit, Tx};
 use rune_effect_js::Data;
 
 use super::props::{byte_of, utf16_of};
@@ -97,6 +97,50 @@ pub(crate) fn sync(ui: &mut EffectUi, id: NodeId, n: &Node, tag: Tag) {
         }
     }
     state.selection = want;
+}
+
+/// A caret at a UTF-16 index, or a selection `[anchor, focus]`, as byte offsets in `text`.
+fn caret_of(text: &str, v: &Data) -> Option<(usize, usize)> {
+    let at = |x: &Data| x.as_f32().filter(|n| n.is_finite()).map(|n| byte_of(text, n.max(0.0) as usize));
+    match v {
+        Data::List(l) if l.len() == 2 => Some((at(&l[0])?, at(&l[1])?)),
+        v => at(v).map(|b| (b, b)),
+    }
+}
+
+/// `RuneContent.carets`: adds carets above or below, at an index, sets them all or clears the
+/// extra ones, in a field or an editor. Answers every caret as `[anchor, focus]` in UTF-16
+/// indices, the primary first.
+pub(crate) fn carets(ui: &mut EffectUi, id: NodeId, args: &Data) -> Result<Data, String> {
+    if !ui.edits.contains_key(&id) {
+        return Err("carets need a text field or an editor".into());
+    }
+    let edit = ui.edit_mut(id);
+    match args.get("action").and_then(Data::as_str).unwrap_or("") {
+        "above" => {
+            edit.add_caret_above(None);
+        }
+        "below" => {
+            edit.add_caret_below(None);
+        }
+        "clear" => {
+            edit.clear_extra_carets();
+        }
+        "add" => {
+            let (a, f) = args.get("at").and_then(|v| caret_of(&edit.text, v)).ok_or("add needs `at`")?;
+            edit.add_selection(a, f);
+        }
+        "set" => {
+            let Some(Data::List(l)) = args.get("carets") else { return Err("set needs `carets`".into()) };
+            let all: Vec<Caret> = l.iter().filter_map(|v| caret_of(&edit.text, v)).map(|(a, f)| Caret::selection(a, f)).collect();
+            let Some((primary, rest)) = all.split_first() else { return Err("set needs a caret".into()) };
+            edit.set_carets(*primary, rest.iter().copied());
+        }
+        other => return Err(format!("unknown carets action `{other}`")),
+    }
+    let text = &edit.text;
+    let at = |b: usize| Data::Num(utf16_of(text, b) as f64);
+    Ok(Data::List(edit.carets().iter().map(|c| Data::List(vec![at(c.anchor), at(c.focus)])).collect()))
 }
 
 /// The editor's caret or selection moved.

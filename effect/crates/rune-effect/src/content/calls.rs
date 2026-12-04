@@ -1,5 +1,5 @@
 //! Host calls `RuneContent` makes (`__rune.content(op, node, args)`): seeking media, formatting
-//! rich text, spelling, search, zoom and recording.
+//! rich text, carets, spelling, search, zoom, diagrams as SVG, recording and audio streams.
 
 use rune::Tx;
 use rune_effect_js::Data;
@@ -23,16 +23,25 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
     let Call { op, id, args, done } = call;
     let result = match op.as_str() {
         "format" => node(id).and_then(|id| super::rich_text::run_format(ui, id, &args, tx)),
+        "carets" => node(id).and_then(|id| super::editor::carets(ui, id, &args)),
+        #[cfg(feature = "markdown")]
+        "findMarkdown" => super::markdown::find(&args),
+        #[cfg(feature = "mermaid")]
+        "mermaidSvg" => super::mermaid::svg(ui, &args),
         #[cfg(feature = "media")]
         "seek" => node(id).and_then(|id| super::media::seek(&mut ui.content, id, &args)),
         #[cfg(feature = "media")]
         "recordStart" | "recordStop" | "recordCancel" | "recordStatus" => return super::recording::run(&mut ui.content, &op, &args, done),
+        #[cfg(feature = "media")]
+        "audioOpen" | "audioInputOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
+            return super::pcm::run(&mut ui.content.pcm, &op, &args, done);
+        }
         #[cfg(feature = "kit")]
         "find" => super::search::find(&args),
         #[cfg(feature = "kit")]
         "zoom" => node(id).and_then(|id| super::zoom::command(ui, id, &args, tx)),
         #[cfg(feature = "spell")]
-        "suggest" | "learn" | "spellLanguages" => return super::spell::run(&op, &args, done),
+        "suggest" | "learn" | "spellLanguages" | "spellSetLanguages" | "spellWebDictionaries" => return super::spell::run(&op, &args, done),
         other => Err(format!("`{other}` isn't available in this build of rune-effect")),
     };
     done.settle(result);
@@ -47,3 +56,7 @@ pub(crate) fn blocking(done: Completer, job: impl FnOnce() -> Result<Data, Strin
     #[cfg(target_arch = "wasm32")]
     done.settle(job());
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "calls_tests.rs"]
+mod tests;

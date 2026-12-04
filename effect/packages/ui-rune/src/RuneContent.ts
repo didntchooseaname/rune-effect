@@ -167,6 +167,158 @@ export const GetSpellLanguages: Command.Factory<{}, SpellLanguages> = Command.ma
 
 export const spellLanguages = <Msg>(f: (languages: SpellLanguages) => Msg) => Command.map(GetSpellLanguages.make({}), f)
 
+export const SetSpellLanguages: Command.Factory<{ readonly languages: ReadonlyArray<string> }, Found> = Command.make(
+  "RuneContent.setSpellLanguages",
+  { args: { languages: Schema.Array(Schema.String) } },
+  ({ languages }) => Effect.map(call("spellSetLanguages", undefined, { languages }), found)
+)
+
+/**
+ * Checks spelling in these languages (tags such as `en-US`) from now on; none, or none the
+ * system has, follows the system's languages.
+ */
+export const setSpellLanguages = <Msg>(languages: ReadonlyArray<string>, f: (result: Found) => Msg) =>
+  Command.map(SetSpellLanguages.make({ languages }), f)
+
+export const SetWebDictionaries: Command.Factory<{ readonly languages: ReadonlyArray<string> }, Found> = Command.make(
+  "RuneContent.setWebDictionaries",
+  { args: { languages: Schema.Array(Schema.String) } },
+  ({ languages }) => Effect.map(call("spellWebDictionaries", undefined, { languages }), found)
+)
+
+/**
+ * On the web, the Hunspell dictionaries the page serves beside it (`spell/<tag>.aff` and
+ * `spell/<tag>.dic`), fetched the first time a field checks text in them. Natively it fails: the
+ * system's dictionaries are used.
+ */
+export const setWebDictionaries = <Msg>(languages: ReadonlyArray<string>, f: (result: Found) => Msg) =>
+  Command.map(SetWebDictionaries.make({ languages }), f)
+
+const Position = Schema.Union([Schema.Number, Schema.Tuple([Schema.Number, Schema.Number])])
+
+const CaretsAction = Schema.Union([
+  Schema.TaggedStruct("above", {}),
+  Schema.TaggedStruct("below", {}),
+  Schema.TaggedStruct("clear", {}),
+  Schema.TaggedStruct("add", { at: Position }),
+  Schema.TaggedStruct("set", { carets: Schema.Array(Position) })
+])
+
+/**
+ * What `carets` does: a caret on the line above the topmost one or below the last, every caret
+ * but the primary dropped, one more at a string index (or a selection `[anchor, focus]`), or all
+ * of them set, the primary first.
+ */
+export type CaretsAction = typeof CaretsAction.Type
+
+const caretsArgs = (action: CaretsAction): object =>
+  action._tag === "add"
+    ? { action: "add", at: action.at }
+    : action._tag === "set"
+    ? { action: "set", carets: action.carets }
+    : { action: action._tag }
+
+export const Carets: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly action: CaretsAction },
+  Option.Option<ReadonlyArray<Range>>
+> = Command.make(
+  "RuneContent.carets",
+  { args: { ref: Renderer.Ref, action: CaretsAction } },
+  ({ action, ref }) =>
+    Effect.map(call<ReadonlyArray<Range>>("carets", ref, caretsArgs(action)), (o) => o._tag === "Done" ? Option.some(o.value) : Option.none())
+)
+
+/**
+ * Edits with several carets in the `input`, `textarea`, `codeEditor` or `richText` element `ref`
+ * names: typing goes in at each. Answers every caret as `[anchor, focus]` in string indices.
+ */
+export const carets = <Msg>(
+  ref: Renderer.Ref<any>,
+  action: CaretsAction,
+  f: (carets: Option.Option<ReadonlyArray<Range>>) => Msg
+) => Command.map(Carets.make({ ref, action }), f)
+
+export const InsertPill: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly id: string; readonly label: string | undefined; readonly range: Range | undefined },
+  Option.Option<RichSelectionPayload>
+> = Command.make(
+  "RuneContent.insertPill",
+  {
+    args: {
+      ref: Renderer.Ref,
+      id: Schema.String,
+      label: Schema.UndefinedOr(Schema.String),
+      range: Schema.UndefinedOr(Schema.Tuple([Schema.Number, Schema.Number]))
+    }
+  },
+  ({ id, label, range, ref }) =>
+    Effect.map(
+      call<RichSelectionPayload>("format", ref, { action: "pill", value: id, label, range }),
+      (o) => o._tag === "Done" ? Option.some(o.value) : Option.none()
+    )
+)
+
+/**
+ * Puts a pill (one atomic chip, `<span data-pill="id">label</span>` in the value) in the
+ * `richText` element `ref` names, over its selection or over `range` of its text (an `@name`
+ * typed so far, say), the caret after it. A press on a pill sends `press` with its id.
+ */
+export const insertPill = <Msg>(
+  ref: Renderer.Ref<any>,
+  pill: { readonly id: string; readonly label?: string | undefined; readonly range?: Range | undefined },
+  f: (selection: Option.Option<RichSelectionPayload>) => Msg
+) => Command.map(InsertPill.make({ ref, id: pill.id, label: pill.label, range: pill.range }), f)
+
+export type MatchCase = "insensitive" | "sensitive" | "folded"
+
+export const FindMarkdown: Command.Factory<
+  { readonly source: string; readonly query: string; readonly case: MatchCase | undefined },
+  ReadonlyArray<ReadonlyArray<Range>>
+> = Command.make(
+  "RuneContent.findMarkdown",
+  {
+    args: {
+      source: Schema.String,
+      query: Schema.String,
+      case: Schema.UndefinedOr(Schema.Literals(["insensitive", "sensitive", "folded"]))
+    }
+  },
+  ({ case: matchCase, query, source }) =>
+    Effect.map(call<ReadonlyArray<ReadonlyArray<Range>>>("findMarkdown", undefined, { source, query, case: matchCase }), (o) => done(o, []))
+)
+
+/**
+ * Where `query` shows in Markdown `source` as it reads, skipping its markup: each match's ranges
+ * of the source in string indices, in order (a `markdown` element's `highlightText` marks the
+ * same ones).
+ */
+export const findMarkdown = <Msg>(
+  source: string,
+  query: string,
+  f: (matches: ReadonlyArray<ReadonlyArray<Range>>) => Msg,
+  options?: { readonly case?: MatchCase | undefined }
+) => Command.map(FindMarkdown.make({ source, query, case: options?.case }), f)
+
+export const MermaidSvg: Command.Factory<
+  { readonly source: string; readonly dark: boolean | undefined; readonly bare: boolean },
+  Outcome<string>
+> = Command.make(
+  "RuneContent.mermaidSvg",
+  { args: { source: Schema.String, dark: Schema.UndefinedOr(Schema.Boolean), bare: Schema.Boolean } },
+  ({ bare, dark, source }) => call<string>("mermaidSvg", undefined, { source, dark, bare })
+)
+
+/**
+ * A Mermaid diagram as a self-contained SVG document (no scripts, images or external fonts), in
+ * the window's appearance unless `dark` says; `bare` leaves out its card. Fails for a source
+ * nothing draws from, or without rune-effect's `mermaid` feature.
+ */
+export const mermaidSvg = <Msg>(
+  source: string,
+  f: (svg: Outcome<string>) => Msg,
+  options?: { readonly dark?: boolean | undefined; readonly bare?: boolean | undefined }
+) => Command.map(MermaidSvg.make({ source, dark: options?.dark, bare: options?.bare ?? false }), f)
+
 export interface RecordingStatus {
   readonly state: "idle" | "starting" | "recording" | "paused" | "stopped" | "interrupted" | "failed"
   /** Seconds recorded. */
@@ -220,3 +372,202 @@ export const GetRecordingStatus: Command.Factory<{}, RecordingStatus> = Command.
 
 /** The recording's state, length and level, for a meter that polls it. */
 export const recordingStatus = <Msg>(f: (status: RecordingStatus) => Msg) => Command.map(GetRecordingStatus.make({}), f)
+
+export interface AudioOutputOptions {
+  /** `f32` (the default) or `i16`, interleaved, little-endian. */
+  readonly format?: "f32" | "i16" | undefined
+  /** 8000 to 192000 Hz (48000 by default). */
+  readonly sampleRate?: number | undefined
+  /** 1 to 8 (2 by default). */
+  readonly channels?: number | undefined
+  /** Milliseconds of samples it queues (2500 by default, at most 10000). */
+  readonly bufferMs?: number | undefined
+  readonly volume?: number | undefined
+  readonly muted?: boolean | undefined
+  /** The stream's name in the system's mixer. */
+  readonly name?: string | undefined
+  /** A clock-paced output that plays nothing: for tests, and machines without audio. */
+  readonly silent?: boolean | undefined
+}
+
+export interface AudioInputOptions {
+  /** 48000 Hz by default. */
+  readonly sampleRate?: number | undefined
+  /** 1 by default. */
+  readonly channels?: number | undefined
+  /** Milliseconds of samples it keeps before dropping the oldest (500 by default). */
+  readonly bufferMs?: number | undefined
+  /** An input device's id; the system's default without. */
+  readonly device?: string | undefined
+  /** An input that hears nothing: for tests, and machines without a microphone. */
+  readonly silent?: boolean | undefined
+}
+
+/** An open stream: `handle` names it to the other audio Commands. */
+export interface AudioStream {
+  readonly handle: number
+  readonly sampleRate: number
+  readonly channels: number
+  /** The output's backend, such as `pulseaudio` or `silent`. */
+  readonly backend?: string | undefined
+}
+
+export interface AudioOutputStatus {
+  readonly state: "paused" | "playing" | "draining" | "ended" | "lost" | "unknown"
+  /** Why the device was lost. */
+  readonly error?: string | undefined
+  /** Seconds heard so far. */
+  readonly heard: number
+  /** Frames queued and not yet heard. */
+  readonly queued: number
+  /** Seconds between a push and when it is heard. */
+  readonly latency: number
+  /** Bytes the next push can take. */
+  readonly free: number
+  readonly volume: number
+  readonly muted: boolean
+  /** What happened since the last status: it ran dry, it ended, the device was lost. */
+  readonly events: ReadonlyArray<"underrun" | "ended" | "lost" | "unknown">
+}
+
+export interface AudioInputStatus {
+  readonly state: "running" | "stopped" | "lost" | "unknown"
+  readonly error?: string | undefined
+  /** Samples waiting to be read. */
+  readonly available: number
+  /** Samples dropped because nothing read them in time. */
+  readonly dropped: number
+  /** The level now, from 0 to 1: its RMS and its peak. */
+  readonly level: number
+  readonly peak: number
+}
+
+export interface AudioSamples {
+  /** Interleaved samples. */
+  readonly samples: Float32Array
+  readonly level: number
+  readonly dropped: number
+}
+
+export const OpenAudio: Command.Factory<{ readonly options: unknown; readonly input: boolean }, Outcome<AudioStream>> = Command.make(
+  "RuneContent.openAudio",
+  { args: { options: Schema.Unknown, input: Schema.Boolean } },
+  ({ input, options }) => call<AudioStream>(input ? "audioInputOpen" : "audioOpen", undefined, options as object)
+)
+
+/**
+ * Opens a PCM output: push samples to it (`pushAudio`) and play it (`controlAudio`). Rune plays
+ * it on Linux (PulseAudio or ALSA); elsewhere, and on the web, it fails unless `silent`.
+ */
+export const openAudioOutput = <Msg>(options: AudioOutputOptions, f: (stream: Outcome<AudioStream>) => Msg) =>
+  Command.map(OpenAudio.make({ options, input: false }), f)
+
+/**
+ * Opens the microphone as PCM: read what it heard with `readAudio`. Rune captures on Linux, macOS
+ * and Windows; on the web it fails unless `silent`.
+ */
+export const openAudioInput = <Msg>(options: AudioInputOptions, f: (stream: Outcome<AudioStream>) => Msg) =>
+  Command.map(OpenAudio.make({ options, input: true }), f)
+
+export const PushAudio: Command.Factory<
+  { readonly handle: number; readonly bytes: Uint8Array },
+  Outcome<{ readonly accepted: number; readonly free: number }>
+> = Command.make(
+  "RuneContent.pushAudio",
+  { args: { handle: Schema.Number, bytes: Schema.Uint8Array } },
+  ({ bytes, handle }) => call<{ readonly accepted: number; readonly free: number }>("audioPush", undefined, { handle, bytes })
+)
+
+/**
+ * Queues PCM bytes (whole frames in the stream's format) on an output. A full queue takes none
+ * (`accepted` is 0): push again once `free` has room.
+ */
+export const pushAudio = <Msg>(
+  handle: number,
+  bytes: Uint8Array,
+  f: (outcome: Outcome<{ readonly accepted: number; readonly free: number }>) => Msg
+) => Command.map(PushAudio.make({ handle, bytes }), f)
+
+export const ControlAudio: Command.Factory<
+  {
+    readonly handle: number
+    readonly action: string | undefined
+    readonly volume: number | undefined
+    readonly muted: boolean | undefined
+  },
+  Outcome<AudioOutputStatus>
+> = Command.make(
+  "RuneContent.controlAudio",
+  {
+    args: {
+      handle: Schema.Number,
+      action: Schema.UndefinedOr(Schema.String),
+      volume: Schema.UndefinedOr(Schema.Number),
+      muted: Schema.UndefinedOr(Schema.Boolean)
+    }
+  },
+  ({ action, handle, muted, volume }) => call<AudioOutputStatus>("audioControl", undefined, { handle, action, volume, muted })
+)
+
+/**
+ * Plays, pauses, drops what is queued (`flush`) or plays out what is queued and ends (`finish`),
+ * and sets the volume or muting; answers the status after.
+ */
+export const controlAudio = <Msg>(
+  handle: number,
+  control: {
+    readonly action?: "play" | "pause" | "flush" | "finish" | undefined
+    readonly volume?: number | undefined
+    readonly muted?: boolean | undefined
+  },
+  f: (status: Outcome<AudioOutputStatus>) => Msg
+) => Command.map(ControlAudio.make({ handle, action: control.action, volume: control.volume, muted: control.muted }), f)
+
+export const AudioStatus: Command.Factory<{ readonly handle: number }, Outcome<AudioOutputStatus | AudioInputStatus>> = Command.make(
+  "RuneContent.audioStatus",
+  { args: { handle: Schema.Number } },
+  ({ handle }) => call<AudioOutputStatus | AudioInputStatus>("audioStatus", undefined, { handle })
+)
+
+/** Where an output or input stands, for a meter or a feeder that polls it. */
+export const audioStatus = <Msg>(handle: number, f: (status: Outcome<AudioOutputStatus | AudioInputStatus>) => Msg) =>
+  Command.map(AudioStatus.make({ handle }), f)
+
+const toFloats = (bytes: Uint8Array): Float32Array => {
+  const out = new Float32Array(Math.floor(bytes.byteLength / 4))
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  for (let i = 0; i < out.length; i++) out[i] = view.getFloat32(i * 4, true)
+  return out
+}
+
+interface AudioBytes {
+  readonly samples: Uint8Array
+  readonly level: number
+  readonly dropped: number
+}
+
+export const ReadAudio: Command.Factory<{ readonly handle: number; readonly max: number | undefined }, Outcome<AudioSamples>> = Command.make(
+  "RuneContent.readAudio",
+  { args: { handle: Schema.Number, max: Schema.UndefinedOr(Schema.Number) } },
+  ({ handle, max }) =>
+    Effect.map(
+      call<AudioBytes>("audioRead", undefined, { handle, max }),
+      (o): Outcome<AudioSamples> =>
+        o._tag === "Done"
+          ? { _tag: "Done", value: { samples: toFloats(o.value.samples), level: o.value.level, dropped: o.value.dropped } }
+          : o
+    )
+)
+
+/** Takes up to `max` samples (a second of 48 kHz stereo at most) the input heard since the last read. */
+export const readAudio = <Msg>(handle: number, f: (samples: Outcome<AudioSamples>) => Msg, max?: number | undefined) =>
+  Command.map(ReadAudio.make({ handle, max }), f)
+
+export const CloseAudio: Command.Factory<{ readonly handle: number }, Found> = Command.make(
+  "RuneContent.closeAudio",
+  { args: { handle: Schema.Number } },
+  ({ handle }) => Effect.map(call("audioClose", undefined, { handle }), found)
+)
+
+/** Stops a stream and lets its device go. */
+export const closeAudio = <Msg>(handle: number, f: (result: Found) => Msg) => Command.map(CloseAudio.make({ handle }), f)

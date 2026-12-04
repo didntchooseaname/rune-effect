@@ -15,8 +15,18 @@ pub(super) struct Pending {
 /// The channels `motion` sets a curve for.
 const CHANNELS: &[&str] = &["frame", "opacity", "offset", "scale", "rotate", "blur", "brightness", "matched"];
 
+/// `[lead, trail]`: the springs an element's leading and trailing edges travel on.
+fn lead(v: &Data) -> Option<(Spring, Spring)> {
+    let Data::List(l) = v else { return None };
+    let spring = |x: &Data| x.as_str().and_then(|s| values::spring(s).ok());
+    match l.as_slice() {
+        [a, b] => Some((spring(a)?, spring(b)?)),
+        _ => None,
+    }
+}
+
 /// One curve, or `[enter, exit]` (`[down, up]` for a press).
-fn pair(v: &Data) -> Result<(Anim, Anim), String> {
+pub(super) fn pair(v: &Data) -> Result<(Anim, Anim), String> {
     match v {
         Data::List(l) if l.len() == 2 => Ok((values::anim(&l[0])?, values::anim(&l[1])?)),
         v => values::anim(v).map(|a| (a, a)),
@@ -96,7 +106,13 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             }),
             _ => bad(prop, v, "{ frame, opacity, offset, scale, rotate, blur, brightness, matched }"),
         },
-        Prop::Layout | Prop::Raise | Prop::MatchedCrop | Prop::Instant => flag(prop, v),
+        Prop::Lead => match lead(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "[lead, trail] springs such as \"0.3:0.1\""),
+        },
+        Prop::Layout | Prop::Raise | Prop::MatchedCrop | Prop::Instant | Prop::MatchedInPlace | Prop::HoldLandingWidth | Prop::WidthLeads => {
+            flag(prop, v)
+        }
         _ => return None,
     })
 }
@@ -148,6 +164,10 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::LoopTimes => opt(e, num, |e, n| e.loop_times(n as u32)),
         Prop::Matched => opt(e, v.as_str().filter(|s| !s.is_empty()), |e, s| e.matched(s)),
         Prop::MatchedCrop if flag => e.matched_crop(),
+        Prop::MatchedInPlace if flag => e.matched_in_place(),
+        Prop::HoldLandingWidth if flag => e.hold_landing_width(),
+        Prop::WidthLeads if flag && !reduced => e.width_leads(),
+        Prop::Lead if !reduced => opt(e, lead(v), |e, (a, b)| e.lead(a, b)),
         Prop::EnterDelay => opt(e, num, |e, n| e.enter_delay(n)),
         Prop::Instant if flag => e.instant_changes(),
         Prop::TimeScale => opt(e, num, |e, n| e.time_scale(n)),

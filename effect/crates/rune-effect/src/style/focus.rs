@@ -28,7 +28,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             false => bad(prop, v, "false or { width, offset, color, radius }"),
         },
         Prop::FocusFill | Prop::FocusBorder | Prop::FocusHighlight => super::paint::color(prop, v),
-        Prop::FocusReturn => match v {
+        Prop::FocusReturn | Prop::ModalScope => match v {
             Data::Str(_) => Ok(()),
             _ => bad(prop, v, "an element id"),
         },
@@ -47,7 +47,11 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::HoverPassesBelow
         | Prop::PressOnDown
         | Prop::KeyCapture
-        | Prop::KeyLayer => flag(prop, v),
+        | Prop::KeyLayer
+        | Prop::ModalClickOutside
+        | Prop::ModalWheelOutside
+        | Prop::ModalSecondaryRepost
+        | Prop::WheelDismissBelow => flag(prop, v),
         _ => return None,
     })
 }
@@ -88,6 +92,7 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::PressFocusesBelow if flag => e.press_focuses_below(),
         Prop::HoverPassesBelow if flag => e.hover_passes_below(),
         Prop::PressOnDown if flag => e.press_on_down(),
+        Prop::WheelDismissBelow => e.wheel_dismiss_below(flag),
         Prop::DragThreshold => opt(e, v.as_f32(), |e, n| e.drag_threshold(n)),
         Prop::DragAxis => match v.as_str() {
             Some("x") => e.touch_drag_axis(true),

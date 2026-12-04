@@ -90,3 +90,37 @@ fn hover_and_press_looks_follow_the_pointer() {
     settle(&mut rt);
     assert!(info(&rt, "card").hover > 0.0, "hovered");
 }
+
+#[test]
+fn linear_fades_borders_in_layout_and_tiled_pictures_build() {
+    let rt = runtime(
+        r##"el(1, "col", 0, {}, []);
+        el(2, "view", 1, { id: "faded", w: 60, h: 20, clipFadeLinear: [0, 8, 0, 8] }, []);
+        el(3, "col", 1, { id: "boxed", w: 60, borderWidth: 4, border: "#ff0000", borderLayout: true }, []);
+        el(4, "view", 3, { id: "inside", w: 10, h: 10 }, []);
+        el(5, "image", 1, { id: "tiled", w: 40, h: 40, src: png, tile: [2, 3] }, []);
+        el(6, "image", 1, { id: "mirrored", w: 40, h: 40, src: png, imageWrap: { rect: [4, 4, 8, 12], mode: "mirror" } }, []);"##,
+    );
+    assert!(info(&rt, "faded").clips, "a linear fade clips");
+    assert_eq!(info(&rt, "inside").rect[1], info(&rt, "boxed").rect[1] + 4.0, "the border takes room");
+    assert_eq!(info(&rt, "tiled").rect[2], 40.0);
+    assert_eq!(info(&rt, "mirrored").rect[2], 40.0);
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    bad(Prop::ClipFadeLinear, Data::Num(4.0));
+    bad(Prop::Tile, Data::List(vec![Data::Num(0.0), Data::Num(3.0)]));
+    bad(Prop::ImageWrap, Data::map([("rect", Data::List(vec![Data::Num(0.0); 4]))]));
+    bad(Prop::ImageWrap, Data::map([("rect", Data::List(vec![Data::Num(1.0); 4])), ("mode", Data::str("clamp"))]));
+}
+
+#[test]
+fn hover_group_variants_build_and_are_checked() {
+    let rt = runtime(
+        r#"el(1, "row", 0, { id: "row", w: 80, h: 40, hoverGroupPointer: true, hoverTransitionWithin: ["ease-out:0.1", "instant"], hoverTracksBounds: true }, ["hover"]);
+        el(2, "view", 1, { id: "chevron", w: 10, h: 10, groupOpacity: [0, 1], groupFocusWithin: "row", groupTransition: 0.15 }, []);"#,
+    );
+    assert_eq!(info(&rt, "chevron").rect[2], 10.0);
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    bad(Prop::GroupFocusWithin, Data::str(""));
+    bad(Prop::GroupTransition, Data::str("sometimes"));
+    bad(Prop::HoverGroupPointer, Data::Num(1.0));
+}
