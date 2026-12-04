@@ -163,6 +163,11 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
             Data::Bool(_) | Data::Num(_) => Ok(()),
             _ => bad("a boolean or a radius"),
         },
+        Prop::Window => crate::system::windows::check(v),
+        Prop::DragFiles => match v {
+            Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
+            _ => bad("a list of file paths"),
+        },
         _ => match v {
             Data::Num(n) if n.is_finite() => Ok(()),
             _ => bad("a finite number"),

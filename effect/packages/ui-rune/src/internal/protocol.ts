@@ -12,6 +12,7 @@ export const tags = {
   input: 6,
   spacer: 7,
   image: 8,
+  window: 9,
 } as const
 
 /** Element props by id. */
@@ -122,6 +123,8 @@ export const props = {
   name: 103,
   form: 104,
   formValue: 105,
+  window: 106,
+  dragFiles: 107,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */
@@ -144,6 +147,37 @@ export const events = {
   drop: 15,
   drophover: 16,
   place: 17,
+  window: 18,
+  dragout: 19,
+} as const
+
+/** Host services by id, for `call`. */
+export const calls = {
+  windowUpdate: 0,
+  windowFocus: 1,
+  windowClose: 2,
+  windowMinimize: 3,
+  windowInfo: 4,
+  displays: 5,
+  popupMenu: 6,
+  popupResolve: 7,
+  appMenu: 8,
+  tray: 9,
+  trayRemove: 10,
+  notify: 11,
+  notifyRemove: 12,
+  notifyPermission: 13,
+  badge: 14,
+  openFile: 15,
+  saveFile: 16,
+  openFolder: 17,
+  messageDialog: 18,
+  clipboardWrite: 19,
+  clipboardRead: 20,
+  loginItem: 21,
+  keepAwake: 22,
+  systemInfo: 23,
+  openPath: 24,
 } as const
 
 /** Bits of a dispatch answer. */
@@ -155,3 +189,4 @@ export const answer = {
 export type TagName = keyof typeof tags
 export type PropName = keyof typeof props
 export type EventName = keyof typeof events
+export type CallName = keyof typeof calls
