@@ -9,6 +9,8 @@ fn main() {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod content_tests;
+#[cfg(test)]
 mod data_tests;
 #[cfg(test)]
 mod dates_tests;

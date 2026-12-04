@@ -1,5 +1,6 @@
 mod acts;
 mod bridge;
+mod content;
 mod images;
 mod inputs;
 mod intern;
@@ -15,6 +16,7 @@ mod rich;
 mod scrolls;
 mod shapes;
 pub mod style;
+mod system;
 pub mod tree;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -39,6 +41,7 @@ pub use rune_effect_js::Data;
 pub use crate::protocol::{Event, Prop, Tag};
 pub use crate::render::key_of;
 pub use crate::style::{Env, Palette, default_palette};
+pub use crate::system::{Failure, Inbox, Native, RuneNative, install};
 use crate::tree::NodeId;
 
 pub trait HostState: 'static {
@@ -58,6 +61,9 @@ pub struct Options {
     pub clock: ClockMode,
     #[cfg(not(target_arch = "wasm32"))]
     pub locale: String,
+    /// The system's languages, most preferred first: `navigator.languages`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub languages: Vec<String>,
     /// IANA zone for `Intl`; `None` uses the host's (mobile hosts should pass theirs).
     #[cfg(not(target_arch = "wasm32"))]
     pub time_zone: Option<String>,
@@ -66,6 +72,10 @@ pub struct Options {
     /// The bundle compiled by `rune-effect-build`; empty or stale bytecode falls back to the source.
     #[cfg(not(target_arch = "wasm32"))]
     pub bytecode: &'static [u8],
+    /// Tray items, notifications, login items and dialogs; Rune's when `None`.
+    pub native: Option<Rc<dyn Native>>,
+    /// Sends every popup menu to the app to draw in the window (`RuneMenu.onPopupRequest`).
+    pub in_window_menus: bool,
 }
 
 impl Default for Options {
@@ -78,11 +88,15 @@ impl Default for Options {
             #[cfg(not(target_arch = "wasm32"))]
             locale: "en-US".into(),
             #[cfg(not(target_arch = "wasm32"))]
+            languages: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             time_zone: None,
             #[cfg(not(target_arch = "wasm32"))]
             natives: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             bytecode: &[],
+            native: None,
+            in_window_menus: false,
         }
     }
 }
@@ -94,10 +108,13 @@ pub struct EffectUi {
     pub(crate) scrolls: scrolls::SharedScrolls,
     pub(crate) images: RefCell<images::Images>,
     pub(crate) placements: RefCell<placement::Placements>,
+    pub(crate) system: system::System,
+    pub(crate) content: content::Content,
     options: Options,
     error: Option<String>,
     waker: Option<Waker>,
     attach: Cell<Option<&'static requests::Attach>>,
+    sys_attach: Cell<Option<&'static system::Attach>>,
     seen: Cell<Option<Seen>>,
     globals: RefCell<Vec<(&'static str, Data)>>,
     js: js::Js,
@@ -140,10 +157,13 @@ impl EffectUi {
             scrolls: Rc::default(),
             images: RefCell::default(),
             placements: RefCell::default(),
+            system: system::System::new(options.native.clone()),
+            content: content::Content::default(),
             options,
             error,
             waker: None,
             attach: Cell::new(None),
+            sys_attach: Cell::new(None),
             seen: Cell::new(None),
             globals: RefCell::new(Vec::new()),
             js,
@@ -170,30 +190,59 @@ impl EffectUi {
         self.scrolls.borrow_mut().set_waker(waker.clone());
         self.images.borrow_mut().set_waker(waker.clone());
         self.placements.borrow_mut().set_waker(waker.clone());
+        self.system.inbox.set_waker(waker.clone());
+        self.content.set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
-    pub fn view<S: HostState>(&self, cx: &mut Cx<S>) -> El {
-        let env = Env {
+    pub(crate) fn env<S>(&self, cx: &Cx<S>) -> Env {
+        Env {
             dark: cx.system_dark(),
             reduced_motion: cx.is_reduced_motion(),
             palette: self.options.palette.clone(),
             text: self.options.text,
-        };
+        }
+    }
+
+    /// Draws the app. Tables, trees and diffs read the app's state while they build: with a state
+    /// type other than `EffectUi` they need `view_in`.
+    pub fn view<S: HostState>(&self, cx: &mut Cx<S>) -> El {
+        self.view_with(self.state_of::<S>(), cx)
+    }
+
+    /// `view` for an app whose state holds the `EffectUi`.
+    pub fn view_in<S: HostState>(state: &S, cx: &mut Cx<S>) -> El {
+        state.effect_ui().view_with(Some(state), cx)
+    }
+
+    /// The app's state, when it is this `EffectUi`.
+    pub(crate) fn state_of<S: HostState>(&self) -> Option<&S> {
+        (self as &dyn std::any::Any).downcast_ref::<S>()
+    }
+
+    fn view_with<S: HostState>(&self, state: Option<&S>, cx: &mut Cx<S>) -> El {
+        let env = self.env(cx);
         if let Some(e) = &self.error {
             return error_card(e, &env);
         }
         if self.attach.get().is_none() {
             self.attach.set(Some(requests::attach::<S>()));
+            self.sys_attach.set(Some(system::attach::<S>()));
             // Requests that waited for this view run on the next poll.
-            if let Some(w) = self.waker.as_ref().filter(|_| !self.bridge.requests.borrow().is_empty()) {
+            let waiting = !self.bridge.requests.borrow().is_empty() || !self.bridge.calls.borrow().is_empty();
+            if let Some(w) = self.waker.as_ref().filter(|_| waiting) {
                 w();
             }
+        }
+        if self.system.state.observe(system::Snapshot::read(cx))
+            && let Some(w) = &self.waker
+        {
+            w();
         }
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
         self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion, keyboard: cx.keyboard_inset() });
-        render::root::<S>(self, &env)
+        render::root::<S>(self, &env, state)
     }
 
     /// Queues window-level events for what changed since the last view.
@@ -232,7 +281,10 @@ impl EffectUi {
     /// its default.
     pub fn global_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         let editable = tx.focused().is_some_and(|key| self.bridge.tree.borrow().is_input(key));
-        let payload = keys::key_payload(ev, tx.key_repeat(), editable);
+        let mut payload = keys::key_payload(ev, tx.key_repeat(), editable);
+        if let (Some(key), Data::Map(fields)) = (tx.window_key().filter(|k| self.system.windows.node_of(k).is_some()), &mut payload) {
+            fields.push(("window".into(), Data::str(key)));
+        }
         self.emit("keydown", payload, tx) & protocol::answer::PREVENTED != 0
     }
 
@@ -262,10 +314,20 @@ impl EffectUi {
             for (event, payload) in self.globals.take() {
                 self.emit(event, payload, tx);
             }
+            if let Some(info) = self.system.state.take_change() {
+                self.emit("system", info, tx);
+            }
         }
+        self.poll_system(tx);
         let scrolls = self.scrolls.borrow_mut().take();
         let loads = self.images.borrow_mut().settled();
         let placed = self.placements.borrow_mut().take();
+        // A zoomed image lays out from its decoded size.
+        for (id, _) in &loads {
+            if self.tag_of(*id).is_some_and(content::is_content) {
+                self.content.stale(*id);
+            }
+        }
         let observed = scrolls
             .into_iter()
             .map(|(id, p)| (id, Event::Scroll, p))
@@ -276,7 +338,12 @@ impl EffectUi {
                 self.dispatch(id, event, payload, tx);
             }
         }
-        self.bridge.tree.borrow_mut().take_dirty()
+        let redraw = content::poll(self, tx);
+        self.bridge.tree.borrow_mut().take_dirty() | redraw
+    }
+
+    pub(crate) fn tag_of(&self, id: NodeId) -> Option<Tag> {
+        self.bridge.tree.borrow().get(id).and_then(tree::Node::tag)
     }
 
     pub fn dispatch(&mut self, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
@@ -293,8 +360,10 @@ impl EffectUi {
         self.bridge.tree.borrow().get(id).is_some_and(|n| n.events & event.bit() != 0)
     }
 
+    /// An input's value as the app sees it (HTML for rich text).
     pub(crate) fn edit_text(&self, id: NodeId) -> String {
-        self.edits.get(&id).map(|e| e.text.clone()).unwrap_or_default()
+        let tag = self.tag_of(id);
+        self.edits.get(&id).map(|e| content::value_of(tag, e)).unwrap_or_default()
     }
 
     pub(crate) fn edit_mut(&mut self, id: NodeId) -> &mut TextEdit {
@@ -305,12 +374,13 @@ impl EffectUi {
         self.edit_entry(id)
     }
 
-    /// The node's `TextEdit`, made with what its props ask the first time.
+    /// The node's `TextEdit`, made for its tag, and for a field with what its props ask.
     fn edit_entry(&mut self, id: NodeId) -> &mut TextEdit {
-        let tree = self.bridge.tree.borrow();
+        let nodes = self.bridge.tree.borrow();
         self.edits.entry(id).or_insert_with(|| {
-            let mut edit = TextEdit::new("");
-            if let Some(n) = tree.get(id) {
+            let n = nodes.get(id);
+            let mut edit = content::new_edit(n.and_then(tree::Node::tag));
+            if let Some(n) = n.filter(|n| inputs::is_field(n)) {
                 inputs::configure(&mut edit, n);
             }
             edit
@@ -322,8 +392,9 @@ impl EffectUi {
     pub(crate) fn input_changed(&mut self, id: NodeId, tx: &mut Tx) {
         self.js.input_begin(id);
         if self.wants(id, Event::Input) {
-            let value = self.edit_text(id);
-            self.dispatch(id, Event::Input, Data::map([("value", Data::str(&value))]), tx);
+            let tag = self.tag_of(id);
+            let payload = self.edits.get(&id).map_or(Data::map([("value", Data::str(""))]), |e| content::input_payload(tag, e));
+            self.dispatch(id, Event::Input, payload, tx);
         }
         if self.js.input_end(id) {
             self.restore_value(id);
@@ -331,11 +402,10 @@ impl EffectUi {
     }
 
     fn restore_value(&mut self, id: NodeId) {
+        let tag = self.tag_of(id);
         let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
-        if let (Some(Data::Str(want)), Some(edit)) = (want, self.edits.get_mut(&id))
-            && edit.text != *want
-        {
-            edit.replace_text(want.to_string());
+        if let (Some(Data::Str(want)), Some(edit)) = (want, self.edits.get_mut(&id)) {
+            content::set_value(tag, edit, &want);
         }
     }
 
@@ -359,12 +429,14 @@ impl EffectUi {
             self.scrolls.borrow_mut().forget(id);
             self.images.borrow_mut().forget(id);
             self.placements.borrow_mut().forget(id);
+            self.content.forget(id);
         }
         for id in changes.values {
             // The user's newer text stands until the model answers it.
             if self.js.answering(id) {
                 continue;
             }
+            let tag = self.tag_of(id);
             let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
             let text = match want {
                 Some(Data::Str(s)) => s.to_string(),
@@ -372,27 +444,47 @@ impl EffectUi {
                 _ => String::new(),
             };
             let edit = self.edit_entry(id);
-            if edit.text != text {
-                edit.replace_text(text);
-            }
+            content::set_value(tag, edit, &text);
         }
+        let mut synced = changes.content;
+        synced.sort_unstable();
+        synced.dedup();
+        for id in synced {
+            content::sync(self, id);
+        }
+        // Editors keep their own selection (`content::sync`); fields take theirs here.
         for id in changes.edits {
             let tree = self.bridge.tree.borrow();
-            if let (Some(n), Some(edit)) = (tree.get(id), self.edits.get_mut(&id)) {
+            if let (Some(n), Some(edit)) = (tree.get(id).filter(|n| inputs::is_field(n)), self.edits.get_mut(&id)) {
                 inputs::configure(edit, n);
             }
         }
         for id in changes.selections {
-            let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Selection).cloned());
+            let want = self.bridge.tree.borrow().get(id).filter(|n| inputs::is_field(n)).and_then(|n| n.prop(Prop::Selection).cloned());
             if let Some(want) = want {
                 inputs::select(self.edit_entry(id), &want);
             }
         }
         let Some(tx) = tx else { return };
-        let requests = self.bridge.requests.take();
+        if let Some(a) = self.sys_attach.get() {
+            self.system.set_attach(a);
+        }
+        // Element requests run in the turn of the window that draws the element.
+        let here = tx.window_key().and_then(|k| self.system.windows.node_of(k));
+        let (calls, requests): (Vec<_>, Vec<_>) = self.bridge.requests.take().into_iter().partition(|r| matches!(r, requests::Request::Content(_)));
+        let (requests, elsewhere): (Vec<_>, Vec<_>) = {
+            let tree = self.bridge.tree.borrow();
+            requests.into_iter().partition(|r| r.node().and_then(|id| tree.window_of(id)) == here)
+        };
+        let mut waiting = elsewhere;
         if !requests.is_empty() {
-            let waiting = requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx);
-            self.bridge.requests.borrow_mut().splice(0..0, waiting);
+            waiting.extend(requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx));
+        }
+        self.bridge.requests.borrow_mut().splice(0..0, waiting);
+        for call in calls {
+            if let requests::Request::Content(call) = call {
+                content::run_call(self, call, tx);
+            }
         }
         for id in changes.focus {
             let key = self.bridge.tree.borrow().get(id).map(|n| key_of(n, id));
@@ -400,13 +492,14 @@ impl EffectUi {
                 tx.focus(key, true);
             }
         }
+        self.run_calls(tx);
         if let Some(wait) = self.js.next_wake() {
             tx.wake_after(wait);
         }
     }
 }
 
-fn error_card(message: &str, env: &Env) -> El {
+pub(crate) fn error_card(message: &str, env: &Env) -> El {
     let red = rune::color::hex("#e5484d").unwrap_or(rune::Color::BLACK);
     rune::col()
         .w_full()
@@ -484,13 +577,35 @@ pub fn spec(app: App) -> AppSpec<EffectUi> {
     AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), ..AppSpec::new(app.title, app.size, init, view) }
 }
 
-pub fn run(mut app: App) {
+/// The Rune app that runs `app`, with the hooks that bring app-level events (focus, close
+/// requests, power, opened links, displays, the menu bar) to it.
+pub fn app(mut app: App) -> rune::App<EffectUi> {
     let canvas = app.canvas.take();
-    let mut rune_app = rune::App::new(spec(app));
+    #[cfg(not(target_arch = "wasm32"))]
+    system_languages(&mut app.options);
+    let in_window_menus = app.options.in_window_menus;
+    let mut rune_app = install(rune::App::new(spec(app)), in_window_menus);
     if let Some(id) = canvas {
         rune_app = rune_app.canvas_id(id);
     }
-    rune_app.run();
+    rune_app
+}
+
+/// `Intl` and `navigator` follow the system's languages, unless the app chose a locale.
+#[cfg(not(target_arch = "wasm32"))]
+fn system_languages(options: &mut Options) {
+    if options.languages.is_empty() {
+        options.languages = rune_i18n::system_languages();
+    }
+    if options.locale == Options::default().locale
+        && let Some(first) = options.languages.first()
+    {
+        options.locale = first.clone();
+    }
+}
+
+pub fn run(app: App) {
+    self::app(app).run();
 }
 
 /// The app `rune_effect_build::bundle("app/main.ts", "app.js")` built into `OUT_DIR`, with its

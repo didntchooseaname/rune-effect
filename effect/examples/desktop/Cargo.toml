@@ -1,0 +1,28 @@
+[package]
+name = "example-desktop"
+description = "Windows, menus, a tray item and notifications from an Effect UI app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "desktop"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-effect.workspace = true
+
+# The web build (`bun run web desktop`) links the library as a cdylib.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune-effect-platform.workspace = true
+
+[build-dependencies]
+rune-effect-build = { path = "../../crates/rune-effect-build" }
+
+[lints]
+workspace = true

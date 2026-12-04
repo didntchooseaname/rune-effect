@@ -6,8 +6,10 @@ import type * as Component from "effect/ui/Component"
 import * as Renderer from "effect/ui/Renderer"
 import type * as View from "effect/ui/View"
 import { RuneNode } from "./internal/node.ts"
-import { answer, events as eventIds, props as propIds, tags as tagIds } from "./internal/protocol.ts"
+import { answer, calls, events as eventIds, props as propIds, tags as tagIds } from "./internal/protocol.ts"
 import { formEntries, formProps, type FormTree } from "./internal/formData.ts"
+import { type Fanout, type Session, sessionOf } from "./internal/session.ts"
+import { provideServices } from "./internal/services.ts"
 import { installed, type Transport } from "./internal/transport.ts"
 import * as Rune from "./Rune.ts"
 import * as RuneCommand from "./RuneCommand.ts"
@@ -22,13 +24,26 @@ const answerOf = (handled: boolean, prevented: boolean) =>
 
 const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k)
 
-export const makeHost = (transport: Transport): {
+const dispatchTo = (n: RuneNode, event: string, payload: unknown): number => {
+  const events = n.events
+  if (events === undefined || !has(events.handlers, event)) return 0
+  let prevented = events.options[event]?.preventDefault === "always"
+  const handled = events.dispatch(event, events.handlers[event]!, payload, (options) => {
+    if (options.preventDefault === true) prevented = true
+  })
+  return answerOf(handled, prevented)
+}
+
+const session = (transport: Transport): Session => sessionOf(transport, dispatchTo)
+
+/** A host drawing into `root`: the main window's root, or a `window` node of its own. */
+export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
   readonly host: Renderer.Host<RuneNode>
   readonly root: RuneNode
 } => {
-  let nextId = ROOT + 1
-  const root = new RuneNode(ROOT, "view")
-  const nodes = new Map<number, RuneNode>([[ROOT, root]])
+  const { newId, nodes } = session(transport)
+  const root = top ?? nodes.get(ROOT) ?? new RuneNode(ROOT, "view")
+  nodes.set(root.id, root)
   const removed = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
@@ -52,17 +67,6 @@ export const makeHost = (transport: Transport): {
     for (let c = n.first; c !== undefined; c = c.next) forget(c)
   }
 
-  transport.register((id, event, payload) => {
-    const n = nodes.get(id)
-    const events = n?.events
-    if (events === undefined || !has(events.handlers, event)) return 0
-    let prevented = events.options[event]?.preventDefault === "always"
-    const handled = events.dispatch(event, events.handlers[event]!, payload, (options) => {
-      if (options.preventDefault === true) prevented = true
-    })
-    return answerOf(handled, prevented)
-  })
-
   const setProp = (n: RuneNode, name: string, value: unknown) => {
     if (name === "hidden") n.hidden = value === true
     if (formProps.has(name)) {
@@ -82,12 +86,12 @@ export const makeHost = (transport: Transport): {
     createElement(tag) {
       const id = (tagIds as Record<string, number>)[tag]
       if (id === undefined) throw new Error(`<${tag}> is not a Rune element`)
-      const n = add(new RuneNode(nextId++, tag))
+      const n = add(new RuneNode(newId(), tag))
       transport.create(n.id, id)
       return n
     },
     createText(text) {
-      const n = add(new RuneNode(nextId++, undefined, "text"))
+      const n = add(new RuneNode(newId(), undefined, "text"))
       transport.createText(n.id, text)
       return n
     },
@@ -147,28 +151,21 @@ export const makeHost = (transport: Transport): {
   return { host, root }
 }
 
-const makeGlobalEvents = (transport: Transport): RuneSubscription.GlobalEvents => {
-  const listeners = new Map<string, Set<(payload: any, preventDefault: () => void) => void>>()
-  const last = new Map<string, any>()
-  transport.listen((event, payload) => {
-    if (event !== "keydown") last.set(event, { ...(payload as object), defaultPrevented: false })
-    let prevented = false
-    const preventDefault = () => {
-      prevented = true
-    }
-    for (const f of [...(listeners.get(event) ?? [])]) {
-      f({ ...(payload as object), defaultPrevented: prevented }, preventDefault)
-    }
-    return answerOf(false, prevented)
-  })
+/**
+ * The window-level events a root hears: all of them in the main window's root, and in a window
+ * of its own those of that window and of the app.
+ */
+const globalEvents = (events: Fanout, window: string | undefined): RuneSubscription.GlobalEvents => {
+  const mine = (payload: any) => window === undefined || payload?.window === undefined || payload.window === window
   return {
-    listen(event, listener) {
-      const set = listeners.get(event) ?? new Set()
-      set.add(listener)
-      listeners.set(event, set)
-      return () => void set.delete(listener)
-    },
-    last: (event) => last.get(event)
+    listen: (event, listener) =>
+      events.listen(event, (payload, preventDefault) => {
+        if (mine(payload)) listener(payload, preventDefault)
+      }),
+    last: (event) => {
+      const payload = events.last(event)
+      return payload !== undefined && mine(payload) ? payload : undefined
+    }
   }
 }
 
@@ -181,11 +178,11 @@ const runeTree: FormTree<RuneNode> = {
   prop: (n, name) => n.fields?.[name]
 }
 
-const makeContext = (transport: Transport): {
+const makeContext = (transport: Transport, window?: { readonly key: string; readonly node: RuneNode } | undefined): {
   readonly context: Context.Context<Renderer.Renderer | Rune.Host>
   readonly root: RuneNode
 } => {
-  const { host, root } = makeHost(transport)
+  const { host, root } = makeHost(transport, window?.node)
   const context = Context.make(Renderer.Renderer, { host }).pipe(
     Context.add(Rune.Host, {
       quit: () => transport.quit(),
@@ -205,10 +202,14 @@ const makeContext = (transport: Transport): {
           node.id,
           act._tag,
           act._tag === "scrollPage" ? act.pages : act._tag === "selectText" ? [act.start, act.end] : act
-        )
+        ),
+      call: (op, args) => transport.call((calls as Record<string, number>)[op] ?? -1, args),
+      window: window?.key ?? "main",
+      content: (op, node, args) => transport.content(op, node?.id ?? -1, args)
     }),
-    Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport)),
-    Context.add(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody)
+    Context.add(RuneSubscription.GlobalEvents, globalEvents(session(transport).events, window?.key)),
+    Context.add(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody),
+    provideServices
   )
   return { context, root }
 }
@@ -256,6 +257,87 @@ export const mountEffect = <
       context
     )
   }) as any
+
+export interface WindowMountOptions<V extends View.Elements, RF, Events> extends MountOptions<V, RF, Events> {
+  /** The window's key (`main` names the app's first window) and options. */
+  readonly window: Rune.WindowOptions & { readonly key: string }
+}
+
+/**
+ * Opens a window of its own and mounts `component` in it for the life of the current Scope:
+ * closing the Scope closes the window. Its `window` events (`RuneWindow.onEvent`) and keys reach
+ * this root's Subscriptions.
+ */
+export const mountWindowEffect = <
+  Name extends string,
+  Props,
+  Model,
+  Msg,
+  Events,
+  R,
+  V extends View.Elements,
+  RF = never,
+  RP = never
+>(
+  component: Component.Members<Name, Props, Model, Msg, Events, R, V, any>,
+  props: Component.PropsInput<Props, never, RP>,
+  options: WindowMountOptions<V, RF, Events>
+): Effect.Effect<Renderer.Root<Model, Msg, Props>, never, Exclude<R | RF | RP, Rune.Host> | Scope.Scope> =>
+  Effect.suspend(() => {
+    const transport = options.transport ?? defaultTransport()
+    const { events, newId, nodes } = session(transport)
+    const { key, ...windowOptions } = options.window
+    const node = new RuneNode(newId(), "window")
+    nodes.set(node.id, node)
+    transport.create(node.id, tagIds.window)
+    transport.prop(node.id, propIds.id, key)
+    transport.prop(node.id, propIds.window, windowOptions)
+    node.events = {
+      handlers: { window: true },
+      options: {},
+      dispatch: (_event: string, _handler: unknown, payload: unknown) => {
+        events.fire("window", payload)
+        return true
+      }
+    } as unknown as RuneNode["events"]
+    transport.events(node.id, 1 << eventIds.window)
+    transport.insert(ROOT, node.id, -1)
+    transport.commit()
+    const { context, root } = makeContext(transport, { key, node })
+    const { transport: _, window: __, ...mountOptions } = options
+    return Effect.provideContext(
+      Effect.tap(
+        Renderer.mount(component as any, props as any, root, mountOptions as any),
+        () =>
+          Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              nodes.delete(node.id)
+              transport.remove(node.id)
+              transport.commit()
+            })
+          )
+      ),
+      context
+    )
+  }) as any
+
+/** A Layer that keeps `component` mounted in a window of its own while it is alive. */
+export const mountWindow = <
+  Name extends string,
+  Props,
+  Model,
+  Msg,
+  Events,
+  R,
+  V extends View.Elements,
+  RF = never,
+  RP = never
+>(
+  component: Component.Members<Name, Props, Model, Msg, Events, R, V, any>,
+  props: Component.PropsInput<Props, never, RP>,
+  options: WindowMountOptions<V, RF, Events>
+): Layer.Layer<never, never, Exclude<R | RF | RP, Rune.Host>> =>
+  Layer.effectDiscard(mountWindowEffect(component, props, options)) as any
 
 /** A Layer that keeps `component` mounted while it is alive. */
 export const mount = <

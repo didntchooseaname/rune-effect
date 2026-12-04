@@ -2,6 +2,7 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { Button, Checkbox, Collapsible, Dialog, Meter, Popover, Progress, RadioGroup, Separator, Slider, Switch, Tabs, Tooltip } from "@effect/ui-rune-kit"
+import { Content } from "./Content.ts"
 import { Data } from "./Data.ts"
 import { Dates } from "./Dates.ts"
 import { Forms } from "./Forms.ts"
@@ -31,7 +32,7 @@ const GalleryMessage = UiSchema.TaggedEnum({
 })
 type GalleryMessage = typeof GalleryMessage.Type
 
-const pages = ["general", "audio", "about", "groups", "forms", "pickers", "dates", "menus", "data", "layout", "overlays", "surface"]
+const pages = ["general", "audio", "about", "groups", "forms", "pickers", "dates", "menus", "data", "layout", "overlays", "content", "surface"]
 const tabs = pages.map((value) => ({ value }))
 const sizes = ["small", "medium", "large"].map((value) => ({ value }))
 
@@ -189,6 +190,7 @@ export const Gallery = Rune.component({
                 model.page === "data" && Data(h, {}),
                 model.page === "layout" && Layout(h, {}),
                 model.page === "overlays" && Overlays(h, {}),
+                model.page === "content" && Content(h, {}),
                 model.page === "surface" && Surface(h, {}),
                 model.page === "about" &&
                   card(h, "ABOUT").children(

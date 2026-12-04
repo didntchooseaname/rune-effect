@@ -231,6 +231,17 @@ impl Completer {
             let _ = resolve.call1(&JsValue::UNDEFINED, &to_js(&value));
         }
     }
+
+    pub(crate) fn settle(mut self, outcome: Result<Data, String>) {
+        match outcome {
+            Ok(value) => self.resolve(value),
+            Err(message) => {
+                if let Some((_, reject)) = self.settle.take() {
+                    let _ = reject.call1(&JsValue::UNDEFINED, &js_sys::Error::new(&message));
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Completer {
@@ -335,6 +346,14 @@ pub fn effect_measure(id: f64) -> Promise {
 }
 
 #[wasm_bindgen]
+pub fn effect_content(op: String, id: f64, args: JsValue) -> Promise {
+    let (promise, done) = Completer::promise();
+    with(|b| b.content(op, id, from_js(&args, 0), done));
+    wake();
+    promise
+}
+
+#[wasm_bindgen]
 pub fn effect_scroll_to(id: f64, x: f64, y: f64, smooth: bool) {
     with(|b| b.scroll_to(id, x, y, smooth));
     wake();
@@ -366,4 +385,12 @@ pub fn effect_open_url(url: String) {
 #[wasm_bindgen]
 pub fn effect_announce(text: String, assertive: bool) {
     request(Request::Announce(text, assertive));
+}
+
+#[wasm_bindgen]
+pub fn effect_call(op: u32, args: JsValue) -> Promise {
+    let (promise, done) = Completer::promise();
+    with(|b| b.call(op, from_js(&args, 0), done));
+    wake();
+    promise
 }

@@ -1,0 +1,72 @@
+use std::path::PathBuf;
+
+use rune::{ClipboardContent, ClipboardImage, DragItem, DragOutcome, El, Tx};
+use rune_effect_js::Data;
+
+use super::{Failure, strings, text};
+use crate::protocol::{Event, Prop};
+use crate::tree::{Node, NodeId};
+use crate::{EffectUi, HostState};
+
+/// What `clipboardWrite` puts on the clipboard: `text`, `html`, `png` bytes and `files`.
+pub(crate) fn content(args: &Data) -> Result<ClipboardContent, Failure> {
+    let mut c = ClipboardContent::new(text(args, "text").unwrap_or_default());
+    if let Some(html) = text(args, "html") {
+        c = c.with_html(html);
+    }
+    match args.get("png") {
+        Some(Data::Bytes(png)) => {
+            let image = ClipboardImage::from_png(png.clone()).ok_or_else(|| Failure::Failed("the image isn't a PNG".into()))?;
+            c = c.with_image(image);
+        }
+        None | Some(Data::Nil) => {}
+        Some(other) => return Err(Failure::Failed(format!("`png` must be bytes, got {}", other.kind()))),
+    }
+    let files = strings(args, "files");
+    if !files.is_empty() {
+        c = c.with_files(files.into_iter().map(PathBuf::from));
+    }
+    Ok(c)
+}
+
+pub(crate) fn data(c: &ClipboardContent) -> Data {
+    let mut fields = vec![("text", Data::str(c.text()))];
+    if let Some(html) = c.html() {
+        fields.push(("html", Data::str(html)));
+    }
+    if let Some(image) = c.image() {
+        let (w, h) = image.size();
+        fields.push(("png", Data::Bytes(image.png().into())));
+        fields.push(("width", Data::Num(w.into())));
+        fields.push(("height", Data::Num(h.into())));
+    }
+    fields.push(("files", Data::List(c.files().iter().map(|p| Data::str(&p.to_string_lossy())).collect())));
+    fields.push(("types", Data::List(c.offered_types().iter().map(|t| Data::str(t)).collect())));
+    Data::map(fields)
+}
+
+fn outcome(o: DragOutcome) -> &'static str {
+    match o {
+        DragOutcome::Copied => "copied",
+        DragOutcome::Moved => "moved",
+        DragOutcome::Linked => "linked",
+        _ => "cancelled",
+    }
+}
+
+/// An element with `dragFiles` drags those files out to other apps.
+pub(crate) fn drag_out<S: HostState>(mut e: El, id: NodeId, n: &Node) -> El {
+    let Some(Data::List(paths)) = n.prop(Prop::DragFiles) else { return e };
+    let paths: Vec<PathBuf> = paths.iter().filter_map(|p| p.as_str().map(PathBuf::from)).collect();
+    if paths.is_empty() {
+        return e;
+    }
+    e = e.drag_out(move |_: &S| Some(paths.iter().cloned().fold(DragItem::new(), DragItem::file)));
+    if n.events & Event::DragOut.bit() != 0 {
+        e = e.on_drag_end(move |s: &mut S, o: DragOutcome, tx: &mut Tx| {
+            let ui: &mut EffectUi = s.effect_ui_mut();
+            ui.dispatch(id, Event::DragOut, Data::map([("outcome", Data::str(outcome(o)))]), tx);
+        });
+    }
+    e
+}

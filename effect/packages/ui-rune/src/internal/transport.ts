@@ -1,3 +1,5 @@
+import { type CallName, calls } from "./protocol.ts"
+
 export interface Transport {
   create(id: number, tag: number): void
   createText(id: number, text: string): void
@@ -25,6 +27,10 @@ export interface Transport {
   scrollTo(id: number, x: number, y: number, smooth: boolean): void
   /** Asks the element to scroll, take focus or select: `action` names it, `arg` holds its options. */
   act(id: number, action: string, arg: unknown): void
+  /** Asks a host service (`calls` in the protocol); answers `{ ok }` or `{ error, message }`. */
+  call(op: number, args: unknown): Promise<unknown>
+  /** A content call (`RuneContent`) about node `id`, or none with -1; rejects with why it failed. */
+  content(op: string, id: number, args: unknown): Promise<unknown>
 }
 
 export interface Rect {
@@ -43,6 +49,17 @@ export const install = (transport: Transport): void => {
 
 export type Op = readonly [name: keyof Transport, ...args: ReadonlyArray<unknown>]
 
+/** A service answer that fails; plain values succeed. */
+export const failure = (error: "unsupported" | "denied" | "failed", message: string) => ({ "~failure": { error, message } })
+
+/** The wire form of a fake answer. */
+export const answerOf = (answer: unknown): unknown => {
+  const failed = (answer as { readonly "~failure"?: unknown } | undefined)?.["~failure"]
+  return failed === undefined ? { ok: answer } : failed
+}
+
+const callNames = Object.fromEntries(Object.entries(calls).map(([k, v]) => [v, k])) as Record<number, CallName>
+
 export const recording = () => {
   const ops: Array<Op> = []
   let dispatch: ((id: number, event: string, payload: unknown) => number) | undefined
@@ -50,6 +67,8 @@ export const recording = () => {
   const rects = new Map<number, Rect>()
   let clipboard = ""
   let clipboardFailure: string | undefined
+  const answers = new Map<CallName, (args: any) => unknown>()
+  let contentAnswer: (op: string, id: number, args: unknown) => unknown = () => undefined
   const record = (name: keyof Transport) => (...args: ReadonlyArray<unknown>) => {
     ops.push([name, ...args])
   }
@@ -89,7 +108,26 @@ export const recording = () => {
       global = f
     },
     scrollTo: record("scrollTo"),
-    act: record("act")
+    act: record("act"),
+    call(op, args) {
+      const name = callNames[op]!
+      ops.push(["call", name, args])
+      const answer = answers.get(name)
+      if (answer === undefined) return Promise.resolve({ error: "unsupported", message: `no answer for ${name}` })
+      try {
+        return Promise.resolve(answerOf(answer(args)))
+      } catch (e) {
+        return Promise.resolve({ error: "failed", message: e instanceof Error ? e.message : String(e) })
+      }
+    },
+    content(op, id, args) {
+      ops.push(["content", op, id, args])
+      try {
+        return Promise.resolve(contentAnswer(op, id, args))
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
   }
   return {
     transport,
@@ -97,12 +135,18 @@ export const recording = () => {
     send: (id: number, event: string, payload: unknown = {}): number => dispatch?.(id, event, payload) ?? 0,
     emit: (event: string, payload: unknown = {}): number => global?.(event, payload) ?? 0,
     setRect: (id: number, rect: Rect) => void rects.set(id, rect),
+    /** Answers the service call `name` (a value, or `failure(...)`); unanswered calls are unsupported. */
+    answer: (name: CallName, f: (args: any) => unknown) => void answers.set(name, f),
     /** Sets what the clipboard holds, or with `{ failure }` makes reading it fail. */
     setClipboard: (content: string | { readonly failure: string }) => {
       if (typeof content === "string") {
         clipboard = content
         clipboardFailure = undefined
       } else clipboardFailure = content.failure
+    },
+    /** Answers content calls; a throw rejects the call. */
+    setContent: (f: (op: string, id: number, args: unknown) => unknown) => {
+      contentAnswer = f
     }
   }
 }

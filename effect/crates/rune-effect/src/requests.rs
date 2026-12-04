@@ -19,6 +19,20 @@ pub(crate) enum Request {
     Quit,
     ScrollTo(NodeId, f32, f32, bool),
     Act(NodeId, Act),
+    /// Run by `content::run_call`, with the host's state.
+    Content(crate::content::Call),
+}
+
+impl Request {
+    /// The element a request acts on, if any.
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        match self {
+            Request::Focus(id) | Request::ScrollIntoView(id) | Request::Measure(id, _) | Request::ScrollTo(id, ..) | Request::Act(id, _) => {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Tx calls that need the app's state type, picked when `view::<S>` first runs.
@@ -92,6 +106,7 @@ pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static A
                     acts::run(act, k, tx);
                 }
             }
+            Request::Content(call) => waiting.push(Request::Content(call)),
         }
     }
     waiting

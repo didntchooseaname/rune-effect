@@ -50,6 +50,8 @@ pub struct Changes {
     pub edits: Vec<NodeId>,
     /// Fields whose `selection` changed.
     pub selections: Vec<NodeId>,
+    /// Content elements created or whose props changed (`content::sync`).
+    pub content: Vec<NodeId>,
 }
 
 #[derive(Debug)]
@@ -58,6 +60,7 @@ pub struct Tree {
     clock: u64,
     detached: HashSet<NodeId>,
     layered: BTreeSet<NodeId>,
+    windows: BTreeSet<NodeId>,
     dirty: bool,
     changes: Changes,
     pub warnings: Vec<String>,
@@ -72,6 +75,7 @@ impl Default for Tree {
             clock: 1,
             detached: HashSet::new(),
             layered: BTreeSet::new(),
+            windows: BTreeSet::new(),
             dirty: true,
             changes: Changes::default(),
             warnings: Vec::new(),
@@ -121,6 +125,12 @@ impl Tree {
 
     pub fn create(&mut self, id: NodeId, tag: Tag) {
         self.insert_node(id, Node::new(Kind::Element(tag)));
+        if tag == Tag::Window {
+            self.windows.insert(id);
+        }
+        if crate::content::is_content(tag) {
+            self.changes.content.push(id);
+        }
     }
 
     pub fn create_text(&mut self, id: NodeId, text: String) {
@@ -144,6 +154,9 @@ impl Tree {
 
     pub fn set_prop(&mut self, id: NodeId, prop: Prop, value: Data) {
         let Some(n) = self.nodes.get_mut(&id) else { return self.warn(format!("setProp on unknown node {id}")) };
+        if n.tag().is_some_and(crate::content::is_content) {
+            self.changes.content.push(id);
+        }
         let i = n.props.binary_search_by_key(&prop, |(k, _)| *k);
         let changed = match (i, &value) {
             (Ok(i), Data::Nil) => {
@@ -246,6 +259,7 @@ impl Tree {
                 stack.extend(n.children);
                 self.changes.freed.push(id);
                 self.layered.remove(&id);
+                self.windows.remove(&id);
             }
         }
     }
@@ -256,6 +270,25 @@ impl Tree {
 
     pub fn is_layered(&self, id: NodeId) -> bool {
         self.layered.contains(&id)
+    }
+
+    /// `window` elements, which draw in windows of their own.
+    pub fn windows(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.windows.iter().copied()
+    }
+
+    pub fn is_window(&self, id: NodeId) -> bool {
+        self.windows.contains(&id)
+    }
+
+    /// The `window` element `id` draws in (itself included), or `None` for the main window.
+    pub fn window_of(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            if self.windows.contains(&id) {
+                return Some(id);
+            }
+            id = self.nodes.get(&id)?.parent?;
+        }
     }
 
     /// Whether `id` hangs from the root (not removed).
@@ -288,10 +321,11 @@ impl Tree {
         }
     }
 
-    /// Whether the element keyed `key` (its `id` prop, or `ru<node id>` without one) is an input.
+    /// Whether the element keyed `key` (its `id` prop, or `ru<node id>` without one) is an input
+    /// or an editor.
     pub fn is_input(&self, key: &str) -> bool {
         let unkeyed = key.strip_prefix("ru").and_then(|n| n.parse::<NodeId>().ok()).and_then(|id| self.nodes.get(&id));
-        let input = |n: &Node| matches!(n.tag(), Some(Tag::Input | Tag::Textarea));
+        let input = |n: &Node| n.tag().is_some_and(|t| matches!(t, Tag::Input | Tag::Textarea) || crate::content::is_editor(t));
         if let Some(n) = unkeyed.filter(|n| n.prop(Prop::Id).is_none()) {
             return input(n);
         }

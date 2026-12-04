@@ -4,7 +4,11 @@ import type * as Component from "effect/ui/Component"
 import type * as Renderer from "effect/ui/Renderer"
 import type * as View from "effect/ui/View"
 import { props as propIds, tags as tagIds } from "../internal/protocol.ts"
+import type { CallName } from "../internal/protocol.ts"
 import { type Op, recording, type Rect } from "../internal/transport.ts"
+
+/** A host service answer that fails with `reason` (`unsupported` is `Unsupported`). */
+export { failure } from "../internal/transport.ts"
 import type * as Rune from "../Rune.ts"
 import * as RuneHost from "../RuneHost.ts"
 
@@ -36,6 +40,12 @@ export interface Harness<Model, Msg> {
   /** Sends an element event (as Rune would) to the node with this node id. */
   readonly emitTo: (node: number, event: string, payload?: object) => Effect.Effect<number>
   readonly setRect: (id: string, rect: Rect) => void
+  /** Answers host service `name` with a value, or `failure(...)`; unanswered ones are unsupported. */
+  readonly answer: (name: CallName, f: (args: any) => unknown) => void
+  /** The service calls the app made, as `[name, args]`. */
+  readonly serviceCalls: () => ReadonlyArray<readonly [CallName, unknown]>
+  /** Answers `RuneContent` calls, by op, node id and args; a throw rejects the call. */
+  readonly answerContent: (answer: (op: string, node: number, args: unknown) => unknown) => void
   readonly settle: Effect.Effect<void>
 }
 
@@ -147,6 +157,10 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
         const id = find(key)
         if (id !== undefined) rec.setRect(id, rect)
       },
+      answer: rec.answer,
+      serviceCalls: () =>
+        rec.ops.filter((op) => op[0] === "call").map((op) => [op[1] as CallName, op[2]] as const),
+      answerContent: rec.setContent,
       settle
     }
     return harness

@@ -2,9 +2,20 @@ import * as Context from "effect/Context"
 import * as Component from "effect/ui/Component"
 import * as Renderer from "effect/ui/Renderer"
 import * as View from "effect/ui/View"
+import {
+  type ContentEvents,
+  type ContentLayoutTag,
+  contentLayoutTags,
+  type ContentStyleMap,
+  type ContentVoidTag,
+  contentVoidTags
+} from "./internal/content.ts"
 import type { RuneNode } from "./internal/node.ts"
+import type { CallName } from "./internal/protocol.ts"
 
+export type * from "./internal/content.ts"
 export type { RuneNode } from "./internal/node.ts"
+export { contentLayoutTags, contentVoidTags }
 
 export type Size = number | "full" | "fit" | `${number}%`
 
@@ -452,8 +463,11 @@ export interface Style {
   readonly pressTransition?: Curve | readonly [Curve, Curve] | undefined
   /** `true` springs scale changes with a bounce, or the bounce of a half-second spring (0 to 1). */
   readonly bounce?: boolean | number | undefined
-  /** `"spin:<secs>"`, `"slide:<secs>:<dx>:<dy>"`, `"blink:<secs>:<low>"` or `"pulse:<secs>:<low>:<high>"`. */
-  readonly loop?: string | undefined
+  /**
+   * A motion loop: `"spin:<secs>"`, `"slide:<secs>:<dx>:<dy>"`, `"blink:<secs>:<low>"` or
+   * `"pulse:<secs>:<low>:<high>"`. On a `video` or `audio`, `true` loops playback.
+   */
+  readonly loop?: string | boolean | undefined
   readonly loopTimes?: number | undefined
   /** Flies from the element with the same `matched` id that leaves as this one comes. */
   readonly matched?: string | undefined
@@ -479,6 +493,42 @@ export interface Style {
   readonly selectionColor?: Color | undefined
   readonly caretColor?: Color | undefined
   readonly caretBlink?: boolean | undefined
+  /** Files a drag starting on this element carries out to other apps (`dragout` tells how it ended). */
+  readonly dragFiles?: ReadonlyArray<string> | undefined
+}
+
+/** A native window's options: a `window` element's `window` style, or `RuneWindow.update`. */
+export interface WindowOptions {
+  readonly title?: string | undefined
+  /** The content size in points. */
+  readonly width?: number | undefined
+  readonly height?: number | undefined
+  readonly minWidth?: number | undefined
+  readonly minHeight?: number | undefined
+  readonly maxWidth?: number | undefined
+  readonly maxHeight?: number | undefined
+  /** The window's top-left in desktop points; centered without. */
+  readonly x?: number | undefined
+  readonly y?: number | undefined
+  readonly alwaysOnTop?: boolean | undefined
+  readonly fullScreen?: boolean | undefined
+  readonly maximized?: boolean | undefined
+  /** Set at open only. */
+  readonly resizable?: boolean | undefined
+  /** The system's frame and window controls; set at open only. */
+  readonly decorations?: boolean | undefined
+  /** A see-through window; set at open only. */
+  readonly transparent?: boolean | undefined
+  /** The system material behind the content (Windows 11: Mica and Acrylic; macOS: blur). */
+  readonly backdrop?: "none" | "mica" | "micaAlt" | "acrylic" | "blur" | undefined
+  readonly colorScheme?: "system" | "light" | "dark" | undefined
+  /** Keeps the display awake while the window shows. */
+  readonly keepAwake?: boolean | undefined
+}
+
+export interface WindowStyle extends Style {
+  /** Draws this element's children in a native window of their own while it is shown. */
+  readonly window?: WindowOptions | undefined
 }
 
 export interface TextStyle extends Style {
@@ -571,6 +621,7 @@ export interface InputStyle extends TextStyle {
   readonly revealed?: boolean | undefined
   /** The most characters it takes. */
   readonly maxLength?: number | undefined
+  /** Underlines misspelled words; the field's menu offers suggestions. */
   readonly spellcheck?: boolean | undefined
   /** The software keyboard it asks for. */
   readonly inputMode?: "text" | "email" | "url" | "search" | "numeric" | "decimal" | "tel" | "none" | undefined
@@ -642,7 +693,7 @@ export interface ShapeStyle extends Style {
   readonly trim?: number | readonly [number, number] | undefined
 }
 
-export interface TagStyleMap {
+export interface TagStyleMap extends ContentStyleMap {
   readonly view: Style
   readonly row: Style
   readonly col: Style
@@ -655,6 +706,7 @@ export interface TagStyleMap {
   readonly image: ImageStyle
   readonly icon: IconStyle
   readonly shape: ShapeStyle
+  readonly window: WindowStyle
 }
 
 export interface PressPayload {}
@@ -763,6 +815,36 @@ export interface PointerMovePayload {
   readonly pressing: boolean
 }
 
+/** What happened to a window: its `window` element hears it, and the main window's listeners. */
+export type WindowEventPayload =
+  & { readonly window: string }
+  & (
+    | { readonly type: "resize"; readonly width: number; readonly height: number }
+    | { readonly type: "scale"; readonly scale: number }
+    | { readonly type: "focus"; readonly focused: boolean }
+    | ({ readonly type: "placement" } & WindowPlacement)
+    /** The person asked to close it; `preventDefault` keeps it open. */
+    | { readonly type: "closerequest" }
+    | { readonly type: "close" }
+  )
+
+/** Where a window is: its top-left and content size in points, on a display of `scale`. */
+export interface WindowPlacement {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly scale: number
+  readonly maximized: boolean
+  readonly minimized: boolean
+  readonly fullScreen: boolean
+}
+
+/** How a drag out of the app ended. */
+export interface DragOutPayload {
+  readonly outcome: "copied" | "moved" | "linked" | "cancelled"
+}
+
 /** Focus came into the element or what it holds (`inside`), or left them. */
 export interface FocusWithinPayload {
   readonly inside: boolean
@@ -810,6 +892,7 @@ export interface Events {
   readonly drop: DropPayload
   readonly drophover: DropHoverPayload
   readonly place: PlacePayload
+  readonly dragout: DragOutPayload
   readonly paste: PastePayload
   readonly action: ActionPayload
   /** The text selection changed inside the element. */
@@ -825,6 +908,8 @@ export type EventsOf<K extends string> = K extends "input" ? FieldEvents & { rea
   : K extends "textarea" ? FieldEvents
   : K extends "image" ? Events & { readonly load: LoadPayload }
   : K extends "span" ? { readonly press: PressPayload }
+  : K extends "window" ? Events & { readonly window: WindowEventPayload }
+  : K extends keyof ContentEvents ? Omit<Events, keyof ContentEvents[K]> & ContentEvents[K]
   : Events
 
 export interface Rect {
@@ -852,6 +937,12 @@ export class Host extends Context.Service<Host, {
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
   /** Asks `node` to scroll, take focus or select (see `RuneCommand.act`). */
   readonly act: (node: RuneNode, act: Act) => void
+  /** Asks a host service; answers `{ ok }` or `{ error, message }`. */
+  readonly call: (op: CallName, args: unknown) => Promise<unknown>
+  /** The key of the window this root draws in: `main`, or a window of its own. */
+  readonly window: string
+  /** A `RuneContent` call (`seek`, `format`, `find`...), about `node` or none; rejects with why it failed. */
+  readonly content: (op: string, node: RuneNode | undefined, args: unknown) => Promise<unknown>
 }>()("@effect/ui-rune/Rune/Host") {}
 
 /** What `RuneCommand.act` asks of an element. */
@@ -929,7 +1020,10 @@ export class VoidElement<
     return this.prop("focused", focused) as any
   }
 
-  value(this: VoidElement<Msg, R, E, Node, "input" | "textarea", Options>, value: string): this {
+  value(
+    this: VoidElement<Msg, R, E, Node, "input" | "textarea" | "codeEditor" | "richText" | "colorPicker", Options>,
+    value: string
+  ): this {
     return this.prop("value", value) as any
   }
 
@@ -981,24 +1075,24 @@ export class TextElement<
   }
 }
 
-export const layoutTags = ["view", "row", "col", "scroll"] as const
+export const layoutTags = ["view", "row", "col", "scroll", "window"] as const
 export const textParents = ["text", "span"] as const
 export const voidTags = ["input", "textarea", "spacer", "image", "icon", "shape"] as const
 
 export type LayoutTag = typeof layoutTags[number]
 export type TextParentTag = typeof textParents[number]
 export type VoidTag = typeof voidTags[number]
-export type TagName = LayoutTag | TextParentTag | VoidTag
+export type TagName = LayoutTag | TextParentTag | VoidTag | ContentVoidTag | ContentLayoutTag
 
 export type Tags<Msg> =
   & {
-    readonly [K in LayoutTag]: View.Shorthand<LayoutElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>>
+    readonly [K in LayoutTag | ContentLayoutTag]: View.Shorthand<LayoutElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>>
   }
   & {
     readonly [K in TextParentTag]: View.Shorthand<TextElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>>
   }
   & {
-    readonly [K in VoidTag]: VoidElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>
+    readonly [K in VoidTag | ContentVoidTag]: VoidElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>
   }
 
 export interface Elements extends View.Elements {
@@ -1017,6 +1111,8 @@ const makeTags = (): Readonly<Record<string, VoidElement<any, any, any, any, any
   for (const tag of layoutTags) out[tag] = View.shorthand(new LayoutElement(tag))
   for (const tag of textParents) out[tag] = View.shorthand(new TextElement(tag))
   for (const tag of voidTags) out[tag] = new VoidElement(tag)
+  for (const tag of contentLayoutTags) out[tag] = View.shorthand(new LayoutElement(tag))
+  for (const tag of contentVoidTags) out[tag] = new VoidElement(tag)
   return out
 }
 

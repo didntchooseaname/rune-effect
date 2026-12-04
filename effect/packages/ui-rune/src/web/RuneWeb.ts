@@ -33,6 +33,8 @@ export interface Exports {
   readonly effect_open_url: (url: string) => void
   readonly effect_announce: (text: string, assertive: boolean) => void
   readonly effect_act: (id: number, action: string, arg: unknown) => void
+  readonly effect_call: (op: number, args: unknown) => Promise<unknown>
+  readonly effect_content: (op: string, id: number, args: unknown) => Promise<unknown>
 }
 
 /** An app's initialized wasm-bindgen module: the transport and the app's own `start`. */
@@ -69,7 +71,9 @@ export const transport = (wasm: Exports): Transport => ({
   openUrl: (url) => wasm.effect_open_url(url),
   announce: (text, assertive) => wasm.effect_announce(text, assertive),
   act: (id, action, arg) => wasm.effect_act(id, action, arg),
-  listen: (listener) => wasm.effect_listen(listener)
+  listen: (listener) => wasm.effect_listen(listener),
+  call: (op, args) => wasm.effect_call(op, args),
+  content: (op, id, args) => wasm.effect_content(op, id, args)
 })
 
 /**

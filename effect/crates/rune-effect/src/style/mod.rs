@@ -100,6 +100,9 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
     if matches!(v, Data::Nil) {
         return Ok(());
     }
+    if let Some(checked) = crate::content::check(prop, v) {
+        return checked;
+    }
     let checked = element(prop, v)
         .or_else(|| layout::check(prop, v))
         .or_else(|| paint::check(prop, v))
@@ -131,6 +134,11 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         },
         Prop::Id | Prop::Placeholder | Prop::Value | Prop::Name | Prop::Form => string(prop, v),
         Prop::Layer | Prop::Secure | Prop::Focused | Prop::Hidden => flag(prop, v),
+        Prop::Window => crate::system::windows::check(v),
+        Prop::DragFiles => match v {
+            Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
+            _ => bad(prop, v, "a list of file paths"),
+        },
         Prop::Paths => crate::shapes::check_paths(v),
         Prop::ViewBox => match values::nums::<2>(v).or_else(|| v.as_f32().map(|n| [n, n])) {
             Some([w, h]) if w > 0.0 && h > 0.0 => Ok(()),

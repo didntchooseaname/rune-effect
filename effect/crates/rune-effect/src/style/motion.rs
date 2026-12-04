@@ -65,9 +65,11 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Str(s) => values::spring(s).map(|_| ()),
             v => bad(prop, v, "a spring such as \"0.35:0.1\" (seconds, bounce)"),
         },
-        Prop::Loop => match v.as_str() {
-            Some(s) => looping(s).map(|_| ()),
-            None => bad(prop, v, "a loop such as \"spin:1\""),
+        // A boolean loops a `video` or `audio` element (`content`), a string is a motion loop.
+        Prop::Loop => match v {
+            Data::Bool(_) => Ok(()),
+            Data::Str(s) => looping(s).map(|_| ()),
+            v => bad(prop, v, "a boolean (media) or a loop such as \"spin:1\""),
         },
         Prop::Bounce => match v {
             Data::Bool(_) => Ok(()),

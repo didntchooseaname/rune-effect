@@ -51,6 +51,11 @@ pub(crate) fn grow(e: El, n: &Node, key: &str) -> El {
     outer
 }
 
+/// Whether the node is an `input` or a `textarea`, whose `TextEdit` this module sets up.
+pub(crate) fn is_field(n: &Node) -> bool {
+    matches!(n.tag(), Some(Tag::Input | Tag::Textarea))
+}
+
 /// Sets what a node's props ask of its `TextEdit`: one line or several, masked, shown.
 pub(crate) fn configure(edit: &mut TextEdit, n: &Node) {
     edit.set_single_line(n.tag() != Some(Tag::Textarea));
