@@ -136,7 +136,8 @@ export const SortableList = Rune.component({
     }
     const item = p.part(targets, (b, id: string) => {
       index(id)
-      const el = b.style({ role: "listitem" })
+      // Rune runs the drag and reports a move once past the slop, then each row it crosses.
+      const el = b.style({ role: "listitem", ...(disabled ? {} : { gesture: { axis: horizontal ? "x" : "y", unit: true, slop: DRAG_SLOP } }) })
       return disabled ? el : el.on("drag", (d) =>
         SortableListMessage.Dragged({
           id,

@@ -53,6 +53,7 @@ describe("Slider with two thumbs", () => {
       expect(t.prop("band-thumb-1", "range")).toEqual([60, 0, 100])
       expect(t.prop("spacer", "w")).toBe("20%")
       expect(t.prop("fill", "w")).toBe("40%")
+      expect(t.prop("band-control", "gesture")).toEqual({ axis: "x", steps: 10 })
     }).pipe(Effect.scoped))
 
   it.effect("drags the nearest thumb, pushing the other along", () =>

@@ -5,6 +5,8 @@ export interface Transport {
   createText(id: number, text: string): void
   setText(id: number, text: string): void
   prop(id: number, prop: number, value: unknown): void
+  /** Sets a live prop (`liveProps`): once bound it moves without a rebuild. */
+  live(id: number, prop: number, value: unknown): void
   propNamed(id: number, name: string, value: unknown): void
   events(id: number, mask: number): void
   insert(parent: number, id: number, before: number): void
@@ -24,6 +26,11 @@ export interface Transport {
   announce(text: string, assertive: boolean): void
   listen(listener: (event: string, payload: unknown) => number): void
   scrollTo(id: number, x: number, y: number, smooth: boolean): void
+  /**
+   * Scrolls the virtual list `id` to item `index` (its end for -1), placed by `align` (`start`,
+   * `center`, `end` or `nearest`), whether or not that item is drawn.
+   */
+  scrollToItem(id: number, index: number, align: string, smooth: boolean): void
   /** Asks a host service (`calls` in the protocol); answers `{ ok }` or `{ error, message }`. */
   call(op: number, args: unknown): Promise<unknown>
   /** A content call (`RuneContent`) about node `id`, or none with -1; rejects with why it failed. */
@@ -74,6 +81,7 @@ export const recording = () => {
     createText: record("createText"),
     setText: record("setText"),
     prop: record("prop"),
+    live: record("live"),
     propNamed: record("propNamed"),
     events: record("events"),
     insert: record("insert"),
@@ -105,6 +113,7 @@ export const recording = () => {
       global = f
     },
     scrollTo: record("scrollTo"),
+    scrollToItem: record("scrollToItem"),
     call(op, args) {
       const name = callNames[op]!
       ops.push(["call", name, args])

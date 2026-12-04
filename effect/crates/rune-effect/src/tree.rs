@@ -56,8 +56,12 @@ pub struct Tree {
     clock: u64,
     detached: HashSet<NodeId>,
     layered: BTreeSet<NodeId>,
+    /// Lists with a `virtual` prop, and the clock when it last changed.
+    virtuals: HashMap<NodeId, u64>,
     windows: BTreeSet<NodeId>,
     dirty: bool,
+    /// The clock at the last commit that changed anything.
+    committed: u64,
     changes: Changes,
     pub warnings: Vec<String>,
 }
@@ -71,8 +75,10 @@ impl Default for Tree {
             clock: 1,
             detached: HashSet::new(),
             layered: BTreeSet::new(),
+            virtuals: HashMap::new(),
             windows: BTreeSet::new(),
             dirty: true,
+            committed: 1,
             changes: Changes::default(),
             warnings: Vec::new(),
         }
@@ -94,6 +100,12 @@ impl Tree {
 
     pub fn take_dirty(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
+    }
+
+    /// Moves on every change to the mirror: equal before and after an entry means the entry
+    /// changed nothing a view reads.
+    pub fn clock(&self) -> u64 {
+        self.clock
     }
 
     pub fn take_changes(&mut self) -> Changes {
@@ -177,6 +189,13 @@ impl Tree {
                 self.layered.remove(&id);
             }
         }
+        if prop == Prop::Virtual && changed {
+            if value == Data::Nil {
+                self.virtuals.remove(&id);
+            } else {
+                self.virtuals.insert(id, self.clock + 1);
+            }
+        }
         match prop {
             // Controlled props are re-sent after every patch.
             Prop::Value => self.changes.values.push(id),
@@ -237,13 +256,18 @@ impl Tree {
 
     pub fn commit(&mut self) {
         let detached: Vec<NodeId> = self.detached.drain().collect();
+        let freed = self.changes.freed.len();
         for id in detached {
             let placed = self.nodes.get(&id).is_some_and(|n| n.parent.is_some());
             if !placed {
                 self.free(id);
             }
         }
-        self.dirty = true;
+        // A commit that only moved live values leaves the view as it was.
+        if self.clock != self.committed || self.changes.freed.len() != freed {
+            self.committed = self.clock;
+            self.dirty = true;
+        }
     }
 
     fn free(&mut self, id: NodeId) {
@@ -253,6 +277,7 @@ impl Tree {
                 stack.extend(n.children);
                 self.changes.freed.push(id);
                 self.layered.remove(&id);
+                self.virtuals.remove(&id);
                 self.windows.remove(&id);
             }
         }
@@ -260,6 +285,20 @@ impl Tree {
 
     pub fn layered(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.layered.iter().copied()
+    }
+
+    /// The node whose `id` prop is `key`.
+    pub fn find_key(&self, key: &str) -> Option<NodeId> {
+        self.nodes.iter().find(|(_, n)| n.prop(Prop::Id).and_then(Data::as_str) == Some(key)).map(|(id, _)| *id)
+    }
+
+    pub fn virtual_lists(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.virtuals.keys().copied()
+    }
+
+    /// Changes whenever node `id`'s `prop` does (only `virtual` is tracked).
+    pub fn revision(&self, id: NodeId, prop: Prop) -> u64 {
+        if prop == Prop::Virtual { self.virtuals.get(&id).copied().unwrap_or(0) } else { 0 }
     }
 
     pub fn is_layered(&self, id: NodeId) -> bool {

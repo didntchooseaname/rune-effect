@@ -46,7 +46,7 @@ pub(crate) fn surface<S: HostState>(ui: &EffectUi, env: &Env, top: NodeId, state
     stack.key("rune-effect-layers")
 }
 
-fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env, state: Option<&S>) -> El {
+pub(crate) fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env, state: Option<&S>) -> El {
     let Some(n) = tree.get(id) else { return spacer() };
     // Inputs and editors read live TextEdit state, so they are never memoized.
     if n.tag().is_some_and(|t| t == Tag::Input || content::is_editor(t)) {
@@ -81,17 +81,28 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         }
     };
     e = style::apply(e, &n.props, env, is_text);
+    // A panel a gesture moves binds its translate before the first drag.
+    if n.prop(Prop::Gesture).is_some_and(crate::gesture::follows) {
+        ui.bridge.lives.borrow_mut().translate(id);
+    }
+    e = ui.bridge.lives.borrow().bind(id, e, n.prop(Prop::Origin).is_some());
     if tag == Tag::Scroll && n.prop(Prop::ScrollX) == Some(&Data::Bool(true)) {
         e = e.scroll_xy();
     }
-    if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) && !content::is_content(tag) {
+    if tag == Tag::Scroll {
+        e = crate::virtuals::viewport(e, tree, id, &ui.virtuals);
+    }
+    if n.prop(Prop::Virtual).is_some() {
+        e = crate::virtuals::list::<S>(e, tree, ui, id, n, env);
+    } else if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) && !content::is_content(tag) {
         for &child in &n.children {
             if !tree.is_layered(child) && !tree.is_window(child) {
                 e = e.child(node::<S>(tree, ui, child, env, state));
             }
         }
     }
-    e = handlers::<S>(e, id, n.events, tag, n.prop(Prop::Modal) == Some(&Data::Bool(true)));
+    let (mut e, events) = crate::gesture::attach::<S>(e, tree, id, n);
+    e = handlers::<S>(e, id, events, tag, n.prop(Prop::Modal) == Some(&Data::Bool(true)));
     e = observers::<S>(e, ui, id, n.events);
     e = crate::system::clipboard::drag_out::<S>(e, id, n);
     let key = key_of(n, id);
@@ -119,7 +130,7 @@ fn input<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
 }
 
 fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
-    s.effect_ui_mut().dispatch(id, event, payload, tx)
+    s.effect_ui_mut().dispatch_handler(id, event, payload, tx)
 }
 
 fn num(n: f32) -> Data {
@@ -140,6 +151,7 @@ fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u32) -> E
     }
     if has(Event::Layout) {
         e = e.on_layout_tx(move |s: &mut S, [x, y, w, h]: [f32; 4], tx: &mut Tx| {
+            s.effect_ui_mut().gestures.place(id, [x, y, w, h]);
             let payload = Data::map([("x", num(x)), ("y", num(y)), ("width", num(w)), ("height", num(h))]);
             dispatch(s, id, Event::Layout, payload, tx);
         });
@@ -200,22 +212,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
     }
     if has(Event::Drag) {
         e = e.on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut Tx| {
-            let phase = match d.phase {
-                rune::Phase::Down => "down",
-                rune::Phase::Move => "move",
-                rune::Phase::Up => "up",
-            };
-            let payload = Data::map([
-                ("phase", Data::str(phase)),
-                ("x", Data::Num(d.x.into())),
-                ("y", Data::Num(d.y.into())),
-                ("width", Data::Num(d.w.into())),
-                ("height", Data::Num(d.h.into())),
-                ("dx", Data::Num(d.dx.into())),
-                ("dy", Data::Num(d.dy.into())),
-                ("rtl", Data::Bool(d.direction() == rune::Direction::Rtl)),
-            ]);
-            dispatch(s, id, Event::Drag, payload, tx);
+            dispatch(s, id, Event::Drag, crate::gesture::drag_payload(d), tx);
         });
     }
     if has(Event::Press) {
