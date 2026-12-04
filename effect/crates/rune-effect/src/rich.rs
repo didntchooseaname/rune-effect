@@ -17,6 +17,8 @@ pub(crate) struct Rich {
     overlines: Vec<(usize, usize, Option<Color>)>,
     isolates: Vec<(Range<usize>, Direction)>,
     families: Vec<(Range<usize>, String)>,
+    rings: Vec<(usize, usize, Color, f32)>,
+    no_wrap: Vec<Range<usize>>,
     features: Vec<(Range<usize>, String)>,
     highlights: Vec<TextHighlight>,
 }
@@ -77,6 +79,13 @@ impl Rich {
         self.decorate(n, range.clone(), env);
         if let Some(d) = n.prop(Prop::Dir).and_then(Data::as_str).and_then(direction) {
             self.isolates.push((range.clone(), d));
+        }
+        if let Some(c) = color(Prop::Outline) {
+            let width = n.prop(Prop::OutlineWidth).and_then(Data::as_f32).unwrap_or(1.0);
+            self.rings.push((range.start, range.end, c, width));
+        }
+        if n.prop(Prop::NoWrap) == Some(&Data::Bool(true)) {
+            self.no_wrap.push(range.clone());
         }
         if let Some(Data::Str(f)) = n.prop(Prop::Family) {
             self.families.push((range.clone(), f.to_string()));
@@ -184,6 +193,12 @@ impl Rich {
         }
         for (r, d) in self.isolates {
             e = e.isolate(r, d);
+        }
+        if !self.rings.is_empty() {
+            e = e.span_rings(self.rings);
+        }
+        if !self.no_wrap.is_empty() {
+            e = e.no_wrap_ranges(self.no_wrap);
         }
         for (r, f) in self.families {
             e = e.span_family(r, SpanFamily::named(f));

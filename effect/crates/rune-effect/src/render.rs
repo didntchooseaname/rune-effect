@@ -311,10 +311,14 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, tag: Tag) -> El {
             dispatch(s, id, Event::KeyDown, payload, tx) & answer::PREVENTED != 0
         };
         // A text field's editor takes keys before `on_key`; `keydown` sees them first, as in the
-        // DOM. `keyCapture` hears keys bound for what is focused inside first.
+        // DOM. `keyCapture` hears keys bound for what is focused inside first, and a `keyLayer`
+        // (an open popup) those of the element that keeps focus outside it.
+        let on = |p: Prop| n.prop(p) == Some(&Data::Bool(true));
         e = if editable {
             e.on_input_key(key)
-        } else if n.prop(Prop::KeyCapture) == Some(&Data::Bool(true)) {
+        } else if on(Prop::KeyLayer) {
+            e.key_layer(key)
+        } else if on(Prop::KeyCapture) {
             e.on_key_preview(key)
         } else {
             e.on_key(key)

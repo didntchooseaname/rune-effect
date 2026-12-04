@@ -323,6 +323,8 @@ vocabulary! {
         TimeScale = "timeScale",
         ChildExit = "childExit",
         Motion = "motion",
+        KeyLayer = "keyLayer",
+        MirrorInRtl = "mirrorInRtl",
     }
 }
 

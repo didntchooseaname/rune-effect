@@ -300,6 +300,8 @@ export const props = {
   timeScale: 278,
   childExit: 279,
   motion: 280,
+  keyLayer: 281,
+  mirrorInRtl: 282,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */

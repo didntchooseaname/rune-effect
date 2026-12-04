@@ -46,7 +46,8 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::PressFocusesBelow
         | Prop::HoverPassesBelow
         | Prop::PressOnDown
-        | Prop::KeyCapture => flag(prop, v),
+        | Prop::KeyCapture
+        | Prop::KeyLayer => flag(prop, v),
         _ => return None,
     })
 }

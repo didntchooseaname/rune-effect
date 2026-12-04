@@ -81,7 +81,8 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::ScrollAnchor
         | Prop::Hit
         | Prop::RideTrailing
-        | Prop::Inert => flag(prop, v),
+        | Prop::Inert
+        | Prop::MirrorInRtl => flag(prop, v),
         _ => return None,
     })
 }
@@ -227,6 +228,7 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
         Prop::PaintOrder => opt(e, num, |e, n| e.paint_order(n.clamp(i16::MIN as f32, i16::MAX as f32) as i16)),
         Prop::RideTrailing if flag => e.ride_trailing(),
         Prop::Inert if flag => e.inert(),
+        Prop::MirrorInRtl if flag => e.mirror_in_rtl(),
         Prop::Center => {
             p.center = flag;
             e
