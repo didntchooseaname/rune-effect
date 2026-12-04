@@ -333,9 +333,10 @@ describe("Drawer", () => {
       expect(t.prop("drawer-popup", "labelledBy")).toMatch(/-title$/)
       const popup = t.find("drawer-popup")!
       yield* t.emitTo(popup, "drag", drag("move", 50))
-      expect(t.prop("drawer-popup", "mb")).toBe(-50)
+      expect(t.prop("drawer-popup", "translate")).toEqual([0, 50])
+      expect(t.prop("drawer-popup", "gesture")).toEqual({ axis: "y", follow: [0, Infinity] })
       yield* t.emitTo(popup, "drag", drag("up", 50))
-      expect(t.prop("drawer-popup", "mb")).toBeUndefined()
+      expect(t.prop("drawer-popup", "translate")).toEqual([0, 0])
       yield* t.emitTo(popup, "drag", drag("up", 120))
       expect(t.find("drawer-popup")).toBeUndefined()
       yield* t.emitTo(t.find("drawer-edge")!, "drag", drag("up", -60))

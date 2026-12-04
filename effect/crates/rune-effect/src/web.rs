@@ -273,6 +273,11 @@ pub fn effect_prop(id: f64, prop: u32, value: JsValue) {
 }
 
 #[wasm_bindgen]
+pub fn effect_live(id: f64, prop: u32, value: JsValue) {
+    with(|b| b.live(id, prop, from_js(&value, 0)));
+}
+
+#[wasm_bindgen]
 pub fn effect_prop_named(id: f64, name: String, value: JsValue) {
     with(|b| b.prop_named(id, name, from_js(&value, 0)));
 }
@@ -362,6 +367,12 @@ pub fn effect_scroll_to(id: f64, x: f64, y: f64, smooth: bool) {
 #[wasm_bindgen]
 pub fn effect_act(id: f64, action: String, arg: JsValue) {
     with(|b| b.act(id, action, from_js(&arg, 0)));
+    wake();
+}
+
+#[wasm_bindgen]
+pub fn effect_scroll_to_item(id: f64, index: f64, align: String, smooth: bool) {
+    with(|b| b.scroll_to_item(id, index, &align, smooth));
     wake();
 }
 

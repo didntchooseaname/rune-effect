@@ -135,6 +135,15 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         Prop::Id | Prop::Placeholder | Prop::Value | Prop::Name | Prop::Form => string(prop, v),
         Prop::Layer | Prop::Secure | Prop::Focused | Prop::Hidden => flag(prop, v),
         Prop::Window => crate::system::windows::check(v),
+        // A live value (`lives`) moved by the host or a gesture.
+        Prop::Translate => match values::nums::<2>(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "[x, y]"),
+        },
+        Prop::Virtual | Prop::Gesture => match v {
+            Data::Map(_) => Ok(()),
+            _ => bad(prop, v, "an object"),
+        },
         Prop::DragFiles => match v {
             Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
             _ => bad(prop, v, "a list of file paths"),

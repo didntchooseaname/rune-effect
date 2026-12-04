@@ -14,6 +14,7 @@ export interface Exports {
   readonly effect_create_text: (id: number, text: string) => void
   readonly effect_set_text: (id: number, text: string) => void
   readonly effect_prop: (id: number, prop: number, value: unknown) => void
+  readonly effect_live: (id: number, prop: number, value: unknown) => void
   readonly effect_prop_named: (id: number, name: string, value: unknown) => void
   readonly effect_events: (id: number, mask: number) => void
   readonly effect_insert: (parent: number, id: number, before: number) => void
@@ -27,6 +28,7 @@ export interface Exports {
   readonly effect_blur: () => void
   readonly effect_scroll_into_view: (id: number) => void
   readonly effect_scroll_to: (id: number, x: number, y: number, smooth: boolean) => void
+  readonly effect_scroll_to_item: (id: number, index: number, align: string, smooth: boolean) => void
   readonly effect_measure: (id: number) => Promise<unknown>
   readonly effect_copy: (text: string) => void
   readonly effect_paste: () => Promise<unknown>
@@ -53,6 +55,7 @@ export const transport = (wasm: Exports): Transport => ({
   createText: (id, text) => wasm.effect_create_text(id, text),
   setText: (id, text) => wasm.effect_set_text(id, text),
   prop: (id, prop, value) => wasm.effect_prop(id, prop, value),
+  live: (id, prop, value) => wasm.effect_live(id, prop, value),
   propNamed: (id, name, value) => wasm.effect_prop_named(id, name, value),
   events: (id, mask) => wasm.effect_events(id, mask),
   insert: (parent, id, before) => wasm.effect_insert(parent, id, before),
@@ -65,6 +68,7 @@ export const transport = (wasm: Exports): Transport => ({
   blur: () => wasm.effect_blur(),
   scrollIntoView: (id) => wasm.effect_scroll_into_view(id),
   scrollTo: (id, x, y, smooth) => wasm.effect_scroll_to(id, x, y, smooth),
+  scrollToItem: (id, index, align, smooth) => wasm.effect_scroll_to_item(id, index, align, smooth),
   measure: (id) => wasm.effect_measure(id) as Promise<Rect | undefined>,
   copy: (text) => wasm.effect_copy(text),
   paste: () => wasm.effect_paste() as Promise<string>,

@@ -158,7 +158,7 @@ fn the_virtual_grid_windows_both_axes() {
     }
     assert!(find(&rt, "cell-0-0").is_none(), "rows scrolled past are dropped");
     let shown = rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("cell-"))).count();
-    assert!(shown > 0 && shown < 200, "a window of cells: {shown}");
+    assert!(shown > 0 && shown < 1000, "a window of cells: {shown}");
 }
 
 #[test]

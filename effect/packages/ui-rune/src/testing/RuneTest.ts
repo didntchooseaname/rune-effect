@@ -81,7 +81,7 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
         if (op === "create") nodes.set(id, { tag: tagNames[a[1] as number], text: undefined, props: new Map(), children: [], parent: undefined })
         else if (op === "createText") nodes.set(id, { tag: undefined, text: a[1] as string, props: new Map(), children: [], parent: undefined })
         else if (op === "setText") nodes.get(id)!.text = a[1] as string
-        else if (op === "prop") nodes.get(id)?.props.set(propNames[a[1] as number]!, a[2])
+        else if (op === "prop" || op === "live") nodes.get(id)?.props.set(propNames[a[1] as number]!, a[2])
         else if (op === "propNamed") nodes.get(id)?.props.set(a[1] as string, a[2])
         else if (op === "remove") detach(id)
         else if (op === "insert") {

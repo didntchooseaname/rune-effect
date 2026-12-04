@@ -1,3 +1,4 @@
+import type { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 
@@ -20,6 +21,23 @@ export const ScrollTo = Schema.Struct({
 })
 export type ScrollTo = typeof ScrollTo.Type
 
+/** One axis of a `rows` event, as Rune reports it. */
+export const RowsAxis = {
+  start: Schema.Number,
+  end: Schema.Number,
+  first: Schema.Number,
+  last: Schema.Number,
+  atStart: Schema.Boolean,
+  atEnd: Schema.Boolean,
+  offset: Schema.Number,
+  viewport: Schema.Number,
+  length: Schema.Number,
+  scrolling: Schema.Boolean,
+  changed: Schema.Boolean
+}
+
+export const Rows = { ...RowsAxis, columns: Schema.optional(Schema.Struct(RowsAxis)) }
+
 /** One axis of a virtual list or grid: how many items, and how long each is. */
 export interface Axis {
   readonly count: number
@@ -41,31 +59,49 @@ export const offsetOf = (axis: Axis, index: number) => {
 
 export const lengthOf = (axis: Axis) => offsetOf(axis, axis.count)
 
-const indexAt = (axis: Axis, offset: number) => {
-  if (axis.sizes === undefined) return Math.floor(offset / Math.max(1, axis.size))
-  let at = 0
-  for (let i = 0; i < axis.count; i++) {
-    at += sizeOf(axis, i)
-    if (at > offset) return i
-  }
-  return axis.count - 1
+/**
+ * The indices to draw: those Rune asked for (`start` up to `end`), or the first `initialCount`
+ * (10) before it has asked (`end` below 0).
+ */
+export const range = (axis: Axis, start: number, end: number): Array<number> => {
+  const from = end < 0 ? 0 : Math.max(0, start)
+  const to = Math.min(axis.count, end < 0 ? Math.max(1, axis.initialCount ?? 10) : end)
+  return to > from ? Array.from({ length: to - from }, (_, i) => from + i) : []
 }
 
-/** What a window of an axis shows: the items to draw and the room left before and after them. */
-export const windowOf = (axis: Axis, offset: number, viewport: number) => {
-  const length = lengthOf(axis)
-  const atStart = offset <= 0
-  const atEnd = offset + viewport >= length - 0.5
-  if (axis.count <= 0) return { items: [] as Array<number>, first: 0, last: -1, before: 0, after: 0, length, atStart: true, atEnd: true }
-  const overscan = Math.max(0, axis.overscan ?? 3)
-  const first = Math.min(axis.count - 1, Math.max(0, indexAt(axis, offset)))
-  const last = viewport > 0
-    ? Math.min(axis.count - 1, Math.max(first, indexAt(axis, offset + viewport - 0.5)))
-    : Math.min(axis.count - 1, first + Math.max(1, axis.initialCount ?? 10) - 1)
-  const from = Math.max(0, first - overscan)
-  const to = Math.min(axis.count - 1, last + overscan)
-  const items = Array.from({ length: to - from + 1 }, (_, i) => from + i)
-  return { items, first, last, before: offsetOf(axis, from), after: Math.max(0, length - offsetOf(axis, to + 1)), length, atStart, atEnd }
+const specs = new WeakMap<object, Rune.VirtualSpec>()
+
+const sameSpec = (a: Rune.VirtualSpec, b: Rune.VirtualSpec) =>
+  a.count === b.count && a.size === b.size && a.overscan === b.overscan && a.horizontal === b.horizontal &&
+  a.keys === b.keys && a.sizes === b.sizes && a.columns?.count === b.columns?.count &&
+  a.columns?.size === b.columns?.size && a.columns?.sizes === b.columns?.sizes && a.columns?.overscan === b.columns?.overscan
+
+/**
+ * The `virtual` prop for `axis`. With keys or sizes it is the same object while they are, so a
+ * list of many keys crosses to Rust only when they change.
+ */
+export const specOf = (axis: Axis, extra: { readonly horizontal?: boolean; readonly columns?: Axis }): Rune.VirtualSpec => {
+  const columns = extra.columns === undefined ? undefined : {
+    count: extra.columns.count,
+    size: extra.columns.size,
+    ...(extra.columns.sizes === undefined ? {} : { sizes: extra.columns.sizes }),
+    ...(extra.columns.overscan === undefined ? {} : { overscan: extra.columns.overscan })
+  }
+  const spec: Rune.VirtualSpec = {
+    count: axis.count,
+    size: axis.size,
+    ...(axis.sizes === undefined ? {} : { sizes: axis.sizes }),
+    ...(axis.keys === undefined ? {} : { keys: axis.keys }),
+    ...(axis.overscan === undefined ? {} : { overscan: axis.overscan }),
+    ...(extra.horizontal === true ? { horizontal: true } : {}),
+    ...(columns === undefined ? {} : { columns })
+  }
+  const anchor = axis.keys ?? axis.sizes ?? extra.columns?.sizes
+  if (anchor === undefined) return spec
+  const last = specs.get(anchor)
+  if (last !== undefined && sameSpec(last, spec)) return last
+  specs.set(anchor, spec)
+  return spec
 }
 
 /** The offset that brings `target` into a viewport of `viewport` at `offset`, aligned as asked. */

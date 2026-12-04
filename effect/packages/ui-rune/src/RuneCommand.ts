@@ -204,9 +204,39 @@ export const Act: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly ac
 export const act = <Msg>(ref: Renderer.Ref<any>, act: Rune.Act, f: (result: Found) => Msg) =>
   Command.map(Act.make({ ref, act }), f)
 
-/** Scrolls the viewport `ref` names to `x`, `y`, clamped to its content; instant unless `smooth`. */
+/**
+ * Scrolls the viewport `ref` names to `x`, `y`, clamped to its content; instant unless `smooth`.
+ * An axis given as `NaN` stays where it is, and the other moves instantly.
+ */
 export const scrollTo = <Msg>(
   ref: Renderer.Ref<any>,
   to: { readonly x: number; readonly y: number; readonly smooth?: boolean | undefined },
   f: (result: Found) => Msg
 ) => Command.map(ScrollTo.make({ ref, x: to.x, y: to.y, smooth: to.smooth ?? false }), f)
+
+export const ScrollToItem: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly index: number; readonly align: Rune.ScrollAlign; readonly smooth: boolean },
+  Found
+> = Command.make(
+  "RuneCommand.scrollToItem",
+  {
+    args: {
+      ref: Renderer.Ref,
+      index: Schema.Number,
+      align: Schema.Literals(["start", "center", "end", "nearest"]),
+      smooth: Schema.Boolean
+    }
+  },
+  ({ align, index, ref, smooth }) => found(ref, (host, node) => host.scrollToItem(node, index, align, smooth))
+)
+
+/**
+ * Scrolls the virtual list `ref` names (its `virtual` element) to item `index`, or to its end for
+ * -1, whether or not that item is drawn: `nearest` (the default) only as far as it takes to show
+ * it whole.
+ */
+export const scrollToItem = <Msg>(
+  ref: Renderer.Ref<any>,
+  to: { readonly index: number; readonly align?: Rune.ScrollAlign | undefined; readonly smooth?: boolean | undefined },
+  f: (result: Found) => Msg
+) => Command.map(ScrollToItem.make({ ref, index: to.index, align: to.align ?? "nearest", smooth: to.smooth ?? false }), f)

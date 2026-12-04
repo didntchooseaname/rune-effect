@@ -1,10 +1,12 @@
 mod acts;
 mod bridge;
 mod content;
+mod gesture;
 mod images;
 mod inputs;
 mod intern;
 mod keys;
+mod lives;
 pub mod motion;
 mod placement;
 pub mod protocol;
@@ -18,6 +20,7 @@ mod shapes;
 pub mod style;
 mod system;
 pub mod tree;
+mod virtuals;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -67,6 +70,10 @@ pub struct Options {
     /// IANA zone for `Intl`; `None` uses the host's (mobile hosts should pass theirs).
     #[cfg(not(target_arch = "wasm32"))]
     pub time_zone: Option<String>,
+    /// How long one entry into the engine (an event, a timer) may run before it is stopped as
+    /// runaway: 250 ms by default.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub entry_budget: std::time::Duration,
     #[cfg(not(target_arch = "wasm32"))]
     pub natives: Vec<Natives>,
     /// The bundle compiled by `rune-effect-build`; empty or stale bytecode falls back to the source.
@@ -92,6 +99,8 @@ impl Default for Options {
             #[cfg(not(target_arch = "wasm32"))]
             time_zone: None,
             #[cfg(not(target_arch = "wasm32"))]
+            entry_budget: rune_effect_js::EngineOptions::default().entry_budget,
+            #[cfg(not(target_arch = "wasm32"))]
             natives: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             bytecode: &[],
@@ -108,6 +117,9 @@ pub struct EffectUi {
     pub(crate) scrolls: scrolls::SharedScrolls,
     pub(crate) images: RefCell<images::Images>,
     pub(crate) placements: RefCell<placement::Placements>,
+    pub(crate) virtuals: virtuals::SharedVirtuals,
+    pub(crate) gestures: gesture::Gestures,
+    engine_time: Cell<std::time::Duration>,
     pub(crate) system: system::System,
     pub(crate) content: content::Content,
     options: Options,
@@ -157,6 +169,9 @@ impl EffectUi {
             scrolls: Rc::default(),
             images: RefCell::default(),
             placements: RefCell::default(),
+            virtuals: Rc::default(),
+            gestures: gesture::Gestures::default(),
+            engine_time: Cell::default(),
             system: system::System::new(options.native.clone()),
             content: content::Content::default(),
             options,
@@ -190,6 +205,7 @@ impl EffectUi {
         self.scrolls.borrow_mut().set_waker(waker.clone());
         self.images.borrow_mut().set_waker(waker.clone());
         self.placements.borrow_mut().set_waker(waker.clone());
+        self.virtuals.borrow_mut().set_waker(waker.clone());
         self.system.inbox.set_waker(waker.clone());
         self.content.set_waker(waker.clone());
         self.waker = Some(waker);
@@ -322,6 +338,10 @@ impl EffectUi {
         let scrolls = self.scrolls.borrow_mut().take();
         let loads = self.images.borrow_mut().settled();
         let placed = self.placements.borrow_mut().take();
+        let (rows, wake) = self.virtuals.borrow_mut().take(now);
+        if let Some(at) = wake {
+            tx.wake_at(at);
+        }
         // A zoomed image lays out from its decoded size.
         for (id, _) in &loads {
             if self.tag_of(*id).is_some_and(content::is_content) {
@@ -332,7 +352,8 @@ impl EffectUi {
             .into_iter()
             .map(|(id, p)| (id, Event::Scroll, p))
             .chain(loads.into_iter().map(|(id, p)| (id, Event::Load, p)))
-            .chain(placed.into_iter().map(|(id, p)| (id, Event::Place, p)));
+            .chain(placed.into_iter().map(|(id, p)| (id, Event::Place, p)))
+            .chain(rows.into_iter().map(|(id, p)| (id, Event::Rows, p)));
         for (id, event, payload) in observed {
             if self.wants(id, event) {
                 self.dispatch(id, event, payload, tx);
@@ -348,12 +369,35 @@ impl EffectUi {
 
     pub fn dispatch(&mut self, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
         let Some(f) = self.bridge.dispatch.borrow().clone() else { return 0 };
+        // The web has no `Instant`.
+        #[cfg(not(target_arch = "wasm32"))]
+        let start = std::time::Instant::now();
         let answer = self.js.dispatch(f, id, event.name(), &payload);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.engine_time.set(self.engine_time.get() + start.elapsed());
         self.after_entry(Some(tx));
         answer.unwrap_or_else(|e| {
             self.report(&e);
             0
         })
+    }
+
+    /// `dispatch` from an element's handler: an event that left the mirror as it was (moving
+    /// live values at most) asks for no new view. Text editing reads `edits`, which an answer
+    /// may still put back, so its events always do.
+    pub(crate) fn dispatch_handler(&mut self, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
+        let clock = self.bridge.tree.borrow().clock();
+        let answer = self.dispatch(id, event, payload, tx);
+        if self.bridge.tree.borrow().clock() == clock && !matches!(event, Event::Input | Event::Submit | Event::KeyDown) {
+            tx.live_only();
+        }
+        answer
+    }
+
+    /// Time spent running the app's JavaScript in dispatches since it started (always zero on
+    /// the web).
+    pub fn engine_time(&self) -> std::time::Duration {
+        self.engine_time.get()
     }
 
     pub fn wants(&self, id: NodeId, event: Event) -> bool {
@@ -426,9 +470,12 @@ impl EffectUi {
         }
         for id in changes.freed {
             self.edits.remove(&id);
+            self.bridge.lives.borrow_mut().forget(id);
             self.scrolls.borrow_mut().forget(id);
             self.images.borrow_mut().forget(id);
             self.placements.borrow_mut().forget(id);
+            self.virtuals.borrow_mut().forget(id);
+            self.gestures.forget(id);
             self.content.forget(id);
         }
         for id in changes.values {
@@ -478,7 +525,7 @@ impl EffectUi {
         };
         let mut waiting = elsewhere;
         if !requests.is_empty() {
-            waiting.extend(requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx));
+            waiting.extend(requests::run(requests, &self.bridge.tree.borrow(), &self.virtuals.borrow(), self.attach.get(), tx));
         }
         self.bridge.requests.borrow_mut().splice(0..0, waiting);
         for call in calls {
@@ -620,3 +667,5 @@ macro_rules! bundled_app {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_tests;

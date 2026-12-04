@@ -17,6 +17,13 @@
         "vitest": "^5.1.2",
       },
     },
+    "examples/bench/app": {
+      "name": "@rune-effect/example-bench",
+      "dependencies": {
+        "@effect/ui-rune": "workspace:*",
+        "@effect/ui-rune-kit": "workspace:*",
+      },
+    },
     "examples/counter/app": {
       "name": "@rune-effect/example-counter",
       "dependencies": {
@@ -196,6 +203,8 @@
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.1.1", "", {}, "sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA=="],
 
     "@rune-effect/bundle": ["@rune-effect/bundle@workspace:tools/bundle"],
+
+    "@rune-effect/example-bench": ["@rune-effect/example-bench@workspace:examples/bench/app"],
 
     "@rune-effect/example-counter": ["@rune-effect/example-counter@workspace:examples/counter/app"],
 

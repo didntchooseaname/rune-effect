@@ -217,6 +217,13 @@ vocabulary! {
         Ratio = "ratio",
         Swatches = "swatches",
         Striped = "striped",
+        Translate = "translate",
+        WFrac = "wFrac",
+        HFrac = "hFrac",
+        Origin = "origin",
+        Virtual = "virtual",
+        Index = "index",
+        Gesture = "gesture",
         GridCols = "gridCols",
         AutoFitCols = "autoFitCols",
         AutoFillCols = "autoFillCols",
@@ -383,13 +390,22 @@ vocabulary! {
         EnterDelay = "enterDelay",
         Instant = "instant",
         Spring = "spring",
-        Origin = "origin",
         Offset = "offset",
         TimeScale = "timeScale",
         ChildExit = "childExit",
         Motion = "motion",
         KeyLayer = "keyLayer",
         MirrorInRtl = "mirrorInRtl",
+    }
+}
+
+impl Prop {
+    /// Props that only move a value: the host sends them as live values, which change what
+    /// the frame draws without a rebuild.
+    pub const LIVE: &'static [Prop] = &[Prop::Translate, Prop::Opacity, Prop::Scale, Prop::Rotate, Prop::WFrac, Prop::HFrac];
+
+    pub fn is_live(self) -> bool {
+        Self::LIVE.contains(&self)
     }
 }
 
@@ -422,6 +438,7 @@ vocabulary! {
         TimeUpdate = "timeupdate",
         Ended = "ended",
         Error = "error",
+        Rows = "rows",
         DoublePress = "doublepress",
         MiddlePress = "middlepress",
         PointerMove = "pointermove",
@@ -498,6 +515,8 @@ pub fn protocol_ts() -> String {
     table(&mut out, "props", "Element props by id.", Prop::ALL.iter().map(|p| p.name()));
     table(&mut out, "events", "Events by id (an element's handler mask adds `2 ** id`: the ids pass 31).", Event::ALL.iter().map(|e| e.name()));
     table(&mut out, "calls", "Host services by id, for `call`.", Call::ALL.iter().map(|c| c.name()));
+    let live: Vec<String> = Prop::LIVE.iter().map(|p| (*p as u16).to_string()).collect();
+    out.push_str(&format!("/** Props sent as live values. */\nexport const liveProps: ReadonlySet<number> = new Set([{}])\n\n", live.join(", ")));
     out.push_str(&format!(
         "/** Bits of a dispatch answer. */\nexport const answer = {{\n  handled: {},\n  prevented: {}\n}} as const\n\n\
          export type TagName = keyof typeof tags\nexport type PropName = keyof typeof props\nexport type EventName = keyof typeof events\nexport type CallName = keyof typeof calls\n",
