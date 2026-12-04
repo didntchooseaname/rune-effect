@@ -29,7 +29,7 @@ export type ServiceError = Unsupported | ServiceFailure
 export const failureOf = (service: string, error: unknown, message: unknown): ServiceError => {
   const text = String(message ?? "")
   return error === "denied" || error === "failed"
-    ? new ServiceFailure({ service, reason: error, message: text })
+    ? new ServiceFailure({ service, reason: error as "denied" | "failed", message: text })
     : new Unsupported({ service, message: text })
 }
 
