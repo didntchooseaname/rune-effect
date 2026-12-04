@@ -1,0 +1,283 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use rune::tray::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use rune_effect_js::Data;
+
+use super::{Inbox, flag, number, strings, text};
+
+/// Why a service call failed. The app sees `reason` (`unsupported`, `denied`, `failed`) and the
+/// message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Failure {
+    Unsupported(String),
+    Denied(String),
+    Failed(String),
+}
+
+impl Failure {
+    pub(crate) fn parts(self) -> (&'static str, String) {
+        match self {
+            Failure::Unsupported(m) => ("unsupported", m),
+            Failure::Denied(m) => ("denied", m),
+            Failure::Failed(m) => ("failed", m),
+        }
+    }
+
+    pub(crate) fn from_open_path(e: rune::OpenPathError) -> Self {
+        match e {
+            rune::OpenPathError::Unsupported => Failure::Unsupported("this platform can't open paths".into()),
+            other => Failure::Failed(format!("{other:?}")),
+        }
+    }
+}
+
+/// The platform services that live outside a window's `Tx`: tray items, notifications, login
+/// items, message dialogs and the display list. `RuneNative` is Rune's; tests supply their own.
+pub trait Native {
+    /// Starts hearing what the platform reports on its own, such as notification clicks.
+    fn start(&self, _inbox: &Arc<Inbox>) {}
+    /// Shows the tray item `id`, or updates it.
+    fn tray(&self, id: &str, spec: &Data, inbox: &Arc<Inbox>) -> Result<(), Failure>;
+    fn tray_remove(&self, id: &str);
+    fn notify(&self, spec: &Data) -> Result<(), Failure>;
+    fn notify_remove(&self, ids: &[String]);
+    /// Answers `token` through `inbox` with `allowed`, `provisional`, `undetermined`, `denied`
+    /// or `unavailable`.
+    fn notify_permission(&self, request: bool, token: u32, inbox: &Arc<Inbox>);
+    /// Sets the login item when `enabled` is given, and answers `token` with its status.
+    fn login_item(&self, enabled: Option<bool>, token: u32, inbox: &Arc<Inbox>);
+    /// The index of the button pressed, `Nil` when dismissed.
+    fn message_dialog(&self, spec: &Data) -> Result<Data, Failure>;
+    fn displays(&self) -> Vec<Data>;
+}
+
+#[derive(Default)]
+pub struct RuneNative {
+    trays: RefCell<HashMap<String, Tray>>,
+}
+
+static CLICKS: Mutex<Option<Weak<Inbox>>> = Mutex::new(None);
+
+fn tray_items(spec: &Data) -> Vec<TrayItem> {
+    let Some(Data::List(items)) = spec.get("menu") else { return Vec::new() };
+    items
+        .iter()
+        .map(|item| {
+            if flag(item, "separator") == Some(true) {
+                return TrayItem::Separator;
+            }
+            let (id, label) = (text(item, "id").unwrap_or_default(), text(item, "label").unwrap_or_default());
+            let enabled = flag(item, "enabled").unwrap_or(true);
+            match flag(item, "checked") {
+                Some(checked) => TrayItem::check(id, label, checked).enabled(enabled),
+                None => TrayItem::action(id, label).enabled(enabled),
+            }
+        })
+        .collect()
+}
+
+/// A plain disc, for a tray item the app gave no icon.
+fn disc() -> TrayIcon {
+    const N: u32 = 32;
+    let mut px = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+            let a = ((14.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0) * 255.0) as u8;
+            px.extend_from_slice(&[0, 0, 0, a]);
+        }
+    }
+    TrayIcon::rgba(N, N, px).template(true)
+}
+
+fn icon(spec: &Data) -> Result<TrayIcon, Failure> {
+    match spec.get("icon") {
+        Some(Data::Bytes(png)) => TrayIcon::from_png(png).map_err(|e| Failure::Failed(format!("{e:?}"))),
+        _ => Ok(disc()),
+    }
+}
+
+fn tray_failure(e: rune::TrayError) -> Failure {
+    match e {
+        rune::TrayError::Unsupported => Failure::Unsupported("this platform has no tray".into()),
+        other => Failure::Failed(format!("{other:?}")),
+    }
+}
+
+fn status(s: rune::LoginItemStatus) -> Data {
+    Data::str(match s {
+        rune::LoginItemStatus::Enabled => "enabled",
+        rune::LoginItemStatus::Disabled => "disabled",
+        rune::LoginItemStatus::RequiresApproval => "requiresApproval",
+        rune::LoginItemStatus::NotFound => "notFound",
+        rune::LoginItemStatus::Unsupported => "unsupported",
+    })
+}
+
+fn permission(p: rune_notify::Permission) -> Data {
+    Data::str(match p {
+        rune_notify::Permission::Allowed => "allowed",
+        rune_notify::Permission::Provisional => "provisional",
+        rune_notify::Permission::NotDetermined => "undetermined",
+        rune_notify::Permission::Denied => "denied",
+        _ => "unavailable",
+    })
+}
+
+impl Native for RuneNative {
+    fn start(&self, inbox: &Arc<Inbox>) {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        if let Ok(mut c) = CLICKS.lock() {
+            *c = Some(Arc::downgrade(inbox));
+        }
+        INSTALLED.call_once(|| {
+            rune_notify::on_click(|click| {
+                let Some(inbox) = CLICKS.lock().ok().and_then(|c| c.as_ref().and_then(Weak::upgrade)) else { return };
+                let mut fields = vec![("id", Data::str(&click.id))];
+                if let Some(reply) = click.input("reply") {
+                    fields.push(("reply", Data::str(reply)));
+                } else if let Some(action) = click.action() {
+                    fields.push(("action", Data::str(action)));
+                }
+                let info = click.info.iter().map(|(k, v)| (Arc::from(k.as_str()), Data::str(v))).collect();
+                fields.push(("info", Data::Map(info)));
+                inbox.event("notification", Data::map(fields));
+            });
+        });
+    }
+
+    fn tray(&self, id: &str, spec: &Data, inbox: &Arc<Inbox>) -> Result<(), Failure> {
+        let title = text(spec, "title").unwrap_or_default();
+        let tooltip = text(spec, "tooltip").unwrap_or(title);
+        if let Some(tray) = self.trays.borrow().get(id) {
+            tray.set_menu(tray_items(spec));
+            tray.set_tooltip(tooltip);
+            tray.set_title(title);
+            return tray.set_icon(icon(spec)?).map_err(tray_failure);
+        }
+        let spec = TraySpec::new(id, title, icon(spec)?).tooltip(tooltip).menu(tray_items(spec));
+        let (inbox, key) = (Arc::downgrade(inbox), id.to_owned());
+        let tray = Tray::new(spec, move |event| {
+            let Some(inbox) = inbox.upgrade() else { return };
+            let tray = ("tray", Data::str(&key));
+            match event {
+                TrayEvent::Menu(item) => inbox.event("tray", Data::map([tray, ("type", Data::str("menu")), ("item", Data::str(&item))])),
+                TrayEvent::Activate { .. } => inbox.event("tray", Data::map([tray, ("type", Data::str("activate"))])),
+                _ => {}
+            }
+        })
+        .map_err(tray_failure)?;
+        self.trays.borrow_mut().insert(id.to_owned(), tray);
+        Ok(())
+    }
+
+    fn tray_remove(&self, id: &str) {
+        self.trays.borrow_mut().remove(id);
+    }
+
+    fn notify(&self, spec: &Data) -> Result<(), Failure> {
+        let mut n = rune_notify::Notification::new(text(spec, "id").unwrap_or("notification"), text(spec, "title").unwrap_or_default())
+            .sound(flag(spec, "sound").unwrap_or(false));
+        if let Some(body) = text(spec, "body") {
+            n = n.body(body);
+        }
+        if let Some(Data::List(actions)) = spec.get("actions") {
+            for a in actions {
+                n = n.action(text(a, "id").unwrap_or_default(), text(a, "label").unwrap_or_default());
+            }
+        }
+        if let Some(reply) = spec.get("reply").filter(|r| matches!(r, Data::Map(_))) {
+            n = n.reply("reply", text(reply, "placeholder").unwrap_or_default(), text(reply, "label").unwrap_or("Send"));
+        }
+        if let Some(Data::Map(info)) = spec.get("info") {
+            for (k, v) in info {
+                n = n.info(k.to_string(), v.as_str().unwrap_or_default());
+            }
+        }
+        if rune_notify::post(&n) {
+            Ok(())
+        } else if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+            Err(Failure::Failed("the system did not show the notification".into()))
+        } else {
+            Err(Failure::Unsupported("this platform has no notifications".into()))
+        }
+    }
+
+    fn notify_remove(&self, ids: &[String]) {
+        rune_notify::remove(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    fn notify_permission(&self, request: bool, token: u32, inbox: &Arc<Inbox>) {
+        let inbox = inbox.clone();
+        let answer = move |p| inbox.reply(token, Ok(permission(p)));
+        if request { rune_notify::request_permission(answer) } else { rune_notify::permission(answer) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn login_item(&self, enabled: Option<bool>, token: u32, inbox: &Arc<Inbox>) {
+        // The platform calls block, so they run off the UI thread.
+        let inbox = inbox.clone();
+        std::thread::spawn(move || {
+            let outcome = match enabled {
+                None => Ok(status(rune::login_item_status())),
+                Some(on) => rune::set_login_item(on).map(status).map_err(|e| match e {
+                    rune::LoginItemError::Unsupported(m) => Failure::Unsupported(m),
+                    rune::LoginItemError::Denied(m) => Failure::Denied(m),
+                    rune::LoginItemError::Invalid(m) | rune::LoginItemError::Failed(m) => Failure::Failed(m),
+                }),
+            };
+            inbox.reply(token, outcome);
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn login_item(&self, _enabled: Option<bool>, token: u32, inbox: &Arc<Inbox>) {
+        let _ = status;
+        inbox.reply(token, Err(Failure::Unsupported("browsers have no login items".into())));
+    }
+
+    fn message_dialog(&self, spec: &Data) -> Result<Data, Failure> {
+        let kind = match text(spec, "kind") {
+            Some("warning") => rune::MessageKind::Warning,
+            Some("error") => rune::MessageKind::Error,
+            _ => rune::MessageKind::Info,
+        };
+        let mut dialog = rune::MessageDialog::new(text(spec, "message").unwrap_or_default()).kind(kind);
+        if let Some(title) = text(spec, "title") {
+            dialog = dialog.title(title);
+        }
+        if let Some(detail) = text(spec, "detail") {
+            dialog = dialog.detail(detail);
+        }
+        let cancel = number(spec, "cancel").map(|n| n as usize);
+        for (i, label) in strings(spec, "buttons").into_iter().enumerate() {
+            dialog = dialog.button(if Some(i) == cancel { rune::MessageButton::cancel(label) } else { label.into() });
+        }
+        match dialog.try_show() {
+            rune::MessageResult::Clicked(i) => Ok(Data::Num(i as f64)),
+            rune::MessageResult::Dismissed => Ok(Data::Nil),
+            _ => Err(Failure::Unsupported("this platform has no message dialogs".into())),
+        }
+    }
+
+    fn displays(&self) -> Vec<Data> {
+        rune::displays().iter().map(display).collect()
+    }
+}
+
+pub(crate) fn display(d: &rune::Display) -> Data {
+    let ((wx, wy), (ww, wh)) = d.work_area();
+    let n = |v: f64| Data::Num(v);
+    Data::map([
+        ("name", d.name.as_deref().map_or(Data::Nil, Data::str)),
+        ("x", n(d.position.0.into())),
+        ("y", n(d.position.1.into())),
+        ("width", n(d.size.0.into())),
+        ("height", n(d.size.1.into())),
+        ("scale", n(d.scale)),
+        ("primary", Data::Bool(d.primary)),
+        ("workArea", Data::map([("x", n(wx.into())), ("y", n(wy.into())), ("width", n(ww.into())), ("height", n(wh.into()))])),
+    ])
+}

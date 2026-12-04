@@ -42,6 +42,8 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Res
 
     let s = shared.clone();
     rq.set("locale", Function::new(ctx.clone(), move || s.locale.clone())?)?;
+    let s = shared.clone();
+    rq.set("languages", Function::new(ctx.clone(), move || s.languages.clone())?)?;
 
     ctx.globals().set("__rq", rq.clone())?;
     Ok(rq)

@@ -19,6 +19,7 @@ pub(crate) struct Bridge {
     pub(crate) global: RefCell<Option<Callback>>,
     pub(crate) requests: RefCell<Vec<Request>>,
     pub(crate) lives: RefCell<Lives>,
+    pub(crate) calls: RefCell<Vec<crate::system::Call>>,
 }
 
 fn id_of(n: f64) -> Option<NodeId> {
@@ -124,6 +125,14 @@ impl Bridge {
         let Some(list) = id_of(id) else { return };
         let index = (index >= 0.0 && index.is_finite()).then_some(index as usize);
         self.request(Request::ScrollToItem { list, index, align: crate::virtuals::Align::of(align), smooth });
+    }
+
+    /// Queues a host service call; an id that names none answers `unsupported`.
+    pub(crate) fn call(&self, op: u32, args: Data, done: Completer) {
+        match crate::protocol::Call::from_id(op) {
+            Some(op) => self.calls.borrow_mut().push(crate::system::Call { op, args, done }),
+            None => crate::system::fail(done, crate::system::Failure::Unsupported(format!("no host service {op}"))),
+        }
     }
 
     /// Resolves `done` with the node's rect, or `undefined` for an id that names no node.

@@ -12,6 +12,7 @@ mod render;
 mod requests;
 mod scrolls;
 pub mod style;
+mod system;
 pub mod tree;
 mod virtuals;
 #[cfg(target_arch = "wasm32")]
@@ -37,6 +38,7 @@ pub use rune_effect_js::Data;
 pub use crate::protocol::{Event, Prop, Tag};
 pub use crate::render::key_of;
 pub use crate::style::{Env, Palette, default_palette};
+pub use crate::system::{Failure, Inbox, Native, RuneNative, install};
 use crate::tree::NodeId;
 
 pub trait HostState: 'static {
@@ -56,6 +58,9 @@ pub struct Options {
     pub clock: ClockMode,
     #[cfg(not(target_arch = "wasm32"))]
     pub locale: String,
+    /// The system's languages, most preferred first: `navigator.languages`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub languages: Vec<String>,
     /// IANA zone for `Intl`; `None` uses the host's (mobile hosts should pass theirs).
     #[cfg(not(target_arch = "wasm32"))]
     pub time_zone: Option<String>,
@@ -68,6 +73,10 @@ pub struct Options {
     /// The bundle compiled by `rune-effect-build`; empty or stale bytecode falls back to the source.
     #[cfg(not(target_arch = "wasm32"))]
     pub bytecode: &'static [u8],
+    /// Tray items, notifications, login items and dialogs; Rune's when `None`.
+    pub native: Option<Rc<dyn Native>>,
+    /// Sends every popup menu to the app to draw in the window (`RuneMenu.onPopupRequest`).
+    pub in_window_menus: bool,
 }
 
 impl Default for Options {
@@ -80,6 +89,8 @@ impl Default for Options {
             #[cfg(not(target_arch = "wasm32"))]
             locale: "en-US".into(),
             #[cfg(not(target_arch = "wasm32"))]
+            languages: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             time_zone: None,
             #[cfg(not(target_arch = "wasm32"))]
             entry_budget: rune_effect_js::EngineOptions::default().entry_budget,
@@ -87,6 +98,8 @@ impl Default for Options {
             natives: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             bytecode: &[],
+            native: None,
+            in_window_menus: false,
         }
     }
 }
@@ -101,10 +114,12 @@ pub struct EffectUi {
     pub(crate) virtuals: virtuals::SharedVirtuals,
     pub(crate) gestures: gesture::Gestures,
     engine_time: Cell<std::time::Duration>,
+    pub(crate) system: system::System,
     options: Options,
     error: Option<String>,
     waker: Option<Waker>,
     attach: Cell<Option<&'static requests::Attach>>,
+    sys_attach: Cell<Option<&'static system::Attach>>,
     seen: Cell<Option<Seen>>,
     globals: RefCell<Vec<(&'static str, Data)>>,
     js: js::Js,
@@ -150,10 +165,12 @@ impl EffectUi {
             virtuals: Rc::default(),
             gestures: gesture::Gestures::default(),
             engine_time: Cell::default(),
+            system: system::System::new(options.native.clone()),
             options,
             error,
             waker: None,
             attach: Cell::new(None),
+            sys_attach: Cell::new(None),
             seen: Cell::new(None),
             globals: RefCell::new(Vec::new()),
             js,
@@ -181,25 +198,37 @@ impl EffectUi {
         self.images.borrow_mut().set_waker(waker.clone());
         self.placements.borrow_mut().set_waker(waker.clone());
         self.virtuals.borrow_mut().set_waker(waker.clone());
+        self.system.inbox.set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
-    pub fn view<S: HostState>(&self, cx: &mut Cx<S>) -> El {
-        let env = Env {
+    pub(crate) fn env<S>(&self, cx: &Cx<S>) -> Env {
+        Env {
             dark: cx.system_dark(),
             reduced_motion: cx.is_reduced_motion(),
             palette: self.options.palette.clone(),
             text: self.options.text,
-        };
+        }
+    }
+
+    pub fn view<S: HostState>(&self, cx: &mut Cx<S>) -> El {
+        let env = self.env(cx);
         if let Some(e) = &self.error {
             return error_card(e, &env);
         }
         if self.attach.get().is_none() {
             self.attach.set(Some(requests::attach::<S>()));
+            self.sys_attach.set(Some(system::attach::<S>()));
             // Requests that waited for this view run on the next poll.
-            if let Some(w) = self.waker.as_ref().filter(|_| !self.bridge.requests.borrow().is_empty()) {
+            let waiting = !self.bridge.requests.borrow().is_empty() || !self.bridge.calls.borrow().is_empty();
+            if let Some(w) = self.waker.as_ref().filter(|_| waiting) {
                 w();
             }
+        }
+        if self.system.state.observe(system::Snapshot::read(cx))
+            && let Some(w) = &self.waker
+        {
+            w();
         }
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
@@ -243,7 +272,10 @@ impl EffectUi {
     /// its default.
     pub fn global_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         let editable = tx.focused().is_some_and(|key| self.bridge.tree.borrow().is_input(key));
-        let payload = keys::key_payload(ev, tx.key_repeat(), editable);
+        let mut payload = keys::key_payload(ev, tx.key_repeat(), editable);
+        if let (Some(key), Data::Map(fields)) = (tx.window_key().filter(|k| self.system.windows.node_of(k).is_some()), &mut payload) {
+            fields.push(("window".into(), Data::str(key)));
+        }
         self.emit("keydown", payload, tx) & protocol::answer::PREVENTED != 0
     }
 
@@ -273,7 +305,11 @@ impl EffectUi {
             for (event, payload) in self.globals.take() {
                 self.emit(event, payload, tx);
             }
+            if let Some(info) = self.system.state.take_change() {
+                self.emit("system", info, tx);
+            }
         }
+        self.poll_system(tx);
         let scrolls = self.scrolls.borrow_mut().take();
         let loads = self.images.borrow_mut().settled();
         let placed = self.placements.borrow_mut().take();
@@ -403,24 +439,34 @@ impl EffectUi {
             }
         }
         let Some(tx) = tx else { return };
-        let requests = self.bridge.requests.take();
-        if !requests.is_empty() {
-            let waiting = requests::run(requests, &self.bridge.tree.borrow(), &self.virtuals.borrow(), self.attach.get(), tx);
-            self.bridge.requests.borrow_mut().splice(0..0, waiting);
+        if let Some(a) = self.sys_attach.get() {
+            self.system.set_attach(a);
         }
+        // Element requests run in the turn of the window that draws the element.
+        let here = tx.window_key().and_then(|k| self.system.windows.node_of(k));
+        let (requests, elsewhere): (Vec<_>, Vec<_>) = {
+            let tree = self.bridge.tree.borrow();
+            self.bridge.requests.take().into_iter().partition(|r| r.node().and_then(|id| tree.window_of(id)) == here)
+        };
+        let mut waiting = elsewhere;
+        if !requests.is_empty() {
+            waiting.extend(requests::run(requests, &self.bridge.tree.borrow(), &self.virtuals.borrow(), self.attach.get(), tx));
+        }
+        self.bridge.requests.borrow_mut().splice(0..0, waiting);
         for id in changes.focus {
             let key = self.bridge.tree.borrow().get(id).map(|n| key_of(n, id));
             if let Some(key) = key {
                 tx.focus(key, true);
             }
         }
+        self.run_calls(tx);
         if let Some(wait) = self.js.next_wake() {
             tx.wake_after(wait);
         }
     }
 }
 
-fn error_card(message: &str, env: &Env) -> El {
+pub(crate) fn error_card(message: &str, env: &Env) -> El {
     let red = rune::color::hex("#e5484d").unwrap_or(rune::Color::BLACK);
     rune::col()
         .w_full()
@@ -498,13 +544,35 @@ pub fn spec(app: App) -> AppSpec<EffectUi> {
     AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), ..AppSpec::new(app.title, app.size, init, view) }
 }
 
-pub fn run(mut app: App) {
+/// The Rune app that runs `app`, with the hooks that bring app-level events (focus, close
+/// requests, power, opened links, displays, the menu bar) to it.
+pub fn app(mut app: App) -> rune::App<EffectUi> {
     let canvas = app.canvas.take();
-    let mut rune_app = rune::App::new(spec(app));
+    #[cfg(not(target_arch = "wasm32"))]
+    system_languages(&mut app.options);
+    let in_window_menus = app.options.in_window_menus;
+    let mut rune_app = install(rune::App::new(spec(app)), in_window_menus);
     if let Some(id) = canvas {
         rune_app = rune_app.canvas_id(id);
     }
-    rune_app.run();
+    rune_app
+}
+
+/// `Intl` and `navigator` follow the system's languages, unless the app chose a locale.
+#[cfg(not(target_arch = "wasm32"))]
+fn system_languages(options: &mut Options) {
+    if options.languages.is_empty() {
+        options.languages = rune_i18n::system_languages();
+    }
+    if options.locale == Options::default().locale
+        && let Some(first) = options.languages.first()
+    {
+        options.locale = first.clone();
+    }
+}
+
+pub fn run(app: App) {
+    self::app(app).run();
 }
 
 /// The app `rune_effect_build::bundle("app/main.ts", "app.js")` built into `OUT_DIR`, with its

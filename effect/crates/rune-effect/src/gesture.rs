@@ -12,7 +12,7 @@ use crate::tree::NodeId;
 use crate::{EffectUi, HostState};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Axis {
+pub(crate) enum Axis {
     X,
     Y,
 }

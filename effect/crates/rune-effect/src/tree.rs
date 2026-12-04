@@ -56,6 +56,7 @@ pub struct Tree {
     layered: BTreeSet<NodeId>,
     /// Lists with a `virtual` prop, and the clock when it last changed.
     virtuals: HashMap<NodeId, u64>,
+    windows: BTreeSet<NodeId>,
     dirty: bool,
     /// The clock at the last commit that changed anything.
     committed: u64,
@@ -73,6 +74,7 @@ impl Default for Tree {
             detached: HashSet::new(),
             layered: BTreeSet::new(),
             virtuals: HashMap::new(),
+            windows: BTreeSet::new(),
             dirty: true,
             committed: 1,
             changes: Changes::default(),
@@ -129,6 +131,9 @@ impl Tree {
 
     pub fn create(&mut self, id: NodeId, tag: Tag) {
         self.insert_node(id, Node::new(Kind::Element(tag)));
+        if tag == Tag::Window {
+            self.windows.insert(id);
+        }
     }
 
     pub fn create_text(&mut self, id: NodeId, text: String) {
@@ -265,6 +270,7 @@ impl Tree {
                 self.changes.freed.push(id);
                 self.layered.remove(&id);
                 self.virtuals.remove(&id);
+                self.windows.remove(&id);
             }
         }
     }
@@ -289,6 +295,25 @@ impl Tree {
 
     pub fn is_layered(&self, id: NodeId) -> bool {
         self.layered.contains(&id)
+    }
+
+    /// `window` elements, which draw in windows of their own.
+    pub fn windows(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.windows.iter().copied()
+    }
+
+    pub fn is_window(&self, id: NodeId) -> bool {
+        self.windows.contains(&id)
+    }
+
+    /// The `window` element `id` draws in (itself included), or `None` for the main window.
+    pub fn window_of(&self, mut id: NodeId) -> Option<NodeId> {
+        loop {
+            if self.windows.contains(&id) {
+                return Some(id);
+            }
+            id = self.nodes.get(&id)?.parent?;
+        }
     }
 
     /// Whether `id` hangs from the root (not removed).

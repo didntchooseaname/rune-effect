@@ -31,6 +31,13 @@
         "@effect/ui-rune": "workspace:*",
       },
     },
+    "examples/desktop/app": {
+      "name": "@rune-effect/example-desktop",
+      "dependencies": {
+        "@effect/platform-rune": "workspace:*",
+        "@effect/ui-rune": "workspace:*",
+      },
+    },
     "examples/kit-gallery/app": {
       "name": "@rune-effect/example-kit-gallery",
       "dependencies": {
@@ -200,6 +207,8 @@
     "@rune-effect/example-bench": ["@rune-effect/example-bench@workspace:examples/bench/app"],
 
     "@rune-effect/example-counter": ["@rune-effect/example-counter@workspace:examples/counter/app"],
+
+    "@rune-effect/example-desktop": ["@rune-effect/example-desktop@workspace:examples/desktop/app"],
 
     "@rune-effect/example-kit-gallery": ["@rune-effect/example-kit-gallery@workspace:examples/kit-gallery/app"],
 
