@@ -74,6 +74,13 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
 | `input` | Single-line text field, controlled by `.value(...)` |
 | `image` | A URL, path or bytes, with `fit` |
 | `spacer` | Flexible gap |
+| `window` | Draws its children in a window of their own while it is shown |
+| `markdown`, `math`, `mermaid`, `note` | Markdown (streaming, links as events), LaTeX math, Mermaid's 17 diagram types, callouts |
+| `code`, `codeEditor`, `diff` | Highlighted code in 80 languages, a controlled code editor, a diff view |
+| `table`, `tree`, `barChart`, `lineChart` | Sortable tables, expandable trees, charts in theme colours |
+| `richText` | A controlled rich-text editor whose value is HTML |
+| `video`, `audio`, `imageZoom`, `zoomPan` | Playback with seek and time events, zoomable images and canvases |
+| `badge`, `keybind`, `spinner`, `loader`, `progressCircle`, `rollingText`, `card`, `colorPicker`, `splitPane` | Rune's own widgets |
 
 Style props, set with `.style({...})` and fully typed:
 
@@ -88,9 +95,22 @@ Style props, set with `.style({...})` and fully typed:
 
 Colours are palette names that follow light and dark mode (`bg`, `card`, `card-border`, `text`, `text-secondary`, `separator`, `hover`, `press`, `accent`, ...) or `#rrggbb[aa]`.
 
-Events: `press`, `hover`, `focus`, `blur`, `keydown`, `contextmenu`, `layout`, `drag`, `drop` and `drophover` on every element; `input` and `submit` on `input`; `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays.
+Events: `press`, `hover`, `focus`, `blur`, `keydown`, `contextmenu`, `layout`, `drag`, `drop`, `drophover` and `dragout` on every element; `input` and `submit` on fields; `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays; `link`, `select`, `toggle`, `sort`, `timeupdate`, `ended` and `error` on content; `window` on `window`.
 
 Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`. Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
+
+Desktop services, each a Command or Subscription with typed errors (`Unsupported` where a platform has no equivalent):
+
+| Module | Provides |
+| --- | --- |
+| `RuneWindow` | Open, close, focus and change windows (size, position, full screen, always on top, material); window events; app badge. `RuneHost.mountWindow` mounts a separate root in its own window |
+| `RuneMenu` | Native popup and context menus, the menu bar, in-window menus on Linux; items carry messages |
+| `RuneTray` | Tray and status items with their menus |
+| `RuneNotification` | Native notifications with actions and replies, permission |
+| `RuneDialog` | Open, save and folder dialogs with filters, message dialogs |
+| `RuneClipboard` | Text, HTML, images and files |
+| `RuneSystem` | Accent colour, text scale, contrast, languages, displays, power events, keep awake, login item, opened files and links |
+| `RuneContent` | Media seek, rich-text formatting, zoom, find, spelling suggestions, audio recording |
 
 Anchored elements take `anchor` (an element id or a window rect), `side`, `anchorAlign`, `anchorGap`, `anchorFit` and `anchorBoundary`, and report where they ended up after flipping with the `place` event.
 
@@ -127,6 +147,17 @@ The kit draws on these parts of the vocabulary: `image` (a URL, path or bytes, w
 </p>
 
 Run it with `cargo run -p example-kit-gallery`.
+
+Optional parts of the host are Cargo features of `rune-effect`, so an app pays only for what it draws:
+
+| Feature | Default | Brings |
+| --- | --- | --- |
+| `intl` | on | `Intl` in the engine |
+| `kit` | on | Tables, trees, charts, zoom, Rune's widgets |
+| `media` | on | Video and audio |
+| `spell` | on | Spellcheck on text fields |
+| `code` | off | Highlighted code, the code editor, diffs |
+| `markdown`, `math`, `mermaid` | off | Markdown, LaTeX math, Mermaid diagrams |
 
 ## Platform
 
@@ -215,6 +246,10 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 | Scenes, Plays and locators for tests | Works |
 | `@effect/platform-rune` (files, processes, terminal, HTTP client and server, sockets, SQLite, key-value, workers, crypto) | Works |
 | Images; scroll, layout, context menu, load and file drop events | Works |
+| Several windows, native menus, tray, notifications, file dialogs, rich clipboard, system state | Works (see `effect/examples/desktop`) |
+| Markdown, math, Mermaid, code, diffs, tables, trees, charts, rich text, spellcheck | Works |
+| Video and audio playback | macOS, Windows and the web; Linux waits on Rune |
+| Audio recording | macOS; other platforms wait on Rune |
 | Component kit, first wave (Button, Toggle, Switch, Checkbox, RadioGroup, Slider, Tabs, Collapsible, Dialog, Popover, Tooltip, Progress, Meter, Separator) | Works |
 | Component kit, second wave (Accordion, ToggleGroup, Toolbar, CheckboxGroup, Field, Fieldset, Form, Input, NumberField, OTPField, Select, Combobox, Autocomplete, Menu, ContextMenu, Menubar, NavigationMenu, Drawer, PreviewCard, Toast, Toaster, ScrollArea, Avatar, VirtualList, VirtualGrid, FileDrop, SortableList) | Works |
 | Component kit, third wave (AlertDialog, NavigationLinks, DirectionProvider, VirtualKeyboard; Calendar, RangeCalendar, DateField, TimeField, DatePicker) | Works |
