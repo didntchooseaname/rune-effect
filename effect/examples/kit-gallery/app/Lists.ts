@@ -84,7 +84,7 @@ export const Lists = Rune.component({
           button(h, "list-jump").on("press", ListsMessage.PressedJump()).children(h.text("Go to 5001"))
         ),
         VirtualList(h, {
-          props: { count: COUNT, itemSize: 28, ...(scrollTo === undefined ? {} : { scrollTo }) },
+          props: { count: COUNT, itemSize: 28, measure: false, ...(scrollTo === undefined ? {} : { scrollTo }) },
           onEmit: { Scrolled: ({ first, last }) => ListsMessage.ScrolledInboxList({ first, last }) },
           view: (list) =>
             list.viewport(h.scroll.style({ id: "list-viewport", h: 160, radius: 6, border: "separator" })).children(
