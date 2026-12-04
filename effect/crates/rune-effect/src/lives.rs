@@ -84,10 +84,12 @@ impl Lives {
         (live, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn has(&self, id: NodeId, prop: Prop) -> bool {
         self.slots.get(&id).is_some_and(|s| s.iter().any(|(p, _)| *p == prop))
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, id: NodeId, prop: Prop) -> Option<Data> {
         let (_, slot) = self.slots.get(&id)?.iter().find(|(p, _)| *p == prop)?;
         Some(match slot {
