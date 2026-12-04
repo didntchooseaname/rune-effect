@@ -68,16 +68,22 @@ export class ResolvePopup extends Command.Service<ResolvePopup>()("RuneMenu.reso
   args: { id: Schema.NullOr(Schema.String) },
   error: ServiceError
 }) {}
+export class ResolveFieldMenu extends Command.Service<ResolveFieldMenu>()("RuneMenu.resolveFieldMenu", {
+  args: { id: Schema.NullOr(Schema.String) },
+  error: ServiceError
+}) {}
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
     readonly RuneMenuPopup: Popup
     readonly RuneMenuResolvePopup: ResolvePopup
+    readonly RuneMenuResolveFieldMenu: ResolveFieldMenu
   }
 }
 
 register(Popup, "popupMenu", (ok) => Option.fromNullishOr(ok))
 register(ResolvePopup, "popupResolve")
+register(ResolveFieldMenu, "fieldMenuResolve")
 
 /**
  * Opens a native popup or context menu at `at` (window points, as `contextmenu` gives them) or
@@ -116,6 +122,24 @@ export const onPopupRequest = <Msg>(handler: View.Handler<Msg, PopupRequest>): S
 /** Answers a popup request with the picked item's id, or `null` when dismissed. */
 export const resolvePopup = (id: string | null) =>
   ResolvePopup.make({ id }).pipe(Command.match({ onSuccess: () => Component.noop, onFailure: () => Component.noop }))
+
+/** A text field's own menu (Cut, Copy, Paste, Select All, spelling) for the app to draw. */
+export interface FieldMenuRequest extends PopupRequest {
+  /** The field's `id`. */
+  readonly field?: string | undefined
+}
+
+/**
+ * Text field menus Rune asks the app to draw (Linux, and with `App.options.inWindowMenus`). A
+ * message claims the request; answer it with `resolveFieldMenu`, which runs the picked action on
+ * the field. Unclaimed, it closes at once.
+ */
+export const onFieldMenu = <Msg>(handler: View.Handler<Msg, FieldMenuRequest>): Subscription.Subscription<Msg> =>
+  listen<FieldMenuRequest, Msg>("@effect/ui-rune/field-menu", [], "fieldmenu", { handler }, { claim: true })
+
+/** Answers a field menu request with the picked item's id (`cut`, `copy`...), or `null`. */
+export const resolveFieldMenu = (id: string | null) =>
+  ResolveFieldMenu.make({ id }).pipe(Command.match({ onSuccess: () => Component.noop, onFailure: () => Component.noop }))
 
 export interface Menu<Msg> {
   /** A top-level menu's title; empty or absent for the app menu. */

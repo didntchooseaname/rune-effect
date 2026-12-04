@@ -25,6 +25,14 @@ export class ServiceFailure extends Schema.TaggedError<ServiceFailure>()("Servic
 export const ServiceError = Schema.Union([Unsupported, ServiceFailure])
 export type ServiceError = Unsupported | ServiceFailure
 
+/** The typed error of a `{ error, message }` answer from host service `service`. */
+export const failureOf = (service: string, error: unknown, message: unknown): ServiceError => {
+  const text = String(message ?? "")
+  return error === "denied" || error === "failed"
+    ? new ServiceFailure({ service, reason: error, message: text })
+    : new Unsupported({ service, message: text })
+}
+
 /** Calls host service `op` and decodes its `{ ok }` or `{ error, message }` answer. */
 export const call = <A>(
   op: CallName,
@@ -35,14 +43,30 @@ export const call = <A>(
     Effect.flatMap(Effect.promise(() => host.call(op, args)), (raw: any): Effect.Effect<A, ServiceError> => {
       const error = raw?.error
       if (error === undefined) return Effect.succeed(decode(raw?.ok))
-      const message = String(raw.message ?? "")
-      return Effect.fail(
-        error === "denied" || error === "failed"
-          ? new ServiceFailure({ service: op, reason: error, message })
-          : new Unsupported({ service: op, message })
-      )
+      return Effect.fail(failureOf(op, error, raw.message))
     })
   )
+
+/**
+ * Counts the live Subscriptions of each key that holds something in the host (a tray item, a
+ * shortcut), so a restarted one, whose new copy starts before the old one stops, keeps it.
+ */
+export const holder = () => {
+  const live = new Map<string, number>()
+  return {
+    hold: (key: string) => void live.set(key, (live.get(key) ?? 0) + 1),
+    /** Runs `release` once no Subscription holds `key` any more. */
+    release: (key: string, release: () => void) => {
+      live.set(key, (live.get(key) ?? 1) - 1)
+      void Promise.resolve().then(() => {
+        if ((live.get(key) ?? 0) <= 0) {
+          live.delete(key)
+          release()
+        }
+      })
+    }
+  }
+}
 
 type Body = (args: any) => Effect.Effect<any, ServiceError, Rune.Host>
 
@@ -81,7 +105,10 @@ export const listen = <P, Msg, State extends Declared<P> = Declared<P>>(
   event: string,
   state: State,
   options?: {
-    readonly start?: ((host: Context.Service.Shape<typeof Rune.Host>, latest: () => State) => void) | undefined
+    /** `deliver` hands the handler a payload of the Subscription's own, such as a refusal. */
+    readonly start?:
+      | ((host: Context.Service.Shape<typeof Rune.Host>, latest: () => State, deliver: (payload: P) => void) => void)
+      | undefined
     readonly stop?: ((host: Context.Service.Shape<typeof Rune.Host>) => void) | undefined
     readonly accept?: ((payload: P, latest: State) => boolean) | undefined
     /** Claims the event (its default is prevented) when a message comes of it. */
@@ -118,7 +145,7 @@ export const listen = <P, Msg, State extends Declared<P> = Declared<P>>(
         if (host._tag === "Some") options?.stop?.(host.value)
       },
       start: () => {
-        if (host._tag === "Some") options?.start?.(host.value, () => latest)
+        if (host._tag === "Some") options?.start?.(host.value, () => latest, (payload) => deliver(payload, () => {}))
         const last = options?.replay === true ? events.last?.(event as any) : undefined
         if (last !== undefined) deliver(last, () => {})
       }

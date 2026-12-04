@@ -3,7 +3,14 @@ import * as Command from "effect/ui/Command"
 import * as Component from "effect/ui/Component"
 import type * as Subscription from "effect/ui/Subscription"
 import type * as View from "effect/ui/View"
-import { type ServiceError as ServiceErrorType, listen, optional, register, ServiceError } from "./internal/services.ts"
+import {
+  holder,
+  listen,
+  optional,
+  register,
+  ServiceError,
+  type ServiceError as ServiceErrorType
+} from "./internal/services.ts"
 import type * as RuneSubscription from "./RuneSubscription.ts"
 
 export { ServiceError, ServiceFailure, Unsupported } from "./internal/services.ts"
@@ -73,6 +80,61 @@ export class OpenPath extends Command.Service<OpenPath>()("RuneSystem.openPath",
   error: ServiceError
 }) {}
 
+export const HapticKind = Schema.Literals([
+  "selection",
+  "light",
+  "medium",
+  "heavy",
+  "soft",
+  "rigid",
+  "success",
+  "warning",
+  "error"
+])
+export type HapticKind = typeof HapticKind.Type
+
+export const ColorScheme = Schema.Literals(["system", "light", "dark"])
+export type ColorScheme = typeof ColorScheme.Type
+
+/** An entry of a jump list: what it says, and the one argument the app starts with when picked. */
+export interface JumpItem {
+  readonly title: string
+  readonly argument: string
+  /** The tooltip over it. */
+  readonly description?: string | undefined
+}
+
+export interface JumpList {
+  readonly tasks?: ReadonlyArray<JumpItem> | undefined
+  /** Named groups of recent things; an empty one doesn't show. */
+  readonly categories?: ReadonlyArray<{ readonly name: string; readonly items: ReadonlyArray<JumpItem> }> | undefined
+}
+
+/** The icon the app was built with, one image (PNG or JPEG bytes), or one per appearance. */
+export type AppIcon = "bundle" | { readonly image: Uint8Array } | { readonly light: Uint8Array; readonly dark: Uint8Array }
+
+export class Haptic extends Command.Service<Haptic>()("RuneSystem.haptic", {
+  args: { kind: HapticKind },
+  error: ServiceError
+}) {}
+export class SetJumpList extends Command.Service<SetJumpList>()("RuneSystem.setJumpList", {
+  args: { list: Schema.Unknown },
+  error: ServiceError
+}) {}
+export class SetAppIcon extends Command.Service<SetAppIcon>()("RuneSystem.setAppIcon", {
+  args: { icon: Schema.Unknown },
+  error: ServiceError
+}) {}
+export class SetDockIcon extends Command.Service<SetDockIcon>()("RuneSystem.setDockIcon", {
+  args: { visible: Schema.Boolean },
+  error: ServiceError
+}) {}
+export class SetColorScheme extends Command.Service<SetColorScheme>()("RuneSystem.setColorScheme", {
+  args: { scheme: ColorScheme },
+  error: ServiceError
+}) {}
+export class Relaunch extends Command.Service<Relaunch>()("RuneSystem.relaunch", { error: ServiceError }) {}
+
 declare module "effect/ui/Command" {
   interface FrameworkServices {
     readonly RuneSystemInfo: Info
@@ -80,6 +142,12 @@ declare module "effect/ui/Command" {
     readonly RuneSystemLoginItem: LoginItem
     readonly RuneSystemKeepAwake: KeepAwake
     readonly RuneSystemOpenPath: OpenPath
+    readonly RuneSystemHaptic: Haptic
+    readonly RuneSystemSetJumpList: SetJumpList
+    readonly RuneSystemSetAppIcon: SetAppIcon
+    readonly RuneSystemSetDockIcon: SetDockIcon
+    readonly RuneSystemSetColorScheme: SetColorScheme
+    readonly RuneSystemRelaunch: Relaunch
   }
 }
 
@@ -90,6 +158,12 @@ register(Displays, "displays", (ok) => ok ?? [])
 register(LoginItem, "loginItem")
 register(KeepAwake, "keepAwake")
 register(OpenPath, "openPath")
+register(Haptic, "haptic")
+register(SetJumpList, "jumpList", undefined, (args) => args.list)
+register(SetAppIcon, "appIcon", undefined, (args) => args.icon === "bundle" ? { bundle: true } : args.icon)
+register(SetDockIcon, "dockIcon")
+register(SetColorScheme, "appScheme")
+register(Relaunch, "relaunch")
 
 /** The system settings now. `onSystem` hears them change. */
 export const info = <B, C>(handlers: Handlers<SystemInfo, B, C>) => Info.make().pipe(Command.match(handle(handlers)))
@@ -124,6 +198,89 @@ export const openPath = <B = Component.Noop, C = Component.Noop>(
     Command.match(handle(options?.onSuccess && options.onFailure ? (options as Handlers<void, B, C>) : undefined))
   )
 
+/**
+ * A haptic for what happened: `selection` (a value stepped), an impact, or an outcome. macOS
+ * (with a Force Touch trackpad), iOS and Android play it; elsewhere it is `Unsupported`.
+ */
+export const haptic = <B = Component.Noop, C = Component.Noop>(kind: HapticKind, handlers?: Handlers<void, B, C>) =>
+  Haptic.make({ kind }).pipe(Command.match(handle(handlers)))
+
+/**
+ * What a right-click on the taskbar button offers (Windows) or the Dock icon's menu (macOS). A
+ * pick starts the app with the entry's argument: a running app hears it through `onOpen` (on
+ * Windows with `Options::single_instance`). `Unsupported` elsewhere.
+ */
+export const setJumpList = <B = Component.Noop, C = Component.Noop>(list: JumpList, handlers?: Handlers<void, B, C>) =>
+  SetJumpList.make({ list }).pipe(Command.match(handle(handlers)))
+
+/**
+ * The app's icon while it runs: the Dock's on macOS (at once); on Windows and Linux the icon of
+ * windows opened afterwards.
+ */
+export const setAppIcon = <B = Component.Noop, C = Component.Noop>(icon: AppIcon, handlers?: Handlers<void, B, C>) =>
+  SetAppIcon.make({ icon }).pipe(Command.match(handle(handlers)))
+
+/** Shows or hides the app's Dock icon and menu bar (macOS); `Unsupported` elsewhere. */
+export const setDockIcon = <B = Component.Noop, C = Component.Noop>(visible: boolean, handlers?: Handlers<void, B, C>) =>
+  SetDockIcon.make({ visible }).pipe(Command.match(handle(handlers)))
+
+/**
+ * The colour scheme of every window that has none of its own, and on macOS of the app's menus
+ * and dialogs. Browsers follow the page's: `Unsupported`.
+ */
+export const setColorScheme = <B = Component.Noop, C = Component.Noop>(scheme: ColorScheme, handlers?: Handlers<void, B, C>) =>
+  SetColorScheme.make({ scheme }).pipe(Command.match(handle(handlers)))
+
+/** Quits, then starts the app again with the same arguments (after an update, say). */
+export const relaunch = <B = Component.Noop, C = Component.Noop>(handlers?: Handlers<void, B, C>) =>
+  Relaunch.make().pipe(Command.match(handle(handlers)))
+
+const settings = holder()
+
+/** A key of the desktop's settings and its value. */
+export interface DesktopSetting {
+  readonly namespace: string
+  readonly key: string
+  readonly value: boolean | number | string
+}
+
+/**
+ * A key of the desktop's settings (Linux: the XDG Settings portal, such as
+ * `org.gnome.desktop.interface` `text-scaling-factor`): its value once the desktop answers, then
+ * each change. Other systems publish none, and nothing comes.
+ */
+export const onDesktopSetting = <Msg>(
+  namespace: string,
+  key: string,
+  handler: View.Handler<Msg, DesktopSetting>
+): Subscription.Subscription<Msg> => {
+  const id = `${namespace}\n${key}`
+  return listen<DesktopSetting & { readonly id: string }, Msg>("@effect/ui-rune/desktop-setting", [id], "desktopsetting", {
+    handler
+  }, {
+    accept: (p) => p.id === id,
+    start: (host) => {
+      settings.hold(id)
+      void host.call("desktopSetting", { id, namespace, key })
+    },
+    stop: (host) => settings.release(id, () => void host.call("desktopSettingStop", { id }))
+  })
+}
+
+/**
+ * The system is short of memory (iOS, Android): the engine has already freed what it could; drop
+ * caches of what isn't on screen.
+ */
+export const onMemoryWarning = <Msg>(handler: View.Handler<Msg, {}>): Subscription.Subscription<Msg> =>
+  listen("@effect/ui-rune/memory-warning", [], "memorywarning", { handler })
+
+/**
+ * macOS asks whether the app may quit (its Quit item, logging out, shutting down). A message
+ * claims the request and the app keeps running; quit later with `RuneCommand.quit`.
+ */
+export const onQuitRequest = <Msg>(handler: View.Handler<Msg, {}>): Subscription.Subscription<Msg> =>
+  listen("@effect/ui-rune/quit-request", [], "quitrequest", { handler }, { claim: true })
+
 /** The system settings, on start and whenever one changes. */
 export const onSystem = <Msg>(handler: View.Handler<Msg, RuneSubscription.GlobalPayload<SystemInfo>>) =>
   listen<SystemInfo, Msg>("@effect/ui-rune/system", [], "system", { handler }, { replay: true })
@@ -143,10 +300,15 @@ export const onDisplays = <Msg>(
   handler: View.Handler<Msg, { readonly displays: ReadonlyArray<Display> }>
 ): Subscription.Subscription<Msg> => listen("@effect/ui-rune/displays", [], "displays", { handler })
 
-/** Links (`myapp://…`) and files the system opens with the app. */
+/**
+ * Links (`myapp://…`) and files the system opens with the app, and the arguments and working
+ * directory of a later launch (`Options::single_instance`, a jump list pick on Windows).
+ */
 export interface OpenPayload {
   readonly urls?: ReadonlyArray<string> | undefined
   readonly files?: ReadonlyArray<string> | undefined
+  readonly args?: ReadonlyArray<string> | undefined
+  readonly cwd?: string | undefined
 }
 
 export const onOpen = <Msg>(handler: View.Handler<Msg, OpenPayload>): Subscription.Subscription<Msg> =>
