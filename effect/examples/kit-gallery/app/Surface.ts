@@ -48,7 +48,7 @@ export const Surface = Rune.component({
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
       card(h, "FIELDS").children(
-        h.textarea.style({ id: "notes", label: "Notes", placeholder: "Notes, one per line", rows: 2, maxRows: 5, maxLength: 500, pad: 8, radius: 6, border: "separator", focusWithinRing: { width: 1, offset: -1, color: "accent" } })
+        h.textarea.style({ id: "notes", label: "Notes", placeholder: "Notes, one per line", minRows: 2, maxRows: 5, maxLength: 500, pad: 8, radius: 6, border: "separator", focusWithinRing: { width: 1, offset: -1, color: "accent" } })
           .value(model.notes)
           .on("input", ({ value }) => SurfaceMessage.TypedNotes({ value })),
         h.text.style({ id: "notes-count", size: 11, color: "text-secondary", tabular: true }).children(

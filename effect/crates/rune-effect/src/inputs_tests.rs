@@ -26,7 +26,7 @@ fn typed(rt: &mut rune::Runtime<crate::EffectUi>, s: &str) {
 #[test]
 fn a_textarea_breaks_lines_where_an_input_submits() {
     let mut rt = runtime(
-        r#"el(1, "textarea", 0, { id: "notes", w: 200, rows: 3 }, ["input"]);
+        r#"el(1, "textarea", 0, { id: "notes", w: 200, minRows: 3 }, ["input"]);
         el(2, "input", 0, { id: "name", w: 200 }, ["input", "submit"]);"#,
     );
     let line = info(&rt, "name").rect[3];
@@ -45,7 +45,7 @@ fn a_textarea_breaks_lines_where_an_input_submits() {
 
 #[test]
 fn a_textarea_with_max_rows_grows_then_scrolls() {
-    let mut rt = runtime(r#"el(1, "textarea", 0, { id: "notes", w: 200, rows: 1, maxRows: 3 }, ["input"]);"#);
+    let mut rt = runtime(r#"el(1, "textarea", 0, { id: "notes", w: 200, minRows: 1, maxRows: 3 }, ["input"]);"#);
     let one = info(&rt, "notes-rows").rect[3];
     tap(&mut rt, "notes");
     for _ in 0..6 {

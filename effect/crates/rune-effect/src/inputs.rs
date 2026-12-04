@@ -27,7 +27,7 @@ pub(crate) fn element<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &E
             s.effect_ui_mut().edit_mut(id).insert("\n");
             s.effect_ui_mut().input_changed(id, tx);
         });
-        if let Some(rows) = n.prop(Prop::Rows).and_then(Data::as_f32).filter(|r| *r >= 1.0) {
+        if let Some(rows) = n.prop(Prop::MinRows).and_then(Data::as_f32).filter(|r| *r >= 1.0) {
             e = e.min_h(rows.floor() * style.line_px());
         }
     } else {
@@ -39,7 +39,7 @@ pub(crate) fn element<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &E
 /// A `textarea` with `maxRows` grows with its text up to that many lines, then scrolls.
 pub(crate) fn grow(e: El, n: &Node, key: &str) -> El {
     let Some(max) = n.prop(Prop::MaxRows).and_then(Data::as_f32).filter(|r| *r >= 1.0) else { return e };
-    let min = n.prop(Prop::Rows).and_then(Data::as_f32).unwrap_or(1.0).max(1.0);
+    let min = n.prop(Prop::MinRows).and_then(Data::as_f32).unwrap_or(1.0).max(1.0);
     let mut outer = rune::auto_grow(e, min as usize, max as usize).key(format!("{key}-rows"));
     // The viewport takes the width the field asks for.
     if let Some(Data::Num(w)) = n.prop(Prop::W) {

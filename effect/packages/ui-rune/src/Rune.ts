@@ -585,7 +585,7 @@ export interface InputStyle extends TextStyle {
 
 export interface TextareaStyle extends InputStyle {
   /** Lines tall at least. */
-  readonly rows?: number | undefined
+  readonly minRows?: number | undefined
   /** Grows with its text up to this many lines, then scrolls. */
   readonly maxRows?: number | undefined
 }

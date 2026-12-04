@@ -64,7 +64,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
     };
     Some(match prop {
         Prop::MaxLength => count("a non-negative number of characters"),
-        Prop::Rows | Prop::MaxRows => count("a number of lines"),
+        Prop::MinRows | Prop::MaxRows => count("a number of lines"),
         Prop::InputMode => one_of(prop, v, INPUT_MODES),
         Prop::Autofill => one_of(prop, v, AUTOFILL),
         Prop::Selection => match values::nums::<2>(v) {
@@ -84,7 +84,7 @@ pub(super) fn apply(e: El, _cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::InputMode => opt(e, v.as_str().and_then(input_mode), |e, m| e.input_mode(m)),
         Prop::Autofill => opt(e, v.as_str().and_then(autofill), |e, a| e.autofill(a)),
         // The field reads these when it is built (`inputs`).
-        Prop::Revealed | Prop::Selection | Prop::Rows | Prop::MaxRows | Prop::PlaceholderColor => e,
+        Prop::Revealed | Prop::Selection | Prop::MinRows | Prop::MaxRows | Prop::PlaceholderColor => e,
         _ => return Step::Pass(e),
     })
 }

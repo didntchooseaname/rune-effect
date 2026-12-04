@@ -255,7 +255,7 @@ vocabulary! {
         InputMode = "inputMode",
         Autofill = "autofill",
         Selection = "selection",
-        Rows = "rows",
+        MinRows = "minRows",
         MaxRows = "maxRows",
         PlaceholderColor = "placeholderColor",
         Description = "description",

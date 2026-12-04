@@ -232,7 +232,7 @@ export const props = {
   inputMode: 210,
   autofill: 211,
   selection: 212,
-  rows: 213,
+  minRows: 213,
   maxRows: 214,
   placeholderColor: 215,
   description: 216,

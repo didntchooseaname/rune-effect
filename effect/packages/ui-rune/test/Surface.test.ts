@@ -59,7 +59,7 @@ const Surface = Rune.component({
         .on("pointermove", (p) => Heard.Moved({ x: p.x, pressing: p.pressing }))
         .on("focuswithin", (p) => Heard.Within({ inside: p.inside }))
         .on("action", (p) => Heard.Acted({ name: p.name })),
-      h.textarea.style({ id: "notes", rows: 3, maxRows: 6, maxLength: 200, spellcheck: true })
+      h.textarea.style({ id: "notes", minRows: 3, maxRows: 6, maxLength: 200, spellcheck: true })
         .value(model.notes)
         .selection([0, 0])
         .on("input", (p) => Heard.Typed({ value: p.value }))
@@ -188,7 +188,7 @@ const Notes = Rune.component({
   update: { Typed: ($, { value }) => $.evolve({ notes: value }) },
   view: (h, model) =>
     h.col.children(
-      h.textarea.style({ id: "notes", label: "Notes", rows: 3 }).value(model.notes)
+      h.textarea.style({ id: "notes", label: "Notes", minRows: 3 }).value(model.notes)
         .on("input", ({ value }) => NotesMessage.Typed({ value })),
       h.icon.style({ id: "saved", src: check, label: "Saved" }),
       h.text.style({ id: "lines" }).children(`${model.notes.split("\n").length} lines`)
