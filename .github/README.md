@@ -113,8 +113,12 @@ Desktop services, each a Command or Subscription with typed errors (`Unsupported
 | `RuneNotification` | Native notifications with actions and replies, permission |
 | `RuneDialog` | Open, save and folder dialogs with filters, message dialogs |
 | `RuneClipboard` | Text, HTML, images and files |
-| `RuneSystem` | Accent colour, text scale, contrast, languages, displays, power events, keep awake, login item, opened files and links |
-| `RuneContent` | Media seek, rich-text formatting, zoom, find, spelling suggestions, audio recording |
+| `RuneSystem` | Accent colour, text scale, contrast, languages, displays, power and memory events, keep awake, login item, haptics, app icon, jump lists and Dock menus, desktop settings, opened files and links |
+| `RuneContent` | Media seek, rich-text formatting, zoom, find, spelling, Mermaid SVG, PCM audio in and out, audio recording |
+| `RuneShortcut` | System-wide shortcuts, with press, release and hold |
+| `RunePrint` | Printing with the native dialog, and PDF export |
+| `RuneCredentials` | The Keychain, Credential Manager or Secret Service |
+| `RuneSearch` | Spotlight indexing on macOS |
 
 Anchored elements take `anchor` (an element id or a window rect), `side`, `anchorAlign`, `anchorGap`, `anchorFit` and `anchorBoundary`, and report where they ended up after flipping with the `place` event.
 
@@ -254,7 +258,7 @@ JavaScript runs only when the app's state changes. What moves every frame stays 
 | --- | --- |
 | Effect runtime in the embedded engine | Works |
 | Host, core elements, events, controlled inputs | Works |
-| Rune's element surface: 38 elements, 328 props, 34 events | Works |
+| Rune's element surface: 41 elements, 371 props, 40 events | Works |
 | Linux desktop | Works |
 | macOS and Windows desktop | Tests pass in CI |
 | Web (wasm) | Works with `bun run web` |
