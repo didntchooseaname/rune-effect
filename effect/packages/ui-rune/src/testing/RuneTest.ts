@@ -36,6 +36,8 @@ export interface Harness<Model, Msg> {
   /** Sends an element event (as Rune would) to the node with this node id. */
   readonly emitTo: (node: number, event: string, payload?: object) => Effect.Effect<number>
   readonly setRect: (id: string, rect: Rect) => void
+  /** Answers `RuneContent` calls, by op, node id and args; a throw rejects the call. */
+  readonly answerContent: (answer: (op: string, node: number, args: unknown) => unknown) => void
   readonly settle: Effect.Effect<void>
 }
 
@@ -147,6 +149,7 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
         const id = find(key)
         if (id !== undefined) rec.setRect(id, rect)
       },
+      answerContent: rec.setContent,
       settle
     }
     return harness

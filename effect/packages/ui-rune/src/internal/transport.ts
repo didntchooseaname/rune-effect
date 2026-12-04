@@ -22,6 +22,8 @@ export interface Transport {
   announce(text: string, assertive: boolean): void
   listen(listener: (event: string, payload: unknown) => number): void
   scrollTo(id: number, x: number, y: number, smooth: boolean): void
+  /** A content call (`RuneContent`) about node `id`, or none with -1; rejects with why it failed. */
+  content(op: string, id: number, args: unknown): Promise<unknown>
 }
 
 export interface Rect {
@@ -47,6 +49,7 @@ export const recording = () => {
   const rects = new Map<number, Rect>()
   let clipboard = ""
   let clipboardFailure: string | undefined
+  let answer: (op: string, id: number, args: unknown) => unknown = () => undefined
   const record = (name: keyof Transport) => (...args: ReadonlyArray<unknown>) => {
     ops.push([name, ...args])
   }
@@ -85,7 +88,15 @@ export const recording = () => {
     listen(f) {
       global = f
     },
-    scrollTo: record("scrollTo")
+    scrollTo: record("scrollTo"),
+    content(op, id, args) {
+      ops.push(["content", op, id, args])
+      try {
+        return Promise.resolve(answer(op, id, args))
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
   }
   return {
     transport,
@@ -99,6 +110,10 @@ export const recording = () => {
         clipboard = content
         clipboardFailure = undefined
       } else clipboardFailure = content.failure
+    },
+    /** Answers content calls; a throw rejects the call. */
+    setContent: (f: (op: string, id: number, args: unknown) => unknown) => {
+      answer = f
     }
   }
 }

@@ -2,9 +2,19 @@ import * as Context from "effect/Context"
 import * as Component from "effect/ui/Component"
 import * as Renderer from "effect/ui/Renderer"
 import * as View from "effect/ui/View"
+import {
+  type ContentEvents,
+  type ContentLayoutTag,
+  contentLayoutTags,
+  type ContentStyleMap,
+  type ContentVoidTag,
+  contentVoidTags
+} from "./internal/content.ts"
 import type { RuneNode } from "./internal/node.ts"
 
+export type * from "./internal/content.ts"
 export type { RuneNode } from "./internal/node.ts"
+export { contentLayoutTags, contentVoidTags }
 
 export type Size = number | "full" | "fit" | `${number}%`
 
@@ -188,6 +198,8 @@ export interface ScrollStyle extends Style {
 export interface InputStyle extends TextStyle {
   readonly placeholder?: string | undefined
   readonly secure?: boolean | undefined
+  /** Underlines misspelled words; the field's menu offers suggestions. */
+  readonly spellcheck?: boolean | undefined
 }
 
 export interface ImageStyle extends Style {
@@ -197,7 +209,7 @@ export interface ImageStyle extends Style {
   readonly fit?: "contain" | "cover" | "fill" | undefined
 }
 
-export interface TagStyleMap {
+export interface TagStyleMap extends ContentStyleMap {
   readonly view: Style
   readonly row: Style
   readonly col: Style
@@ -327,6 +339,7 @@ export type EventsOf<K extends string> = K extends "input" ? Events & {
   }
   : K extends "image" ? Events & { readonly load: LoadPayload }
   : K extends "span" ? {}
+  : K extends keyof ContentEvents ? Events & ContentEvents[K]
   : Events
 
 export interface Rect {
@@ -352,6 +365,8 @@ export class Host extends Context.Service<Host, {
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
+  /** A `RuneContent` call (`seek`, `format`, `find`...), about `node` or none; rejects with why it failed. */
+  readonly content: (op: string, node: RuneNode | undefined, args: unknown) => Promise<unknown>
 }>()("@effect/ui-rune/Rune/Host") {}
 
 declare module "effect/ui/Command" {
@@ -406,7 +421,7 @@ export class VoidElement<
     return this.prop("focused", focused) as any
   }
 
-  value(this: VoidElement<Msg, R, E, Node, "input", Options>, value: string): this {
+  value(this: VoidElement<Msg, R, E, Node, "input" | "codeEditor" | "richText" | "colorPicker", Options>, value: string): this {
     return this.prop("value", value) as any
   }
 
@@ -460,17 +475,17 @@ export const voidTags = ["input", "spacer", "image"] as const
 export type LayoutTag = typeof layoutTags[number]
 export type TextParentTag = typeof textParents[number]
 export type VoidTag = typeof voidTags[number]
-export type TagName = LayoutTag | TextParentTag | VoidTag
+export type TagName = LayoutTag | TextParentTag | VoidTag | ContentVoidTag | ContentLayoutTag
 
 export type Tags<Msg> =
   & {
-    readonly [K in LayoutTag]: View.Shorthand<LayoutElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>>
+    readonly [K in LayoutTag | ContentLayoutTag]: View.Shorthand<LayoutElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>>
   }
   & {
     readonly [K in TextParentTag]: View.Shorthand<TextElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>>
   }
   & {
-    readonly [K in VoidTag]: VoidElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>
+    readonly [K in VoidTag | ContentVoidTag]: VoidElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>
   }
 
 export interface Elements extends View.Elements {
@@ -489,6 +504,8 @@ const makeTags = (): Readonly<Record<string, VoidElement<any, any, any, any, any
   for (const tag of layoutTags) out[tag] = View.shorthand(new LayoutElement(tag))
   for (const tag of textParents) out[tag] = View.shorthand(new TextElement(tag))
   for (const tag of voidTags) out[tag] = new VoidElement(tag)
+  for (const tag of contentLayoutTags) out[tag] = View.shorthand(new LayoutElement(tag))
+  for (const tag of contentVoidTags) out[tag] = new VoidElement(tag)
   return out
 }
 

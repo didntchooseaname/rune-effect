@@ -90,6 +90,8 @@ export interface RunePlay<Model, Msg, Events, Props = never> extends Play.Play<M
   setClipboard(content: string | { readonly failure: string }): void
   /** What the clipboard holds. */
   clipboard(): string
+  /** Answers `RuneContent` calls (seek, format, find, spelling, recording); they also land in `calls`. */
+  answerContent(answer: ContentAnswer): void
   /** Sets the rect `RuneCommand.measure` answers for the one element `locator` matches. */
   setRect(locator: Locator.Locator, rect: Rune.Rect): void
   /** What Commands asked of `Rune.Host`, in order. */
@@ -199,7 +201,11 @@ interface Recorder {
   readonly rects: WeakMap<TestHost.TestElement, Rune.Rect>
   clipboard: string
   failure: string | undefined
+  content: ContentAnswer
 }
+
+/** Answers a `RuneContent` call: its op, the target's `id` and its args. A throw rejects it. */
+export type ContentAnswer = (op: string, id: string | undefined, args: unknown) => unknown
 
 interface Run {
   readonly focus: Focus
@@ -256,7 +262,16 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
     openUrl: (url) => call("openUrl", url),
     announce: (text, assertive) => call("announce", text, assertive),
     scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth),
-    formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement)
+    formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement),
+    content: (op, node, args) => {
+      const target = node === undefined ? undefined : id(node)
+      call(op, target, args)
+      try {
+        return Promise.resolve(recorder.content(op, target, args))
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
   }
 }
 
@@ -440,6 +455,9 @@ const steps = (driver: Play.Driver, run: Run) => {
       } else recorder.failure = content.failure
     },
     clipboard: () => recorder.clipboard,
+    answerContent(answer: ContentAnswer) {
+      recorder.content = answer
+    },
     setRect(locator: Locator.Locator, rect: Rune.Rect) {
       recorder.rects.set(Locator.get(container, locator), rect)
     },
@@ -470,7 +488,7 @@ const start = (start: Play.Start, caller: Function) =>
       const state: Run = {
         focus: new Focus(),
         window: makeWindow(),
-        recorder: { calls: [], rects: new WeakMap(), clipboard: "", failure: undefined }
+        recorder: { calls: [], rects: new WeakMap(), clipboard: "", failure: undefined, content: () => undefined }
       }
       return yield* run.pipe(
         Effect.provideService(Run, state),
