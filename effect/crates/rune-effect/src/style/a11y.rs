@@ -58,6 +58,10 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::List(l) if l.len() <= 16 && l.iter().all(|a| action(a).is_some()) => Ok(()),
             _ => bad(prop, v, "a list of action names or { name, label }"),
         },
+        Prop::HelpRows => match v {
+            Data::List(l) if l.len() <= 8 && l.iter().all(|r| help_row(r).is_some()) => Ok(()),
+            _ => bad(prop, v, "a list of up to 8 rows: text, or { text, keys }"),
+        },
         Prop::Expanded
         | Prop::Mixed
         | Prop::FocusGroup
@@ -117,6 +121,22 @@ pub(crate) fn actions(v: &Data) -> Vec<(String, String)> {
     }
 }
 
+/// A tooltip row after `help`'s: its text, or `{ text, keys }`.
+fn help_row(r: &Data) -> Option<(&str, &[Data])> {
+    match r {
+        Data::Str(s) => Some((&**s, &[][..])),
+        r => {
+            let text = field(r, "text")?.as_str()?;
+            let keys = match field(r, "keys") {
+                None => &[][..],
+                Some(Data::List(l)) if l.len() <= 8 && l.iter().all(|k| matches!(k, Data::Str(_))) => l.as_slice(),
+                _ => return None,
+            };
+            Some((text, keys))
+        }
+    }
+}
+
 fn help_key(s: &str) -> HelpKey {
     match s {
         "cmd" | "meta" => HelpKey::cmd(),
@@ -143,6 +163,13 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::Help => opt(e, label(v), |e, s| e.help(s)),
         Prop::HelpKeys => match v {
             Data::List(l) => e.help_keys(l.iter().filter_map(Data::as_str).map(help_key).collect::<Vec<_>>()),
+            _ => e,
+        },
+        Prop::HelpRows => match v {
+            Data::List(l) => l.iter().filter_map(help_row).fold(e, |e, (text, keys)| {
+                let e = e.help_row(text);
+                if keys.is_empty() { e } else { e.help_keys(keys.iter().filter_map(Data::as_str).map(help_key).collect::<Vec<_>>()) }
+            }),
             _ => e,
         },
         Prop::HelpSide => match v.as_str() {

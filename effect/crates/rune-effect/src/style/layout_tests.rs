@@ -86,3 +86,29 @@ fn inert_elements_let_presses_through() {
     settle(&mut rt);
     assert_eq!(crate::tests::js(&rt, "log.filter((e) => e.event === 'press').map((e) => e.id).join(',')"), "1");
 }
+
+#[test]
+fn scroll_fades_ride_and_direction_props_build_and_are_checked() {
+    use crate::protocol::Prop;
+    use rune_effect_js::Data;
+    let rt = runtime(
+        r#"el(1, "scroll", 0, { id: "list", w: 100, h: 60, scrollFade: { width: 16, feather: true, fullAt: 4, belowSticky: true, end: { width: 24, linear: true } }, farFromBottom: { min: 40 } }, []);
+        el(2, "view", 1, { id: "tall", w: 100, h: 300 }, []);
+        el(3, "row", 0, { id: "rtl", w: 200, h: 20, dir: "rtl" }, []);
+        el(4, "view", 3, { id: "kept", w: 20, h: 20, unmirrored: true }, []);
+        el(5, "view", 0, { id: "status", w: 20, h: 10, rideBottom: 4 }, []);
+        el(6, "text", 0, { id: "hex", textByteOrder: true }, []);"#,
+    );
+    assert!(info(&rt, "list").clips);
+    assert_eq!(rect(&rt, "status")[2], 20.0);
+    assert_eq!(rect(&rt, "kept")[2], 20.0);
+    let good = |p: Prop, v: Data| assert_eq!(crate::style::check(p, &v), Ok(()), "{}", p.name());
+    let bad = |p: Prop, v: Data| assert!(crate::style::check(p, &v).is_err(), "{} took {v:?}", p.name());
+    good(Prop::ScrollFade, Data::Num(12.0));
+    bad(Prop::ScrollFade, Data::map([("feather", Data::Bool(true))]));
+    bad(Prop::ScrollFade, Data::map([("width", Data::Num(8.0)), ("end", Data::map([("width", Data::Num(8.0)), ("feather", Data::Bool(true))]))]));
+    good(Prop::FarFromBottom, Data::Num(120.0));
+    good(Prop::FarFromBottom, Data::map([("min", Data::Num(40.0)), ("frame", Data::str("pane"))]));
+    bad(Prop::FarFromBottom, Data::map([("frame", Data::str("pane"))]));
+    bad(Prop::Unmirrored, Data::str("yes"));
+}

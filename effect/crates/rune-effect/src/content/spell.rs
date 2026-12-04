@@ -24,8 +24,27 @@ pub(crate) fn run(op: &str, args: &Data, done: Completer) {
             }),
             None => done.settle(Err("learn needs a `word`".into())),
         },
+        // Choosing languages only records them: checkers load their dictionaries when next asked.
+        "spellSetLanguages" => {
+            rune::spell::set_languages(&super::props::strings(args.get("languages")));
+            done.settle(Ok(Data::Nil));
+        }
+        "spellWebDictionaries" => done.settle(web_dictionaries(args)),
         _ => blocking(done, || {
             Ok(Data::map([("available", strings(rune::spell::available_languages())), ("active", strings(rune::spell::languages()))]))
         }),
     }
+}
+
+/// The Hunspell dictionaries a page has beside it (`spell/<tag>.aff` and `.dic`).
+#[cfg(target_arch = "wasm32")]
+fn web_dictionaries(args: &Data) -> Result<Data, String> {
+    let tags = super::props::strings(args.get("languages"));
+    rune::spell::set_web_dictionaries(&tags.iter().map(String::as_str).collect::<Vec<_>>());
+    Ok(Data::Nil)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn web_dictionaries(_: &Data) -> Result<Data, String> {
+    Err("web dictionaries are for the web; natively the system's dictionaries are used".into())
 }

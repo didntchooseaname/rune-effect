@@ -5,6 +5,7 @@ use std::rc::Rc;
 use rune::{ScrollPos, Waker};
 use rune_effect_js::Data;
 
+use crate::protocol::Event;
 use crate::tree::NodeId;
 
 /// Offset, max and viewport: what must change before a viewport reports again.
@@ -20,6 +21,8 @@ fn snapshot(pos: &ScrollPos) -> Snapshot {
 pub(crate) struct Scrolls {
     pending: Vec<(NodeId, Snapshot)>,
     last: HashMap<NodeId, Snapshot>,
+    /// `atbottom` and `farfrombottom` reports, the newest per viewport and event.
+    edges: Vec<(NodeId, Event, bool)>,
     waker: Option<Waker>,
 }
 
@@ -68,6 +71,30 @@ impl Scrolls {
     pub(crate) fn forget(&mut self, id: NodeId) {
         self.last.remove(&id);
         self.pending.retain(|(n, _)| *n != id);
+        self.edges.retain(|(n, _, _)| *n != id);
+    }
+
+    /// Viewport `id` reached or left its bottom (`atbottom`), or stood far from it or came back
+    /// (`farfrombottom`).
+    pub(crate) fn edge(&mut self, id: NodeId, event: Event, on: bool) {
+        match self.edges.iter_mut().find(|(n, e, _)| *n == id && *e == event) {
+            Some(slot) => slot.2 = on,
+            None => self.edges.push((id, event, on)),
+        }
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    pub(crate) fn take_edges(&mut self) -> Vec<(NodeId, Event, Data)> {
+        let edges = std::mem::take(&mut self.edges);
+        edges
+            .into_iter()
+            .map(|(id, event, on)| {
+                let key = if event == Event::AtBottom { "atBottom" } else { "far" };
+                (id, event, Data::map([(key, Data::Bool(on))]))
+            })
+            .collect()
     }
 }
 

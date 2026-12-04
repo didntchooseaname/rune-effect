@@ -83,3 +83,17 @@ fn a_tooltip_shows_its_keys_and_only_when_truncated_if_asked() {
     }
     assert!(rt.help_tooltip().is_some_and(|(t, _)| t.starts_with("Save")), "shown without a delay");
 }
+
+#[test]
+fn help_rows_stack_under_the_first_with_their_own_keys() {
+    use crate::protocol::Prop;
+    use rune_effect_js::Data;
+    let rt = runtime(
+        r#"el(1, "view", 0, { id: "send", w: 60, h: 30, help: "Save", helpKeys: ["Enter"], helpRows: ["Send", { text: "Send later", keys: ["mod", "Enter"] }] }, []);"#,
+    );
+    let help = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("send")).and_then(|e| e.help).unwrap_or_default();
+    assert!(help.starts_with("Save") && help.contains("Send later"), "{help:?}");
+    let bad = |v: Data| assert!(crate::style::check(Prop::HelpRows, &v).is_err(), "took {v:?}");
+    bad(Data::str("Send"));
+    bad(Data::List(vec![Data::map([("keys", Data::List(Vec::new()))])]));
+}

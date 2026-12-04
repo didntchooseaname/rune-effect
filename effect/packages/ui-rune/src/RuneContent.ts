@@ -167,6 +167,158 @@ export const GetSpellLanguages: Command.Factory<{}, SpellLanguages> = Command.ma
 
 export const spellLanguages = <Msg>(f: (languages: SpellLanguages) => Msg) => Command.map(GetSpellLanguages.make({}), f)
 
+export const SetSpellLanguages: Command.Factory<{ readonly languages: ReadonlyArray<string> }, Found> = Command.make(
+  "RuneContent.setSpellLanguages",
+  { args: { languages: Schema.Array(Schema.String) } },
+  ({ languages }) => Effect.map(call("spellSetLanguages", undefined, { languages }), found)
+)
+
+/**
+ * Checks spelling in these languages (tags such as `en-US`) from now on; none, or none the
+ * system has, follows the system's languages.
+ */
+export const setSpellLanguages = <Msg>(languages: ReadonlyArray<string>, f: (result: Found) => Msg) =>
+  Command.map(SetSpellLanguages.make({ languages }), f)
+
+export const SetWebDictionaries: Command.Factory<{ readonly languages: ReadonlyArray<string> }, Found> = Command.make(
+  "RuneContent.setWebDictionaries",
+  { args: { languages: Schema.Array(Schema.String) } },
+  ({ languages }) => Effect.map(call("spellWebDictionaries", undefined, { languages }), found)
+)
+
+/**
+ * On the web, the Hunspell dictionaries the page serves beside it (`spell/<tag>.aff` and
+ * `spell/<tag>.dic`), fetched the first time a field checks text in them. Natively it fails: the
+ * system's dictionaries are used.
+ */
+export const setWebDictionaries = <Msg>(languages: ReadonlyArray<string>, f: (result: Found) => Msg) =>
+  Command.map(SetWebDictionaries.make({ languages }), f)
+
+const Position = Schema.Union([Schema.Number, Schema.Tuple([Schema.Number, Schema.Number])])
+
+const CaretsAction = Schema.Union([
+  Schema.TaggedStruct("above", {}),
+  Schema.TaggedStruct("below", {}),
+  Schema.TaggedStruct("clear", {}),
+  Schema.TaggedStruct("add", { at: Position }),
+  Schema.TaggedStruct("set", { carets: Schema.Array(Position) })
+])
+
+/**
+ * What `carets` does: a caret on the line above the topmost one or below the last, every caret
+ * but the primary dropped, one more at a string index (or a selection `[anchor, focus]`), or all
+ * of them set, the primary first.
+ */
+export type CaretsAction = typeof CaretsAction.Type
+
+const caretsArgs = (action: CaretsAction): object =>
+  action._tag === "add"
+    ? { action: "add", at: action.at }
+    : action._tag === "set"
+    ? { action: "set", carets: action.carets }
+    : { action: action._tag }
+
+export const Carets: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly action: CaretsAction },
+  Option.Option<ReadonlyArray<Range>>
+> = Command.make(
+  "RuneContent.carets",
+  { args: { ref: Renderer.Ref, action: CaretsAction } },
+  ({ action, ref }) =>
+    Effect.map(call<ReadonlyArray<Range>>("carets", ref, caretsArgs(action)), (o) => o._tag === "Done" ? Option.some(o.value) : Option.none())
+)
+
+/**
+ * Edits with several carets in the `input`, `textarea`, `codeEditor` or `richText` element `ref`
+ * names: typing goes in at each. Answers every caret as `[anchor, focus]` in string indices.
+ */
+export const carets = <Msg>(
+  ref: Renderer.Ref<any>,
+  action: CaretsAction,
+  f: (carets: Option.Option<ReadonlyArray<Range>>) => Msg
+) => Command.map(Carets.make({ ref, action }), f)
+
+export const InsertPill: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly id: string; readonly label: string | undefined; readonly range: Range | undefined },
+  Option.Option<RichSelectionPayload>
+> = Command.make(
+  "RuneContent.insertPill",
+  {
+    args: {
+      ref: Renderer.Ref,
+      id: Schema.String,
+      label: Schema.UndefinedOr(Schema.String),
+      range: Schema.UndefinedOr(Schema.Tuple([Schema.Number, Schema.Number]))
+    }
+  },
+  ({ id, label, range, ref }) =>
+    Effect.map(
+      call<RichSelectionPayload>("format", ref, { action: "pill", value: id, label, range }),
+      (o) => o._tag === "Done" ? Option.some(o.value) : Option.none()
+    )
+)
+
+/**
+ * Puts a pill (one atomic chip, `<span data-pill="id">label</span>` in the value) in the
+ * `richText` element `ref` names, over its selection or over `range` of its text (an `@name`
+ * typed so far, say), the caret after it. A press on a pill sends `press` with its id.
+ */
+export const insertPill = <Msg>(
+  ref: Renderer.Ref<any>,
+  pill: { readonly id: string; readonly label?: string | undefined; readonly range?: Range | undefined },
+  f: (selection: Option.Option<RichSelectionPayload>) => Msg
+) => Command.map(InsertPill.make({ ref, id: pill.id, label: pill.label, range: pill.range }), f)
+
+export type MatchCase = "insensitive" | "sensitive" | "folded"
+
+export const FindMarkdown: Command.Factory<
+  { readonly source: string; readonly query: string; readonly case: MatchCase | undefined },
+  ReadonlyArray<ReadonlyArray<Range>>
+> = Command.make(
+  "RuneContent.findMarkdown",
+  {
+    args: {
+      source: Schema.String,
+      query: Schema.String,
+      case: Schema.UndefinedOr(Schema.Literals(["insensitive", "sensitive", "folded"]))
+    }
+  },
+  ({ case: matchCase, query, source }) =>
+    Effect.map(call<ReadonlyArray<ReadonlyArray<Range>>>("findMarkdown", undefined, { source, query, case: matchCase }), (o) => done(o, []))
+)
+
+/**
+ * Where `query` shows in Markdown `source` as it reads, skipping its markup: each match's ranges
+ * of the source in string indices, in order (a `markdown` element's `highlightText` marks the
+ * same ones).
+ */
+export const findMarkdown = <Msg>(
+  source: string,
+  query: string,
+  f: (matches: ReadonlyArray<ReadonlyArray<Range>>) => Msg,
+  options?: { readonly case?: MatchCase | undefined }
+) => Command.map(FindMarkdown.make({ source, query, case: options?.case }), f)
+
+export const MermaidSvg: Command.Factory<
+  { readonly source: string; readonly dark: boolean | undefined; readonly bare: boolean },
+  Outcome<string>
+> = Command.make(
+  "RuneContent.mermaidSvg",
+  { args: { source: Schema.String, dark: Schema.UndefinedOr(Schema.Boolean), bare: Schema.Boolean } },
+  ({ bare, dark, source }) => call<string>("mermaidSvg", undefined, { source, dark, bare })
+)
+
+/**
+ * A Mermaid diagram as a self-contained SVG document (no scripts, images or external fonts), in
+ * the window's appearance unless `dark` says; `bare` leaves out its card. Fails for a source
+ * nothing draws from, or without rune-effect's `mermaid` feature.
+ */
+export const mermaidSvg = <Msg>(
+  source: string,
+  f: (svg: Outcome<string>) => Msg,
+  options?: { readonly dark?: boolean | undefined; readonly bare?: boolean | undefined }
+) => Command.map(MermaidSvg.make({ source, dark: options?.dark, bare: options?.bare ?? false }), f)
+
 export interface RecordingStatus {
   readonly state: "idle" | "starting" | "recording" | "paused" | "stopped" | "interrupted" | "failed"
   /** Seconds recorded. */

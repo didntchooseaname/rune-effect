@@ -109,7 +109,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     // A gesture takes the element's drag; the handlers get the events it leaves.
     let (mut e, events) = crate::gesture::attach::<S>(e, tree, id, n);
     e = handlers::<S>(e, id, n, events, tag);
-    e = observers::<S>(e, ui, id, n.events, tag);
+    e = observers::<S>(e, ui, id, n, tag);
     e = crate::system::clipboard::drag_out::<S>(e, id, n);
     let key = key_of(n, id);
     // Reading the placement makes the memo rebuild when a flip changes it.
@@ -130,9 +130,38 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
 fn text<S: HostState>(tree: &Tree, id: NodeId, env: &Env) -> El {
     let rich = Rich::of(tree, id, env);
     let links = rich.has_links();
-    let e = rich.element();
+    let mut e = rich.element();
     if !links {
         return e;
+    }
+    if spans_want(tree, id, Event::ContextMenu) {
+        e = e.on_link_secondary(move |s: &mut S, link: &str, p: rune::PointerPress, tx: &mut Tx| {
+            if let Ok(span) = link.parse::<NodeId>()
+                && s.effect_ui().wants(span, Event::ContextMenu)
+            {
+                dispatch(s, span, Event::ContextMenu, Data::map([("x", num(p.x)), ("y", num(p.y))]), tx);
+            }
+        });
+    }
+    if spans_want(tree, id, Event::Hover) {
+        e = e.on_link_hover(move |s: &mut S, link: Option<&str>, _: Option<[f32; 4]>, tx: &mut Tx| {
+            let now = link.and_then(|l| l.parse::<NodeId>().ok());
+            let ui = s.effect_ui_mut();
+            let before = match now {
+                Some(span) => ui.link_hover.insert(id, span),
+                None => ui.link_hover.remove(&id),
+            };
+            if before == now {
+                return;
+            }
+            for (span, inside) in [(before, false), (now, true)] {
+                if let Some(span) = span
+                    && s.effect_ui().wants(span, Event::Hover)
+                {
+                    dispatch(s, span, Event::Hover, Data::map([("inside", Data::Bool(inside))]), tx);
+                }
+            }
+        });
     }
     e.on_link(move |s: &mut S, link: &str, tx: &mut Tx| {
         let Ok(span) = link.parse::<NodeId>() else { return };
@@ -141,6 +170,13 @@ fn text<S: HostState>(tree: &Tree, id: NodeId, env: &Env) -> El {
         } else if let Some(href) = s.effect_ui().with_tree(|t| t.get(span).and_then(|n| n.prop(Prop::Href)?.as_str().map(str::to_owned))) {
             let _ = tx.open_url(&href);
         }
+    })
+}
+
+/// Whether a span inside text `id` handles `ev`.
+fn spans_want(tree: &Tree, id: NodeId, ev: Event) -> bool {
+    tree.get(id).is_some_and(|n| {
+        n.children.iter().any(|&c| tree.get(c).is_some_and(|k| k.tag() == Some(Tag::Span) && k.events & ev.bit() != 0) || spans_want(tree, c, ev))
     })
 }
 
@@ -153,9 +189,32 @@ fn num(n: f32) -> Data {
 }
 
 /// Events that report where things are: context menus, scrolling, layout, pointer moves,
-/// selections and dropped files.
-fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u64, tag: Tag) -> El {
-    let has = |ev: Event| mask & ev.bit() != 0;
+/// visibility, selections and dropped files.
+fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, n: &Node, tag: Tag) -> El {
+    let has = |ev: Event| n.events & ev.bit() != 0;
+    if has(Event::Visible) {
+        e = e.on_visible(move |s: &mut S, on: bool, tx: &mut Tx| {
+            dispatch(s, id, Event::Visible, Data::map([("visible", Data::Bool(on))]), tx);
+        });
+    }
+    // Rune reports these mid-frame without a transaction: they reach the app on the next poll.
+    if has(Event::AtBottom) {
+        let scrolls = ui.scrolls.clone();
+        e = e.on_at_bottom_if(move |_: &mut S, at: bool| {
+            scrolls.borrow_mut().edge(id, Event::AtBottom, at);
+            false
+        });
+    }
+    if has(Event::FarFromBottom) {
+        let scrolls = ui.scrolls.clone();
+        let v = n.prop(Prop::FarFromBottom);
+        let min = v.and_then(|v| v.as_f32().or_else(|| v.get("min")?.as_f32())).filter(|m| m.is_finite()).unwrap_or(0.0);
+        let frame = v.and_then(|v| v.get("frame")?.as_str());
+        e = e.on_far_from_bottom_if(min, frame, move |_: &mut S, far: bool| {
+            scrolls.borrow_mut().edge(id, Event::FarFromBottom, far);
+            false
+        });
+    }
     if has(Event::ContextMenu) {
         e = e.on_secondary_press(move |s: &mut S, p: rune::PointerPress, tx: &mut Tx| {
             dispatch(s, id, Event::ContextMenu, Data::map([("x", num(p.x)), ("y", num(p.y))]), tx);
@@ -226,7 +285,26 @@ fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, mask: u64, tag:
     e
 }
 
+/// What tunes a modal, which Rune reads once the element is one.
+fn modal_options(mut e: El, n: &Node) -> El {
+    let flag = |p: Prop| n.prop(p).and_then(Data::as_bool);
+    if let Some(on) = flag(Prop::ModalClickOutside) {
+        e = e.modal_click_outside(on);
+    }
+    if let Some(on) = flag(Prop::ModalWheelOutside) {
+        e = e.modal_wheel_outside(on);
+    }
+    if let Some(on) = flag(Prop::ModalSecondaryRepost) {
+        e = e.modal_secondary_repost(on);
+    }
+    if let Some(host) = n.prop(Prop::ModalScope).and_then(Data::as_str) {
+        e = e.modal_scope(host);
+    }
+    e
+}
+
 fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) -> El {
+    let mask = mask & !content::own_events(tag);
     let has = |ev: Event| mask & ev.bit() != 0;
     let modal = n.prop(Prop::Modal) == Some(&Data::Bool(true));
     let editable = matches!(tag, Tag::Input | Tag::Textarea);
@@ -237,6 +315,9 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
         });
     } else if modal {
         e = e.modal_trap();
+    }
+    if modal {
+        e = modal_options(e, n);
     }
     if has(Event::Dismiss) {
         e = e.on_escape(move |s: &mut S, tx: &mut Tx| {
@@ -271,6 +352,12 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
     if has(Event::Drag) {
         e = e.on_drag(move |s: &mut S, d: &mut rune::Drag, tx: &mut Tx| {
             dispatch(s, id, Event::Drag, crate::gesture::drag_payload(d), tx);
+        });
+    }
+    // A pane or scrim: presses run as `press` does, but it stays what its role says and takes no focus.
+    if has(Event::BackgroundPress) && !has(Event::Press) {
+        e = e.on_background_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, id, Event::BackgroundPress, Data::Nil, tx);
         });
     }
     if has(Event::Press) {
@@ -314,8 +401,8 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
             });
         }
     }
-    // Editors send `keydown` from their own field.
-    if has(Event::KeyDown) && !content::is_editor(tag) {
+    // Editors and previews send `keydown` themselves (`own_events`).
+    if has(Event::KeyDown) {
         let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
             let payload = key_payload(ev, tx.key_repeat(), editable);
             dispatch(s, id, Event::KeyDown, payload, tx) & answer::PREVENTED != 0
@@ -345,3 +432,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
     }
     e
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "render_tests.rs"]
+mod tests;

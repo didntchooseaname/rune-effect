@@ -89,3 +89,30 @@ fn a_default_button_takes_return_from_a_field() {
     key(&mut rt, Key::Enter);
     assert_eq!(count(&rt, "press"), "1");
 }
+
+#[test]
+fn modal_options_tune_how_a_modal_dismisses() {
+    for (extra, want) in [("", "1"), (", modalClickOutside: false", "0")] {
+        let mut rt = runtime(&format!(
+            r#"el(1, "view", 0, {{ id: "page", w: 200, h: 100 }}, []);
+            el(2, "col", 0, {{ id: "sheet", w: 100, h: 50, layer: true, at: [250, 250], modal: true, modalWheelOutside: true, modalSecondaryRepost: true{extra} }}, ["dismiss"]);"#
+        ));
+        let (x, y) = rt.find("page").expect("page");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
+        assert_eq!(count(&rt, "dismiss"), want, "{extra}");
+    }
+}
+
+#[test]
+fn modal_options_are_checked() {
+    use crate::protocol::Prop;
+    use rune_effect_js::Data;
+    let good = |p: Prop, v: Data| assert_eq!(crate::style::check(p, &v), Ok(()), "{}", p.name());
+    let bad = |p: Prop, v: Data| assert!(crate::style::check(p, &v).is_err(), "{} took {v:?}", p.name());
+    good(Prop::ModalScope, Data::str("pane"));
+    bad(Prop::ModalScope, Data::Num(1.0));
+    good(Prop::WheelDismissBelow, Data::Bool(true));
+    bad(Prop::ModalClickOutside, Data::str("no"));
+}

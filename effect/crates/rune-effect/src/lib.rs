@@ -119,6 +119,8 @@ pub struct EffectUi {
     pub(crate) placements: RefCell<placement::Placements>,
     pub(crate) virtuals: virtuals::SharedVirtuals,
     pub(crate) gestures: gesture::Gestures,
+    /// The link span the pointer is over, by the text holding it.
+    pub(crate) link_hover: HashMap<NodeId, NodeId>,
     engine_time: Cell<std::time::Duration>,
     pub(crate) system: system::System,
     pub(crate) content: content::Content,
@@ -171,6 +173,7 @@ impl EffectUi {
             placements: RefCell::default(),
             virtuals: Rc::default(),
             gestures: gesture::Gestures::default(),
+            link_hover: HashMap::new(),
             engine_time: Cell::default(),
             system: system::System::new(options.native.clone()),
             content: content::Content::default(),
@@ -336,6 +339,7 @@ impl EffectUi {
         }
         self.poll_system(tx);
         let scrolls = self.scrolls.borrow_mut().take();
+        let edges = self.scrolls.borrow_mut().take_edges();
         let loads = self.images.borrow_mut().settled();
         let placed = self.placements.borrow_mut().take();
         let (rows, wake) = self.virtuals.borrow_mut().take(now);
@@ -353,13 +357,14 @@ impl EffectUi {
             .map(|(id, p)| (id, Event::Scroll, p))
             .chain(loads.into_iter().map(|(id, p)| (id, Event::Load, p)))
             .chain(placed.into_iter().map(|(id, p)| (id, Event::Place, p)))
-            .chain(rows.into_iter().map(|(id, p)| (id, Event::Rows, p)));
+            .chain(rows.into_iter().map(|(id, p)| (id, Event::Rows, p)))
+            .chain(edges);
         for (id, event, payload) in observed {
             if self.wants(id, event) {
                 self.dispatch(id, event, payload, tx);
             }
         }
-        let redraw = content::poll(self, tx);
+        let redraw = content::poll(self, now, tx);
         self.bridge.tree.borrow_mut().take_dirty() | redraw
     }
 
@@ -477,6 +482,7 @@ impl EffectUi {
             self.virtuals.borrow_mut().forget(id);
             self.gestures.forget(id);
             self.content.forget(id);
+            self.link_hover.remove(&id);
         }
         for id in changes.values {
             // The user's newer text stands until the model answers it.

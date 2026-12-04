@@ -22,6 +22,8 @@ mod markdown;
 mod media;
 #[cfg(feature = "mermaid")]
 mod mermaid;
+#[cfg(feature = "kit")]
+mod preview;
 #[cfg(feature = "media")]
 mod recording;
 #[cfg(feature = "kit")]
@@ -30,6 +32,8 @@ mod search;
 mod spell;
 #[cfg(feature = "kit")]
 mod table;
+#[cfg(feature = "media")]
+mod thumbnail;
 #[cfg(feature = "kit")]
 mod tree_view;
 #[cfg(feature = "kit")]
@@ -80,12 +84,26 @@ pub(crate) fn is_content(tag: Tag) -> bool {
             | Tag::Card
             | Tag::ColorPicker
             | Tag::SplitPane
+            | Tag::ImagePreview
+            | Tag::PreviewFrame
+            | Tag::Thumbnail
     )
 }
 
 /// Editors read live `TextEdit` state, as inputs do: never memoized, keys go to the field.
 pub(crate) fn is_editor(tag: Tag) -> bool {
     matches!(tag, Tag::CodeEditor | Tag::RichText)
+}
+
+/// The events a content element wires itself, which an element's common handlers leave to it:
+/// an editor's keys, a rich text pill's press, a preview's keys and closing.
+pub(crate) fn own_events(tag: Tag) -> u64 {
+    match tag {
+        Tag::CodeEditor => Event::KeyDown.bit(),
+        Tag::RichText => Event::KeyDown.bit() | Event::Press.bit(),
+        Tag::ImagePreview | Tag::PreviewFrame => Event::KeyDown.bit() | Event::Dismiss.bit(),
+        _ => 0,
+    }
 }
 
 /// The state content elements keep between frames, by node.
@@ -105,6 +123,10 @@ pub(crate) enum Entry {
     Diff(Box<diff::DiffEntry>),
     #[cfg(feature = "media")]
     Media(media::MediaEntry),
+    #[cfg(feature = "kit")]
+    Preview(Box<preview::PreviewEntry>),
+    #[cfg(feature = "media")]
+    Thumb(thumbnail::ThumbEntry),
 }
 
 #[derive(Default)]
@@ -135,6 +157,8 @@ pub(crate) struct Fallback {
     pub(crate) stage: rune_kit::StageZoom,
     #[cfg(feature = "kit")]
     pub(crate) pan: rune_kit::ZoomPan,
+    #[cfg(feature = "kit")]
+    pub(crate) preview: rune_kit::ImageZoom,
     #[cfg(feature = "code")]
     pub(crate) diff: rune_kit::diff::DiffState,
 }
@@ -223,6 +247,12 @@ pub(crate) fn element<S: HostState>(b: &Build<S>, children: Vec<El>) -> El {
         Tag::ZoomPan => zoom::canvas(b, children),
         #[cfg(feature = "media")]
         Tag::Video | Tag::Audio => media::build(b),
+        #[cfg(feature = "media")]
+        Tag::Thumbnail => thumbnail::build(b),
+        #[cfg(feature = "kit")]
+        Tag::ImagePreview => preview::image(b),
+        #[cfg(feature = "kit")]
+        Tag::PreviewFrame => preview::frame(b, children),
         #[cfg(feature = "kit")]
         Tag::Badge
         | Tag::Keybind
@@ -244,7 +274,7 @@ fn missing<S>(b: &Build<S>, tag: Tag) -> El {
         Tag::Math => "math",
         Tag::Mermaid => "mermaid",
         Tag::Code | Tag::CodeEditor | Tag::Diff => "code",
-        Tag::Video | Tag::Audio => "media",
+        Tag::Video | Tag::Audio | Tag::Thumbnail => "media",
         _ => "kit",
     };
     let note = format!("<{}> needs rune-effect's `{feature}` feature", tag.name());
@@ -284,18 +314,26 @@ pub(crate) fn sync(ui: &mut EffectUi, id: NodeId) {
         Tag::Diff => diff::sync(&mut ui.content, id, n),
         #[cfg(feature = "media")]
         Tag::Video | Tag::Audio => media::sync(&mut ui.content, id, n, tag),
+        #[cfg(feature = "media")]
+        Tag::Thumbnail => thumbnail::sync(&mut ui.content, id, n),
+        #[cfg(feature = "kit")]
+        Tag::ImagePreview => preview::sync(&mut ui.content, id),
         _ => {}
     }
 }
 
 /// Sends what content elements observed since the last poll; true when one must draw again.
-pub(crate) fn poll(ui: &mut EffectUi, tx: &mut Tx) -> bool {
-    #[cfg_attr(not(feature = "markdown"), allow(unused_mut))]
+pub(crate) fn poll(ui: &mut EffectUi, now: f64, tx: &mut Tx) -> bool {
+    #[cfg_attr(not(any(feature = "markdown", feature = "kit")), allow(unused_mut))]
     let mut stale = std::mem::take(&mut ui.content.stale);
     #[cfg(feature = "markdown")]
     stale.extend(ui.content.markdown.poll(&ui.bridge.tree.borrow()));
+    #[cfg(feature = "kit")]
+    stale.extend(preview::poll(&mut ui.content, now, tx));
+    #[cfg(not(feature = "kit"))]
+    let _ = now;
     #[cfg(feature = "media")]
-    let observed = media::poll(&mut ui.content, tx);
+    let observed: Vec<(NodeId, Event, Data)> = media::poll(&mut ui.content, tx).into_iter().chain(thumbnail::poll(&mut ui.content)).collect();
     #[cfg(not(feature = "media"))]
     let observed: Vec<(NodeId, Event, Data)> = Vec::new();
     let reports = ui.content.reports.take();

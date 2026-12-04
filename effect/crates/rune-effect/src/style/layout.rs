@@ -1,4 +1,4 @@
-use rune::{Align, El, GridTrack, ScrollSpec};
+use rune::{Align, El, GridTrack, ScrollFade, ScrollSpec};
 
 use rune_effect_js::Data;
 use super::values::{field, field_num, nums};
@@ -73,6 +73,16 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Str(_) => Ok(()),
             _ => bad(prop, v, "an element id"),
         },
+        Prop::ScrollFade => match v {
+            Data::Num(n) if n.is_finite() && *n >= 0.0 => Ok(()),
+            v if is_fade(v, false) => Ok(()),
+            _ => bad(prop, v, "a width, or { width, feather, fullAt, linear, endOnly, belowSticky, end }"),
+        },
+        Prop::FarFromBottom => match v {
+            Data::Num(n) if n.is_finite() && *n >= 0.0 => Ok(()),
+            Data::Map(_) if field_num(v, "min").is_some_and(|n| n >= 0.0) && field(v, "frame").is_none_or(|f| matches!(f, Data::Str(_))) => Ok(()),
+            _ => bad(prop, v, "a distance in points, or { min, frame }"),
+        },
         Prop::AnchorFit
         | Prop::Center
         | Prop::ScrollX
@@ -82,9 +92,50 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::Hit
         | Prop::RideTrailing
         | Prop::Inert
-        | Prop::MirrorInRtl => flag(prop, v),
+        | Prop::MirrorInRtl
+        | Prop::TextByteOrder
+        | Prop::Unmirrored => flag(prop, v),
         _ => return None,
     })
+}
+
+/// `scrollFade` as an object; `end` takes `width`, `fullAt` and `linear` for the bottom (or right) edge.
+fn is_fade(v: &Data, end: bool) -> bool {
+    let Data::Map(fields) = v else { return false };
+    field_num(v, "width").is_some_and(|w| w >= 0.0)
+        && fields.iter().all(|(k, x)| match &**k {
+            "width" => true,
+            "fullAt" => matches!(x, Data::Nil) || x.as_f32().is_some_and(|n| n.is_finite() && n >= 0.0),
+            "linear" => matches!(x, Data::Nil | Data::Bool(_)),
+            "feather" | "endOnly" | "belowSticky" if !end => matches!(x, Data::Nil | Data::Bool(_)),
+            "end" if !end => matches!(x, Data::Nil) || is_fade(x, true),
+            _ => false,
+        })
+}
+
+fn scroll_fade(v: &Data) -> Option<ScrollFade> {
+    if let Some(n) = v.as_f32() {
+        return (n.is_finite() && n > 0.0).then(|| ScrollFade::strength(n));
+    }
+    let width = field_num(v, "width")?;
+    let on = |k: &str| field(v, k).and_then(Data::as_bool).unwrap_or(false);
+    let mut fade = if on("feather") { ScrollFade::feather(width) } else { ScrollFade::strength(width) };
+    if let Some(n) = field_num(v, "fullAt") {
+        fade = fade.full_at(n);
+    }
+    if on("linear") {
+        fade = fade.linear();
+    }
+    if on("endOnly") {
+        fade = fade.end_only();
+    }
+    if on("belowSticky") {
+        fade = fade.below_sticky();
+    }
+    if let Some(end) = field(v, "end") {
+        fade = fade.with_end(scroll_fade(end)?);
+    }
+    Some(fade)
 }
 
 pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> Step {
@@ -214,7 +265,10 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
         Prop::StickyShowing => opt(e, num, |e, n| e.sticky_top_showing(n)),
         Prop::StuckFade => opt(e, nums::<2>(v), |e, [lead, span]| e.stuck_fade(lead, span)),
         Prop::StuckReveal => opt(e, num, |e, n| e.stuck_reveal(n)),
-        Prop::ScrollFade => opt(e, num.filter(|n| *n > 0.0), |e, n| e.scroll_edge_fade(n)),
+        Prop::ScrollFade => opt(e, scroll_fade(v), |e, f| e.scroll_fade(f)),
+        Prop::RideBottom => opt(e, num.filter(|n| n.is_finite()), |e, n| e.ride_bottom(n)),
+        Prop::TextByteOrder => e.text_byte_order(flag),
+        Prop::Unmirrored if flag => e.unmirrored(),
         Prop::ScrollMargin => opt(e, num, |e, n| e.scroll_margin(n)),
         Prop::ScrollAnchor => {
             if flag {

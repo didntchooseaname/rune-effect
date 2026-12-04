@@ -1,4 +1,14 @@
-import type { Color, ImageStyle, LoadPayload, SetValuePayload, Style, TextStyle, ValuePayload } from "../Rune.ts"
+import type {
+  Color,
+  Highlight,
+  ImageStyle,
+  LoadPayload,
+  PressPayload,
+  SetValuePayload,
+  Style,
+  TextStyle,
+  ValuePayload
+} from "../Rune.ts"
 
 /** Content elements that hold nothing. */
 export const contentVoidTags = [
@@ -23,11 +33,13 @@ export const contentVoidTags = [
   "loader",
   "progressCircle",
   "rollingText",
-  "colorPicker"
+  "colorPicker",
+  "imagePreview",
+  "thumbnail"
 ] as const
 
-/** Content elements that lay out their children: zoomed, in a card, or split in two. */
-export const contentLayoutTags = ["zoomPan", "card", "splitPane"] as const
+/** Content elements that lay out their children: zoomed, in a card, split in two, or previewed. */
+export const contentLayoutTags = ["zoomPan", "card", "splitPane", "previewFrame"] as const
 
 export type ContentVoidTag = typeof contentVoidTags[number]
 export type ContentLayoutTag = typeof contentLayoutTags[number]
@@ -40,6 +52,47 @@ export interface MarkdownStyle extends Style {
   readonly reveal?: number | undefined
   /** One selection across every block; on by default. */
   readonly selectable?: boolean | undefined
+  /**
+   * Marks every match of a search in the rendered text, skipping markup: ignoring case, exactly
+   * (`sensitive`), or as a person expects (`folded`: width and accents too). The `current`th
+   * match (from 0) draws as the current one. Match `n` scrolls into view as `<id>-match-<n>`.
+   */
+  readonly highlightText?:
+    | string
+    | {
+      readonly text: string
+      readonly current?: number | undefined
+      readonly case?: "insensitive" | "sensitive" | "folded" | undefined
+      readonly color?: Color | undefined
+      readonly fg?: Color | undefined
+      readonly radius?: number | undefined
+    }
+    | undefined
+  /** Ranges of the source (UTF-16 code units, as `findMarkdown` answers) marked after `highlightText`'s. */
+  readonly highlights?: ReadonlyArray<Highlight & { readonly current?: boolean | undefined }> | undefined
+}
+
+export interface ImagePreviewStyle extends Style {
+  /** A URL, a file path or the encoded bytes. */
+  readonly src?: string | Uint8Array | undefined
+}
+
+export interface PreviewFrameStyle extends Style {
+  /** Shows the zoom controls with this level (such as `"100%"`); they send `zoom`. */
+  readonly zoomLevel?: string | undefined
+}
+
+export interface ThumbnailStyle extends Style {
+  /** The video: a file path or URL. */
+  readonly src?: string | undefined
+  /** Seconds into it. */
+  readonly time?: number | undefined
+  /** The longest side it decodes at, in pixels (320 by default). */
+  readonly maxSize?: number | undefined
+  /** `keyframe` decodes the nearest keyframe, faster for filmstrips. */
+  readonly precision?: "exact" | "keyframe" | undefined
+  /** `contain` letterboxes (the default), `cover` crops, `fill` stretches. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
 }
 
 export interface SourceStyle extends Style {
@@ -62,6 +115,10 @@ export interface CodeEditorStyle extends CodeStyle {
   readonly placeholder?: string | undefined
   readonly tabSize?: number | undefined
   readonly spellcheck?: boolean | undefined
+  /** On macOS, Home and End go to the line's ends rather than the text's. */
+  readonly lineHomeEnd?: boolean | undefined
+  /** Scrolls the views around it to show the caret when it takes focus. */
+  readonly revealCaretOnFocus?: boolean | undefined
 }
 
 export interface DiffStyle extends Style {
@@ -155,10 +212,19 @@ export interface ZoomPanStyle extends Style {
 }
 
 export interface RichTextStyle extends TextStyle {
-  /** HTML: `b`, `i`, `u`, `s`, `code`, `a`, `p`, `h1` to `h6`, `ul`, `ol`, `blockquote`, `pre`, `hr`. */
+  /**
+   * HTML: `b`, `i`, `u`, `s`, `code`, `a`, `p`, `h1` to `h6`, `ul`, `ol`, `blockquote`, `pre`,
+   * `hr`, and `<span data-pill="id">label</span>` for a pill.
+   */
   readonly value?: string | undefined
   readonly placeholder?: string | undefined
   readonly spellcheck?: boolean | undefined
+  /** The pills' chip colour and their label's. */
+  readonly pillStyle?: { readonly fill?: Color | undefined; readonly color?: Color | undefined } | undefined
+  /** On macOS, Home and End go to the line's ends rather than the text's. */
+  readonly lineHomeEnd?: boolean | undefined
+  /** Scrolls the views around it to show the caret when it takes focus. */
+  readonly revealCaretOnFocus?: boolean | undefined
 }
 
 export interface MediaStyle extends Style {
@@ -239,6 +305,9 @@ export interface ContentStyleMap {
   readonly card: CardStyle
   readonly colorPicker: ColorPickerStyle
   readonly splitPane: SplitPaneStyle
+  readonly imagePreview: ImagePreviewStyle
+  readonly previewFrame: PreviewFrameStyle
+  readonly thumbnail: ThumbnailStyle
 }
 
 /** A link was pressed. It opens unless the handler prevents its default. */
@@ -338,6 +407,30 @@ export interface TimePayload {
 
 export interface EndedPayload {}
 
+/** A preview closed itself: its close button, Escape or a press on its backdrop. */
+export interface PreviewDismissPayload {
+  readonly reason: "close"
+}
+
+/** A preview frame's zoom controls (or Command with -, 0 and +). */
+export interface ZoomPayload {
+  readonly action: "in" | "out" | "fit"
+}
+
+/** A video frame decoded. */
+export interface ThumbnailLoadPayload {
+  readonly status: "loaded"
+  readonly width: number
+  readonly height: number
+  /** Seconds: where the frame shown is. */
+  readonly time: number
+}
+
+/** A press on a rich text pill. */
+export interface PillPressPayload extends PressPayload {
+  readonly pill: string
+}
+
 interface MediaEvents {
   readonly load: MediaLoadPayload
   readonly timeupdate: TimePayload
@@ -380,7 +473,7 @@ export interface ContentEvents {
   }
   readonly imageZoom: { readonly load: LoadPayload }
   readonly zoomPan: {}
-  readonly richText: { readonly input: RichInputPayload; readonly select: RichSelectionPayload }
+  readonly richText: { readonly input: RichInputPayload; readonly select: RichSelectionPayload; readonly press: PillPressPayload }
   readonly video: MediaEvents
   readonly audio: MediaEvents
   readonly badge: {}
@@ -392,4 +485,7 @@ export interface ContentEvents {
   readonly card: {}
   readonly colorPicker: { readonly input: ValuePayload }
   readonly splitPane: { readonly setvalue: SetValuePayload }
+  readonly imagePreview: { readonly load: LoadPayload; readonly dismiss: PreviewDismissPayload }
+  readonly previewFrame: { readonly dismiss: PreviewDismissPayload; readonly zoom: ZoomPayload }
+  readonly thumbnail: { readonly load: ThumbnailLoadPayload; readonly error: ErrorPayload }
 }

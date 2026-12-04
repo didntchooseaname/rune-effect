@@ -44,7 +44,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             v if nums::<4>(v).is_some() => Ok(()),
             _ => bad(prop, v, "a boolean, a radius or [top-left, top-right, bottom-right, bottom-left]"),
         },
-        Prop::ClipFade => match nums::<4>(v) {
+        Prop::ClipFade | Prop::ClipFadeLinear => match nums::<4>(v) {
             Some(_) => Ok(()),
             None => bad(prop, v, "[left, top, right, bottom] fade widths"),
         },
@@ -73,7 +73,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "a list of [x, y, inner, outer] circles"),
         },
         Prop::ImageFilter => one_of(prop, v, &["linear", "nearest"]),
-        Prop::ContinuousCorners | Prop::IconOneColor => flag(prop, v),
+        Prop::ContinuousCorners | Prop::IconOneColor | Prop::BorderLayout => flag(prop, v),
         _ => return None,
     })
 }
@@ -117,6 +117,8 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
             e
         }
         Prop::ClipFade => opt(e, nums::<4>(v), |e, [l, t, r, b]| e.clip_fade(l, t, r, b)),
+        Prop::ClipFadeLinear => opt(e, nums::<4>(v), |e, [l, t, r, b]| e.clip_fade_linear(l, t, r, b)),
+        Prop::BorderLayout if v.as_bool() == Some(true) => e.border_layout(),
         Prop::BorderDash => match v.as_f32().map(|n| vec![n, n]).or_else(|| values::num_list(v, 3)).as_deref() {
             Some([dash]) => e.border_dash(*dash, *dash),
             Some([dash, gap]) => e.border_dash(*dash, *gap),

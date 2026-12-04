@@ -187,8 +187,8 @@ export interface Style {
   /** `[lead, span]`: fades in over `span` points of scrolling, `lead` points after sticking. */
   readonly stuckFade?: readonly [number, number] | undefined
   readonly stuckReveal?: number | undefined
-  /** Fades the scrolled content out over this many points at the edges. */
-  readonly scrollFade?: number | undefined
+  /** Fades the scrolled content out over this many points at the edges, or as `ScrollFade` says. */
+  readonly scrollFade?: number | ScrollFade | undefined
   /** Room kept around this element when it is scrolled into view. */
   readonly scrollMargin?: number | undefined
   /** Keeps what is in view still when content above it changes size (`false` turns it off). */
@@ -519,6 +519,108 @@ export interface Style {
   readonly caretBlink?: boolean | undefined
   /** Files a drag starting on this element carries out to other apps (`dragout` tells how it ended). */
   readonly dragFiles?: ReadonlyArray<string> | undefined
+  /**
+   * Keyframes of its opacity, scale, translate and rotation on the render clock. A finished one
+   * replays under a new `id`; it replaces a `loop`.
+   */
+  readonly sequence?: Sequence<Beat> | undefined
+  /** Keyframes of its first `shadow`. */
+  readonly shadowSequence?: Sequence<ShadowBeat> | undefined
+  /** A `matched` flight stays in its container: a selection pill sliding behind its labels. */
+  readonly matchedInPlace?: boolean | undefined
+  /** When an animated change resizes it, what it holds lays out once at the width it lands at. */
+  readonly holdLandingWidth?: boolean | undefined
+  /** Its width springs a little faster than its place when it resizes or travels. */
+  readonly widthLeads?: boolean | undefined
+  /** `[lead, trail]` springs (`"<secs>[:<bounce>]"`) its leading and trailing edges travel on. */
+  readonly lead?: readonly [string, string] | undefined
+  /** Rides the bottom of the growing row around it, at least this many points below its top. */
+  readonly rideBottom?: number | undefined
+  /** A `hoverGroup` the pointer lights, but not keyboard focus inside it. */
+  readonly hoverGroupPointer?: boolean | undefined
+  /** Its `groupOpacity` and `hoverGroupColor` also show while focus is in the ancestor with this id. */
+  readonly groupFocusWithin?: string | undefined
+  /** Its own curves for `groupOpacity` and `hoverGroupColor`: one, or `[enter, exit]`. */
+  readonly groupTransition?: Curve | readonly [Curve, Curve] | undefined
+  /** The hover curves of everything inside without its own `hoverTransition`. */
+  readonly hoverTransitionWithin?: Curve | readonly [Curve, Curve] | undefined
+  /** `hover` reports the pointer crossing its bounds while a button is held, too. */
+  readonly hoverTracksBounds?: boolean | undefined
+  /** On a `modal`: `false` keeps a press outside from dismissing it. */
+  readonly modalClickOutside?: boolean | undefined
+  /** On a `modal`: a wheel outside dismisses it and then scrolls what is under it. */
+  readonly modalWheelOutside?: boolean | undefined
+  /** On a `modal`: a right-click outside dismisses it and then reaches what is under it. */
+  readonly modalSecondaryRepost?: boolean | undefined
+  /** On a `modal`: only the element with this id (around it or its anchor) goes inert, not the window. */
+  readonly modalScope?: string | undefined
+  /** A wheel over this scrim runs its `press` and then scrolls what is under it once it closes. */
+  readonly wheelDismissBelow?: boolean | undefined
+  /** `[left, top, right, bottom]`: as `clipFade`, on straight ramps. */
+  readonly clipFadeLinear?: readonly [number, number, number, number] | undefined
+  /** Its border takes room in layout, as a CSS border does. */
+  readonly borderLayout?: boolean | undefined
+  /** More tooltip rows after `help`'s, each with its own keycaps. */
+  readonly helpRows?: ReadonlyArray<string | { readonly text: string; readonly keys?: ReadonlyArray<string> | undefined }> | undefined
+  /** Arrow keys move a caret through the selectable text inside, as a browser's caret browsing. */
+  readonly caretBrowsing?: boolean | undefined
+  /** Keeps where left-to-right layout puts it inside a right-to-left parent. */
+  readonly unmirrored?: boolean | undefined
+}
+
+/** A CSS easing name, or a cubic Bézier `[x1, y1, x2, y2]`. */
+export type Easing = "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | readonly [number, number, number, number]
+
+/** A pose `at` seconds into a `sequence`, reached on `easing` (`ease-in-out` by default). */
+export interface Beat {
+  readonly at: number
+  readonly opacity?: number | undefined
+  readonly scale?: number | undefined
+  /** `[x, y]` points from where layout put it. */
+  readonly translate?: readonly [number, number] | undefined
+  /** Degrees, clockwise. */
+  readonly rotate?: number | undefined
+  readonly easing?: Easing | undefined
+}
+
+/** A shadow `at` seconds into a `shadowSequence`; `alpha` multiplies the shadow's own. */
+export interface ShadowBeat {
+  readonly at: number
+  readonly x?: number | undefined
+  readonly y?: number | undefined
+  readonly blur?: number | undefined
+  readonly spread?: number | undefined
+  readonly alpha?: number | undefined
+  readonly easing?: Easing | undefined
+}
+
+/**
+ * Keyframes: 2 to 64 beats, the first at 0. `hold` keeps the last pose (the default),
+ * `release` goes back to the element's own, `repeat` loops.
+ */
+export interface Sequence<B> {
+  readonly beats: ReadonlyArray<B>
+  /** Seconds before it starts. */
+  readonly delay?: number | undefined
+  readonly mode?: "hold" | "release" | "repeat" | undefined
+  /** Samples per second; every frame when left out. */
+  readonly fps?: number | undefined
+}
+
+/** How a scroll view's edges fade with what is hidden under them. */
+export interface ScrollFade {
+  readonly width: number
+  /** As wide as what is hidden, up to `width`, on a straight ramp. */
+  readonly feather?: boolean | undefined
+  /** Points hidden at which the fade is full (15 by default). */
+  readonly fullAt?: number | undefined
+  readonly linear?: boolean | undefined
+  /** Only the end the content runs on past follows the scroll. */
+  readonly endOnly?: boolean | undefined
+  /** The top fade starts under the header stuck there. */
+  readonly belowSticky?: boolean | undefined
+  /** The bottom (or right) edge's own fade. */
+  readonly end?: { readonly width: number; readonly fullAt?: number | undefined; readonly linear?: boolean | undefined } | undefined
 }
 
 /** A native window's options: a `window` element's `window` style, or `RuneWindow.update`. */
@@ -648,7 +750,27 @@ export interface TextStyle extends Style {
   readonly overline?: Line | undefined
   /** Rounds its height to whole device pixels. */
   readonly roundedLines?: boolean | undefined
+  /** Every line but the first is indented by this many characters of its font. */
+  readonly hangingIndentChars?: number | undefined
+  /** The pointer over its links while it is `selectable` (the hand unless this says). */
+  readonly linkCursor?: CursorName | undefined
+  /** `false` turns off the Open Link and Copy Link menu of its links. */
+  readonly linkMenu?: boolean | undefined
+  /** How its selection paints: Chromium's, or a highlight and ink, active and inactive. */
+  readonly selectionStyle?: SelectionStyle | undefined
+  /** Lays it out strictly left to right in logical order, ignoring bidirectional reordering. */
+  readonly textByteOrder?: boolean | undefined
 }
+
+export type SelectionStyle =
+  | "chromium"
+  | {
+    readonly highlight: Color
+    readonly ink?: Color | undefined
+    /** The highlight while the window is inactive. */
+    readonly inactive?: Color | undefined
+    readonly inactiveInk?: Color | undefined
+  }
 
 export interface TextShadow {
   readonly x?: number | undefined
@@ -677,6 +799,11 @@ export interface ScrollStyle extends Style {
   /** Scrolls horizontally; on `scroll`, both ways. */
   readonly scrollX?: boolean | undefined
   readonly stickBottom?: boolean | undefined
+  /**
+   * How far from the bottom counts as far for `farfrombottom`: more than the view's height and
+   * at least `min` points, or the height of the ancestor with id `frame`.
+   */
+  readonly farFromBottom?: number | { readonly min: number; readonly frame?: string | undefined } | undefined
 }
 
 export interface InputStyle extends TextStyle {
@@ -698,6 +825,12 @@ export interface InputStyle extends TextStyle {
     | undefined
   /** Selects `[start, end]` (UTF-16 code units, as `selectionStart`) when it changes. */
   readonly selection?: readonly [number, number] | undefined
+  /** On macOS, Home and End go to the line's ends rather than the text's. */
+  readonly lineHomeEnd?: boolean | undefined
+  /** Scrolls the views around it to show the caret when it takes focus. */
+  readonly revealCaretOnFocus?: boolean | undefined
+  /** Lets layout that depends on it move when its text changes. */
+  readonly animateEditLayout?: boolean | undefined
 }
 
 export interface TextareaStyle extends InputStyle {
@@ -716,6 +849,13 @@ export interface ImageStyle extends Style {
   readonly tint?: Color | undefined
   /** `nearest` keeps pixels crisp when scaled. */
   readonly imageFilter?: "linear" | "nearest" | undefined
+  /** Repeats the picture from the top-left, each copy `[width, height]` points. */
+  readonly tile?: readonly [number, number] | undefined
+  /** One copy at `rect` (points from the top-left); `mode` fills the rest (`repeat` by default). */
+  readonly imageWrap?: {
+    readonly rect: readonly [number, number, number, number]
+    readonly mode?: "repeat" | "mirror" | "extend" | undefined
+  } | undefined
 }
 
 export interface IconStyle extends Style {
@@ -962,6 +1102,21 @@ export interface ActionPayload {
   readonly name: string
 }
 
+/** Half of it came on screen, or it left (as an `IntersectionObserver` at 0.5). */
+export interface VisiblePayload {
+  readonly visible: boolean
+}
+
+/** A scroll view shows its bottom, or no longer does: once after its first layout, then on changes. */
+export interface AtBottomPayload {
+  readonly atBottom: boolean
+}
+
+/** A scroll view stands far from its bottom (`farFromBottom`), or came back near it. */
+export interface FarFromBottomPayload {
+  readonly far: boolean
+}
+
 export interface Events {
   readonly press: PressPayload
   readonly doublepress: PressPayload
@@ -988,6 +1143,11 @@ export interface Events {
   readonly action: ActionPayload
   /** The text selection changed inside the element. */
   readonly select: TextSelectPayload
+  /** A press on a pane or scrim: it stays what its role says, takes no focus and isn't a Tab stop. */
+  readonly backgroundpress: PressPayload
+  readonly visible: VisiblePayload
+  readonly atbottom: AtBottomPayload
+  readonly farfrombottom: FarFromBottomPayload
 }
 
 export type FieldEvents = Omit<Events, "select"> & {
@@ -998,7 +1158,7 @@ export type FieldEvents = Omit<Events, "select"> & {
 export type EventsOf<K extends string> = K extends "input" ? FieldEvents & { readonly submit: ValuePayload }
   : K extends "textarea" ? FieldEvents
   : K extends "image" ? Events & { readonly load: LoadPayload }
-  : K extends "span" ? { readonly press: PressPayload }
+  : K extends "span" ? { readonly press: PressPayload; readonly hover: HoverPayload; readonly contextmenu: ContextMenuPayload }
   : K extends "window" ? Events & { readonly window: WindowEventPayload }
   : K extends keyof ContentEvents ? Omit<Events, keyof ContentEvents[K]> & ContentEvents[K]
   : Events

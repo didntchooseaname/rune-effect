@@ -3,13 +3,16 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{El, Image, ImageCache, Tx, Waker};
 use rune_effect_js::Data;
-use rune_kit::{Markdown, MarkdownStyle, Note};
+use rune_kit::search::Fold;
+use rune_kit::{Case, Highlight, Markdown, MarkdownStyle, Note};
 
-use super::props::{flag, flag_or, num, text, utf16_of};
+use super::props::{byte_of, flag, flag_or, num, text, utf16_of};
+use crate::style::values::{self, field, field_num};
 use super::{Build, emit, prevented};
 use crate::HostState;
 use crate::protocol::{Event, Prop, Tag};
@@ -95,6 +98,7 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     }
     let source = if tag == Tag::Math { format!("$$\n{}\n$$", source.trim()) } else { source };
     let tasks = b.wants(Event::Toggle).then(|| source.clone());
+    let marks = if tag == Tag::Markdown { highlights(b, &source) } else { Vec::new() };
     let mut md = Markdown::new(source)
         .streaming(flag(n, Prop::Streaming))
         .selectable(flag_or(n, Prop::Selectable, true))
@@ -116,5 +120,66 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
         }),
         None => md.tasks_read_only(),
     };
+    if !marks.is_empty() {
+        md = md.highlights(marks);
+    }
     md.render(shared.style(b.env.dark))
+}
+
+fn case(s: Option<&str>) -> Case {
+    match s {
+        Some("sensitive") => Case::Sensitive,
+        Some("folded") => Case::Folded(Fold::default()),
+        _ => Case::Insensitive,
+    }
+}
+
+/// `highlightText` (every match, the `current`th as the current one) and `highlights` (ranges of
+/// the source in UTF-16 indices), each reachable by scrolling to `<id>-match-<n>`.
+fn highlights<S>(b: &Build<S>, source: &str) -> Vec<(Vec<Range<usize>>, Highlight)> {
+    let mut out: Vec<(Vec<Range<usize>>, Highlight)> = Vec::new();
+    let key = |n: usize| format!("{}-match-{n}", b.key);
+    let paint = |mut h: Highlight, v: &Data| {
+        if let Some(c) = field(v, "color").and_then(|c| values::color(b.env, c)) {
+            h = h.bg(c);
+        }
+        if let Some(c) = field(v, "fg").and_then(|c| values::color(b.env, c)) {
+            h = h.fg(c);
+        }
+        if let Some(r) = field_num(v, "radius") {
+            h = h.radius(r);
+        }
+        h
+    };
+    if let Some(v) = b.n.prop(Prop::HighlightText) {
+        let query = v.as_str().or_else(|| field(v, "text").and_then(Data::as_str)).unwrap_or("");
+        let current = field_num(v, "current").filter(|n| *n >= 0.0).map(|n| n as usize);
+        let case = case(field(v, "case").and_then(Data::as_str));
+        for (i, ranges) in rune_kit::markdown::find(source, query, case).into_iter().enumerate() {
+            let h = if current == Some(i) { Highlight::current() } else { Highlight::new() };
+            let h = paint(h, v).key(key(out.len()));
+            out.push((ranges, h));
+        }
+    }
+    if let Some(Data::List(l)) = b.n.prop(Prop::Highlights) {
+        for v in l {
+            let (Some(start), Some(end)) = (field_num(v, "start"), field_num(v, "end")) else { continue };
+            let range = byte_of(source, start.max(0.0) as usize)..byte_of(source, end.max(0.0) as usize);
+            let h = if field(v, "current").and_then(Data::as_bool) == Some(true) { Highlight::current() } else { Highlight::new() };
+            let h = paint(h, v).key(key(out.len()));
+            out.push((vec![range], h));
+        }
+    }
+    out
+}
+
+/// `RuneContent.findMarkdown`: where `query` shows in the rendered `source`, as each match's
+/// source ranges (`[start, end]` in UTF-16 indices), skipping markup.
+pub(crate) fn find(args: &Data) -> Result<Data, String> {
+    let source = args.get("source").and_then(Data::as_str).ok_or("findMarkdown needs a `source`")?;
+    let query = args.get("query").and_then(Data::as_str).unwrap_or("");
+    let at = |b: usize| Data::Num(utf16_of(source, b) as f64);
+    let matches = rune_kit::markdown::find(source, query, case(args.get("case").and_then(Data::as_str)));
+    let each = |ranges: Vec<Range<usize>>| Data::List(ranges.into_iter().map(|r| Data::List(vec![at(r.start), at(r.end)])).collect());
+    Ok(Data::List(matches.into_iter().map(each).collect()))
 }

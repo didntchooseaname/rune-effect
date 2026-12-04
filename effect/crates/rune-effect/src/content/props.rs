@@ -21,7 +21,8 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::SelectedKey
         | Prop::Text
         | Prop::Title
-        | Prop::Description => match v {
+        | Prop::Description
+        | Prop::ZoomLevel => match v {
             Data::Str(_) | Data::Num(_) => Some(Ok(())),
             _ => bad("a string"),
         },
@@ -31,7 +32,17 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
                 _ => bad("a boolean"),
             }
         }
-        Prop::Reveal | Prop::TabSize | Prop::Decimals | Prop::Rate => match v {
+        Prop::Precision => match v.as_str() {
+            Some("exact" | "keyframe") => Some(Ok(())),
+            _ => bad("exact or keyframe"),
+        },
+        Prop::PillStyle => match v {
+            Data::Map(fields) if fields.iter().all(|(k, x)| matches!(&**k, "fill" | "color") && matches!(x, Data::Nil | Data::Str(_))) => {
+                Some(Ok(()))
+            }
+            _ => bad("{ fill, color }"),
+        },
+        Prop::Reveal | Prop::TabSize | Prop::Decimals | Prop::Rate | Prop::Time | Prop::MaxSize => match v {
             Data::Num(n) if n.is_finite() && *n >= 0.0 => Some(Ok(())),
             _ => bad("a non-negative number"),
         },

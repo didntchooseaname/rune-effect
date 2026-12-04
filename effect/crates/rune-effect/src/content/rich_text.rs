@@ -4,9 +4,10 @@ use rune::edit::{Block, Mark, RichStyle};
 use rune::{El, TextEdit, Tx, text_input};
 use rune_effect_js::Data;
 
-use super::props::{flag, points, str};
+use super::props::{byte_of, flag, points, str};
 use super::{Build, editor, emit, prevented};
 use crate::protocol::{Event, Prop, Tag};
+use crate::style::values;
 use crate::tree::NodeId;
 use crate::{EffectUi, HostState};
 
@@ -33,6 +34,19 @@ pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {
         });
     if let Some(p) = str(n, Prop::Placeholder) {
         field = field.placeholder(p.to_owned(), env.color("text-secondary").unwrap_or(env.text_color()));
+    }
+    if let Some(look) = n.prop(Prop::PillStyle) {
+        let color = |k: &str| values::field(look, k).and_then(|c| values::color(env, c));
+        if let Some(fill) = color("fill") {
+            field = field.pill_colors(fill, color("color"));
+        }
+    }
+    // A press on a pill reaches `press` with its id, instead of placing the caret.
+    if b.wants(Event::Press) {
+        field = field.on_pill_press(move |s: &mut S, pill: &str, _: rune::PointerPress, tx: &mut Tx| {
+            emit(s, id, Event::Press, Data::map([("pill", Data::str(pill))]), tx);
+            true
+        });
     }
     if b.wants(Event::KeyDown) {
         field = field.on_input_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -108,6 +122,23 @@ pub(crate) fn format(edit: &mut TextEdit, action: &str, value: Option<&str>) -> 
     Ok(())
 }
 
+/// Puts a pill (an atomic chip whose HTML is `<span data-pill="id">label</span>`) with id
+/// `value` over the selection, or over `range` (UTF-16 indices of the text), the caret after it.
+fn pill(edit: &mut TextEdit, value: Option<&str>, args: &Data) -> Result<(), String> {
+    let id = value.filter(|v| !v.is_empty()).ok_or("a pill needs its id as `value`")?;
+    let label = args.get("label").and_then(Data::as_str).filter(|l| !l.is_empty()).unwrap_or(id);
+    let at = |x: &Data| x.as_f32().filter(|n| n.is_finite()).map(|n| byte_of(&edit.text, n.max(0.0) as usize));
+    let range = match args.get("range") {
+        Some(Data::List(l)) if l.len() == 2 => Some((at(&l[0]).ok_or("`range` must be [start, end]")?, at(&l[1]).ok_or("`range` must be [start, end]")?)),
+        _ => None,
+    };
+    match range {
+        Some((a, b)) => edit.replace_with_pill(a.min(b)..a.max(b), id, label),
+        None => edit.insert_pill(id, label),
+    }
+    Ok(())
+}
+
 /// Runs a format action on a rich text node and tells the app, as typing does.
 pub(crate) fn run_format(ui: &mut EffectUi, id: NodeId, args: &Data, tx: &mut Tx) -> Result<Data, String> {
     let tag = ui.bridge.tree.borrow().get(id).and_then(|n| n.tag());
@@ -118,7 +149,11 @@ pub(crate) fn run_format(ui: &mut EffectUi, id: NodeId, args: &Data, tx: &mut Tx
     let value = args.get("value").and_then(Data::as_str);
     let edit = ui.edit_mut(id);
     let before = edit.to_html();
-    format(edit, action, value)?;
+    if action == "pill" {
+        pill(edit, value, args)?;
+    } else {
+        format(edit, action, value)?;
+    }
     let payload = editor::select_payload(tag, edit);
     if edit.to_html() != before {
         ui.input_changed(id, tx);

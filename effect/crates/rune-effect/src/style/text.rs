@@ -24,6 +24,41 @@ fn is_line(v: &Data) -> bool {
     matches!(v, Data::Bool(_)) || values::is_color(v)
 }
 
+/// `"chromium"`, or `{ highlight, ink, inactive, inactiveInk }`.
+fn is_selection_style(v: &Data) -> bool {
+    match v {
+        Data::Str(s) => &**s == "chromium",
+        Data::Map(fields) => {
+            field(v, "highlight").is_some_and(values::is_color)
+                && fields.iter().all(|(k, x)| {
+                    matches!(&**k, "highlight" | "ink" | "inactive" | "inactiveInk") && (matches!(x, Data::Nil) || values::is_color(x))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn selection_style(env: &Env, v: &Data) -> Option<rune::SelectionStyle> {
+    if v.as_str() == Some("chromium") {
+        return Some(rune::SelectionStyle::chromium());
+    }
+    let color = |k: &str| field(v, k).and_then(|c| values::color(env, c));
+    let highlight = color("highlight")?;
+    let style = rune::SelectionStyle::new(highlight);
+    let style = opt_style(style, color("ink"), |s, c| s.ink(c));
+    Some(match (color("inactive"), color("inactiveInk")) {
+        (None, None) => style,
+        (inactive, ink) => style.inactive(inactive.unwrap_or(highlight), ink),
+    })
+}
+
+fn opt_style<T>(s: rune::SelectionStyle, v: Option<T>, f: impl FnOnce(rune::SelectionStyle, T) -> rune::SelectionStyle) -> rune::SelectionStyle {
+    match v {
+        Some(x) => f(s, x),
+        None => s,
+    }
+}
+
 pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
     let string = |want: &str| match v {
         Data::Str(s) if s.len() <= 256 => Ok(()),
@@ -90,7 +125,21 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::CaretBlink
         | Prop::SelectionGroup
         | Prop::SelectionEnabled
-        | Prop::RoundedLines => flag(prop, v),
+        | Prop::RoundedLines
+        | Prop::CaretBrowsing
+        | Prop::LinkMenu => flag(prop, v),
+        Prop::HangingIndentChars => match v.as_f32() {
+            Some(n) if n.is_finite() && (0.0..=256.0).contains(&n) => Ok(()),
+            _ => bad(prop, v, "a number of characters"),
+        },
+        Prop::LinkCursor => match v {
+            Data::Str(s) if super::interaction::cursor(s).is_some() => Ok(()),
+            _ => bad(prop, v, "a CSS cursor name"),
+        },
+        Prop::SelectionStyle => match is_selection_style(v) {
+            true => Ok(()),
+            false => bad(prop, v, "\"chromium\" or { highlight, ink, inactive, inactiveInk }"),
+        },
         _ => return None,
     })
 }
@@ -160,6 +209,7 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::SelectionColor => return Step::Done(opt(e, color(), |e, c| e.selection_color(c))),
         Prop::CaretColor => return Step::Done(opt(e, color(), |e, c| e.caret_color(c))),
         Prop::CaretBlink => return Step::Done(e.caret_blink(flag)),
+        Prop::CaretBrowsing => return Step::Done(e.caret_browsing(flag)),
         _ => {}
     }
     if !cx.text {
@@ -206,6 +256,10 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         },
         Prop::Indent => opt(e, num, |e, n| e.text_indent(n)),
         Prop::HangingIndent => opt(e, num, |e, n| e.hanging_indent(n)),
+        Prop::HangingIndentChars => opt(e, num.filter(|n| *n >= 0.0), |e, n| e.hanging_indent_chars(n as usize)),
+        Prop::LinkCursor => opt(e, v.as_str().and_then(super::interaction::cursor), |e, c| e.link_cursor(c)),
+        Prop::LinkMenu => e.link_menu(flag),
+        Prop::SelectionStyle => opt(e, selection_style(cx.env, v), |e, s| e.selection_style(s)),
         Prop::TextStroke => match (field_num(v, "width"), field(v, "color").and_then(|c| values::color(cx.env, c))) {
             (Some(w), Some(c)) => e.text_stroke(w, c),
             _ => e,
@@ -241,3 +295,7 @@ pub(super) fn finish(e: El, p: Pending, cx: &Cx) -> El {
 pub(super) fn after_children(e: El, props: &[(Prop, Data)]) -> El {
     if props.iter().any(|(p, v)| *p == Prop::DirByParagraph && *v == Data::Bool(true)) { e.dir_by_paragraph() } else { e }
 }
+
+#[cfg(test)]
+#[path = "text_tests.rs"]
+mod tests;
