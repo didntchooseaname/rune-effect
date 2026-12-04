@@ -1012,6 +1012,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "example-bench"
+version = "0.0.1"
+dependencies = [
+ "rune",
+ "rune-effect",
+ "rune-effect-build",
+]
+
+[[package]]
 name = "example-counter"
 version = "0.0.1"
 dependencies = [

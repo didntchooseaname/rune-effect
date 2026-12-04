@@ -1,0 +1,21 @@
+[package]
+name = "example-bench"
+description = "Timings of an Effect UI app on Rune in the style of js-framework-benchmark, run headless."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-effect.workspace = true
+
+[build-dependencies]
+rune-effect-build = { path = "../../crates/rune-effect-build" }
+
+[lints]
+workspace = true
