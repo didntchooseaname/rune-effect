@@ -1,0 +1,106 @@
+use std::time::Duration;
+
+use super::{Effect, Event, GcPolicy, Limits, State, due, released, step};
+use crate::{ClockMode, Engine, EngineOptions};
+
+const MIB: usize = 1 << 20;
+
+fn limits() -> Limits {
+    Limits { idle_ms: 500.0, headroom: 64 * MIB, ceiling: 192 * MIB }
+}
+
+#[test]
+fn entries_hold_collection_until_the_engine_is_idle() {
+    let (l, mut s) = (limits(), State::Settled { live: 0 });
+    assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(64 * MIB)));
+    assert_eq!(step(&mut s, &l, Event::Leave { now: 100.0 }), None);
+    assert_eq!(due(&s), Some(600.0));
+    assert_eq!(step(&mut s, &l, Event::Tick { now: 599.0 }), None, "not idle long enough");
+    assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(64 * MIB)), "another entry holds it again");
+    assert_eq!(step(&mut s, &l, Event::Leave { now: 700.0 }), None);
+    assert_eq!(due(&s), Some(1200.0), "each entry pushes the collection back");
+    assert_eq!(step(&mut s, &l, Event::Tick { now: 1200.0 }), Some(Effect::Collect));
+    assert_eq!(due(&s), None);
+    assert_eq!(step(&mut s, &l, Event::Collected { live: 10 * MIB }), Some(Effect::Threshold(15 * MIB)), "QuickJS's own rule again");
+    assert_eq!(s, State::Settled { live: 10 * MIB });
+    assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(74 * MIB)), "headroom past what it kept");
+}
+
+#[test]
+fn the_held_threshold_never_passes_the_ceiling() {
+    let l = Limits { idle_ms: 500.0, headroom: 64 * MIB, ceiling: 32 * MIB };
+    assert_eq!(l.held(30 * MIB), 32 * MIB);
+    assert_eq!(l.held(40 * MIB), 32 * MIB, "past the ceiling the next allocation collects");
+    let small = Limits { idle_ms: 500.0, headroom: MIB, ceiling: 192 * MIB };
+    assert_eq!(small.held(10 * MIB), 15 * MIB, "at least QuickJS's own growth");
+    assert_eq!(released(0), 256 * 1024);
+}
+
+#[test]
+fn the_ceiling_stays_under_the_memory_limit() {
+    let l = Limits::of(GcPolicy::IDLE, 128 * MIB).expect("idle");
+    assert_eq!(l.ceiling, 96 * MIB);
+    assert_eq!(Limits::of(GcPolicy::IDLE, 0).expect("idle").ceiling, 192 * MIB);
+    assert_eq!(Limits::of(GcPolicy::Auto, 128 * MIB), None);
+}
+
+#[test]
+fn events_out_of_turn_change_nothing() {
+    let l = limits();
+    for (state, event) in [
+        (State::Settled { live: 0 }, Event::Tick { now: 1e9 }),
+        (State::Settled { live: 0 }, Event::Collected { live: 1 }),
+        (State::Settled { live: 0 }, Event::Leave { now: 1.0 }),
+        (State::Running { live: 0 }, Event::Tick { now: 1e9 }),
+        (State::Owed { live: 0, due: 10.0 }, Event::Collected { live: 1 }),
+        (State::Collecting, Event::Tick { now: 1e9 }),
+    ] {
+        let mut s = state;
+        assert_eq!(step(&mut s, &l, event), None, "{state:?} {event:?}");
+        assert_eq!(s, state);
+    }
+}
+
+fn engine(policy: GcPolicy) -> Engine {
+    Engine::new(EngineOptions { clock: ClockMode::Manual, entry_budget: Duration::from_secs(30), gc: policy, ..Default::default() })
+        .expect("engine")
+}
+
+/// Leaves `n` two-object cycles, which only a collection frees.
+fn cycles(e: &Engine, n: usize) {
+    let script = format!("for (let i = 0; i < {n}; i++) {{ const a = {{ i }}; const b = {{ a }}; a.b = b }}");
+    e.enter(|ctx| ctx.eval::<(), _>(script)).expect("runs");
+}
+
+fn used(e: &Engine) -> usize {
+    usize::try_from(e.memory_used()).unwrap_or(0)
+}
+
+#[test]
+fn an_engine_collects_a_burst_once_it_is_idle() {
+    let e = engine(GcPolicy::Idle { idle: Duration::from_millis(100), headroom: 64 * MIB, ceiling: 192 * MIB });
+    let before = used(&e);
+    cycles(&e, 40_000);
+    let burst = used(&e);
+    assert!(burst > before + 2 * MIB, "the cycles wait: {before} then {burst}");
+    assert_eq!(e.gc_deadline(), Some(100.0));
+    e.set_now(50.0);
+    e.run_due().expect("runs");
+    assert!(used(&e) >= burst, "not idle yet");
+    e.set_now(100.0);
+    e.run_due().expect("runs");
+    assert_eq!(e.gc_deadline(), None);
+    let after = used(&e);
+    assert!(burst.saturating_sub(after) > (burst - before) / 2, "collected: {before} then {burst} then {after}");
+}
+
+#[test]
+fn a_burst_past_the_ceiling_collects_on_the_way() {
+    let held = engine(GcPolicy::Idle { idle: Duration::from_millis(100), headroom: 64 * MIB, ceiling: 192 * MIB });
+    let capped = engine(GcPolicy::Idle { idle: Duration::from_millis(100), headroom: 64 * MIB, ceiling: 4 * MIB });
+    let (held_before, capped_before) = (used(&held), used(&capped));
+    cycles(&held, 60_000);
+    cycles(&capped, 60_000);
+    let (held_grew, capped_grew) = (used(&held).saturating_sub(held_before), used(&capped).saturating_sub(capped_before));
+    assert!(capped_grew * 2 < held_grew, "the ceiling collected: {capped_grew} against {held_grew}");
+}
