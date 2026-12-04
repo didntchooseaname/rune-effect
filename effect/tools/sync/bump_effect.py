@@ -39,6 +39,7 @@ OUT = ROOT / "target" / "sync"
 REPO = "https://github.com/Effect-TS/effect"
 SNAPSHOT = "https://pkg.pr.new/Effect-TS/effect/{package}@{sha}"
 PIN = re.compile(r"https://pkg\.pr\.new/Effect-TS/effect/(@effect/[a-z-]+|effect)@([0-9a-f]{7,40})")
+LIMIT = 60_000
 CONTRACT = [
     "dist/ui/Renderer.d.ts",
     "dist/ui/View.d.ts",
@@ -156,7 +157,12 @@ def main(argv=None):
     if not changed:
         report += ["No declaration changes.", ""]
     report += ["## Upstream commits", "", "```", upstream_log(old, new), "```", ""]
-    (OUT / "effect-changes.md").write_text("\n".join(report))
+    text = "\n".join(report)
+    # A pull request body holds at most 65,536 characters.
+    if len(text) > LIMIT:
+        (OUT / "effect-changes-full.md").write_text(text)
+        text = text[:LIMIT].rsplit("\n", 1)[0] + "\n\n(Truncated: run `python3 tools/sync/bump_effect.py --check-only` for the full report.)\n"
+    (OUT / "effect-changes.md").write_text(text)
     print(f"report: {OUT / 'effect-changes.md'}{' (host contract changed)' if changed else ''}")
     if args.check_only:
         return 0
