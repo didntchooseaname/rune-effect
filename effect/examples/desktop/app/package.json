@@ -1,0 +1,9 @@
+{
+  "name": "@rune-effect/example-desktop",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@effect/ui-rune": "workspace:*",
+    "@effect/platform-rune": "workspace:*"
+  }
+}
