@@ -5,7 +5,7 @@ use crate::keys::key_payload;
 use crate::protocol::{Event, Prop, Tag, answer};
 use crate::style::{self, Env};
 use crate::tree::{Kind, Node, NodeId, ROOT, Tree};
-use crate::{EffectUi, HostState};
+use crate::{EffectUi, HostState, content};
 
 pub fn key_of(n: &Node, id: NodeId) -> String {
     match n.prop(Prop::Id) {
@@ -15,9 +15,9 @@ pub fn key_of(n: &Node, id: NodeId) -> String {
     }
 }
 
-pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
+pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env, state: Option<&S>) -> El {
     let tree = ui.bridge.tree.borrow();
-    let body = node::<S>(&tree, ui, ROOT, env).w_full().h_full();
+    let body = node::<S>(&tree, ui, ROOT, env, state).w_full().h_full();
     // Layered elements draw above the body, out of their ancestors' clipping. The body stays in
     // the stack without them too, so a layer coming in keeps its scroll views' offsets and the
     // body's elements keep their identity (and hover).
@@ -33,24 +33,24 @@ pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env) -> El {
         }
     }
     for id in layers {
-        let layer = node::<S>(&tree, ui, id, env);
+        let layer = node::<S>(&tree, ui, id, env, state);
         let placed = tree.get(id).is_some_and(|n| n.prop(Prop::Anchor).is_some() || n.prop(Prop::At).is_some());
         stack = stack.child(if placed { layer } else { layer.absolute(0.0, 0.0) });
     }
     stack.key("rune-effect-layers")
 }
 
-fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env) -> El {
+fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env, state: Option<&S>) -> El {
     let Some(n) = tree.get(id) else { return spacer() };
-    // Inputs read live TextEdit state, so they are never memoized.
-    if n.tag() == Some(Tag::Input) {
-        return build::<S>(tree, ui, id, n, env);
+    // Inputs and editors read live TextEdit state, so they are never memoized.
+    if n.tag().is_some_and(|t| t == Tag::Input || content::is_editor(t)) {
+        return build::<S>(tree, ui, id, n, env, state);
     }
     // A memo id becomes its root's key.
-    rune::memo::memo_with_hash(key_of(n, id), n.version, || build::<S>(tree, ui, id, n, env))
+    rune::memo::memo_with_hash(key_of(n, id), n.version, || build::<S>(tree, ui, id, n, env, state))
 }
 
-fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
+fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &Env, state: Option<&S>) -> El {
     let tag = match &n.kind {
         Kind::Text(t) => return text(t.as_str()).font(env.text).color(env.text_color()),
         Kind::Element(tag) => *tag,
@@ -59,7 +59,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     if n.prop(Prop::Hidden) == Some(&Data::Bool(true)) {
         return rune::el().key(key_of(n, id));
     }
-    let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input);
+    let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input | Tag::RichText);
     let mut e = match tag {
         Tag::View | Tag::Col => col(),
         Tag::Row => row(),
@@ -68,15 +68,20 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         Tag::Text | Tag::Span => text(tree.text_of(id)),
         Tag::Input => input::<S>(ui, id, n, env),
         Tag::Image => ui.images.borrow_mut().element(id, n),
+        _ => {
+            let shown = n.children.iter().filter(|&&c| !tree.is_layered(c));
+            let children = shown.map(|&c| node::<S>(tree, ui, c, env, state)).collect();
+            content::element(&content::Build { ui, state, id, n, env, key: key_of(n, id) }, children)
+        }
     };
     e = style::apply(e, &n.props, env, is_text);
     if tag == Tag::Scroll && n.prop(Prop::ScrollX) == Some(&Data::Bool(true)) {
         e = e.scroll_xy();
     }
-    if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) {
+    if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) && !content::is_content(tag) {
         for &child in &n.children {
             if !tree.is_layered(child) {
-                e = e.child(node::<S>(tree, ui, child, env));
+                e = e.child(node::<S>(tree, ui, child, env, state));
             }
         }
     }
@@ -103,7 +108,7 @@ fn input<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
     if n.prop(Prop::Secure) == Some(&Data::Bool(true)) {
         e = e.secure();
     }
-    e
+    e.spellcheck(n.prop(Prop::Spellcheck) == Some(&Data::Bool(true)))
 }
 
 fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
@@ -224,7 +229,8 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, mask: u32, tag: Tag, modal: boo
             }
         });
     }
-    if has(Event::KeyDown) {
+    // Editors send `keydown` from their own field.
+    if has(Event::KeyDown) && !content::is_editor(tag) {
         let editable = tag == Tag::Input;
         let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
             let payload = key_payload(ev, tx.key_repeat(), editable);

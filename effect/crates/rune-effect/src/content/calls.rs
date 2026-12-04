@@ -1,0 +1,49 @@
+//! Host calls `RuneContent` makes (`__rune.content(op, node, args)`): seeking media, formatting
+//! rich text, spelling, search, zoom and recording.
+
+use rune::Tx;
+use rune_effect_js::Data;
+
+use crate::EffectUi;
+use crate::js::Completer;
+use crate::tree::NodeId;
+
+pub(crate) struct Call {
+    pub(crate) op: String,
+    pub(crate) id: Option<NodeId>,
+    pub(crate) args: Data,
+    pub(crate) done: Completer,
+}
+
+fn node(id: Option<NodeId>) -> Result<NodeId, String> {
+    id.ok_or_else(|| "the element isn't drawn".to_owned())
+}
+
+pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
+    let Call { op, id, args, done } = call;
+    let result = match op.as_str() {
+        "format" => node(id).and_then(|id| super::rich_text::run_format(ui, id, &args, tx)),
+        #[cfg(feature = "media")]
+        "seek" => node(id).and_then(|id| super::media::seek(&mut ui.content, id, &args)),
+        #[cfg(feature = "media")]
+        "recordStart" | "recordStop" | "recordCancel" | "recordStatus" => return super::recording::run(&mut ui.content, &op, &args, done),
+        #[cfg(feature = "kit")]
+        "find" => super::search::find(&args),
+        #[cfg(feature = "kit")]
+        "zoom" => node(id).and_then(|id| super::zoom::command(ui, id, &args, tx)),
+        #[cfg(feature = "spell")]
+        "suggest" | "learn" | "spellLanguages" => return super::spell::run(&op, &args, done),
+        other => Err(format!("`{other}` isn't available in this build of rune-effect")),
+    };
+    done.settle(result);
+}
+
+/// Runs `job` off the UI thread natively (it may read files); on the web there is no thread to
+/// move it to and nothing it does blocks.
+#[cfg_attr(not(any(feature = "spell", feature = "media")), allow(dead_code))]
+pub(crate) fn blocking(done: Completer, job: impl FnOnce() -> Result<Data, String> + Send + 'static) {
+    #[cfg(not(target_arch = "wasm32"))]
+    rune_effect_js::spawn_blocking(move || done.settle(job()));
+    #[cfg(target_arch = "wasm32")]
+    done.settle(job());
+}

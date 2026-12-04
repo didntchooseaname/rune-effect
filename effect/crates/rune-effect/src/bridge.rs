@@ -104,6 +104,12 @@ impl Bridge {
         }
     }
 
+    /// A `RuneContent` call; `id` is -1 for one about no element.
+    pub(crate) fn content(&self, op: String, id: f64, args: Data, done: Completer) {
+        let id = id_of(id).filter(|&id| self.tree.borrow().get(id).is_some());
+        self.request(Request::Content(crate::content::Call { op, id, args, done }));
+    }
+
     /// Resolves `done` with the node's rect, or `undefined` for an id that names no node.
     pub(crate) fn measure(&self, id: f64, done: Completer) {
         match id_of(id) {

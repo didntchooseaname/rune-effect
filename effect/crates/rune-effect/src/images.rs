@@ -29,7 +29,7 @@ impl Images {
         self.cache = Some(ImageCache::new(waker));
     }
 
-    fn image(&mut self, id: NodeId, src: &Data, size_pt: f32) -> Option<&Image> {
+    pub(crate) fn image(&mut self, id: NodeId, src: &Data, size_pt: f32) -> Option<&Image> {
         if self.entries.get(&id).is_none_or(|e| e.src != *src) {
             let cache = self.cache.get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
             let image = match src {

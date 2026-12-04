@@ -56,6 +56,9 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
     if matches!(v, Data::Nil) {
         return Ok(());
     }
+    if let Some(checked) = crate::content::check(prop, v) {
+        return checked;
+    }
     match prop {
         Prop::Range => match v {
             Data::List(l) if l.len() == 3 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),

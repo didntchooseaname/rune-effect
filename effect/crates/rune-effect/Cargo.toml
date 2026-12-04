@@ -6,12 +6,27 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["intl"]
+default = ["intl", "kit", "media", "spell"]
 intl = ["rune-effect-js/intl"]
+# Charts, tables, trees, image zoom, search and rune-kit's widgets (no lexers).
+kit = ["dep:rune-kit"]
+# Highlighted code (80 languages), the code editor and the diff view.
+code = ["kit", "rune-kit/syntax"]
+# Markdown, with highlighted code blocks.
+markdown = ["code", "rune-kit/markdown"]
+# LaTeX math in Markdown and `math` elements: wasmi natively, a Web Worker on the web.
+math = ["markdown", "rune-kit/math"]
+# Mermaid diagrams (17 types) in Markdown and `mermaid` elements.
+mermaid = ["markdown", "rune-kit/mermaid"]
+# Video and audio playback, and audio recording.
+media = ["rune/web-video"]
+# Spellcheck on text fields, and suggestions.
+spell = ["rune/hunspell"]
 
 [dependencies]
 rune.workspace = true
 rune-effect-js.workspace = true
+rune-kit = { workspace = true, optional = true }
 
 # On the web the page's JavaScript runs the app; the transport is wasm-bindgen exports.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

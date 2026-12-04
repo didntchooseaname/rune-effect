@@ -1,4 +1,5 @@
 mod bridge;
+mod content;
 mod images;
 mod keys;
 pub mod motion;
@@ -89,6 +90,7 @@ pub struct EffectUi {
     pub(crate) scrolls: scrolls::SharedScrolls,
     pub(crate) images: RefCell<images::Images>,
     pub(crate) placements: RefCell<placement::Placements>,
+    pub(crate) content: content::Content,
     options: Options,
     error: Option<String>,
     waker: Option<Waker>,
@@ -135,6 +137,7 @@ impl EffectUi {
             scrolls: Rc::default(),
             images: RefCell::default(),
             placements: RefCell::default(),
+            content: content::Content::default(),
             options,
             error,
             waker: None,
@@ -165,10 +168,23 @@ impl EffectUi {
         self.scrolls.borrow_mut().set_waker(waker.clone());
         self.images.borrow_mut().set_waker(waker.clone());
         self.placements.borrow_mut().set_waker(waker.clone());
+        self.content.set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
+    /// Draws the app. Tables, trees and diffs read the app's state while they build: with a state
+    /// type other than `EffectUi` they need `view_in`.
     pub fn view<S: HostState>(&self, cx: &mut Cx<S>) -> El {
+        let state = (self as &dyn std::any::Any).downcast_ref::<S>();
+        self.view_with(state, cx)
+    }
+
+    /// `view` for an app whose state holds the `EffectUi`.
+    pub fn view_in<S: HostState>(state: &S, cx: &mut Cx<S>) -> El {
+        state.effect_ui().view_with(Some(state), cx)
+    }
+
+    fn view_with<S: HostState>(&self, state: Option<&S>, cx: &mut Cx<S>) -> El {
         let env = Env {
             dark: cx.system_dark(),
             reduced_motion: cx.is_reduced_motion(),
@@ -188,7 +204,7 @@ impl EffectUi {
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
         self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion, keyboard: cx.keyboard_inset() });
-        render::root::<S>(self, &env)
+        render::root::<S>(self, &env, state)
     }
 
     /// Queues window-level events for what changed since the last view.
@@ -261,6 +277,12 @@ impl EffectUi {
         let scrolls = self.scrolls.borrow_mut().take();
         let loads = self.images.borrow_mut().settled();
         let placed = self.placements.borrow_mut().take();
+        // A zoomed image lays out from its decoded size.
+        for (id, _) in &loads {
+            if self.tag_of(*id).is_some_and(content::is_content) {
+                self.content.stale(*id);
+            }
+        }
         let observed = scrolls
             .into_iter()
             .map(|(id, p)| (id, Event::Scroll, p))
@@ -271,7 +293,12 @@ impl EffectUi {
                 self.dispatch(id, event, payload, tx);
             }
         }
-        self.bridge.tree.borrow_mut().take_dirty()
+        let redraw = content::poll(self, tx);
+        self.bridge.tree.borrow_mut().take_dirty() | redraw
+    }
+
+    pub(crate) fn tag_of(&self, id: NodeId) -> Option<Tag> {
+        self.bridge.tree.borrow().get(id).and_then(tree::Node::tag)
     }
 
     pub fn dispatch(&mut self, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
@@ -288,16 +315,18 @@ impl EffectUi {
         self.bridge.tree.borrow().get(id).is_some_and(|n| n.events & event.bit() != 0)
     }
 
+    /// An input's value as the app sees it (HTML for rich text).
     pub(crate) fn edit_text(&self, id: NodeId) -> String {
-        self.edits.get(&id).map(|e| e.text.clone()).unwrap_or_default()
+        let tag = self.tag_of(id);
+        self.edits.get(&id).map(|e| content::value_of(tag, e)).unwrap_or_default()
     }
 
     pub(crate) fn edit_mut(&mut self, id: NodeId) -> &mut TextEdit {
-        if self.bridge.tree.borrow().get(id).is_none() {
+        let Some(tag) = self.bridge.tree.borrow().get(id).map(tree::Node::tag) else {
             return &mut self.scratch;
-        }
+        };
         self.bridge.tree.borrow_mut().touch(id);
-        self.edits.entry(id).or_insert_with(|| TextEdit::new(""))
+        self.edits.entry(id).or_insert_with(|| content::new_edit(tag))
     }
 
     /// An input's text changed: tells the app, then puts back a value the model didn't take
@@ -305,8 +334,9 @@ impl EffectUi {
     pub(crate) fn input_changed(&mut self, id: NodeId, tx: &mut Tx) {
         self.js.input_begin(id);
         if self.wants(id, Event::Input) {
-            let value = self.edit_text(id);
-            self.dispatch(id, Event::Input, Data::map([("value", Data::str(&value))]), tx);
+            let tag = self.tag_of(id);
+            let payload = self.edits.get(&id).map_or(Data::map([("value", Data::str(""))]), |e| content::input_payload(tag, e));
+            self.dispatch(id, Event::Input, payload, tx);
         }
         if self.js.input_end(id) {
             self.restore_value(id);
@@ -314,11 +344,10 @@ impl EffectUi {
     }
 
     fn restore_value(&mut self, id: NodeId) {
+        let tag = self.tag_of(id);
         let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
-        if let (Some(Data::Str(want)), Some(edit)) = (want, self.edits.get_mut(&id))
-            && edit.text != *want
-        {
-            edit.replace_text(want.to_string());
+        if let (Some(Data::Str(want)), Some(edit)) = (want, self.edits.get_mut(&id)) {
+            content::set_value(tag, edit, &want);
         }
     }
 
@@ -342,28 +371,40 @@ impl EffectUi {
             self.scrolls.borrow_mut().forget(id);
             self.images.borrow_mut().forget(id);
             self.placements.borrow_mut().forget(id);
+            self.content.forget(id);
         }
         for id in changes.values {
             // The user's newer text stands until the model answers it.
             if self.js.answering(id) {
                 continue;
             }
+            let tag = self.tag_of(id);
             let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
             let text = match want {
                 Some(Data::Str(s)) => s.to_string(),
                 Some(Data::Num(n)) => n.to_string(),
                 _ => String::new(),
             };
-            let edit = self.edits.entry(id).or_insert_with(|| TextEdit::new(""));
-            if edit.text != text {
-                edit.replace_text(text);
-            }
+            let edit = self.edits.entry(id).or_insert_with(|| content::new_edit(tag));
+            content::set_value(tag, edit, &text);
+        }
+        let mut synced = changes.content;
+        synced.sort_unstable();
+        synced.dedup();
+        for id in synced {
+            content::sync(self, id);
         }
         let Some(tx) = tx else { return };
         let requests = self.bridge.requests.take();
+        let (calls, requests): (Vec<_>, Vec<_>) = requests.into_iter().partition(|r| matches!(r, requests::Request::Content(_)));
         if !requests.is_empty() {
             let waiting = requests::run(requests, &self.bridge.tree.borrow(), self.attach.get(), tx);
             self.bridge.requests.borrow_mut().splice(0..0, waiting);
+        }
+        for call in calls {
+            if let requests::Request::Content(call) = call {
+                content::run_call(self, call, tx);
+            }
         }
         for id in changes.focus {
             let key = self.bridge.tree.borrow().get(id).map(|n| key_of(n, id));
