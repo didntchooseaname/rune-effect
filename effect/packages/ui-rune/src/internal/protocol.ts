@@ -191,6 +191,13 @@ export const props = {
   ratio: 146,
   swatches: 147,
   striped: 148,
+  translate: 149,
+  wFrac: 150,
+  hFrac: 151,
+  origin: 152,
+  virtual: 153,
+  index: 154,
+  gesture: 155,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */
@@ -222,6 +229,7 @@ export const events = {
   timeupdate: 24,
   ended: 25,
   error: 26,
+  rows: 27,
 } as const
 
 /** Host services by id, for `call`. */
@@ -252,6 +260,9 @@ export const calls = {
   systemInfo: 23,
   openPath: 24,
 } as const
+
+/** Props sent as live values. */
+export const liveProps: ReadonlySet<number> = new Set([149, 36, 66, 67, 150, 151])
 
 /** Bits of a dispatch answer. */
 export const answer = {

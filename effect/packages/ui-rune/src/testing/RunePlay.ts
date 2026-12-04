@@ -274,6 +274,7 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
     openUrl: (url) => call("openUrl", url),
     announce: (text, assertive) => call("announce", text, assertive),
     scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth),
+    scrollToItem: (node, index, align, smooth) => call("scrollToItem", id(node), index, align, smooth),
     formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement),
     call: (op, args) => {
       call("call", op, args)

@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema"
 import * as Command from "effect/ui/Command"
 import * as UiSchema from "effect/ui/UiSchema"
 import * as View from "effect/ui/View"
-import { clamp, layout } from "./internal/parts.ts"
+import { clamp, layout, ownId, reading } from "./internal/parts.ts"
 
 export const ScrollAreaOrientation = Schema.Literals(["vertical", "horizontal"])
 export type ScrollAreaOrientation = typeof ScrollAreaOrientation.Type
@@ -158,13 +158,19 @@ export const ScrollArea = Rune.component({
     const y = axisOf(model, "y")
     const hasOverflowX = x.max > 0
     const hasOverflowY = y.max > 0
+    // A thumb names the viewport it scrolls, which the view draws before its scrollbars.
+    let viewportId = p.id("viewport")
+    const viewportPart = p.part(["scroll"], (b, id: string) =>
+      b.style({ id }).ref(viewportRef).on("scroll", (s) => ScrollAreaMessage.Scrolled(s)))
     const scrollbarPart = p.part(layout, (b, axis: Axis) =>
       b.style({ role: "scrollbar", orientation: axis === "x" ? "horizontal" : "vertical", range: [axis === "x" ? x.offset : y.offset, 0, (axis === "x" ? x : y).max] })
         .on("layout", (r) => ScrollAreaMessage.MeasuredTrack({ axis, length: axis === "x" ? r.width : r.height }))
         .on("drag", (d) => (d.phase === "down" ? ScrollAreaMessage.PressedTrack({ axis, at: axis === "x" ? d.x : d.y }) : undefined)))
+    // The thumb moves as a live value, and Rune scrolls the viewport as it drags.
     const thumbPart = p.part(layout, (b, axis: Axis) => {
       const a = axis === "x" ? x : y
-      return b.style(axis === "x" ? { w: a.thumb, at: [a.thumbOffset, 0] } : { h: a.thumb, at: [0, a.thumbOffset] })
+      const gesture = { axis, scroll: viewportId, ratio: a.room > 0 ? a.max / a.room : 0 }
+      return b.style(axis === "x" ? { w: a.thumb, translate: [a.thumbOffset, 0], gesture } : { h: a.thumb, translate: [0, a.thumbOffset], gesture })
         .on("drag", (d) => ScrollAreaMessage.DraggedThumb({ axis, phase: d.phase, travel: axis === "x" ? d.dx : d.dy }))
     })
     return {
@@ -180,7 +186,7 @@ export const ScrollArea = Rune.component({
       overflowYEnd: y.max - y.offset > t.yEnd,
       cornerHidden: !(hasOverflowX && hasOverflowY),
       root: p.part(layout, (b) => b.on("hover", ({ inside }) => ScrollAreaMessage.Hovered({ inside }))),
-      viewport: p.part(["scroll"], (b) => b.ref(viewportRef).on("scroll", (s) => ScrollAreaMessage.Scrolled(s))),
+      viewport: reading(viewportPart, (b) => (viewportId = ownId(b) ?? viewportId)),
       content: p.part(layout, (b) => b),
       /** The track with its thumb inside; `undefined` while its axis doesn't overflow, unless `keepMounted`. */
       scrollbar: View.wrapPart(

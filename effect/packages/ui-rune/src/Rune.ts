@@ -88,6 +88,7 @@ export interface Style {
   readonly border?: Color | undefined
   readonly borderWidth?: number | undefined
   readonly radius?: number | undefined
+  /** A live value, as `translate`. */
   readonly opacity?: number | undefined
   readonly clip?: boolean | number | undefined
   readonly outline?: Color | undefined
@@ -104,9 +105,34 @@ export interface Style {
   readonly layout?: boolean | undefined
   readonly enter?: Transition | undefined
   readonly exit?: Transition | undefined
+  /** A live value, as `translate`. */
   readonly scale?: number | undefined
-  /** Degrees. */
+  /** Degrees. A live value, as `translate`. */
   readonly rotate?: number | undefined
+  /**
+   * Moves the element `[x, y]` points from where it is laid out, without moving its siblings.
+   * Like `opacity`, `scale`, `rotate`, `wFrac` and `hFrac`, it is a live value: once the
+   * element is drawn, a change shows on the next frame without rebuilding anything.
+   */
+  readonly translate?: readonly [number, number] | undefined
+  /**
+   * Draws the element at this share of its laid-out width (`hFrac`: height), growing from its
+   * start (`hFrac`: its bottom) unless `origin` says otherwise: a live progress fill.
+   */
+  readonly wFrac?: number | undefined
+  readonly hFrac?: number | undefined
+  /** The point `scale`, `rotate`, `wFrac` and `hFrac` keep in place, as shares of the element's size. */
+  readonly origin?: readonly [number, number] | undefined
+  /**
+   * Makes this element a virtual list of `count` items, which Rune draws as it scrolls from the
+   * children that carry an `index`, asking for the ones it needs with a `rows` event. Its scroll
+   * viewport is the nearest `scroll` around it.
+   */
+  readonly virtual?: VirtualSpec | undefined
+  /** The item of a `virtual` list (or of a grid's row) this child draws. */
+  readonly index?: number | undefined
+  /** How Rune runs a drag on this element before the app hears of it: see `Gesture`. */
+  readonly gesture?: Gesture | undefined
   readonly expanded?: boolean | undefined
   readonly hasPopup?: "menu" | "listbox" | "tree" | "grid" | "dialog" | undefined
   /** Ids (`id` style prop) of the elements this one controls, is labelled or described by. */
@@ -209,6 +235,48 @@ export interface WindowOptions {
 export interface WindowStyle extends Style {
   /** Draws this element's children in a native window of their own while it is shown. */
   readonly window?: WindowOptions | undefined
+}
+
+export interface VirtualAxis {
+  readonly count: number
+  /** Each item's size along the axis, or its estimate when items are measured. */
+  readonly size: number
+  /** Known sizes by index, which win over `size`. */
+  readonly sizes?: ReadonlyArray<number> | undefined
+  /** Items held beyond what shows, on each side (3 when left out). */
+  readonly overscan?: number | undefined
+}
+
+export interface VirtualSpec extends VirtualAxis {
+  /** Each item's key, by index; the index when left out. */
+  readonly keys?: ReadonlyArray<string> | undefined
+  readonly horizontal?: boolean | undefined
+  /** A grid's columns: each row draws the cells of the columns `rows` reports. */
+  readonly columns?: VirtualAxis | undefined
+}
+
+/**
+ * A drag Rune runs itself, telling the app only what changes. `down` and `up` always reach
+ * `drag`; a move does as the gesture says:
+ *
+ * - `steps`: when the point under the pointer, in `steps` equal parts of the element along
+ *   `axis` (from the bottom when vertical, from the right right to left), changes.
+ * - `unit`: when the travel along `axis`, in units of the element's own size, changes, from the
+ *   first move past `slop`.
+ * - `follow`: the element's `translate` follows the travel along `axis`, clamped to
+ *   `[min, max]`; only the first move past `slop` reaches `drag`.
+ * - `scroll`: the travel scrolls the viewport with this id `ratio` points per point, as a
+ *   scrollbar thumb does; no move reaches `drag`.
+ */
+export interface Gesture {
+  readonly axis?: "x" | "y" | undefined
+  readonly steps?: number | undefined
+  readonly unit?: boolean | undefined
+  readonly follow?: readonly [number, number] | undefined
+  readonly scroll?: string | undefined
+  readonly ratio?: number | undefined
+  /** Points of travel before the first move counts (4 when left out). */
+  readonly slop?: number | undefined
 }
 
 export interface TextStyle extends Style {
@@ -347,6 +415,30 @@ export interface DropHoverPayload {
   readonly inside: boolean
 }
 
+/** One axis of a virtual list, as `rows` reports it. */
+export interface RowsAxis {
+  /** The items to hold, from `start` up to `end` (exclusive). */
+  readonly start: number
+  readonly end: number
+  /** The first and last items that show. */
+  readonly first: number
+  readonly last: number
+  readonly atStart: boolean
+  readonly atEnd: boolean
+  readonly offset: number
+  readonly viewport: number
+  readonly length: number
+  readonly scrolling: boolean
+  /** What shows (`first`, `last`, an edge or `scrolling`) changed since the last report. */
+  readonly changed: boolean
+}
+
+/** A virtual list's items to hold moved, or what shows changed. */
+export interface RowsPayload extends RowsAxis {
+  /** A grid's columns, when they changed. */
+  readonly columns?: RowsAxis | undefined
+}
+
 /** Where an anchored element ended up, after flipping: on its first placement and when it changes. */
 export interface PlacePayload {
   readonly side: "top" | "bottom" | "left" | "right"
@@ -400,6 +492,7 @@ export interface Events {
   readonly drophover: DropHoverPayload
   readonly place: PlacePayload
   readonly dragout: DragOutPayload
+  readonly rows: RowsPayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? Events & {
@@ -419,6 +512,8 @@ export interface Rect {
   readonly height: number
 }
 
+export type ScrollAlign = "start" | "center" | "end" | "nearest"
+
 export class Host extends Context.Service<Host, {
   readonly quit: () => void
   readonly setTitle: (title: string) => void
@@ -433,6 +528,8 @@ export class Host extends Context.Service<Host, {
   readonly announce: (text: string, assertive: boolean) => void
   /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
+  /** Scrolls the virtual list `node` to item `index` (its end for -1), drawn or not. */
+  readonly scrollToItem: (node: RuneNode, index: number, align: ScrollAlign, smooth: boolean) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
   /** Asks a host service; answers `{ ok }` or `{ error, message }`. */

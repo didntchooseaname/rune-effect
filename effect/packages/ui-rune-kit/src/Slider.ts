@@ -232,8 +232,9 @@ export const Slider = Rune.component({
       indicatorSize,
       root: p.part(layout, (b) => b.style({ role: "group", disabled: r.disabled })),
       value: p.part(text, (b) => b),
+      // Rune runs the drag and reports a move only once it points at another step.
       control: p.part(layout, (b) =>
-        b.style({ id: idOf(p)("control") }).on(
+        b.style({ id: idOf(p)("control"), gesture: { axis: r.vertical ? "y" : "x", steps: Math.max(1, (r.max - r.min) / r.step) } }).on(
           "drag",
           (d) => SliderMessage.DraggedControl({ phase: d.phase, x: d.x, y: d.y, width: d.width, height: d.height, rtl: d.rtl === true })
         )),

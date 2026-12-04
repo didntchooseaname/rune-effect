@@ -98,7 +98,9 @@ const edges = {
  * `snapPoints` rests at `snapPoint` (the first when left out), showing that much of itself: a
  * release rests on the nearest snap point and emits `Snapped` for a new one, past the lowest it
  * asks to close, and `snapTrigger` steps through them. Rune reports no swipe velocity, so the
- * distance alone decides, as `snapToSequentialPoints` asks. Draw the backdrop inside
+ * distance alone decides, as `snapToSequentialPoints` asks. Rune moves the popup with the finger
+ * itself and tells the drawer only where a swipe starts and ends, so `swipeMovement` is where it
+ * started, and a swipe away from the edge shows the taller snap point once released. Draw the backdrop inside
  * `drawer.portal(builder)`, which is `undefined` while the drawer is closed unless `keepMounted`
  * keeps it drawn and `hidden`.
  */
@@ -163,19 +165,16 @@ export const Drawer = Rune.component({
     let drawnTrigger = p.id("trigger")
     const triggerId = props.triggerId ?? model.trigger ?? drawnTrigger
     const { current, snaps } = snapping(props, model.viewport)
-    // At a snap point the popup shows that much of itself; otherwise it follows the finger by
-    // shifting toward its edge.
+    // The popup follows a swipe toward its edge by shifting (a live value, which Rune moves itself
+    // during a drag); at a snap point it shows that much of itself, and a swipe away from the edge
+    // grows it.
+    const toward = Math.max(0, model.swipe)
+    const shift = vertical(direction) ? [0, toward * sign(direction)] as const : [toward * sign(direction), 0] as const
+    const cap = current?.height ?? Infinity
+    const follow = sign(direction) > 0 ? [0, cap] as const : [-cap, 0] as const
     const offset = current !== undefined
-      ? { maxH: Math.max(0, current.height - model.swipe), clip: true }
-      : model.swipe === 0
-      ? {}
-      : direction === "down"
-      ? { mb: -model.swipe }
-      : direction === "up"
-      ? { mt: -model.swipe }
-      : direction === "right"
-      ? { mr: -model.swipe }
-      : { ml: -model.swipe }
+      ? { maxH: Math.max(0, current.height - Math.min(0, model.swipe)), clip: true, translate: shift }
+      : { translate: shift }
     const triggerPart = p.part(layout, (b, id: string) =>
       b.style({ id, role: "button", hasPopup: "dialog", expanded: props.open, focusable: true, ...(props.open ? { controls: popupId } : {}) })
         .on("press", DrawerMessage.PressedTrigger({ trigger: id })))
@@ -188,6 +187,7 @@ export const Drawer = Rune.component({
         describedBy: descriptionId,
         enter: edge.enter,
         exit: edge.exit,
+        gesture: { axis: vertical(direction) ? "y" : "x", follow },
         ...offset
       })
         .on("dismiss", (d) => DrawerMessage.Dismissed({ reason: d.reason }))
