@@ -7,11 +7,11 @@ use crate::tests::runtime;
 #[test]
 fn text_looks_build_and_are_checked() {
     let rt = runtime(
-        r#"el(1, "col", 0, { id: "doc", w: 200, caretBrowsing: true, selectionGroup: true }, []);
+        r##"el(1, "col", 0, { id: "doc", w: 200, caretBrowsing: true, selectionGroup: true }, []);
         el(2, "text", 1, { id: "log", w: 200, wrap: "anywhere", selectable: true, hangingIndentChars: 4, linkCursor: "default", linkMenu: false,
           selectionStyle: { highlight: "accent", ink: "white", inactive: "#cccccc" } }, []);
         r.createText(3, "web | GET /health 200"); r.insert(2, 3, -1);
-        el(4, "input", 1, { id: "field", w: 200, selectionStyle: "chromium", lineHomeEnd: true, revealCaretOnFocus: true, animateEditLayout: true }, []);"#,
+        el(4, "input", 1, { id: "field", w: 200, selectionStyle: "chromium", lineHomeEnd: true, revealCaretOnFocus: true, animateEditLayout: true }, []);"##,
     );
     let drawn = rt.elements().into_iter().filter_map(|e| e.key).collect::<Vec<_>>();
     assert!(drawn.iter().any(|k| k == "log") && drawn.iter().any(|k| k == "field"), "{drawn:?}");

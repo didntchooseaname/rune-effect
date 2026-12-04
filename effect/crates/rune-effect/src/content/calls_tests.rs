@@ -30,8 +30,8 @@ fn a_pill_goes_into_rich_text_as_one_chip() {
 #[test]
 fn markdown_search_finds_rendered_text_and_marks_it() {
     let mut rt = runtime(
-        r#"el(1, "markdown", 0, { id: "md", w: 300, source: "Hello **world**, the world", highlightText: { text: "world", current: 1 },
-          highlights: [{ start: 0, end: 5, color: "#ffff0080" }] }, []);"#,
+        r##"el(1, "markdown", 0, { id: "md", w: 300, source: "Hello **world**, the world", highlightText: { text: "world", current: 1 },
+          highlights: [{ start: 0, end: 5, color: "#ffff0080" }] }, []);"##,
     );
     call(&mut rt, "findMarkdown", -1, r#"{ source: "Hello **world**, the world", query: "WORLD" }"#);
     assert_eq!(answer(&rt), "[[[8,13]],[[21,26]]]");
