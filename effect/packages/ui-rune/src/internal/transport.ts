@@ -3,6 +3,8 @@ export interface Transport {
   createText(id: number, text: string): void
   setText(id: number, text: string): void
   prop(id: number, prop: number, value: unknown): void
+  /** Sets a live prop (`liveProps`): once bound it moves without a rebuild. */
+  live(id: number, prop: number, value: unknown): void
   propNamed(id: number, name: string, value: unknown): void
   events(id: number, mask: number): void
   insert(parent: number, id: number, before: number): void
@@ -22,6 +24,11 @@ export interface Transport {
   announce(text: string, assertive: boolean): void
   listen(listener: (event: string, payload: unknown) => number): void
   scrollTo(id: number, x: number, y: number, smooth: boolean): void
+  /**
+   * Scrolls the virtual list `id` to item `index` (its end for -1), placed by `align` (`start`,
+   * `center`, `end` or `nearest`), whether or not that item is drawn.
+   */
+  scrollToItem(id: number, index: number, align: string, smooth: boolean): void
 }
 
 export interface Rect {
@@ -55,6 +62,7 @@ export const recording = () => {
     createText: record("createText"),
     setText: record("setText"),
     prop: record("prop"),
+    live: record("live"),
     propNamed: record("propNamed"),
     events: record("events"),
     insert: record("insert"),
@@ -85,7 +93,8 @@ export const recording = () => {
     listen(f) {
       global = f
     },
-    scrollTo: record("scrollTo")
+    scrollTo: record("scrollTo"),
+    scrollToItem: record("scrollToItem")
   }
   return {
     transport,

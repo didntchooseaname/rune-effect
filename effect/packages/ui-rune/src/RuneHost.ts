@@ -6,7 +6,7 @@ import type * as Component from "effect/ui/Component"
 import * as Renderer from "effect/ui/Renderer"
 import type * as View from "effect/ui/View"
 import { RuneNode } from "./internal/node.ts"
-import { answer, events as eventIds, props as propIds, tags as tagIds } from "./internal/protocol.ts"
+import { answer, events as eventIds, liveProps, props as propIds, tags as tagIds } from "./internal/protocol.ts"
 import { formEntries, formProps, type FormTree } from "./internal/formData.ts"
 import { installed, type Transport } from "./internal/transport.ts"
 import * as Rune from "./Rune.ts"
@@ -70,8 +70,9 @@ export const makeHost = (transport: Transport): {
       else (n.fields ??= {})[name] = value
     }
     const id = (propIds as Record<string, number>)[name]
-    if (id !== undefined) transport.prop(n.id, id, value)
-    else transport.propNamed(n.id, name, value)
+    if (id === undefined) transport.propNamed(n.id, name, value)
+    else if (liveProps.has(id)) transport.live(n.id, id, value)
+    else transport.prop(n.id, id, value)
   }
 
   const host: Renderer.Host<RuneNode> = {
@@ -198,6 +199,7 @@ const makeContext = (transport: Transport): {
       openUrl: (url) => transport.openUrl(url),
       announce: (text, assertive) => transport.announce(text, assertive),
       scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth),
+      scrollToItem: (node, index, align, smooth) => transport.scrollToItem(node.id, index, align, smooth),
       formData: (node) => formEntries(runeTree, node)
     }),
     Context.add(RuneSubscription.GlobalEvents, makeGlobalEvents(transport)),
