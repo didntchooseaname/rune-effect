@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rune::machine::{Attempt, Seq};
 use rune::{Env, Runtime};
@@ -54,6 +55,41 @@ impl Native for Fake {
     fn displays(&self) -> Vec<Data> {
         vec![Data::map([("name", Data::str("fake")), ("scale", Data::Num(2.0))])]
     }
+    fn shortcut(&self, id: &str, spec: &Data, token: u32, inbox: &Arc<Inbox>) {
+        let accelerator = super::text(spec, "accelerator").unwrap_or_default();
+        self.log.borrow_mut().push(format!("shortcut {id} {accelerator}"));
+        let outcome = if accelerator == "taken" { Err(Failure::Denied("held elsewhere".into())) } else { Ok(Data::Nil) };
+        inbox.reply(token, outcome);
+    }
+    fn shortcut_remove(&self, id: &str) {
+        self.log.borrow_mut().push(format!("shortcutRemove {id}"));
+    }
+    fn desktop_setting(&self, id: &str, _namespace: &str, key: &str, inbox: &Arc<Inbox>) -> Result<(), Failure> {
+        self.log.borrow_mut().push(format!("desktopSetting {id} {key}"));
+        inbox.event("desktopsetting", Data::map([("id", Data::str(id)), ("value", Data::Num(1.25))]));
+        Ok(())
+    }
+    fn desktop_setting_stop(&self, id: &str) {
+        self.log.borrow_mut().push(format!("desktopSettingStop {id}"));
+    }
+    fn jump_list(&self, spec: &Data) -> Result<(), Failure> {
+        self.log.borrow_mut().push(format!("jumpList {}", super::list(spec, "tasks").len()));
+        Ok(())
+    }
+    fn app_icon(&self, spec: &Data) -> Result<(), Failure> {
+        super::desktop::app_icon(spec)?;
+        self.log.borrow_mut().push("appIcon".into());
+        Ok(())
+    }
+    fn search_index(&self, items: &[Data]) -> Result<(), Failure> {
+        let ids: Vec<&str> = items.iter().filter_map(|i| super::text(i, "id")).collect();
+        self.log.borrow_mut().push(format!("searchIndex {}", ids.join(",")));
+        Ok(())
+    }
+    fn search_remove(&self, spec: &Data) -> Result<(), Failure> {
+        self.log.borrow_mut().push(format!("searchRemove {}", super::text(spec, "domain").unwrap_or_default()));
+        Ok(())
+    }
 }
 
 fn calls() -> String {
@@ -62,6 +98,7 @@ fn calls() -> String {
         "const C = {{ {} }};\n\
          globalThis.answers = [];\n\
          globalThis.ask = (op, args) => r.call(C[op], args).then((a) => answers.push(op + ':' + JSON.stringify(a)));\n\
+         globalThis.call = (op, args) => r.call(C[op], args);\n\
          globalThis.heard = [];\n\
          r.listen((event, payload) => {{ heard.push(event + ':' + JSON.stringify(payload)); return 0 }});\n",
         fields.join(", ")
@@ -69,9 +106,14 @@ fn calls() -> String {
 }
 
 fn runtime(body: &str) -> (Runtime<EffectUi>, Rc<Fake>) {
+    runtime_with(body, false)
+}
+
+fn runtime_with(body: &str, in_window_menus: bool) -> (Runtime<EffectUi>, Rc<Fake>) {
     let fake = Rc::new(Fake::default());
     let mut app = crate::App::new("test", (400.0, 300.0), bundle(&format!("{}{body}", calls())));
-    app.options = Options { clock: ClockMode::Manual, native: Some(fake.clone() as Rc<dyn Native>), ..Options::default() };
+    let native = Some(fake.clone() as Rc<dyn Native>);
+    app.options = Options { clock: ClockMode::Manual, native, in_window_menus, ..Options::default() };
     let mut rt = crate::app(app).headless_runtime((400.0, 300.0), Env::new(false, 1.0));
     settle(&mut rt);
     assert_eq!(rt.state.error(), None);
@@ -81,6 +123,19 @@ fn runtime(body: &str) -> (Runtime<EffectUi>, Rc<Fake>) {
 fn eval(rt: &mut Runtime<EffectUi>, src: &str) {
     rt.state.engine().enter(|ctx| ctx.eval::<(), _>(src)).expect("evaluates");
     settle(rt);
+}
+
+/// Waits for `expr` to stop being `undefined`, for answers that come from another thread.
+fn until(rt: &mut Runtime<EffectUi>, expr: &str) -> String {
+    for _ in 0..400 {
+        let got = js(rt, expr);
+        if got != "undefined" {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        settle(rt);
+    }
+    panic!("`{expr}` never came");
 }
 
 const INSPECTOR: &str = r#"
@@ -241,4 +296,164 @@ fn window_options_are_checked() {
     assert!(super::windows::check(&Data::map([("width", Data::Num(-1.0))])).is_err());
     assert!(super::windows::check(&Data::map([("backdrop", Data::str("glass"))])).is_err());
     assert!(super::windows::check(&Data::map([("shape", Data::str("round"))])).is_err());
+}
+
+#[test]
+fn global_shortcuts_go_through_the_native_layer() {
+    let (mut rt, fake) = runtime("");
+    eval(
+        &mut rt,
+        r#"ask("shortcutRegister", { id: "talk", accelerator: "ctrl+shift+t", hold: true });
+        ask("shortcutRegister", { id: "busy", accelerator: "taken" });
+        ask("shortcutRemove", { id: "talk" });
+        ask("shortcutOwner", { accelerator: "ctrl+k" });"#,
+    );
+    settle(&mut rt);
+    assert_eq!(*fake.log.borrow(), ["shortcut talk ctrl+shift+t", "shortcut busy taken", "shortcutRemove talk"]);
+    let answers = js(&rt, "answers.join(' ')");
+    for want in [
+        r#"shortcutRegister:{}"#,
+        r#"shortcutRegister:{"error":"denied","message":"held elsewhere"}"#,
+        r#"shortcutRemove:{}"#,
+        r#"shortcutOwner:{"error":"unsupported""#,
+    ] {
+        assert!(answers.contains(want), "{want} in {answers}");
+    }
+    let inbox = fake.inbox.borrow().clone().expect("started");
+    inbox.event("shortcut", Data::map([("id", Data::str("talk")), ("phase", Data::str("pressed"))]));
+    settle(&mut rt);
+    let heard = js(&rt, "heard.join(' ')");
+    assert!(heard.contains(r#"shortcut:{"id":"talk","phase":"pressed"}"#), "{heard}");
+}
+
+#[test]
+fn desktop_services_go_through_the_native_layer() {
+    let (mut rt, fake) = runtime("");
+    eval(
+        &mut rt,
+        r#"ask("jumpList", { tasks: [{ title: "New window", argument: "--new" }], categories: [] });
+        ask("appIcon", { bundle: true });
+        ask("appIcon", {});
+        ask("searchIndex", { items: [{ id: "a", title: "Alpha", keywords: ["first"] }] });
+        ask("searchRemove", { domain: "notes" });
+        ask("desktopSetting", { id: "scale", namespace: "org.gnome.desktop.interface", key: "text-scaling-factor" });
+        ask("desktopSettingStop", { id: "scale" });"#,
+    );
+    settle(&mut rt);
+    let want = [
+        "jumpList 1",
+        "appIcon",
+        "searchIndex a",
+        "searchRemove notes",
+        "desktopSetting scale text-scaling-factor",
+        "desktopSettingStop scale",
+    ];
+    assert_eq!(*fake.log.borrow(), want);
+    let answers = js(&rt, "answers.join(' ')");
+    assert!(answers.contains(r#"appIcon:{"error":"failed""#), "{answers}");
+    let heard = js(&rt, "heard.join(' ')");
+    assert!(heard.contains(r#"desktopsetting:{"id":"scale","value":1.25}"#), "{heard}");
+}
+
+#[test]
+fn credentials_go_to_the_store_and_come_back() {
+    let (mut rt, _) = runtime("");
+    let service = r#"service: "test.rune-effect.credentials""#;
+    eval(&mut rt, &format!(r#"ask("credentialWrite", {{ {service}, account: "me", secret: "s3cret" }})"#));
+    assert_eq!(until(&mut rt, "answers[0]"), "credentialWrite:{}");
+    eval(&mut rt, &format!(r#"ask("credentialRead", {{ {service} }})"#));
+    let read = until(&mut rt, "answers[1]");
+    assert!(read.contains(r#""account":"me""#) && read.contains(r#""text":"s3cret""#), "{read}");
+    eval(&mut rt, &format!(r#"ask("credentialDelete", {{ {service} }})"#));
+    assert_eq!(until(&mut rt, "answers[2]"), "credentialDelete:{}");
+    eval(&mut rt, &format!(r#"ask("credentialRead", {{ {service} }})"#));
+    assert_eq!(until(&mut rt, "answers[3]"), "credentialRead:{}", "nothing is left");
+}
+
+#[test]
+fn printing_checks_the_document_and_makes_pdfs() {
+    let (mut rt, _) = runtime("");
+    eval(
+        &mut rt,
+        r#"ask("print", { html: "<p>Hello</p>", jobName: "Note", paper: "a4", margin: 24 });
+        ask("print", { pdf: new Uint8Array([1, 2, 3]) });
+        call("printPdf", { pages: [{ width: 1, height: 1, rgba: new Uint8Array([255, 0, 0, 255]) }] })
+          .then((a) => { globalThis.pdf = String.fromCharCode(...a.ok.slice(0, 5)) });"#,
+    );
+    let answers = js(&rt, "answers.join(' ')");
+    assert!(answers.contains(r#"print:{"error":"unsupported""#), "headless runs print nothing: {answers}");
+    assert!(answers.contains(r#"print:{"error":"failed""#), "not a PDF: {answers}");
+    assert_eq!(js(&rt, "pdf"), "%PDF-");
+}
+
+#[test]
+fn haptics_are_asked_for_even_where_nothing_plays_them() {
+    let (mut rt, _) = runtime("");
+    eval(&mut rt, r#"ask("haptic", { kind: "selection" }); ask("haptic", { kind: "thud" })"#);
+    assert_eq!(rt.take_haptics(), [rune::Haptic::Selection]);
+    let answers = js(&rt, "answers.join(' ')");
+    let played = if cfg!(target_os = "macos") { "haptic:{}" } else { r#"haptic:{"error":"unsupported""# };
+    assert!(answers.contains(played) && answers.contains(r#"haptic:{"error":"failed""#), "{answers}");
+}
+
+#[test]
+fn a_text_field_menu_goes_to_the_app_which_answers_it() {
+    let body = r#"el(1, "input", 0, { id: "name", w: 200, h: 30, value: "hello" }, ["input"]);
+        globalThis.menus = [];
+        r.listen((event, payload) => { if (event === "fieldmenu") { menus.push(payload); return 2 } return 0 });"#;
+    let (mut rt, _) = runtime_with(body, true);
+    let (x, y) = rt.find("name").expect("the field");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    settle(&mut rt);
+    let menu = js(&rt, "JSON.stringify(menus[0])");
+    assert!(menu.contains(r#""field":"name""#) && menu.contains(r#""id":"copy""#), "{menu}");
+    eval(&mut rt, r#"ask("fieldMenuResolve", {})"#);
+    assert!(js(&rt, "answers.join(' ')").contains("fieldMenuResolve:{}"));
+}
+
+#[test]
+fn clipboard_formats_secrets_and_the_primary_selection() {
+    let (mut rt, _) = runtime("");
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    clipboard.set_primary_text("picked");
+    eval(&mut rt, r#"ask("clipboardWrite", { text: "plain", formats: { "application/x-test": new Uint8Array([1, 2, 3]) } })"#);
+    eval(&mut rt, r#"ask("clipboardFormats", {}); ask("clipboardReadFormat", { mime: "application/x-test" }); ask("primaryRead", {})"#);
+    eval(&mut rt, r#"ask("clipboardWrite", { text: "hunter2", secret: 30000 }); ask("clipboardClearSecret", {})"#);
+    let answers = js(&rt, "answers.join(' ')");
+    let primary = if cfg!(target_os = "linux") { r#"primaryRead:{"ok":"picked"}"# } else { r#"primaryRead:{"error":"unsupported""# };
+    for want in [
+        "clipboardWrite:{}",
+        "application/x-test",
+        r#"clipboardReadFormat:{"ok":{"0":1,"1":2,"2":3}}"#,
+        primary,
+        "clipboardClearSecret:{}",
+    ] {
+        assert!(answers.contains(want), "{want} in {answers}");
+    }
+}
+
+#[test]
+fn window_options_carry_the_document_and_the_shape() {
+    let ok = Data::map([
+        ("representedFile", Data::str("notes.md")),
+        ("documentEdited", Data::Bool(true)),
+        ("aspectRatio", Data::List(vec![Data::Num(16.0), Data::Num(9.0)])),
+        ("excludeFromCapture", Data::Bool(true)),
+        ("clickThrough", Data::Bool(false)),
+    ]);
+    assert_eq!(super::windows::check(&ok), Ok(()));
+    let flat = Data::map([("aspectRatio", Data::List(vec![Data::Num(0.0), Data::Num(9.0)]))]);
+    assert!(super::windows::check(&flat).is_err());
+    let (mut rt, _) = runtime(INSPECTOR);
+    eval(
+        &mut rt,
+        r#"ask("windowUpdate", { window: "inspector", documentEdited: true, aspectRatio: [4, 3] });
+        ask("windowAttention", { on: true });"#,
+    );
+    let answers = js(&rt, "answers.join(' ')");
+    assert!(answers.contains("windowUpdate:{}"), "{answers}");
+    let attention = if cfg!(target_os = "windows") { "windowAttention:{}" } else { r#"windowAttention:{"error":"unsupported""# };
+    assert!(answers.contains(attention), "{answers}");
 }

@@ -44,6 +44,7 @@ impl Js {
             languages: options.languages.clone(),
             time_zone: options.time_zone.clone(),
             entry_budget: options.entry_budget,
+            gc: options.gc,
             ..Default::default()
         })
         .expect("the JavaScript engine starts");
@@ -100,10 +101,14 @@ impl Js {
         self.engine.run_due().map(drop)
     }
 
-    /// How long until the next timer is due.
+    /// How long until the next timer, or the engine's idle collection, is due.
     pub(crate) fn next_wake(&self) -> Option<Duration> {
-        let due = self.engine.next_deadline()?;
+        let due = [self.engine.next_deadline(), self.engine.gc_deadline()].into_iter().flatten().reduce(f64::min)?;
         Some(Duration::from_secs_f64(((due - self.engine.now()) / 1000.0).max(0.0)))
+    }
+
+    pub(crate) fn collect(&self) {
+        self.engine.run_gc();
     }
 
     pub(crate) fn input_begin(&self, _id: NodeId) {}

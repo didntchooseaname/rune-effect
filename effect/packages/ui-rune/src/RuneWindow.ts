@@ -41,6 +41,11 @@ export class Badge extends Command.Service<Badge>()("RuneWindow.badge", {
   error: ServiceError
 }) {}
 
+export class Attention extends Command.Service<Attention>()("RuneWindow.attention", {
+  args: { window: Schema.String, on: Schema.Boolean },
+  error: ServiceError
+}) {}
+
 declare module "effect/ui/Command" {
   interface FrameworkServices {
     readonly RuneWindowUpdate: Update
@@ -49,6 +54,7 @@ declare module "effect/ui/Command" {
     readonly RuneWindowMinimize: Minimize
     readonly RuneWindowInfo: Info
     readonly RuneWindowBadge: Badge
+    readonly RuneWindowAttention: Attention
   }
 }
 
@@ -58,6 +64,7 @@ register(Close, "windowClose")
 register(Minimize, "windowMinimize")
 register(Info, "windowInfo", (ok) => Option.fromNullishOr(ok))
 register(Badge, "badge")
+register(Attention, "windowAttention")
 
 type Done<B, C> = Partial<Handlers<void, B, C>>
 
@@ -67,7 +74,8 @@ const done = <B, C>(handlers: Done<B, C> | undefined) =>
 /**
  * Changes the window keyed `window` (`main`, or a `window` element's `id`): title, size, limits,
  * position (`center: true` centers it), always on top, full screen, maximized, backdrop, colour
- * scheme, keeping the display awake.
+ * scheme, keeping the display awake, its aspect ratio, its document, screen capture and clicks
+ * (`null` clears `aspectRatio` and `representedFile`).
  */
 export const update = <B = Component.Noop, C = Component.Noop>(
   window: string,
@@ -111,6 +119,16 @@ export const setBadge = <B = Component.Noop, C = Component.Noop>(
     label: options?.label ?? String(count),
     progress: options?.progress ?? "none"
   }).pipe(Command.match(done(options)))
+
+/**
+ * Flashes the window's taskbar button until the window comes to the front (`on: false` stops
+ * it), for something that needs the person. Windows only: `Unsupported` elsewhere.
+ */
+export const requestAttention = <B = Component.Noop, C = Component.Noop>(
+  window: string,
+  on: boolean,
+  handlers?: Done<B, C>
+) => Attention.make({ window, on }).pipe(Command.match(done(handlers)))
 
 /**
  * What happens to windows: focus, size, scale, placement, close requests (a message claims the
