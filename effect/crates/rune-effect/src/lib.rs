@@ -333,8 +333,11 @@ impl EffectUi {
 
     pub fn dispatch(&mut self, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
         let Some(f) = self.bridge.dispatch.borrow().clone() else { return 0 };
+        // The web has no `Instant`.
+        #[cfg(not(target_arch = "wasm32"))]
         let start = std::time::Instant::now();
         let answer = self.js.dispatch(f, id, event.name(), &payload);
+        #[cfg(not(target_arch = "wasm32"))]
         self.engine_time.set(self.engine_time.get() + start.elapsed());
         self.after_entry(Some(tx));
         answer.unwrap_or_else(|e| {
@@ -355,7 +358,8 @@ impl EffectUi {
         answer
     }
 
-    /// Time spent running the app's JavaScript in dispatches since it started.
+    /// Time spent running the app's JavaScript in dispatches since it started (always zero on
+    /// the web).
     pub fn engine_time(&self) -> std::time::Duration {
         self.engine_time.get()
     }
