@@ -1,15 +1,20 @@
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Command from "effect/ui/Command"
 import type * as Component from "effect/ui/Component"
 import { optional, register, ServiceError } from "./internal/services.ts"
 import { handle, type Handlers } from "./RuneSystem.ts"
 
-/** What goes on the clipboard: any of text, HTML, a PNG image and file paths. */
+/**
+ * What goes on the clipboard: any of text, HTML, a PNG image and file paths, and formats of the
+ * app's own (`formats`: MIME type to bytes, such as `application/x-myapp`).
+ */
 export const Content = Schema.Struct({
   text: Schema.optional(Schema.String),
   html: Schema.optional(Schema.String),
   png: Schema.optional(Schema.Uint8Array),
-  files: Schema.optional(Schema.Array(Schema.String))
+  files: Schema.optional(Schema.Array(Schema.String)),
+  formats: Schema.optional(Schema.Record(Schema.String, Schema.Uint8Array))
 })
 export type Content = typeof Content.Type
 
@@ -27,15 +32,49 @@ export type Contents = typeof Contents.Type
 
 export class Write extends Command.Service<Write>()("RuneClipboard.write", { args: Content.fields, error: ServiceError }) {}
 export class Read extends Command.Service<Read>()("RuneClipboard.read", { success: Contents, error: ServiceError }) {}
+export class WriteSecret extends Command.Service<WriteSecret>()("RuneClipboard.writeSecret", {
+  args: { text: Schema.String, secret: Schema.Number },
+  error: ServiceError
+}) {}
+export class ClearSecret extends Command.Service<ClearSecret>()("RuneClipboard.clearSecret", { error: ServiceError }) {}
+export class Formats extends Command.Service<Formats>()("RuneClipboard.formats", {
+  success: Schema.Array(Schema.String),
+  error: ServiceError
+}) {}
+export class ReadFormat extends Command.Service<ReadFormat>()("RuneClipboard.readFormat", {
+  args: { mime: Schema.String },
+  success: Schema.Option(Schema.Uint8Array),
+  error: ServiceError
+}) {}
+export class OfferPrimary extends Command.Service<OfferPrimary>()("RuneClipboard.offerPrimary", {
+  args: { text: Schema.String },
+  error: ServiceError
+}) {}
+export class ReadPrimary extends Command.Service<ReadPrimary>()("RuneClipboard.readPrimary", {
+  success: Schema.Option(Schema.String),
+  error: ServiceError
+}) {}
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
     readonly RuneClipboardWrite: Write
     readonly RuneClipboardRead: Read
+    readonly RuneClipboardWriteSecret: WriteSecret
+    readonly RuneClipboardClearSecret: ClearSecret
+    readonly RuneClipboardFormats: Formats
+    readonly RuneClipboardReadFormat: ReadFormat
+    readonly RuneClipboardOfferPrimary: OfferPrimary
+    readonly RuneClipboardReadPrimary: ReadPrimary
   }
 }
 
 register(Write, "clipboardWrite")
+register(WriteSecret, "clipboardWrite")
+register(ClearSecret, "clipboardClearSecret")
+register(Formats, "clipboardFormats", (ok) => ok ?? [])
+register(ReadFormat, "clipboardReadFormat", (ok) => Option.fromNullishOr(ok))
+register(OfferPrimary, "primaryOffer")
+register(ReadPrimary, "primaryRead", (ok) => Option.fromNullishOr(ok))
 register(Read, "clipboardRead", (ok): Contents => ({
   text: ok?.text ?? "",
   html: optional(ok?.html),
@@ -55,3 +94,36 @@ export const write = <B = Component.Noop, C = Component.Noop>(content: Content, 
 
 /** Reads the clipboard: text, HTML, an image and files where it holds them. */
 export const read = <B, C>(handlers: Handlers<Contents, B, C>) => Read.make().pipe(Command.match(handle(handlers)))
+
+/**
+ * Copies a secret (a password, a one-time code): kept out of clipboard histories, and cleared
+ * after `clearAfter` milliseconds if the clipboard still holds it.
+ */
+export const writeSecret = <B = Component.Noop, C = Component.Noop>(
+  text: string,
+  clearAfter: number,
+  handlers?: Handlers<void, B, C>
+) => WriteSecret.make({ text, secret: clearAfter }).pipe(Command.match(handle(handlers)))
+
+/** Clears the secret copied last, if the clipboard still holds it (when the app locks, say). */
+export const clearSecret = <B = Component.Noop, C = Component.Noop>(handlers?: Handlers<void, B, C>) =>
+  ClearSecret.make().pipe(Command.match(handle(handlers)))
+
+/** The MIME types the clipboard offers now. */
+export const formats = <B, C>(handlers: Handlers<ReadonlyArray<string>, B, C>) =>
+  Formats.make().pipe(Command.match(handle(handlers)))
+
+/** The clipboard's bytes for `mime`, none when it doesn't offer it. */
+export const readFormat = <B, C>(mime: string, handlers: Handlers<Option.Option<Uint8Array>, B, C>) =>
+  ReadFormat.make({ mime }).pipe(Command.match(handle(handlers)))
+
+/**
+ * Offers `text` as Linux's primary selection, for a middle click in another app to paste, as
+ * fields and selectable text already do. Other systems have none: `Unsupported`.
+ */
+export const offerPrimary = <B = Component.Noop, C = Component.Noop>(text: string, handlers?: Handlers<void, B, C>) =>
+  OfferPrimary.make({ text }).pipe(Command.match(handle(handlers)))
+
+/** Linux's primary selection (what another app last selected); `Unsupported` elsewhere. */
+export const readPrimary = <B, C>(handlers: Handlers<Option.Option<string>, B, C>) =>
+  ReadPrimary.make().pipe(Command.match(handle(handlers)))

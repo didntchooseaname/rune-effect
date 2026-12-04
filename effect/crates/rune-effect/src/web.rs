@@ -109,6 +109,9 @@ impl Js {
         None
     }
 
+    /// The browser collects on its own.
+    pub(crate) fn collect(&self) {}
+
     /// An `input` event on `id` is about to go to the app: until the model answers it, the
     /// user's text stands over values the app sent before.
     pub(crate) fn input_begin(&self, id: NodeId) {

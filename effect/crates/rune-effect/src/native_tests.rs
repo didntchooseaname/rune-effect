@@ -184,3 +184,13 @@ fn growth_rows_take_their_rows_props_and_land() {
     bad(crate::protocol::Prop::FoldFeather, rune_effect_js::Data::Num(-1.0));
     bad(crate::protocol::Prop::RowFace, rune_effect_js::Data::str(""));
 }
+
+#[test]
+fn the_engine_collects_once_the_app_has_been_idle() {
+    let mut rt = runtime(r#"el(1, "view", 0, { id: "box", w: 40, h: 40 }, []);"#);
+    assert!(rt.state.engine().gc_deadline().is_some(), "the entries so far owe a collection");
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.engine().gc_deadline(), None, "Rune woke the app to collect once it was idle");
+}

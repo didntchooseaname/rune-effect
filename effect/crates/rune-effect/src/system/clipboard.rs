@@ -1,15 +1,43 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
-use rune::{ClipboardContent, ClipboardImage, DragItem, DragOutcome, El, Tx};
+use rune::{ClipboardContent, ClipboardImage, ClipboardOffer, DragItem, DragOutcome, El, Tx};
 use rune_effect_js::Data;
 
-use super::{Failure, strings, text};
+use super::{Failure, number, strings, text};
 use crate::protocol::{Event, Prop};
 use crate::tree::{Node, NodeId};
 use crate::{EffectUi, HostState};
 
+/// What a `clipboardWrite` asks for.
+pub(crate) enum Write {
+    Content(ClipboardContent),
+    /// Content with formats of the app's own (`formats`: MIME type to bytes).
+    Offer(ClipboardOffer),
+    /// Text kept out of clipboard histories and cleared after the duration (`secret`, in ms).
+    Secret(String, Duration),
+}
+
+pub(crate) fn write(args: &Data) -> Result<Write, Failure> {
+    if let Some(ms) = number(args, "secret") {
+        let text = text(args, "text").unwrap_or_default().to_owned();
+        return Ok(Write::Secret(text, Duration::from_secs_f64(ms.max(0.0) / 1000.0)));
+    }
+    let content = content(args)?;
+    let Some(Data::Map(formats)) = args.get("formats") else { return Ok(Write::Content(content)) };
+    let mut offer = ClipboardOffer::from_content(&content);
+    for (mime, value) in formats {
+        match value {
+            Data::Bytes(b) => offer = offer.mime(mime.to_string(), b.to_vec()),
+            Data::Str(s) => offer = offer.mime(mime.to_string(), s.as_bytes().to_vec()),
+            other => return Err(Failure::Failed(format!("format `{mime}` must be bytes or a string, got {}", other.kind()))),
+        }
+    }
+    Ok(Write::Offer(offer))
+}
+
 /// What `clipboardWrite` puts on the clipboard: `text`, `html`, `png` bytes and `files`.
-pub(crate) fn content(args: &Data) -> Result<ClipboardContent, Failure> {
+fn content(args: &Data) -> Result<ClipboardContent, Failure> {
     let mut c = ClipboardContent::new(text(args, "text").unwrap_or_default());
     if let Some(html) = text(args, "html") {
         c = c.with_html(html);

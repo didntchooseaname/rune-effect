@@ -663,6 +663,16 @@ export interface WindowOptions {
   readonly colorScheme?: "system" | "light" | "dark" | undefined
   /** Keeps the display awake while the window shows. */
   readonly keepAwake?: boolean | undefined
+  /** Width to height kept while the person resizes it. */
+  readonly aspectRatio?: readonly [number, number] | null | undefined
+  /** Leaves the window out of screenshots and screen sharing (macOS, Windows). */
+  readonly excludeFromCapture?: boolean | undefined
+  /** Lets clicks through to what is behind the window. */
+  readonly clickThrough?: boolean | undefined
+  /** The file the window shows, as its title bar's proxy icon (macOS). */
+  readonly representedFile?: string | null | undefined
+  /** Unsaved changes: the dot in the close button (macOS). */
+  readonly documentEdited?: boolean | undefined
 }
 
 export interface WindowStyle extends Style {
@@ -1071,6 +1081,8 @@ export type WindowEventPayload =
     /** The person asked to close it; `preventDefault` keeps it open. */
     | { readonly type: "closerequest" }
     | { readonly type: "close" }
+    /** The main window went off screen (minimised, hidden, covered whole) or came back. */
+    | { readonly type: "visibility"; readonly visible: boolean }
   )
 
 /** Where a window is: its top-left and content size in points, on a display of `scale`. */

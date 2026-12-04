@@ -31,6 +31,11 @@ pub(crate) struct Spec {
     backdrop: WindowBackdrop,
     scheme: ColorScheme,
     keep_awake: bool,
+    aspect: Option<(f32, f32)>,
+    exclude_capture: bool,
+    click_through: bool,
+    represented_file: Option<String>,
+    document_edited: bool,
 }
 
 fn pair(v: &Data, w: &str, h: &str) -> Option<(f32, f32)> {
@@ -73,6 +78,19 @@ pub(crate) fn parse(v: &Data) -> Spec {
         backdrop: backdrop(text(v, "backdrop")).unwrap_or_default(),
         scheme: scheme(text(v, "colorScheme")).unwrap_or_default(),
         keep_awake: flag(v, "keepAwake").unwrap_or(false),
+        aspect: aspect(v),
+        exclude_capture: flag(v, "excludeFromCapture").unwrap_or(false),
+        click_through: flag(v, "clickThrough").unwrap_or(false),
+        represented_file: text(v, "representedFile").map(str::to_owned),
+        document_edited: flag(v, "documentEdited").unwrap_or(false),
+    }
+}
+
+/// `aspectRatio: [width, height]`, or nothing for a free one.
+fn aspect(v: &Data) -> Option<(f32, f32)> {
+    match v.get("aspectRatio") {
+        Some(Data::List(l)) if l.len() == 2 => Some((l[0].as_f32()?, l[1].as_f32()?)).filter(|(w, h)| *w > 0.0 && *h > 0.0),
+        _ => None,
     }
 }
 
@@ -86,9 +104,10 @@ pub(crate) fn check(v: &Data) -> Result<(), String> {
                 matches!(v, Data::Num(n) if n.is_finite() && *n >= 0.0)
             }
             "x" | "y" => matches!(v, Data::Num(n) if n.is_finite()),
-            "alwaysOnTop" | "fullScreen" | "maximized" | "resizable" | "decorations" | "transparent" | "keepAwake" | "center" => {
-                matches!(v, Data::Bool(_))
-            }
+            "alwaysOnTop" | "fullScreen" | "maximized" | "resizable" | "decorations" | "transparent" | "keepAwake" | "center"
+            | "excludeFromCapture" | "clickThrough" | "documentEdited" => matches!(v, Data::Bool(_)),
+            "representedFile" => matches!(v, Data::Str(_)),
+            "aspectRatio" => matches!(v, Data::List(l) if l.len() == 2 && l.iter().all(|n| n.as_f32().is_some_and(|n| n > 0.0))),
             "backdrop" => backdrop(v.as_str()).is_some(),
             "colorScheme" => scheme(v.as_str()).is_some(),
             _ => return Err(format!("`window` has no option `{k}`")),
@@ -119,6 +138,12 @@ pub(crate) enum Op {
     Focus,
     Close,
     Badge(rune::Taskbar),
+    Aspect(Option<(f32, f32)>),
+    ExcludeCapture(bool),
+    ClickThrough(bool),
+    RepresentedFile(Option<String>),
+    DocumentEdited(bool),
+    Attention(bool),
 }
 
 fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
@@ -134,6 +159,11 @@ fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
         (from.backdrop != to.backdrop).then_some(Op::Backdrop(to.backdrop)),
         (from.scheme != to.scheme).then_some(Op::Scheme(to.scheme)),
         (from.keep_awake != to.keep_awake).then_some(Op::KeepAwake(to.keep_awake)),
+        (from.aspect != to.aspect).then_some(Op::Aspect(to.aspect)),
+        (from.exclude_capture != to.exclude_capture).then_some(Op::ExcludeCapture(to.exclude_capture)),
+        (from.click_through != to.click_through).then_some(Op::ClickThrough(to.click_through)),
+        (from.represented_file != to.represented_file).then(|| Op::RepresentedFile(to.represented_file.clone())),
+        (from.document_edited != to.document_edited).then_some(Op::DocumentEdited(to.document_edited)),
     ]
     .into_iter()
     .flatten()
@@ -164,6 +194,9 @@ fn patch(args: &Data) -> Vec<Op> {
         ("fullScreen", Op::FullScreen(spec.full_screen)),
         ("maximized", Op::Maximized(spec.maximized)),
         ("keepAwake", Op::KeepAwake(spec.keep_awake)),
+        ("excludeFromCapture", Op::ExcludeCapture(spec.exclude_capture)),
+        ("clickThrough", Op::ClickThrough(spec.click_through)),
+        ("documentEdited", Op::DocumentEdited(spec.document_edited)),
     ];
     ops.extend(flags.into_iter().filter(|(k, _)| has(k)).map(|(_, op)| op));
     if has("backdrop") {
@@ -171,6 +204,13 @@ fn patch(args: &Data) -> Vec<Op> {
     }
     if has("colorScheme") {
         ops.push(Op::Scheme(spec.scheme));
+    }
+    // `null` clears these two.
+    if args.get("aspectRatio").is_some() {
+        ops.push(Op::Aspect(spec.aspect));
+    }
+    if args.get("representedFile").is_some() {
+        ops.push(Op::RepresentedFile(spec.represented_file));
     }
     ops
 }
@@ -267,6 +307,14 @@ impl Windows {
                 (Some(h), Op::KeepAwake(on)) => h.set_keep_awake(on),
                 (Some(h), Op::Close) => h.close(),
                 (Some(h), Op::Badge(t)) => h.set_taskbar(t),
+                (Some(h), Op::Aspect(ratio)) => h.set_aspect_ratio(ratio),
+                (Some(h), Op::ExcludeCapture(on)) => h.set_exclude_from_capture(on),
+                (Some(h), Op::ClickThrough(on)) => {
+                    if let Err(e) = h.set_click_through(on) {
+                        crate::js::warn(&format!("window `{key}` can't let clicks through: {e}"));
+                    }
+                }
+                (Some(h), Op::Attention(on)) => h.flash(on),
                 (_, op) => later.push(op),
             }
         }
@@ -348,10 +396,17 @@ pub(crate) fn sync(ui: &mut EffectUi, tx: &mut Tx) {
         }
         let Some(attach) = attach else { continue };
         let handle = (attach.open)(tx, &key, &spec);
-        let first: Vec<Op> = [(spec.full_screen, Op::FullScreen(true)), (spec.maximized, Op::Maximized(true))]
-            .into_iter()
-            .filter_map(|(on, op)| on.then_some(op))
-            .collect();
+        let first: Vec<Op> = [
+            (spec.full_screen, Op::FullScreen(true)),
+            (spec.maximized, Op::Maximized(true)),
+            (spec.aspect.is_some(), Op::Aspect(spec.aspect)),
+            (spec.exclude_capture, Op::ExcludeCapture(true)),
+            (spec.represented_file.is_some(), Op::RepresentedFile(spec.represented_file.clone())),
+            (spec.document_edited, Op::DocumentEdited(true)),
+        ]
+        .into_iter()
+        .filter_map(|(on, op)| on.then_some(op))
+        .collect();
         w.entries.push(Entry { node, key: key.clone(), spec, state: State::Open { handle } });
         if !first.is_empty() {
             w.queue(&key, first);
@@ -380,8 +435,17 @@ pub(crate) fn apply(ui: &mut EffectUi, tx: &mut Tx) {
             Op::Scheme(s) => tx.set_color_scheme(s),
             Op::KeepAwake(on) => tx.set_keep_awake(on),
             Op::Close => tx.close_window(),
+            Op::Aspect(ratio) => tx.set_window_aspect_ratio(ratio),
+            Op::RepresentedFile(path) => tx.set_represented_file(path.map(std::path::PathBuf::from)),
+            Op::DocumentEdited(on) => tx.set_document_edited(on),
             // Only a handle can do these; the main window has none in a headless run.
-            Op::Focus | Op::AlwaysOnTop(_) | Op::Position(..) | Op::Badge(_) => {}
+            Op::Focus
+            | Op::AlwaysOnTop(_)
+            | Op::Position(..)
+            | Op::Badge(_)
+            | Op::ExcludeCapture(_)
+            | Op::ClickThrough(_)
+            | Op::Attention(_) => {}
         }
     }
 }
@@ -412,7 +476,7 @@ fn badge(args: &Data) -> rune::Taskbar {
 }
 
 /// The window calls: `windowUpdate`, `windowFocus`, `windowClose`, `windowMinimize`,
-/// `windowInfo` and `badge`.
+/// `windowInfo`, `badge` and `windowAttention`.
 pub(crate) fn call(ui: &mut EffectUi, op: CallOp, args: &Data, done: Completer, _tx: &mut Tx) {
     let key = text(args, "window").unwrap_or(MAIN).to_owned();
     let w = &mut ui.system.windows;
@@ -428,6 +492,10 @@ pub(crate) fn call(ui: &mut EffectUi, op: CallOp, args: &Data, done: Completer, 
             return fail(done, Failure::Unsupported("this window has no badge".into()));
         }
         CallOp::Badge => vec![Op::Badge(badge(args))],
+        CallOp::WindowAttention if !cfg!(target_os = "windows") => {
+            return fail(done, Failure::Unsupported("only Windows flashes a window's taskbar button".into()));
+        }
+        CallOp::WindowAttention => vec![Op::Attention(flag(args, "on").unwrap_or(true))],
         _ => {
             let info = w.handle(&key).and_then(|h| h.placement()).map_or(Data::Nil, |p| placement_data(&p));
             return ok(done, info);
@@ -442,6 +510,7 @@ pub(crate) fn open<S: HostState>(tx: &mut Tx, key: &str, spec: &Spec) -> WindowH
         transparent: spec.transparent,
         borderless: !spec.decorations,
         always_on_top: spec.always_on_top,
+        click_through: spec.click_through,
         resizable: spec.resizable,
         min_size: spec.min,
         max_size: spec.max,

@@ -1,5 +1,6 @@
 mod convert;
 mod error;
+mod gc;
 #[cfg(feature = "intl")]
 mod intl;
 mod natives;
@@ -11,6 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub use error::EngineError;
+pub use gc::GcPolicy;
 pub use pending::{AsyncHandle, Completer, Stopper, Waker, host_fn, spawn_blocking};
 pub use rquickjs;
 use rquickjs::{Context, Ctx, Function, Module, Persistent, Runtime};
@@ -50,6 +52,8 @@ pub struct EngineOptions {
     /// IANA zone or `±HH:MM` offset `Intl` defaults to; `None` reads `TZ`, then `/etc/localtime`.
     pub time_zone: Option<String>,
     pub log: Option<LogSink>,
+    /// When to collect garbage: QuickJS's own threshold by default.
+    pub gc: GcPolicy,
 }
 
 impl Default for EngineOptions {
@@ -64,6 +68,7 @@ impl Default for EngineOptions {
             languages: Vec::new(),
             time_zone: None,
             log: None,
+            gc: GcPolicy::Auto,
         }
     }
 }
@@ -116,6 +121,8 @@ pub struct Engine {
     pending: Rc<Pending>,
     entry_budget: Duration,
     module_budget: Duration,
+    /// The idle collection policy, when the engine runs one.
+    gc: Option<(gc::Limits, Cell<gc::State>)>,
 }
 
 impl Engine {
@@ -177,6 +184,7 @@ impl Engine {
             pending,
             entry_budget: options.entry_budget,
             module_budget: options.module_budget,
+            gc: gc::Limits::of(options.gc, options.memory_limit).map(|limits| (limits, Cell::new(gc::State::Settled { live: 0 }))),
         })
     }
 
@@ -207,6 +215,7 @@ impl Engine {
         if outer {
             self.shared.interrupted.set(false);
             self.shared.deadline.set(Some(Instant::now() + budget));
+            self.gc_step(gc::Event::Enter);
         }
         let result = self.ctx.with(|ctx| {
             let out = f(&ctx).map_err(|e| self.error(&ctx, e));
@@ -215,8 +224,35 @@ impl Engine {
         });
         if outer {
             self.shared.deadline.set(None);
+            self.gc_step(gc::Event::Leave { now: self.now() });
         }
         result
+    }
+
+    fn gc_step(&self, event: gc::Event) {
+        let Some((limits, state)) = &self.gc else { return };
+        let mut now = state.get();
+        let effect = gc::step(&mut now, limits, event);
+        state.set(now);
+        match effect {
+            Some(gc::Effect::Threshold(bytes)) => self.rt.set_gc_threshold(bytes),
+            Some(gc::Effect::Collect) => {
+                self.rt.run_gc();
+                let live = usize::try_from(self.memory_used()).unwrap_or(0);
+                self.gc_step(gc::Event::Collected { live });
+            }
+            None => {}
+        }
+    }
+
+    /// Runs the idle collection if it is due (`run_due` does too).
+    pub fn collect_idle(&self) {
+        self.gc_step(gc::Event::Tick { now: self.now() });
+    }
+
+    /// When the idle collection falls due, in engine milliseconds: wake then and call `run_due`.
+    pub fn gc_deadline(&self) -> Option<f64> {
+        self.gc.as_ref().and_then(|(_, state)| gc::due(&state.get()))
     }
 
     fn error(&self, ctx: &Ctx<'_>, e: rquickjs::Error) -> EngineError {
@@ -356,6 +392,7 @@ impl Engine {
                 }
             })?;
         }
+        self.collect_idle();
         Ok(due.len() + settled)
     }
 
