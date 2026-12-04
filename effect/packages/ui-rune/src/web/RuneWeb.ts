@@ -12,8 +12,6 @@ import * as RuneHost from "../RuneHost.ts"
 export interface Exports {
   readonly effect_create: (id: number, tag: number) => void
   readonly effect_create_text: (id: number, text: string) => void
-  readonly effect_create_container: (id: number) => void
-  readonly effect_release_container: (id: number) => void
   readonly effect_set_text: (id: number, text: string) => void
   readonly effect_prop: (id: number, prop: number, value: unknown) => void
   readonly effect_prop_named: (id: number, name: string, value: unknown) => void
@@ -50,8 +48,6 @@ export interface StartOptions {
 export const transport = (wasm: Exports): Transport => ({
   create: (id, tag) => wasm.effect_create(id, tag),
   createText: (id, text) => wasm.effect_create_text(id, text),
-  createContainer: (id) => wasm.effect_create_container(id),
-  releaseContainer: (id) => wasm.effect_release_container(id),
   setText: (id, text) => wasm.effect_set_text(id, text),
   prop: (id, prop, value) => wasm.effect_prop(id, prop, value),
   propNamed: (id, name, value) => wasm.effect_prop_named(id, name, value),

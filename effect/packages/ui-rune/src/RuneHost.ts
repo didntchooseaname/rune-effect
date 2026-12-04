@@ -30,7 +30,6 @@ export const makeHost = (transport: Transport): {
   const root = new RuneNode(ROOT, "view")
   const nodes = new Map<number, RuneNode>([[ROOT, root]])
   const removed = new Set<RuneNode>()
-  const containers = new Set<RuneNode>()
 
   const add = (n: RuneNode) => {
     nodes.set(n.id, n)
@@ -65,6 +64,7 @@ export const makeHost = (transport: Transport): {
   })
 
   const setProp = (n: RuneNode, name: string, value: unknown) => {
+    if (name === "hidden") n.hidden = value === true
     if (formProps.has(name)) {
       if (value === undefined) delete n.fields?.[name]
       else (n.fields ??= {})[name] = value
@@ -89,13 +89,6 @@ export const makeHost = (transport: Transport): {
     createText(text) {
       const n = add(new RuneNode(nextId++, undefined, "text"))
       transport.createText(n.id, text)
-      return n
-    },
-    createContainer() {
-      const n = new RuneNode(nextId++, undefined, "container")
-      nodes.set(n.id, n)
-      containers.add(n)
-      transport.createContainer(n.id)
       return n
     },
     setText(n, text) {
@@ -124,6 +117,13 @@ export const makeHost = (transport: Transport): {
       transport.remove(n.id)
     },
     parentOf: (n) => n.parent,
+    visible(n) {
+      for (let at: RuneNode | undefined = n; at !== undefined; at = at.parent) {
+        if (at.hidden) return false
+        if (at === root) return true
+      }
+      return false
+    },
     nextOf: (n) => n.next,
     setEvents(n, handlers, dispatch, options) {
       n.events = { handlers, dispatch, options }
@@ -137,14 +137,6 @@ export const makeHost = (transport: Transport): {
     commit() {
       for (const n of removed) if (n.parent === undefined) forget(n)
       removed.clear()
-      // The renderer makes a new container for each park and never reuses one, so an empty
-      // container holds nothing it will ask for again.
-      for (const n of containers) {
-        if (n.first !== undefined) continue
-        containers.delete(n)
-        nodes.delete(n.id)
-        transport.releaseContainer(n.id)
-      }
       transport.commit()
     },
     head(head: { readonly title?: string | undefined } | undefined) {

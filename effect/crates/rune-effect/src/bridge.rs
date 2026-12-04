@@ -44,18 +44,6 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn create_container(&self, id: f64) {
-        if let Some(id) = id_of(id) {
-            self.tree.borrow_mut().create_container(id);
-        }
-    }
-
-    pub(crate) fn release_container(&self, id: f64) {
-        if let Some(id) = id_of(id) {
-            self.tree.borrow_mut().release_container(id);
-        }
-    }
-
     pub(crate) fn set_text(&self, id: f64, text: String) {
         if let Some(id) = id_of(id) {
             self.tree.borrow_mut().set_text(id, text);

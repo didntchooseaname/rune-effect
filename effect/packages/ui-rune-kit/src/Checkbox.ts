@@ -55,7 +55,7 @@ export const Checkbox = Rune.component({
   events: CheckboxEvents,
   reads: {
     group: {
-      owner: CheckboxGroupKey,
+      provider: CheckboxGroupKey,
       optional: true,
       report: (_model, props, id) =>
         isMember(props) ? { value: props.value!, disabled: props.disabled === true, id: props.id ?? id("root") } : null

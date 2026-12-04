@@ -11,7 +11,6 @@ pub const ROOT: NodeId = 0;
 pub enum Kind {
     Element(Tag),
     Text(String),
-    Container,
 }
 
 #[derive(Debug)]
@@ -54,7 +53,6 @@ pub struct Tree {
     nodes: HashMap<NodeId, Node>,
     clock: u64,
     detached: HashSet<NodeId>,
-    containers: HashSet<NodeId>,
     layered: BTreeSet<NodeId>,
     dirty: bool,
     changes: Changes,
@@ -69,7 +67,6 @@ impl Default for Tree {
             nodes,
             clock: 1,
             detached: HashSet::new(),
-            containers: HashSet::new(),
             layered: BTreeSet::new(),
             dirty: true,
             changes: Changes::default(),
@@ -124,11 +121,6 @@ impl Tree {
 
     pub fn create_text(&mut self, id: NodeId, text: String) {
         self.insert_node(id, Node::new(Kind::Text(text)));
-    }
-
-    pub fn create_container(&mut self, id: NodeId) {
-        self.insert_node(id, Node::new(Kind::Container));
-        self.containers.insert(id);
     }
 
     fn insert_node(&mut self, id: NodeId, node: Node) {
@@ -233,8 +225,8 @@ impl Tree {
     pub fn commit(&mut self) {
         let detached: Vec<NodeId> = self.detached.drain().collect();
         for id in detached {
-            let parked = self.nodes.get(&id).is_some_and(|n| n.parent.is_some());
-            if !parked && !self.containers.contains(&id) {
+            let placed = self.nodes.get(&id).is_some_and(|n| n.parent.is_some());
+            if !placed {
                 self.free(id);
             }
         }
@@ -247,15 +239,8 @@ impl Tree {
             if let Some(n) = self.nodes.remove(&id) {
                 stack.extend(n.children);
                 self.changes.freed.push(id);
-                self.containers.remove(&id);
                 self.layered.remove(&id);
             }
-        }
-    }
-
-    pub fn release_container(&mut self, id: NodeId) {
-        if self.containers.remove(&id) {
-            self.free(id);
         }
     }
 
@@ -267,7 +252,7 @@ impl Tree {
         self.layered.contains(&id)
     }
 
-    /// Whether `id` hangs from the root (not parked in a container or removed).
+    /// Whether `id` hangs from the root (not removed).
     pub fn is_attached(&self, mut id: NodeId) -> bool {
         loop {
             if id == ROOT {
@@ -369,21 +354,6 @@ mod tests {
         assert!(t.get(1).is_none(), "removed and not re-inserted: freed");
         assert!(t.get(2).is_some(), "moved: kept");
         assert_eq!(t.take_changes().freed, vec![1]);
-    }
-
-    #[test]
-    fn containers_survive_commits_and_park_children() {
-        let mut t = Tree::default();
-        t.create_container(10);
-        t.create(11, Tag::View);
-        t.insert(ROOT, 11, None);
-        t.commit();
-        t.insert(10, 11, None);
-        t.commit();
-        assert!(t.get(11).is_some() && t.get(10).is_some());
-        t.insert(ROOT, 11, None);
-        t.release_container(10);
-        assert!(t.get(10).is_none() && t.get(11).is_some());
     }
 
     #[test]
