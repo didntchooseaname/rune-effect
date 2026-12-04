@@ -3,10 +3,15 @@
 
 mod attach;
 pub(crate) mod clipboard;
+mod desktop;
 mod dialogs;
 mod hooks;
+mod keychain;
 mod menus;
 mod native;
+mod printing;
+mod search;
+mod shortcuts;
 mod state;
 pub(crate) mod windows;
 
@@ -71,6 +76,20 @@ pub(crate) fn strings(args: &Data, key: &str) -> Vec<String> {
     match args.get(key) {
         Some(Data::List(l)) => l.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
         _ => Vec::new(),
+    }
+}
+
+pub(crate) fn list<'a>(args: &'a Data, key: &str) -> &'a [Data] {
+    match args.get(key) {
+        Some(Data::List(l)) => l,
+        _ => &[],
+    }
+}
+
+pub(crate) fn bytes(args: &Data, key: &str) -> Option<Vec<u8>> {
+    match args.get(key) {
+        Some(Data::Bytes(b)) => Some(b.to_vec()),
+        _ => None,
     }
 }
 
@@ -185,9 +204,13 @@ impl EffectUi {
         let attach = self.system.attach;
         let Call { op, args, done } = call;
         match op {
-            Op::WindowUpdate | Op::WindowFocus | Op::WindowClose | Op::WindowMinimize | Op::WindowInfo | Op::Badge => {
-                windows::call(self, op, &args, done, tx)
-            }
+            Op::WindowUpdate
+            | Op::WindowFocus
+            | Op::WindowClose
+            | Op::WindowMinimize
+            | Op::WindowInfo
+            | Op::Badge
+            | Op::WindowAttention => windows::call(self, op, &args, done, tx),
             Op::KeepAwake => {
                 let ops = vec![windows::Op::KeepAwake(flag(&args, "on").unwrap_or(false))];
                 self.system.windows.queue(text(&args, "window").unwrap_or(windows::MAIN), ops);
@@ -231,15 +254,91 @@ impl EffectUi {
                 let Some(a) = attach else { return Some(Call { op, args, done }) };
                 dialogs::ask(self, a, op, &args, done, tx);
             }
-            Op::ClipboardWrite => match (attach, clipboard::content(&args)) {
+            Op::ClipboardWrite => match (attach, clipboard::write(&args)) {
                 (None, _) => return Some(Call { op, args, done }),
-                (Some(a), Ok(content)) => (a.copy)(tx, content, done),
+                (Some(a), Ok(clipboard::Write::Content(content))) => (a.copy)(tx, content, done),
+                (Some(a), Ok(clipboard::Write::Offer(offer))) => (a.offer)(tx, offer, done),
+                (Some(_), Ok(clipboard::Write::Secret(text, after))) => {
+                    let _ = tx.copy_secret(text, after);
+                    ok(done, Data::Nil);
+                }
                 (Some(_), Err(f)) => fail(done, f),
             },
             Op::ClipboardRead => match attach {
                 None => return Some(Call { op, args, done }),
                 Some(a) => (a.read)(tx, done),
             },
+            Op::ClipboardFormats => match attach {
+                None => return Some(Call { op, args, done }),
+                Some(a) => (a.formats)(tx, done),
+            },
+            Op::ClipboardReadFormat => match (attach, text(&args, "mime")) {
+                (None, _) => return Some(Call { op, args, done }),
+                (Some(a), Some(mime)) => (a.read_format)(tx, mime.to_owned(), done),
+                (Some(_), None) => fail(done, Failure::Failed("`clipboardReadFormat` needs a `mime`".into())),
+            },
+            Op::ClipboardClearSecret => {
+                tx.clear_secret_clipboard();
+                ok(done, Data::Nil);
+            }
+            Op::PrimaryOffer | Op::PrimaryRead if !cfg!(target_os = "linux") => {
+                fail(done, Failure::Unsupported("only Linux has a primary selection".into()));
+            }
+            Op::PrimaryOffer => match attach {
+                None => return Some(Call { op, args, done }),
+                Some(a) => {
+                    (a.offer_primary)(tx, text(&args, "text").unwrap_or_default().to_owned());
+                    ok(done, Data::Nil);
+                }
+            },
+            Op::PrimaryRead => match attach {
+                None => return Some(Call { op, args, done }),
+                Some(a) => (a.read_primary)(tx, done),
+            },
+            Op::FieldMenuResolve => {
+                tx.resolve_field_menu(text(&args, "id"));
+                ok(done, Data::Nil);
+            }
+            Op::ShortcutRegister => {
+                let id = text(&args, "id").unwrap_or("shortcut").to_owned();
+                let token = self.system.token(done);
+                self.system.native.shortcut(&id, &args, token, &self.system.inbox);
+            }
+            Op::ShortcutRemove => {
+                self.system.native.shortcut_remove(text(&args, "id").unwrap_or("shortcut"));
+                ok(done, Data::Nil);
+            }
+            Op::ShortcutOwner => settle(done, self.system.native.shortcut_owner(text(&args, "accelerator").unwrap_or_default())),
+            Op::DesktopSetting => {
+                let (id, namespace, key) = (text(&args, "id"), text(&args, "namespace"), text(&args, "key"));
+                let watched = self.system.native.desktop_setting(
+                    id.unwrap_or_default(),
+                    namespace.unwrap_or_default(),
+                    key.unwrap_or_default(),
+                    &self.system.inbox,
+                );
+                settle(done, watched.map(|()| Data::Nil));
+            }
+            Op::DesktopSettingStop => {
+                self.system.native.desktop_setting_stop(text(&args, "id").unwrap_or_default());
+                ok(done, Data::Nil);
+            }
+            Op::JumpList => settle(done, self.system.native.jump_list(&args).map(|()| Data::Nil)),
+            Op::AppIcon => settle(done, self.system.native.app_icon(&args).map(|()| Data::Nil)),
+            Op::SearchIndex => settle(done, self.system.native.search_index(list(&args, "items")).map(|()| Data::Nil)),
+            Op::SearchRemove => settle(done, self.system.native.search_remove(&args).map(|()| Data::Nil)),
+            Op::CredentialRead | Op::CredentialWrite | Op::CredentialDelete => {
+                let token = self.system.token(done);
+                keychain::call(op, &args, token, &self.system.inbox);
+            }
+            Op::Print | Op::PrintPdf => settle(done, printing::call(op, &args)),
+            Op::Haptic => settle(done, desktop::haptic(&args, tx)),
+            Op::DockIcon => settle(done, desktop::dock_icon(&args)),
+            Op::AppScheme => settle(done, desktop::app_scheme(&args)),
+            Op::Relaunch => {
+                tx.relaunch();
+                ok(done, Data::Nil);
+            }
             Op::SystemInfo => {
                 let info = self.system.state.info();
                 ok(done, info);

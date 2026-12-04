@@ -51,11 +51,44 @@ pub trait Native {
     /// The index of the button pressed, `Nil` when dismissed.
     fn message_dialog(&self, spec: &Data) -> Result<Data, Failure>;
     fn displays(&self) -> Vec<Data>;
+    /// Holds the global shortcut `id` (`{ accelerator | doublePress, within, description, hold }`),
+    /// answers `token` once the system has it, and reports it as `shortcut` events.
+    fn shortcut(&self, _id: &str, _spec: &Data, token: u32, inbox: &Arc<Inbox>) {
+        inbox.reply(token, Err(Failure::Unsupported("no global shortcuts".into())));
+    }
+    fn shortcut_remove(&self, _id: &str) {}
+    /// Who holds `accelerator`, when the system can say: this app, another, or the system.
+    fn shortcut_owner(&self, _accelerator: &str) -> Result<Data, Failure> {
+        Err(Failure::Unsupported("no global shortcuts".into()))
+    }
+    /// Follows a key of the desktop's settings, reported as `desktopsetting` events carrying `id`.
+    fn desktop_setting(&self, _id: &str, _namespace: &str, _key: &str, _inbox: &Arc<Inbox>) -> Result<(), Failure> {
+        Err(Failure::Unsupported("no desktop settings".into()))
+    }
+    fn desktop_setting_stop(&self, _id: &str) {}
+    /// The taskbar button's jump list (Windows) or the Dock icon's menu (macOS).
+    fn jump_list(&self, _spec: &Data) -> Result<(), Failure> {
+        Err(Failure::Unsupported("no jump list".into()))
+    }
+    /// The app's icon: `{ image }`, `{ light, dark }` or `{ bundle: true }`.
+    fn app_icon(&self, _spec: &Data) -> Result<(), Failure> {
+        Err(Failure::Unsupported("no app icon".into()))
+    }
+    /// Adds items to the system's search index (Spotlight).
+    fn search_index(&self, _items: &[Data]) -> Result<(), Failure> {
+        Err(Failure::Unsupported("no search index".into()))
+    }
+    /// Takes items out of the system's search index: `{ ids }`, `{ domain }`, or all of them.
+    fn search_remove(&self, _spec: &Data) -> Result<(), Failure> {
+        Err(Failure::Unsupported("no search index".into()))
+    }
 }
 
 #[derive(Default)]
 pub struct RuneNative {
     trays: RefCell<HashMap<String, Tray>>,
+    shortcuts: super::shortcuts::Shared,
+    settings: RefCell<HashMap<String, rune::DesktopSettingWatch>>,
 }
 
 static CLICKS: Mutex<Option<Weak<Inbox>>> = Mutex::new(None);
@@ -265,6 +298,71 @@ impl Native for RuneNative {
     fn displays(&self) -> Vec<Data> {
         rune::displays().iter().map(display).collect()
     }
+
+    fn shortcut(&self, id: &str, spec: &Data, token: u32, inbox: &Arc<Inbox>) {
+        super::shortcuts::register(&self.shortcuts, id, spec, token, inbox);
+    }
+
+    fn shortcut_remove(&self, id: &str) {
+        super::shortcuts::remove(&self.shortcuts, id);
+    }
+
+    fn shortcut_owner(&self, accelerator: &str) -> Result<Data, Failure> {
+        super::shortcuts::owner(accelerator)
+    }
+
+    fn desktop_setting(&self, id: &str, namespace: &str, key: &str, inbox: &Arc<Inbox>) -> Result<(), Failure> {
+        if !cfg!(target_os = "linux") {
+            return Err(Failure::Unsupported("only Linux desktops publish their settings".into()));
+        }
+        let (inbox, tag, ns, name) = (Arc::downgrade(inbox), id.to_owned(), namespace.to_owned(), key.to_owned());
+        let watch = rune::desktop_setting(namespace, key, move |value| {
+            let Some(inbox) = inbox.upgrade() else { return };
+            let fields = [("id", Data::str(&tag)), ("namespace", Data::str(&ns)), ("key", Data::str(&name)), ("value", setting(&value))];
+            inbox.event("desktopsetting", Data::map(fields));
+        });
+        self.settings.borrow_mut().insert(id.to_owned(), watch);
+        Ok(())
+    }
+
+    fn desktop_setting_stop(&self, id: &str) {
+        self.settings.borrow_mut().remove(id);
+    }
+
+    fn jump_list(&self, spec: &Data) -> Result<(), Failure> {
+        if !cfg!(any(target_os = "windows", target_os = "macos")) {
+            return Err(Failure::Unsupported("only the Windows taskbar and the macOS Dock have jump lists".into()));
+        }
+        rune::set_jump_list(super::desktop::jump_list(spec));
+        Ok(())
+    }
+
+    fn app_icon(&self, spec: &Data) -> Result<(), Failure> {
+        if !cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+            return Err(Failure::Unsupported("this platform has no app icon to set".into()));
+        }
+        rune::set_app_icon_choice(super::desktop::app_icon(spec)?).map_err(Failure::Failed)
+    }
+
+    fn search_index(&self, items: &[Data]) -> Result<(), Failure> {
+        let items: Vec<rune::SpotlightItem> = items.iter().map(super::search::item).collect();
+        rune::spotlight_index(&items).map_err(super::search::failure)
+    }
+
+    fn search_remove(&self, spec: &Data) -> Result<(), Failure> {
+        super::search::remove(spec)
+    }
+}
+
+/// A desktop setting's value: a boolean, a number or a string.
+fn setting(value: &rune::DesktopSetting) -> Data {
+    if let Some(b) = value.as_bool() {
+        return Data::Bool(b);
+    }
+    if let Some(s) = value.as_str() {
+        return Data::str(s);
+    }
+    value.as_f64().map_or(Data::Nil, Data::Num)
 }
 
 pub(crate) fn display(d: &rune::Display) -> Data {

@@ -1,5 +1,5 @@
 use rune::machine::Attempt;
-use rune::{ClipboardContent, FileDialogOptions, PopupAnchor, PopupMenu, Tx, WindowHandle};
+use rune::{ClipboardContent, ClipboardOffer, FileDialogOptions, PopupAnchor, PopupMenu, Tx, WindowHandle};
 use rune_effect_js::Data;
 
 use super::dialogs::Kind;
@@ -14,7 +14,12 @@ pub(crate) struct Attach {
     pub(crate) popup: fn(&mut Tx, PopupMenu, PopupAnchor, Completer),
     pub(crate) dialog: fn(&mut Tx, Kind, FileDialogOptions, Attempt, Completer),
     pub(crate) copy: fn(&mut Tx, ClipboardContent, Completer),
+    pub(crate) offer: fn(&mut Tx, ClipboardOffer, Completer),
     pub(crate) read: fn(&mut Tx, Completer),
+    pub(crate) formats: fn(&mut Tx, Completer),
+    pub(crate) read_format: fn(&mut Tx, String, Completer),
+    pub(crate) offer_primary: fn(&mut Tx, String),
+    pub(crate) read_primary: fn(&mut Tx, Completer),
 }
 
 pub(crate) fn attach<S: HostState>() -> &'static Attach {
@@ -31,8 +36,29 @@ pub(crate) fn attach<S: HostState>() -> &'static Attach {
                 settle(done, copied.map(|()| Data::Nil).map_err(|e| Failure::Failed(format!("{e:?}"))));
             })
         },
+        offer: |tx, offer, done| {
+            tx.copy_formats_then(offer, move |_: &mut S, copied, _: &mut Tx| {
+                settle(done, copied.map(|()| Data::Nil).map_err(|e| Failure::Failed(format!("{e:?}"))));
+            })
+        },
         read: |tx, done| {
             tx.read_clipboard(move |_: &mut S, content: &ClipboardContent, _: &mut Tx| ok(done, clipboard::data(content)));
+        },
+        formats: |tx, done| {
+            tx.clipboard_formats(move |_: &mut S, types: Vec<String>, _: &mut Tx| {
+                ok(done, Data::List(types.iter().map(|t| Data::str(t)).collect()));
+            })
+        },
+        read_format: |tx, mime, done| {
+            tx.read_clipboard_format(mime, move |_: &mut S, found: Option<Vec<u8>>, _: &mut Tx| {
+                ok(done, found.map_or(Data::Nil, |b| Data::Bytes(b.into())));
+            })
+        },
+        offer_primary: |tx, text| tx.offer_primary_selection(move |_: &S| text.clone()),
+        read_primary: |tx, done| {
+            tx.read_primary_selection(move |_: &mut S, found: Option<String>, _: &mut Tx| {
+                ok(done, found.map_or(Data::Nil, |t| Data::str(&t)));
+            })
         },
     }
 }

@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 use rune::{AppSpec, Cx, El, TextEdit, Tx, Waker};
 #[cfg(not(target_arch = "wasm32"))]
-pub use rune_effect_js::{AsyncHandle, ClockMode};
+pub use rune_effect_js::{AsyncHandle, ClockMode, GcPolicy};
 #[cfg(not(target_arch = "wasm32"))]
 use rune_effect_js::{Engine, rquickjs::Ctx};
 
@@ -74,6 +74,10 @@ pub struct Options {
     /// runaway: 250 ms by default.
     #[cfg(not(target_arch = "wasm32"))]
     pub entry_budget: std::time::Duration,
+    /// When the engine collects garbage: by default not while entries run back to back, but once
+    /// the app is idle, under a ceiling.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub gc: GcPolicy,
     #[cfg(not(target_arch = "wasm32"))]
     pub natives: Vec<Natives>,
     /// The bundle compiled by `rune-effect-build`; empty or stale bytecode falls back to the source.
@@ -83,6 +87,10 @@ pub struct Options {
     pub native: Option<Rc<dyn Native>>,
     /// Sends every popup menu to the app to draw in the window (`RuneMenu.onPopupRequest`).
     pub in_window_menus: bool,
+    /// Makes `run` the app's only process (Windows, Linux, macOS outside a bundle), named by this
+    /// reverse-DNS id: a later launch hands its arguments to this one (`RuneSystem.onOpen`) and
+    /// returns.
+    pub single_instance: Option<String>,
 }
 
 impl Default for Options {
@@ -101,11 +109,14 @@ impl Default for Options {
             #[cfg(not(target_arch = "wasm32"))]
             entry_budget: rune_effect_js::EngineOptions::default().entry_budget,
             #[cfg(not(target_arch = "wasm32"))]
+            gc: GcPolicy::IDLE,
+            #[cfg(not(target_arch = "wasm32"))]
             natives: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             bytecode: &[],
             native: None,
             in_window_menus: false,
+            single_instance: None,
         }
     }
 }
@@ -394,6 +405,11 @@ impl EffectUi {
         answer
     }
 
+    /// Frees the engine's unreachable objects now (the browser's engine decides for itself).
+    pub(crate) fn collect_garbage(&self) {
+        self.js.collect();
+    }
+
     /// Time spent running the app's JavaScript in dispatches since it started (always zero on
     /// the web).
     pub fn engine_time(&self) -> std::time::Duration {
@@ -652,6 +668,11 @@ fn system_languages(options: &mut Options) {
 }
 
 pub fn run(app: App) {
+    if let Some(id) = app.options.single_instance.as_deref()
+        && !rune::single_instance(id)
+    {
+        return;
+    }
     self::app(app).run();
 }
 

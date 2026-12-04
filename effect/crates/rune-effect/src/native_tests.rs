@@ -156,3 +156,13 @@ fn a_followed_panel_moves_with_the_pointer_and_reports_its_start_and_end() {
     assert_eq!(phases, "down move up");
     assert_eq!(rt.find("panel").map(|p| p.1), Some(y), "it goes back on release");
 }
+
+#[test]
+fn the_engine_collects_once_the_app_has_been_idle() {
+    let mut rt = runtime(r#"el(1, "view", 0, { id: "box", w: 40, h: 40 }, []);"#);
+    assert!(rt.state.engine().gc_deadline().is_some(), "the entries so far owe a collection");
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.engine().gc_deadline(), None, "Rune woke the app to collect once it was idle");
+}
