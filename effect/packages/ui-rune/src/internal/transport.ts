@@ -33,6 +33,8 @@ export interface Transport {
   scrollToItem(id: number, index: number, align: string, smooth: boolean): void
   /** Asks a host service (`calls` in the protocol); answers `{ ok }` or `{ error, message }`. */
   call(op: number, args: unknown): Promise<unknown>
+  /** A content call (`RuneContent`) about node `id`, or none with -1; rejects with why it failed. */
+  content(op: string, id: number, args: unknown): Promise<unknown>
 }
 
 export interface Rect {
@@ -70,6 +72,7 @@ export const recording = () => {
   let clipboard = ""
   let clipboardFailure: string | undefined
   const answers = new Map<CallName, (args: any) => unknown>()
+  let contentAnswer: (op: string, id: number, args: unknown) => unknown = () => undefined
   const record = (name: keyof Transport) => (...args: ReadonlyArray<unknown>) => {
     ops.push([name, ...args])
   }
@@ -121,6 +124,14 @@ export const recording = () => {
       } catch (e) {
         return Promise.resolve({ error: "failed", message: e instanceof Error ? e.message : String(e) })
       }
+    },
+    content(op, id, args) {
+      ops.push(["content", op, id, args])
+      try {
+        return Promise.resolve(contentAnswer(op, id, args))
+      } catch (error) {
+        return Promise.reject(error)
+      }
     }
   }
   return {
@@ -137,6 +148,10 @@ export const recording = () => {
         clipboard = content
         clipboardFailure = undefined
       } else clipboardFailure = content.failure
+    },
+    /** Answers content calls; a throw rejects the call. */
+    setContent: (f: (op: string, id: number, args: unknown) => unknown) => {
+      contentAnswer = f
     }
   }
 }

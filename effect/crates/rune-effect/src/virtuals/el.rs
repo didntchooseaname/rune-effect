@@ -86,11 +86,12 @@ fn keys<S: HostState>(list: NodeId) -> impl for<'a> Fn(&'a S, usize) -> Cow<'a, 
     move |s, i| Cow::Owned(row_key(&s.effect_ui().bridge.tree.borrow(), list, i))
 }
 
-fn row<S: HostState>(ui: &EffectUi, list: NodeId, i: usize, env: &Env, horizontal: bool) -> El {
+fn row<S: HostState>(s: &S, list: NodeId, i: usize, env: &Env, horizontal: bool) -> El {
+    let ui = s.effect_ui();
     let tree = ui.bridge.tree.borrow();
     let (Some(n), Some(spec)) = (tree.get(list), tree.get(list).and_then(|n| n.prop(Prop::Virtual))) else { return rune::spacer() };
     let inner = match child_at(&tree, n, i) {
-        Some(child) => crate::render::node::<S>(&tree, ui, child, env),
+        Some(child) => crate::render::node::<S>(&tree, ui, child, env, Some(s)),
         // Rows Rune mounts before the app draws them hold their room.
         None => {
             let size = known_size(spec, i);
@@ -115,7 +116,7 @@ pub(crate) fn list<S: HostState>(e: El, tree: &Tree, ui: &EffectUi, id: NodeId, 
     ui.virtuals.borrow_mut().configure(id, shape);
     let env = env.clone();
     let key = keys::<S>(id);
-    let build = move |s: &S, i: usize| row::<S>(s.effect_ui(), id, i, &env, horizontal);
+    let build = move |s: &S, i: usize| row::<S>(s, id, i, &env, horizontal);
     let mut e = if horizontal {
         e.virtual_cols(count, size, key, build)
     } else {

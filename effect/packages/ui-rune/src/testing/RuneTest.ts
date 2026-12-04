@@ -44,6 +44,8 @@ export interface Harness<Model, Msg> {
   readonly answer: (name: CallName, f: (args: any) => unknown) => void
   /** The service calls the app made, as `[name, args]`. */
   readonly serviceCalls: () => ReadonlyArray<readonly [CallName, unknown]>
+  /** Answers `RuneContent` calls, by op, node id and args; a throw rejects the call. */
+  readonly answerContent: (answer: (op: string, node: number, args: unknown) => unknown) => void
   readonly settle: Effect.Effect<void>
 }
 
@@ -158,6 +160,7 @@ export const mount = <Name extends string, Props, Model, Msg, Events, R, V exten
       answer: rec.answer,
       serviceCalls: () =>
         rec.ops.filter((op) => op[0] === "call").map((op) => [op[1] as CallName, op[2]] as const),
+      answerContent: rec.setContent,
       settle
     }
     return harness

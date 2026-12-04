@@ -534,6 +534,6 @@ impl EffectUi {
         {
             w();
         }
-        crate::render::surface::<S>(self, &env, node)
+        crate::render::surface::<S>(self, &env, node, self.state_of::<S>())
     }
 }

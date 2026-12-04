@@ -170,6 +170,23 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     {
         let (b, h) = (bridge.clone(), handle.clone());
         rune.set(
+            "content",
+            Function::new(
+                ctx.clone(),
+                host_fn(move |ctx, args| {
+                    let (promise, done) = h.promise(&ctx)?;
+                    let op = args.0.first().and_then(|v| v.as_string()).and_then(|s| s.to_string().ok()).unwrap_or_default();
+                    let id = args.0.get(1).and_then(|v| v.as_number()).unwrap_or(-1.0);
+                    let data = args.0.get(2).map(Data::from_js).unwrap_or_default();
+                    b.content(op, id, data, done);
+                    Ok(promise.into_value())
+                }),
+            )?,
+        )?;
+    }
+    {
+        let (b, h) = (bridge.clone(), handle.clone());
+        rune.set(
             "paste",
             Function::new(
                 ctx.clone(),

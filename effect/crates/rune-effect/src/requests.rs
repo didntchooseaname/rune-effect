@@ -18,6 +18,8 @@ pub(crate) enum Request {
     Quit,
     ScrollTo(NodeId, f32, f32, bool),
     ScrollToItem { list: NodeId, index: Option<usize>, align: crate::virtuals::Align, smooth: bool },
+    /// Run by `content::run_call`, with the host's state.
+    Content(crate::content::Call),
 }
 
 impl Request {
@@ -109,6 +111,7 @@ pub(crate) fn run(
             Request::ScrollToItem { list, index, align, smooth } => {
                 crate::virtuals::scroll_to_item(tree, virtuals, list, index, align, smooth, tx);
             }
+            Request::Content(call) => waiting.push(Request::Content(call)),
         }
     }
     waiting

@@ -199,7 +199,8 @@ const makeContext = (transport: Transport, window?: { readonly key: string; read
       scrollToItem: (node, index, align, smooth) => transport.scrollToItem(node.id, index, align, smooth),
       formData: (node) => formEntries(runeTree, node),
       call: (op, args) => transport.call((calls as Record<string, number>)[op] ?? -1, args),
-      window: window?.key ?? "main"
+      window: window?.key ?? "main",
+      content: (op, node, args) => transport.content(op, node?.id ?? -1, args)
     }),
     Context.add(RuneSubscription.GlobalEvents, globalEvents(session(transport).events, window?.key)),
     Context.add(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody),
