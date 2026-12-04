@@ -16,13 +16,19 @@ pub fn key_of(n: &Node, id: NodeId) -> String {
 }
 
 pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env, state: Option<&S>) -> El {
+    surface::<S>(ui, env, ROOT, state)
+}
+
+/// What one window draws: the main window from the root, another from its `window` element.
+pub(crate) fn surface<S: HostState>(ui: &EffectUi, env: &Env, top: NodeId, state: Option<&S>) -> El {
     let tree = ui.bridge.tree.borrow();
-    let body = node::<S>(&tree, ui, ROOT, env, state).w_full().h_full();
+    let window = (top != ROOT).then_some(top);
+    let body = node::<S>(&tree, ui, top, env, state).w_full().h_full();
     // Layered elements draw above the body, out of their ancestors' clipping. The body stays in
     // the stack without them too, so a layer coming in keeps its scroll views' offsets and the
     // body's elements keep their identity (and hover).
     let mut stack = rune::el().w_full().h_full().child(body);
-    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_shown(id)).collect();
+    let layers: Vec<NodeId> = tree.layered().filter(|&id| tree.is_shown(id) && tree.window_of(id) == window).collect();
     // Overlays anchored to a rect anchor to an empty element placed there.
     let mut proxies: Vec<String> = Vec::new();
     for rect in layers.iter().filter_map(|&id| tree.get(id)?.prop(Prop::Anchor).and_then(style::rect_of)) {
@@ -61,7 +67,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     }
     let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input | Tag::RichText);
     let mut e = match tag {
-        Tag::View | Tag::Col => col(),
+        Tag::View | Tag::Col | Tag::Window => col(),
         Tag::Row => row(),
         Tag::Scroll => col().scroll(rune::ScrollSpec::default()),
         Tag::Spacer => spacer(),
@@ -69,7 +75,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         Tag::Input => input::<S>(ui, id, n, env),
         Tag::Image => ui.images.borrow_mut().element(id, n),
         _ => {
-            let shown = n.children.iter().filter(|&&c| !tree.is_layered(c));
+            let shown = n.children.iter().filter(|&&c| !tree.is_layered(c) && !tree.is_window(c));
             let children = shown.map(|&c| node::<S>(tree, ui, c, env, state)).collect();
             content::element(&content::Build { ui, state, id, n, env, key: key_of(n, id) }, children)
         }
@@ -80,13 +86,14 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     }
     if !matches!(tag, Tag::Text | Tag::Span | Tag::Input) && !content::is_content(tag) {
         for &child in &n.children {
-            if !tree.is_layered(child) {
+            if !tree.is_layered(child) && !tree.is_window(child) {
                 e = e.child(node::<S>(tree, ui, child, env, state));
             }
         }
     }
     e = handlers::<S>(e, id, n.events, tag, n.prop(Prop::Modal) == Some(&Data::Bool(true)));
     e = observers::<S>(e, ui, id, n.events);
+    e = crate::system::clipboard::drag_out::<S>(e, id, n);
     let key = key_of(n, id);
     // Reading the placement makes the memo rebuild when a flip changes it.
     if n.events & Event::Place.bit() != 0

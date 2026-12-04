@@ -25,8 +25,14 @@ spell = ["rune/hunspell"]
 
 [dependencies]
 rune.workspace = true
+rune-i18n.workspace = true
+rune-notify.workspace = true
 rune-effect-js.workspace = true
 rune-kit = { workspace = true, optional = true }
+
+# Open, save and folder dialogs (XDG portal, rfd on macOS, IFileDialog on Windows).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { workspace = true, features = ["native-file-dialog"] }
 
 # On the web the page's JavaScript runs the app; the transport is wasm-bindgen exports.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

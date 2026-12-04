@@ -380,3 +380,11 @@ pub fn effect_open_url(url: String) {
 pub fn effect_announce(text: String, assertive: bool) {
     request(Request::Announce(text, assertive));
 }
+
+#[wasm_bindgen]
+pub fn effect_call(op: u32, args: JsValue) -> Promise {
+    let (promise, done) = Completer::promise();
+    with(|b| b.call(op, from_js(&args, 0), done));
+    wake();
+    promise
+}

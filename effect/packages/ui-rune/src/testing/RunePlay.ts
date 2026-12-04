@@ -29,6 +29,9 @@ import * as TestHost from "effect/ui/testing/TestHost"
 import type * as View from "effect/ui/View"
 import { formEntries, type FormTree } from "../internal/formData.ts"
 import { observe } from "../internal/heard.ts"
+import type { CallName } from "../internal/protocol.ts"
+import { provideServices } from "../internal/services.ts"
+import { answerOf } from "../internal/transport.ts"
 import { type Assertions, type KeyDetails, keyPayload, matchers, single } from "../internal/testing.ts"
 import * as Rune from "../Rune.ts"
 import * as RuneCommand from "../RuneCommand.ts"
@@ -94,7 +97,15 @@ export interface RunePlay<Model, Msg, Events, Props = never> extends Play.Play<M
   answerContent(answer: ContentAnswer): void
   /** Sets the rect `RuneCommand.measure` answers for the one element `locator` matches. */
   setRect(locator: Locator.Locator, rect: Rune.Rect): void
-  /** What Commands asked of `Rune.Host`, in order. */
+  /**
+   * Answers host service `name` (`RuneWindow`, `RuneMenu`, `RuneDialog`, `RuneNotification`,
+   * `RuneClipboard`, `RuneSystem`): a value, or `RuneTest.failure(...)`. Unanswered services
+   * fail with `Unsupported`, as on a platform without them.
+   */
+  answer(name: CallName, f: (args: any) => unknown): void
+  /** Sends a window-level event (`tray`, `menu`, `notification`, `power`, `window`, ...) as the host would. */
+  hostEvent(event: string, payload: object): Effect.Effect<void, Play.StepError>
+  /** What Commands asked of `Rune.Host`, in order; service calls as `["call", name, args]`. */
   readonly calls: ReadonlyArray<HostCall>
   /** Asserts on the elements `locator` matches, once the tree has settled. */
   expect(locator: Locator.Locator): Expect
@@ -201,6 +212,7 @@ interface Recorder {
   readonly rects: WeakMap<TestHost.TestElement, Rune.Rect>
   clipboard: string
   failure: string | undefined
+  readonly answers: Map<string, (args: any) => unknown>
   content: ContentAnswer
 }
 
@@ -263,6 +275,17 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
     announce: (text, assertive) => call("announce", text, assertive),
     scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth),
     formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement),
+    call: (op, args) => {
+      call("call", op, args)
+      const answer = recorder.answers.get(op)
+      if (answer === undefined) return Promise.resolve({ error: "unsupported", message: `RunePlay has no answer for ${op}` })
+      try {
+        return Promise.resolve(answerOf(answer(args)))
+      } catch (e) {
+        return Promise.resolve({ error: "failed", message: e instanceof Error ? e.message : String(e) })
+      }
+    },
+    window: "main",
     content: (op, node, args) => {
       const target = node === undefined ? undefined : id(node)
       call(op, target, args)
@@ -461,6 +484,12 @@ const steps = (driver: Play.Driver, run: Run) => {
     setRect(locator: Locator.Locator, rect: Rune.Rect) {
       recorder.rects.set(Locator.get(container, locator), rect)
     },
+    answer: (name: CallName, f: (args: any) => unknown) => void recorder.answers.set(name, f),
+    hostEvent: (event: string, payload: object) =>
+      driver.step("hostEvent", (action) => {
+        const [, heard] = observe(() => window.fire(event, payload))
+        action.heard(heard.handled)
+      }),
     calls: recorder.calls,
     expect: (locator: Locator.Locator): Expect => driver.expect(locator, playMatchers)
   }
@@ -488,14 +517,15 @@ const start = (start: Play.Start, caller: Function) =>
       const state: Run = {
         focus: new Focus(),
         window: makeWindow(),
-        recorder: { calls: [], rects: new WeakMap(), clipboard: "", failure: undefined, content: () => undefined }
+        recorder: { calls: [], rects: new WeakMap(), clipboard: "", failure: undefined, answers: new Map(), content: () => undefined }
       }
       return yield* run.pipe(
         Effect.provideService(Run, state),
         Effect.provideService(Renderer.Renderer, { host: runeHost(host, state.focus) }),
         Effect.provideService(RuneSubscription.GlobalEvents, state.window.events),
         Effect.provideService(Rune.Host, hostOf(state)),
-        Effect.provideService(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody)
+        Effect.provideService(RuneCommand.ReadClipboard, RuneCommand.readClipboardBody),
+        Effect.provideContext(provideServices(Context.empty()))
       )
     })
   })

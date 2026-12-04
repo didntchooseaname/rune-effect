@@ -34,6 +34,7 @@ vocabulary! {
         Input = "input",
         Spacer = "spacer",
         Image = "image",
+        Window = "window",
         Markdown = "markdown",
         Code = "code",
         CodeEditor = "codeEditor",
@@ -170,6 +171,8 @@ vocabulary! {
         Name = "name",
         Form = "form",
         FormValue = "formValue",
+        Window = "window",
+        DragFiles = "dragFiles",
         Source = "source",
         Streaming = "streaming",
         Reveal = "reveal",
@@ -234,6 +237,8 @@ vocabulary! {
         Drop = "drop",
         DropHover = "drophover",
         Place = "place",
+        Window = "window",
+        DragOut = "dragout",
         Link = "link",
         Select = "select",
         Toggle = "toggle",
@@ -241,6 +246,37 @@ vocabulary! {
         TimeUpdate = "timeupdate",
         Ended = "ended",
         Error = "error",
+    }
+}
+
+vocabulary! {
+    /// Host services an app asks for with `call(op, args)`; each answers `{ ok }` or `{ error, message }`.
+    Call {
+        WindowUpdate = "windowUpdate",
+        WindowFocus = "windowFocus",
+        WindowClose = "windowClose",
+        WindowMinimize = "windowMinimize",
+        WindowInfo = "windowInfo",
+        Displays = "displays",
+        PopupMenu = "popupMenu",
+        PopupResolve = "popupResolve",
+        AppMenu = "appMenu",
+        Tray = "tray",
+        TrayRemove = "trayRemove",
+        Notify = "notify",
+        NotifyRemove = "notifyRemove",
+        NotifyPermission = "notifyPermission",
+        Badge = "badge",
+        OpenFile = "openFile",
+        SaveFile = "saveFile",
+        OpenFolder = "openFolder",
+        MessageDialog = "messageDialog",
+        ClipboardWrite = "clipboardWrite",
+        ClipboardRead = "clipboardRead",
+        LoginItem = "loginItem",
+        KeepAwake = "keepAwake",
+        SystemInfo = "systemInfo",
+        OpenPath = "openPath",
     }
 }
 
@@ -270,9 +306,10 @@ pub fn protocol_ts() -> String {
     table(&mut out, "tags", "Element tags by id.", Tag::ALL.iter().map(|t| t.name()));
     table(&mut out, "props", "Element props by id.", Prop::ALL.iter().map(|p| p.name()));
     table(&mut out, "events", "Events by id (an element's handler mask sets bit `1 << id`).", Event::ALL.iter().map(|e| e.name()));
+    table(&mut out, "calls", "Host services by id, for `call`.", Call::ALL.iter().map(|c| c.name()));
     out.push_str(&format!(
         "/** Bits of a dispatch answer. */\nexport const answer = {{\n  handled: {},\n  prevented: {}\n}} as const\n\n\
-         export type TagName = keyof typeof tags\nexport type PropName = keyof typeof props\nexport type EventName = keyof typeof events\n",
+         export type TagName = keyof typeof tags\nexport type PropName = keyof typeof props\nexport type EventName = keyof typeof events\nexport type CallName = keyof typeof calls\n",
         answer::HANDLED,
         answer::PREVENTED
     ));

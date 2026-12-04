@@ -285,7 +285,7 @@
     // Plain data only.
     define("structuredClone", (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value))))
   }
-  define("navigator", { userAgent: `rune-effect QuickJS-ng`, language: rq.locale(), languages: [rq.locale()] })
+  define("navigator", { userAgent: `rune-effect QuickJS-ng`, language: rq.locale(), languages: rq.languages() })
   if (Error.stackTraceLimit === undefined) Error.stackTraceLimit = 10
 
   define("__rq_fire", rq.fire)
