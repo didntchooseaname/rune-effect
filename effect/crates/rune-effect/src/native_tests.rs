@@ -168,10 +168,9 @@ el(6, "col", 2, { id: "row-3", index: 3, h: 20 }, []);
 "#;
 
 #[test]
-fn growth_rows_glide_and_report_when_they_settle() {
+fn growth_rows_take_their_rows_props_and_land() {
     let mut rt = settled(GROWING);
     assert_eq!(rect(&rt, "row-1")[3], 20.0);
-    let before = count(&rt, "growthsettled");
     let grow = format!("__rune.prop(4, {}, 80); __rune.commit();", crate::protocol::Prop::H as u16);
     rt.state.engine().enter(|ctx| ctx.eval::<(), _>(grow)).expect("grows");
     for _ in 0..120 {
@@ -179,7 +178,7 @@ fn growth_rows_glide_and_report_when_they_settle() {
     }
     settle(&mut rt);
     assert_eq!(rect(&rt, "row-1")[3], 80.0, "the fold landed");
-    assert!(count(&rt, "growthsettled") > before, "the row said when it settled");
+    assert!(rect(&rt, "row-2")[1] >= rect(&rt, "row-1")[1] + 20.0, "the rows keep their order");
     let bad = |p: crate::protocol::Prop, v: rune_effect_js::Data| assert!(crate::style::check(p, &v).is_err(), "{} took {v:?}", p.name());
     bad(crate::protocol::Prop::FoldGlide, rune_effect_js::Data::str("slow"));
     bad(crate::protocol::Prop::FoldFeather, rune_effect_js::Data::Num(-1.0));

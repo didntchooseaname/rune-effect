@@ -76,7 +76,9 @@ fn a_pill_span_draws_as_one_chip_of_its_text() {
         info(&rt, "line")
     };
     let (plain, pill) = (narrow(""), narrow(r##"pillStyle: { fill: "#0000ff40", color: "accent" }"##));
-    assert_eq!(pill.text, plain.text, "the label stays text");
+    let text = pill.text.unwrap_or_default();
+    assert!(text.contains("\u{2068}@reviewer\u{2069}"), "the chip's label is isolated: {text:?}");
+    assert_eq!(Some(text.replace(['\u{2068}', '\u{2069}'], "")), plain.text, "the label stays text");
     assert_eq!(pill.rect[2], 300.0);
     assert!(crate::style::check(crate::protocol::Prop::PillStyle, &rune_effect_js::Data::map([("glow", rune_effect_js::Data::str("red"))])).is_err());
 }
