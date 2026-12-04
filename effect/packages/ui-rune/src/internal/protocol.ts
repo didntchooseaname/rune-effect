@@ -122,6 +122,13 @@ export const props = {
   name: 103,
   form: 104,
   formValue: 105,
+  translate: 106,
+  wFrac: 107,
+  hFrac: 108,
+  origin: 109,
+  virtual: 110,
+  index: 111,
+  gesture: 112,
 } as const
 
 /** Events by id (an element's handler mask sets bit `1 << id`). */
@@ -144,7 +151,11 @@ export const events = {
   drop: 15,
   drophover: 16,
   place: 17,
+  rows: 18,
 } as const
+
+/** Props sent as live values. */
+export const liveProps: ReadonlySet<number> = new Set([106, 36, 66, 67, 107, 108])
 
 /** Bits of a dispatch answer. */
 export const answer = {

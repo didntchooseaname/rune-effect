@@ -17,6 +17,7 @@ pub(crate) enum Request {
     Title(String),
     Quit,
     ScrollTo(NodeId, f32, f32, bool),
+    ScrollToItem { list: NodeId, index: Option<usize>, align: crate::virtuals::Align, smooth: bool },
 }
 
 /// Tx calls that need the app's state type, picked when `view::<S>` first runs.
@@ -46,7 +47,13 @@ pub(crate) fn attach<S: HostState>() -> &'static Attach {
 }
 
 /// Runs `requests`, and returns those that wait for the first view to pick `attach`.
-pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static Attach>, tx: &mut Tx) -> Vec<Request> {
+pub(crate) fn run(
+    requests: Vec<Request>,
+    tree: &Tree,
+    virtuals: &crate::virtuals::Virtuals,
+    attach: Option<&'static Attach>,
+    tx: &mut Tx,
+) -> Vec<Request> {
     let key = |id: NodeId| tree.get(id).map(|n| crate::key_of(n, id));
     let mut waiting = Vec::new();
     for r in requests {
@@ -80,10 +87,16 @@ pub(crate) fn run(requests: Vec<Request>, tree: &Tree, attach: Option<&'static A
             }
             Request::Title(title) => tx.set_title(title),
             Request::Quit => tx.quit(),
-            Request::ScrollTo(id, x, y, smooth) => {
-                if let Some(k) = key(id) {
-                    if smooth { tx.scroll_to(k, x, y) } else { tx.scroll_to_instant(k, x, y) }
-                }
+            // An axis that isn't a number stays where it is.
+            Request::ScrollTo(id, x, y, smooth) => match (key(id), x.is_finite(), y.is_finite()) {
+                (Some(k), true, true) if smooth => tx.scroll_to(k, x, y),
+                (Some(k), true, true) => tx.scroll_to_instant(k, x, y),
+                (Some(k), true, false) => tx.scroll_to_x(k, x),
+                (Some(k), false, true) => tx.scroll_to_y(k, y),
+                _ => {}
+            },
+            Request::ScrollToItem { list, index, align, smooth } => {
+                crate::virtuals::scroll_to_item(tree, virtuals, list, index, align, smooth, tx);
             }
         }
     }

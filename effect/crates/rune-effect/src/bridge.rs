@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use rune_effect_js::Data;
 
 use crate::js::{Callback, Completer};
+use crate::lives::{Change, Lives};
 use crate::protocol::{Prop, Tag};
 use crate::requests::Request;
 use crate::style;
@@ -17,6 +18,7 @@ pub(crate) struct Bridge {
     /// `(event, payload) => answer bits` for window-level events.
     pub(crate) global: RefCell<Option<Callback>>,
     pub(crate) requests: RefCell<Vec<Request>>,
+    pub(crate) lives: RefCell<Lives>,
 }
 
 fn id_of(n: f64) -> Option<NodeId> {
@@ -55,6 +57,20 @@ impl Bridge {
         let mut tree = self.tree.borrow_mut();
         match style::check(prop, &data) {
             Ok(()) => tree.set_prop(id, prop, data),
+            Err(e) => tree.warnings.push(format!("node {id}: {e}")),
+        }
+    }
+
+    /// Sets a live prop: a value already bound moves without touching the mirror.
+    pub(crate) fn live(&self, id: f64, prop: u32, data: Data) {
+        let (Some(id), Some(prop)) = (id_of(id), Prop::from_id(prop)) else { return };
+        let mut tree = self.tree.borrow_mut();
+        if tree.get(id).is_none() || !prop.is_live() {
+            return tree.warnings.push(format!("live `{}` on node {id}, which is unknown or not a live prop", prop.name()));
+        }
+        match self.lives.borrow_mut().set(id, prop, &data) {
+            Ok(Change::Bound | Change::Removed) => tree.touch(id),
+            Ok(Change::Moved | Change::Same) => {}
             Err(e) => tree.warnings.push(format!("node {id}: {e}")),
         }
     }
@@ -102,6 +118,12 @@ impl Bridge {
         if let Some(id) = id_of(id) {
             self.request(Request::ScrollTo(id, x as f32, y as f32, smooth));
         }
+    }
+
+    pub(crate) fn scroll_to_item(&self, id: f64, index: f64, align: &str, smooth: bool) {
+        let Some(list) = id_of(id) else { return };
+        let index = (index >= 0.0 && index.is_finite()).then_some(index as usize);
+        self.request(Request::ScrollToItem { list, index, align: crate::virtuals::Align::of(align), smooth });
     }
 
     /// Resolves `done` with the node's rect, or `undefined` for an id that names no node.

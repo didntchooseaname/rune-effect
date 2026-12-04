@@ -59,6 +59,12 @@ impl Scrolls {
             .collect()
     }
 
+    /// Where viewport `id` last reported it stood.
+    pub(crate) fn offset(&self, id: NodeId) -> Option<[f32; 2]> {
+        let pending = self.pending.iter().find(|(n, _)| *n == id).map(|(_, s)| s);
+        pending.or_else(|| self.last.get(&id)).map(|s| [s[0], s[1]])
+    }
+
     pub(crate) fn forget(&mut self, id: NodeId) {
         self.last.remove(&id);
         self.pending.retain(|(n, _)| *n != id);

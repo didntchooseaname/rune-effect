@@ -145,6 +145,23 @@ vocabulary! {
         Name = "name",
         Form = "form",
         FormValue = "formValue",
+        Translate = "translate",
+        WFrac = "wFrac",
+        HFrac = "hFrac",
+        Origin = "origin",
+        Virtual = "virtual",
+        Index = "index",
+        Gesture = "gesture",
+    }
+}
+
+impl Prop {
+    /// Props that only move a value: the host sends them as live values, which change what
+    /// the frame draws without a rebuild.
+    pub const LIVE: &'static [Prop] = &[Prop::Translate, Prop::Opacity, Prop::Scale, Prop::Rotate, Prop::WFrac, Prop::HFrac];
+
+    pub fn is_live(self) -> bool {
+        Self::LIVE.contains(&self)
     }
 }
 
@@ -168,6 +185,7 @@ vocabulary! {
         Drop = "drop",
         DropHover = "drophover",
         Place = "place",
+        Rows = "rows",
     }
 }
 
@@ -197,6 +215,8 @@ pub fn protocol_ts() -> String {
     table(&mut out, "tags", "Element tags by id.", Tag::ALL.iter().map(|t| t.name()));
     table(&mut out, "props", "Element props by id.", Prop::ALL.iter().map(|p| p.name()));
     table(&mut out, "events", "Events by id (an element's handler mask sets bit `1 << id`).", Event::ALL.iter().map(|e| e.name()));
+    let live: Vec<String> = Prop::LIVE.iter().map(|p| (*p as u16).to_string()).collect();
+    out.push_str(&format!("/** Props sent as live values. */\nexport const liveProps: ReadonlySet<number> = new Set([{}])\n\n", live.join(", ")));
     out.push_str(&format!(
         "/** Bits of a dispatch answer. */\nexport const answer = {{\n  handled: {},\n  prevented: {}\n}} as const\n\n\
          export type TagName = keyof typeof tags\nexport type PropName = keyof typeof props\nexport type EventName = keyof typeof events\n",

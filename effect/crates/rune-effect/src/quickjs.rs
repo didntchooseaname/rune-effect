@@ -42,6 +42,7 @@ impl Js {
             clock: options.clock,
             locale: options.locale.clone(),
             time_zone: options.time_zone.clone(),
+            entry_budget: options.entry_budget,
             ..Default::default()
         })
         .expect("the JavaScript engine starts");
@@ -135,6 +136,7 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     native!("createText", |b, id: f64, text: String| b.create_text(id, text));
     native!("setText", |b, id: f64, text: String| b.set_text(id, text));
     native!("prop", |b, id: f64, prop: u32, value: Value<'_>| b.prop(id, prop, Data::from_js(&value)));
+    native!("live", |b, id: f64, prop: u32, value: Value<'_>| b.live(id, prop, Data::from_js(&value)));
     native!("propNamed", |b, id: f64, name: String, value: Value<'_>| b.prop_named(id, name, Data::from_js(&value)));
     native!("events", |b, id: f64, mask: u32| b.events(id, mask));
     native!("insert", |b, parent: f64, id: f64, before: f64| b.insert(parent, id, before));
@@ -147,6 +149,7 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     native!("scrollIntoView", |b, id: f64| b.scroll_into_view(id));
     native!("copy", |b, text: String| b.request(Request::Copy(text)));
     native!("scrollTo", |b, id: f64, x: f64, y: f64, smooth: bool| b.scroll_to(id, x, y, smooth));
+    native!("scrollToItem", |b, id: f64, index: f64, align: String, smooth: bool| b.scroll_to_item(id, index, &align, smooth));
     native!("openUrl", |b, url: String| b.request(Request::OpenUrl(url)));
     native!("announce", |b, text: String, assertive: bool| b.request(Request::Announce(text, assertive)));
     {

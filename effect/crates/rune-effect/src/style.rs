@@ -61,9 +61,13 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
             Data::List(l) if l.len() == 3 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
             _ => bad("[value, min, max]"),
         },
-        Prop::At => match v {
+        Prop::At | Prop::Origin | Prop::Translate => match v {
             Data::List(l) if l.len() == 2 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
             _ => bad("[x, y]"),
+        },
+        Prop::Virtual | Prop::Gesture => match v {
+            Data::Map(_) => Ok(()),
+            _ => bad("an object"),
         },
         Prop::Src => match v {
             Data::Str(_) | Data::Bytes(_) => Ok(()),
@@ -598,6 +602,13 @@ fn apply_one(e: El, p: &mut Pending, props: &[(Prop, Data)], (prop, v): (Prop, &
             _ => e,
         },
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),
+        Prop::Origin => match v {
+            Data::List(l) => match (l.first().and_then(Data::as_f32), l.get(1).and_then(Data::as_f32)) {
+                (Some(x), Some(y)) => e.origin(x, y),
+                _ => e,
+            },
+            _ => e,
+        },
         Prop::Rotate => opt(e, num, |e, n| e.rotate(n.to_radians())),
         _ => e,
     }
