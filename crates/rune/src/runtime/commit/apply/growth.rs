@@ -88,6 +88,7 @@ impl RuntimeCore {
         let mut pinned_id = None;
         scratch.rows.clear();
         for (j, node) in nodes.iter().enumerate().skip(c + 1) {
+            if node.parent.is_none_or(|p| p < c) { break; }
             if node.parent != Some(c) { continue; }
             if is_virtual && !node.in_flow {
                 pinned_id = Some(node.id);
@@ -248,8 +249,10 @@ impl RuntimeCore {
                     let lifted = g.lift() > 0.0;
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
+                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
                     g.retarget(t);
-                    let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting && g.shutting_fold()) {
+                    let shutting_fold = shutting && g.shutting_fold();
+                    let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
                         held_folds.push((id, before - g.h));
                         hidden_cut += g.hide_above(above);
                         Some(header)
@@ -257,6 +260,7 @@ impl RuntimeCore {
                         None
                     };
                     g.was_moving |= g.moving();
+                    if g.shutting_fold() { self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene); }
                     if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }

@@ -19,14 +19,12 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn pointer_move(&mut self, x: f32, y: f32) {
-        let (core, app) = self.split_mut();
-        core.pointer_move(&app, x, y);
+        self.with_scoped_driver(|core, app| core.pointer_move(app, x, y));
     }
 
     #[inline(always)]
     pub(crate) fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
-        let (core, app) = self.split_mut();
-        core.observe_pointer(&app, x, y)
+        self.with_scoped_driver(|core, app| core.observe_pointer(app, x, y))
     }
 
     #[inline(always)]
@@ -72,21 +70,18 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn pointer_down(&mut self, x: f32, y: f32) {
-        let (core, mut app) = self.split_mut();
-        core.pointer_down(&mut app, x, y);
+        self.with_scoped_driver(|core, app| core.pointer_down(app, x, y));
     }
 
     #[inline(always)]
     pub fn pointer_up(&mut self, x: f32, y: f32) {
-        let (core, app) = self.split_mut();
-        core.pointer_up(&app, x, y);
+        self.with_scoped_driver(|core, app| core.pointer_up(app, x, y));
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn pointer_release_lost(&mut self, x: f32, y: f32) {
-        let (core, app) = self.split_mut();
-        core.pointer_release_lost(&app, x, y);
+        self.with_scoped_driver(|core, app| core.pointer_release_lost(app, x, y));
     }
 
     #[inline(always)]
@@ -156,6 +151,8 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub(crate) fn set_pointer_lock_supported(&mut self, supported: bool) { self.core_mut().set_pointer_lock_supported(supported); }
+    /// Native overlay regions from the most recent frame, in logical view points (`[x0, y0, x1, y1]`).
+    /// Map through [`Self::to_window`] before forwarding to a native surface or OS input shape.
     #[inline(always)]
     pub fn hit_regions(&self) -> &[[f32; 4]] { self.core().hit_regions() }
     #[inline(always)]
@@ -217,8 +214,7 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn secondary_abandon(&mut self) { self.core_mut().secondary_abandon(); }
     #[inline(always)]
     pub fn secondary_up(&mut self, x: f32, y: f32) {
-        let (core, app) = self.split_mut();
-        core.secondary_up(&app, x, y);
+        self.with_scoped_driver(|core, app| core.secondary_up(app, x, y));
     }
 
     // ── Gestures, touch & scroll ───────────────────────────────────────────────────────────────
@@ -235,18 +231,15 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn pinch_wheel(&mut self, x: f32, y: f32, dy: f32, ticks: Option<f32>) -> bool { self.core_mut().pinch_wheel(x, y, dy, ticks) }
     #[inline(always)]
     pub fn button_down(&mut self, x: f32, y: f32, button: PointerButton) {
-        let (core, mut app) = self.split_mut();
-        core.button_down(&mut app, x, y, button);
+        self.with_scoped_driver(|core, app| core.button_down(app, x, y, button));
     }
     #[inline(always)]
     pub fn button_up(&mut self, x: f32, y: f32, button: PointerButton) {
-        let (core, app) = self.split_mut();
-        core.button_up(&app, x, y, button);
+        self.with_scoped_driver(|core, app| core.button_up(app, x, y, button));
     }
     #[inline(always)]
     pub fn key_up(&mut self, ev: KeyEvent) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.key_up(&mut app, ev)
+        self.with_scoped_driver(|core, app| core.key_up(app, ev))
     }
     #[inline(always)]
     pub(crate) fn hears_wheel(&self) -> bool { self.core().hears_wheel() }
@@ -255,8 +248,7 @@ impl<S: 'static> Runtime<S> {
 
     #[inline(always)]
     pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time: f64) {
-        let (core, mut app) = self.split_mut();
-        core.touch(&mut app, id, phase, x, y, time);
+        self.with_scoped_driver(|core, app| core.touch(app, id, phase, x, y, time));
     }
     #[inline(always)]
     pub fn touching(&self) -> bool { self.core().touching() }
@@ -291,19 +283,22 @@ impl<S: 'static> Runtime<S> {
     pub fn fling_xy(&mut self, x: f32, y: f32, vx: f32, vy: f32) { self.core_mut().fling_xy(x, y, vx, vy); }
     #[cfg(target_os = "windows")]
     #[inline(always)]
-    pub(crate) fn windows_wheel_points(&self, delta: winit::event::MouseScrollDelta, shift: bool) -> f32 {
+    pub(crate) fn windows_wheel_points(&self, delta: winit::event::MouseScrollDelta, shift: bool) -> (f32, f32, bool) {
         self.core().windows_wheel_points(delta, shift)
     }
     #[inline(always)]
     pub fn scroll_at_bottom(&self, key: &str) -> Option<bool> { self.core().scroll_at_bottom(key) }
+    /// Whether the vertical scroll viewport keyed `key` (or the nearest one containing it) is
+    /// currently following its content's bottom (`stick_bottom` pinned), as of the last frame.
+    #[inline(always)]
+    pub fn scroll_pinned(&self, key: &str) -> Option<bool> { self.core().scroll_pinned(key) }
     /// Scrolls the focused element's enclosing vertical scroll container (or, when no focused
     /// ancestor is scrolled down, the largest visible scrolled-down vertical scroll container)
     /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS
     /// status-bar tap). Returns `true` when a container moved or started gliding.
     #[inline(always)]
     pub fn scroll_to_top(&mut self) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.scroll_to_top(&mut app)
+        self.with_scoped_driver(|core, app| core.scroll_to_top(app))
     }
 
     // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
@@ -436,24 +431,41 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn physical_key_input(&mut self, event: PhysicalInput, key: KeyEvent, base: Option<char>) {
-        let (core, mut app) = self.split_mut();
-        core.physical_key_input(&mut app, event, key, base);
+        self.with_scoped_driver(|core, app| core.physical_key_input(app, event, key, base));
+    }
+
+    /// Like [`Self::physical_key_input`], carrying a pending platform fallback action
+    /// ([`Tx::key_fallback`](crate::Tx::key_fallback)) as a window host delivers handed-over
+    /// standard window keys (`Close`, `Minimize`), `Alt+Space` (`WindowMenu`), or a
+    /// [`MenuItem::keys_first`](crate::MenuItem::keys_first) shortcut (`Menu`).
+    ///
+    /// When no handler consumes the press and the fallback fires on that press (`Close`,
+    /// `Minimize`, and `WindowMenu` fire only on the initial press, not repeats; `Menu` fires on
+    /// repeats too), Rune carries out the corresponding runtime fallback action (user close
+    /// request, minimize, or window menu request; for `Menu`, `tx.key_fallback()` reports
+    /// `Some(KeyFallback::Menu)` and an unconsumed press counts as handled).
+    #[inline(always)]
+    pub fn physical_key_input_with_fallback(
+        &mut self,
+        event: PhysicalInput,
+        key: KeyEvent,
+        base: Option<char>,
+        fallback: crate::KeyFallback,
+    ) {
+        self.with_scoped_driver(|core, app| core.physical_key_input_with_fallback(app, event, key, base, fallback));
     }
     #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[inline(always)]
     pub(crate) fn physical_with_fallback(&mut self, event: PhysicalInput, key: Option<KeyEvent>) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.physical_with_fallback(&mut app, event, key)
+        self.with_scoped_driver(|core, app| core.physical_with_fallback(app, event, key))
     }
     #[inline(always)]
     pub(crate) fn physical_then(&mut self, event: PhysicalInput, key: Option<KeyEvent>, base: Option<char>, unhandled: Option<Unhandled>) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.physical_then(&mut app, event, key, base, unhandled)
+        self.with_scoped_driver(|core, app| core.physical_then(app, event, key, base, unhandled))
     }
     #[inline(always)]
     pub(crate) fn physical_observation(&mut self, event: PhysicalInput) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.physical_observation(&mut app, event)
+        self.with_scoped_driver(|core, app| core.physical_observation(app, event))
     }
 
     // ── Drag & drop, drag-out, help, titlebar, popup, file dialog & selection ─────────────────
@@ -479,6 +491,12 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().drag_file_handles_with(at, mods, allowed);
     }
     #[inline(always)]
+    pub fn drag_text(&mut self, at: Option<(f32, f32)>) { self.core_mut().drag_text(at); }
+    #[inline(always)]
+    pub fn drag_text_with(&mut self, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations) {
+        self.core_mut().drag_text_with(at, mods, allowed);
+    }
+    #[inline(always)]
     pub fn drop_files(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>) { self.core_mut().drop_files(paths, at); }
     #[inline(always)]
     pub fn drop_files_with(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
@@ -491,6 +509,14 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn drop_file_handles_with(&mut self, handles: Vec<crate::FileHandle>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
         self.core_mut().drop_file_handles_with(handles, at, mods, allowed, operation);
+    }
+    #[inline(always)]
+    pub fn drop_text(&mut self, text: impl Into<String>, at: Option<(f32, f32)>) {
+        self.core_mut().drop_text(text, at);
+    }
+    #[inline(always)]
+    pub fn drop_text_with(&mut self, text: impl Into<String>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
+        self.core_mut().drop_text_with(text, at, mods, allowed, operation);
     }
     #[inline(always)]
     pub fn dragging_files(&self) -> bool { self.core().dragging_files() }
@@ -635,8 +661,7 @@ impl<S: 'static> Runtime<S> {
     pub fn popup_menu(&self) -> Option<&PopupMenu> { self.core().popup_menu() }
     #[inline(always)]
     pub fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), PopupMenuError> {
-        let (core, mut app) = self.split_mut();
-        let out = core.resolve_popup(&mut app, picked);
+        let out = self.with_scoped_driver(|core, app| core.resolve_popup(app, picked));
         self.drain_headless_shared_windows();
         out
     }
@@ -648,13 +673,11 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn popup_waits_for_layout(&self) -> bool { self.core().popup_waits_for_layout() }
     #[inline(always)]
     pub(crate) fn cancel_popups(&mut self) {
-        let (core, mut app) = self.split_mut();
-        core.cancel_popups(&mut app);
+        self.with_scoped_driver(|core, app| core.cancel_popups(app));
     }
     #[inline(always)]
     pub(crate) fn open_popup_headless(&mut self) {
-        let (core, mut app) = self.split_mut();
-        core.open_popup_headless(&mut app);
+        self.with_scoped_driver(|core, app| core.open_popup_headless(app));
     }
 
     #[inline(always)]
@@ -714,12 +737,24 @@ impl<S: 'static> Runtime<S> {
     pub(crate) fn refuse_file_dialog(&mut self, why: &str) { self.core_mut().refuse_file_dialog(why); }
     #[inline(always)]
     pub(crate) fn cancel_file_dialogs(&mut self) {
-        let (core, mut app) = self.split_mut();
-        core.cancel_file_dialogs(&mut app);
+        self.with_scoped_driver(|core, app| core.cancel_file_dialogs(app));
     }
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn file_dialog_json(&self) -> Option<serde_json::Value> { self.core().file_dialog_json() }
+
+    /// Answers the pending system share sheet request in headless runs and tests.
+    #[inline(always)]
+    pub fn resolve_share(&mut self, result: crate::ShareResult) -> Result<(), crate::ShareError> {
+        self.core_mut().resolve_share(result)
+    }
+    #[inline(always)]
+    pub(crate) fn cancel_shares(&mut self) {
+        self.with_scoped_driver(|core, app| core.cancel_shares(app));
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn share_json(&self) -> Option<serde_json::Value> { self.core().share_json() }
 
     #[inline(always)]
     pub fn text_selection(&self) -> Option<(&str, std::ops::Range<usize>)> { self.core().text_selection() }
@@ -732,6 +767,13 @@ impl<S: 'static> Runtime<S> {
     pub fn selection(&self) -> Option<TextSelection> {
         let (core, app) = self.split();
         core.selection(&app)
+    }
+    /// Logical endpoints of the active selection when both ends lie inside the same virtual list
+    /// (`El::virtual_rows` or `El::virtualize`), without building intermediate offscreen rows or
+    /// materializing the full selected string.
+    #[inline(always)]
+    pub fn virtual_document_selection(&self) -> Option<VirtualDocumentCopyRange> {
+        self.core().virtual_document_selection()
     }
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
@@ -748,13 +790,11 @@ impl<S: 'static> Runtime<S> {
     #[cfg(any(target_os = "ios", test))]
     #[inline(always)]
     pub(crate) fn can_perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.can_perform_edit_action(&mut app, action)
+        self.with_scoped_driver(|core, app| core.can_perform_edit_action(app, action))
     }
     #[cfg(any(target_os = "ios", test))]
     #[inline(always)]
     pub(crate) fn perform_edit_action(&mut self, action: super::field_menu::EditAction) -> bool {
-        let (core, mut app) = self.split_mut();
-        core.perform_edit_action(&mut app, action)
+        self.with_scoped_driver(|core, app| core.perform_edit_action(app, action))
     }
 }

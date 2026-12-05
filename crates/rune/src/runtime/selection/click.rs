@@ -158,6 +158,7 @@ pub(in crate::runtime) struct ViewEditOverrides {
     pub(in crate::runtime) concealed: Option<Vec<std::ops::Range<usize>>>,
     pub(in crate::runtime) replacements: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(in crate::runtime) byte_order: Option<bool>,
+    pub(in crate::runtime) input_budget: Option<crate::edit::InputBudget>,
 }
 
 impl ViewEditOverrides {
@@ -166,6 +167,7 @@ impl ViewEditOverrides {
             concealed: inp.concealed_override.clone(),
             replacements: inp.replacements_override.clone(),
             byte_order: inp.byte_order_override,
+            input_budget: inp.input_budget,
         }
     }
 }
@@ -174,6 +176,7 @@ pub(in crate::runtime) struct SavedEditOverrides {
     concealed: Option<Vec<std::ops::Range<usize>>>,
     replacements: Option<Vec<(std::ops::Range<usize>, String)>>,
     byte_order: Option<bool>,
+    input_budget: Option<Option<crate::edit::InputBudget>>,
 }
 
 impl SavedEditOverrides {
@@ -193,11 +196,19 @@ impl SavedEditOverrides {
             edit.set_byte_order(bo);
             prev
         });
-        Self { concealed, replacements, byte_order }
+        let input_budget = overrides.input_budget.map(|budget| {
+            let prev = edit.input_budget();
+            edit.set_input_budget(Some(budget));
+            prev
+        });
+        Self { concealed, replacements, byte_order, input_budget }
     }
 
     pub(in crate::runtime) fn is_empty(&self) -> bool {
-        self.concealed.is_none() && self.replacements.is_none() && self.byte_order.is_none()
+        self.concealed.is_none()
+            && self.replacements.is_none()
+            && self.byte_order.is_none()
+            && self.input_budget.is_none()
     }
 
     pub(in crate::runtime) fn restore(&mut self, edit: &mut crate::edit::TextEdit) {
@@ -209,6 +220,9 @@ impl SavedEditOverrides {
         }
         if let Some(prev) = self.byte_order.take() {
             edit.set_byte_order(prev);
+        }
+        if let Some(prev) = self.input_budget.take() {
+            edit.set_input_budget(prev);
         }
     }
 }
@@ -333,17 +347,18 @@ impl RuntimeCore {
     /// A mouse press at (x, y) on text field `ji`, down at `down_at`; `second` when it's the
     /// second of a double press; `link` when the press landed on a link in `ji`'s own text;
     /// `direct` when the press landed directly on `ji` rather than an outer `role="textbox"` wrapper.
-    pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool) {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn input_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, direct: bool, activation: Option<crate::PressActivation>) {
         let shift = self.kbd.held_mods.shift;
         let clicks = self.queue_input_focus_step(ji, (x, y), direct, false);
         let link = link.filter(|_| !shift && clicks == 1);
-        self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false);
+        self.hold_input_press(ji, (x, y), down_at, second, link, u32::from(clicks), false, activation);
     }
 
     /// Touch down on text field `ji`: holds the press for active feedback and link tracking
     /// without moving focus, caret or selection until the finger lifts as a tap.
     pub(in crate::runtime) fn input_touch_down(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>) {
-        self.hold_input_press(ji, (x, y), down_at, second, link, 1, true);
+        self.hold_input_press(ji, (x, y), down_at, second, link, 1, true, None);
     }
 
     /// Touch tap-up on text field `ji`: focuses it and places its caret or word/line selection.
@@ -375,13 +390,13 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
+    fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool, activation: Option<crate::PressActivation>) {
         // Its text drew scaled or rotated with its box: `down_drag` maps the press back to the
         // rest layout.
         let jn = &self.tree.nodes[ji];
         let path = jn.path.clone();
-        let d = self.down_drag(ji, x, y, clicks);
-        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link);
+        let d = self.down_drag(ji, x, y, clicks, touch);
+        let mut held = capture::Held::new(path, d, crate::PointerButton::Primary, (x, y), down_at, second, None).on_link(link).activation(activation);
         held.touch = touch;
         self.pointer.hold_press(held);
     }
@@ -499,7 +514,11 @@ impl RuntimeCore {
                                 // Not after a pill or replacement span: each is an atomic unit of its own.
                                 let is_atomic = e.pills().any(|(r, _)| (r.start, r.end) == origin)
                                     || e.replacements().iter().any(|(r, _)| (r.start, r.end) == origin);
-                                let origin = if unit == Unit::Word && !is_atomic { super::selectable::with_trailing_space(&e.text, origin) } else { origin };
+                                let origin = if unit == Unit::Word && !is_atomic && self.trailing_space_on_double_click_for(i) {
+                                    super::selectable::with_trailing_space(&e.text, origin)
+                                } else {
+                                    origin
+                                };
                                 self.edit.input_click.unit = unit;
                                 self.edit.input_click.origin = origin;
                                 e.set_selection(origin.0, origin.1);

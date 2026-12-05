@@ -125,7 +125,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
         let mut iter = queue.into_iter();
-        while let Some(Queued { action, at, input }) = iter.next() {
+        while let Some(Queued { action, at, input, press_activation }) = iter.next() {
             if *drag_cancelled {
                 match &action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -136,7 +136,7 @@ impl RuntimeCore {
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. }) {
                 crate::marks::input_handled(true);
             }
-            *pointer_hover |= matches!(action, Action::Hover(_));
+            *pointer_hover |= matches!(action, Action::Hover(_) | Action::HoverChange(_, true) | Action::HoverFocus(Some(_)));
             // The user's own key or press takes over from a `Tx::focus_when_shown` still waiting.
             if matches!(action, Action::Key { stage: false, .. } | Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, _, _) | Action::KeyboardEdit { .. } | Action::Press(..) | Action::Focus(..)) {
                 self.kbd.focus_owed = None;
@@ -175,6 +175,7 @@ impl RuntimeCore {
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
                     if *ran_other || self.commit.dirty || *ran_layout { self.frame.clear_live_check(); }
+                    self.capture_highlight_read_anchors(tx);
                     self.capture_keeps(tx);
                     tx.unprompted = self.motion.motion_needs_cause() && *why & CommitWhy::INPUT == 0 && !tx.asked_motion;
                     if split && tx.unprompted { tx.commit = tx.commit.without_input(); }
@@ -199,8 +200,13 @@ impl RuntimeCore {
                     tx.follow_edge = false;
                     *ran_layout = false;
                 } else if !tx.reveals_asked().is_empty() {
+                    let released = tx.cold()
+                        .filter(|cold| !cold.scroll_releases.is_empty())
+                        .map(|cold| cold.scroll_releases.clone())
+                        .map(|keys| self.release_stick_bottoms(&keys))
+                        .unwrap_or_default();
                     self.drop_scroll_holds();
-                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps()); }
+                    for r in tx.take_cold(|cold| &mut cold.scroll_to) { self.reveal_row(app, &r, tx.commit.snaps(), &released); }
                 }
             }
             let _input = crate::input::time::scope(at);
@@ -209,7 +215,7 @@ impl RuntimeCore {
                 self.apply_select_request(app, request, from_change);
             }
             if matches!(action, Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(_, _, false) | Action::VisibleRows(..)) {
-                *ran_layout |= self.run_action(app, action, tx).ran;
+                *ran_layout |= self.run_action(app, action, press_activation, tx).ran;
             } else {
                 let observer = matches!(action, Action::DrawnLayout(..) | Action::Visible(..) | Action::AtBottom(..) | Action::GrowthSettled(..) | Action::FarFromBottom(..));
                 #[cfg(debug_assertions)]
@@ -217,7 +223,7 @@ impl RuntimeCore {
                 if matches!(action, Action::Physical(crate::PhysicalInput::Modifiers(_), _, _)) {
                     self.kbd.set_defer_modifier_releases(input::modifier_keys::upcoming_physical_releases(iter.as_slice()));
                 }
-                let res = self.run_action(app, action, tx);
+                let res = self.run_action(app, action, press_activation, tx);
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]

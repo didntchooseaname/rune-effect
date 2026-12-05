@@ -76,7 +76,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); }
+            { w.native.prime.stop(); w.reset_launch_display(); }
         }
         self.secure_input.set(false);
         self.idle_inhibit.release();
@@ -128,6 +128,7 @@ impl Host {
         if !self.keep_running {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
+            self.app.share_cancel();
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.cancel_window_after_presented();
             self.app.rt_mut().cancel_pointer();
@@ -249,7 +250,7 @@ impl Host {
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
             #[cfg(target_os = "macos")]
-            { w.native.prime.stop(); }
+            { w.native.prime.stop(); w.reset_launch_display(); }
         }
         #[cfg(target_os = "windows")]
         self.look_stale();
@@ -260,6 +261,7 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.share_cancel();
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();

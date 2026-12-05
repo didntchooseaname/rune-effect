@@ -27,6 +27,7 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_link_hover: bool,
     pub(in crate::runtime) has_link_help: bool,
     pub(in crate::runtime) has_icon_help: bool,
+    pub(in crate::runtime) has_text_help: bool,
     pub(in crate::runtime) has_pointer_lock: bool,
     pub(in crate::runtime) has_hover_alone: bool,
     pub(in crate::runtime) has_hover_share: bool,
@@ -34,6 +35,10 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_group_motion: bool,
     pub(in crate::runtime) has_hover_or_press_visuals: bool,
     pub(in crate::runtime) has_live_pixels: bool,
+    /// Some element is marked `El::disabled` or `El::aria_disabled`.
+    pub(in crate::runtime) has_disabled: bool,
+    /// Some handler-less element (or link-only text) carries an explicit `El::cursor`.
+    pub(in crate::runtime) has_explicit_cursor: bool,
     pub(in crate::runtime) node_index: NodeIndex,
     /// The node ids the last build indexed its scratch by.
     pub(in crate::runtime) built_ids: Vec<NodeId>,
@@ -85,6 +90,7 @@ impl TreeState {
             has_link_hover: false,
             has_link_help: false,
             has_icon_help: false,
+            has_text_help: false,
             has_pointer_lock: false,
             has_hover_alone: false,
             has_hover_share: false,
@@ -92,6 +98,8 @@ impl TreeState {
             has_group_motion: false,
             has_hover_or_press_visuals: false,
             has_live_pixels: false,
+            has_disabled: false,
+            has_explicit_cursor: false,
             built: false,
             has_playground: false,
             node_index: NodeIndex::default(),

@@ -74,6 +74,7 @@ impl Running {
         let size = window.canvas().map_or(size, |c| canvas_physical(&c, size, scale));
         self.suspended = size.width == 0 || size.height == 0;
         if self.suspended {
+            self.frame_reports.clear_input();
             self.last_presented = None;
             if let Some(side) = self.draw.gpu_mut() { side.damage.reset(); }
             return;
@@ -114,9 +115,22 @@ impl Running {
         self.web_images.sync(&self.input.handle, self.app.rt().paint.web_images());
     }
 
-    pub(super) fn apply_frame_requests(&mut self, window: &Window) {
+    /// Applies the window and host requests a frame owes, then flushes the clipboard work they
+    /// queued. Every path that lands a frame's requests goes through here.
+    pub(super) fn commit_requests(&mut self, window: &Window) {
+        self.apply_frame_requests(window);
+        self.clipboard.flush_core(self.app.rt_mut());
+    }
+
+    fn apply_frame_requests(&mut self, window: &Window) {
         let rt = self.app.rt_mut();
         super::file_dialog::flush(rt, &self.input.handle);
+        if rt.share_requested() {
+            let shared = self.shared.clone();
+            if let Some(shown) = rt.take_share(std::sync::Arc::new(move || shared.wake_app())) {
+                crate::share::web::show(shown);
+            }
+        }
         crate::haptics::flush_live(rt, false);
         let _ = rt.host.window_color_scheme.take();
         let _ = rt.host.window_backdrop_request.take();
@@ -190,10 +204,23 @@ enum PreparedWeb {
     Gpu(gpu::PreparedGpu),
 }
 
+impl<'a> WebFrameHost<'a> {
+    fn new(r: &'a mut Running, window: &'a Arc<Window>, proxy: &'a EventLoopProxy<Wake>) -> Self {
+        let frame_scope = r.observability.enter_frame(&mut r.frame_reports);
+        Self {
+            r, window, proxy, frame_scope, first_presented_at: None, non_ambient_drawn_at: None,
+            now: None, commits: 0, had_input: false, tick: false, reblend_tried: None,
+            drawn: false, handover_completed: false, retry_handover: false,
+            cpu_needs_gpu_at: None, fatal_error: None, should_end: false, try_gpu_came: false,
+        }
+    }
+}
+
 struct WebFrameHost<'a> {
     r: &'a mut Running,
     window: &'a Arc<Window>,
     proxy: &'a EventLoopProxy<Wake>,
+    frame_scope: crate::frame::stage::FrameStageScope,
     first_presented_at: Option<Instant>,
     non_ambient_drawn_at: Option<Instant>,
     now: Option<Instant>,
@@ -262,6 +289,9 @@ impl FrameHost for WebFrameHost<'_> {
     fn on_unchanged(&mut self, info: &StepInfo) {
         let mut info = *info;
         self.sync_after_step(&mut info);
+        let saved = self.frame_scope.saved_attempt();
+        self.frame_scope.end();
+        self.r.frame_reports.record_unchanged_no_report(saved);
         self.r.sync_band(self.window);
         self.r.sync_web_images();
         if self.r.app.rt_mut().shell_request.take().is_some() {
@@ -285,6 +315,7 @@ impl FrameHost for WebFrameHost<'_> {
 
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = StageGuard::enter(FrameStage::Runtime);
+        self.r.frame_reports.latch_input();
         let now = Instant::now();
         self.now = Some(now);
         let (commits, had_input) = {
@@ -331,6 +362,7 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
+        self.r.frame_reports.clear_input();
         self.r.last_presented = None;
         match web_math::web_miss_action(missed) {
             web_math::WebMissAction::Fatal => {
@@ -357,8 +389,7 @@ impl FrameHost for WebFrameHost<'_> {
     fn sync_after_step(&mut self, info: &mut StepInfo) {
         let now = self.now.unwrap_or_else(Instant::now);
         info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
-        self.r.apply_frame_requests(self.window);
-        self.r.clipboard.flush_core(self.r.app.rt_mut());
+        self.r.commit_requests(self.window);
         // A menu asked for opens as the page's own elements (bridge.js `showMenu`), once the frame
         // that asked has laid out what it anchors to.
         if !self.r.app.rt().popup_waits_for_layout() {
@@ -611,11 +642,18 @@ impl FrameHost for WebFrameHost<'_> {
 
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
-        // Reported first, from its step's start to its submission: before anything that runs
-        // because it drew (`App::on_ready`, the late fonts), whose time isn't the frame's.
+        // Close `Redraw` and the thread-local stage scope before encoded delivery and before
+        // post-report work (`sync_band`, `sync_web_images`, `inspect_frame`, `on_ready`).
+        let saved = self.frame_scope.saved_attempt();
+        self.frame_scope.end();
         if self.drawn {
             let at = self.r.frame_reports.stamp().map(|_| submitted);
+            let cache = if self.tick { crate::FrameCacheCounts::default() } else { self.r.app.rt().cache_counts() };
+            self.r.frame_reports.set_cache_counts(cache);
             self.r.frame_reports.drawn(at, None, now, info.update_ms);
+        } else {
+            self.r.frame_reports.clear_input();
+            self.r.frame_reports.end_attempt(saved);
         }
         // In the same commit as the frame: the canvas moves to where this frame drew it.
         self.r.sync_band(self.window);
@@ -699,19 +737,11 @@ pub(super) fn redraw_island(
     if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
         r.last_presented = None;
     }
-    let seq = r.frame_seq;
-    let _stage_scope = r.observability.scope_stages(Some(seq));
-    let _redraw = StageGuard::enter(FrameStage::Redraw);
-    let mut host = WebFrameHost {
-        r, window, proxy, first_presented_at: None, non_ambient_drawn_at: None, now: None,
-        commits: 0, had_input: false, tick: false, reblend_tried: None, drawn: false,
-        handover_completed: false, retry_handover: false, cpu_needs_gpu_at: None,
-        fatal_error: None, should_end: false, try_gpu_came: false,
-    };
-    let outcome = host_step::run(&mut host);
-    if !matches!(outcome, host_step::Outcome::Skipped) {
-        host.r.frame_seq += 1;
-    }
+    let mut host = WebFrameHost::new(r, window, proxy);
+    let saved = host.frame_scope.saved_attempt();
+    let _ = host_step::run(&mut host);
+    host.frame_scope.end();
+    host.r.frame_reports.end_attempt(saved);
     (host.fatal_error, host.should_end)
 }
 
@@ -730,43 +760,12 @@ impl Browser {
             if r.draw.gpu().is_some_and(|side| gpu::drain_configure_retry(side, r.suspended)) {
                 r.last_presented = None;
             }
-            let seq = r.frame_seq;
-            let _stage_scope = r.observability.scope_stages(Some(seq));
-            let _redraw = StageGuard::enter(FrameStage::Redraw);
-            let mut host = WebFrameHost {
-                r,
-                window,
-                proxy: &self.proxy,
-                first_presented_at: None,
-                non_ambient_drawn_at: None,
-                now: None,
-                commits: 0,
-                had_input: false,
-                tick: false,
-                reblend_tried: None,
-                drawn: false,
-                handover_completed: false,
-                retry_handover: false,
-                cpu_needs_gpu_at: None,
-                fatal_error: None,
-                should_end: false,
-                try_gpu_came: false,
-            };
-            let outcome = host_step::run(&mut host);
-            if !matches!(outcome, host_step::Outcome::Skipped) {
-                host.r.frame_seq += 1;
-            }
-            (
-                host.fatal_error,
-                host.should_end,
-                host.try_gpu_came,
-                host.handover_completed,
-                host.first_presented_at,
-                host.non_ambient_drawn_at,
-                host.cpu_needs_gpu_at,
-                host.r.embedded,
-                host.r.document,
-            )
+            let mut host = WebFrameHost::new(r, window, &self.proxy);
+            let saved = host.frame_scope.saved_attempt();
+            let _ = host_step::run(&mut host);
+            host.frame_scope.end();
+            host.r.frame_reports.end_attempt(saved);
+            (host.fatal_error, host.should_end, host.try_gpu_came, host.handover_completed, host.first_presented_at, host.non_ambient_drawn_at, host.cpu_needs_gpu_at, host.r.embedded, host.r.document)
         };
         if let Some(msg) = fatal_error {
             if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {

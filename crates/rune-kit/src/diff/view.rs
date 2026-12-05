@@ -48,6 +48,7 @@ type SelectFn<S> = Rc<dyn Fn(&mut S, Option<LineRange>, &mut Tx)>;
 type CommentFn<S> = Rc<dyn Fn(&mut S, LineRange, &mut Tx)>;
 type CommentFilterFn = Rc<dyn Fn(usize, LineRef) -> bool>;
 type VisibleFileFn<S> = Rc<dyn Fn(&mut S, usize)>;
+type FileToggleFn<S> = Rc<dyn Fn(&mut S, usize, bool, &mut Tx)>;
 
 trait DiffBind {
     fn has_comment(&self) -> bool;
@@ -75,6 +76,7 @@ struct DiffHandlers<S> {
     on_comment: Option<CommentFn<S>>,
     comment_filter: Option<CommentFilterFn>,
     on_visible_file: Option<VisibleFileFn<S>>,
+    on_file_toggle: Option<FileToggleFn<S>>,
 }
 
 impl<S: 'static> DiffBind for DiffHandlers<S> {
@@ -157,8 +159,14 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
 
     fn bind_toggle_file(&self, el: El, f: usize, sticky: bool) -> El {
-        let get = self.get_mut.clone();
-        el.on_press_tx(move |s: &mut S, tx| toggle_file(get(s), f, sticky, tx))
+        let (get, on_toggle) = (self.get_mut.clone(), self.on_file_toggle.clone());
+        el.on_press_tx(move |s: &mut S, tx| {
+            if let Some(expanded) = toggle_file(get(s), f, sticky, tx)
+                && let Some(cb) = &on_toggle
+            {
+                cb(s, f, expanded, tx);
+            }
+        })
     }
 }
 
@@ -197,6 +205,7 @@ enum DiffScrollBar {
 pub struct DiffView<S> {
     key: String,
     fold_row: FoldRow,
+    trailing_space_on_double_click: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
     scroll_bar: DiffScrollBar,
@@ -208,6 +217,7 @@ impl<S: 'static> DiffView<S> {
         DiffView {
             key: "diff".into(),
             fold_row: FoldRow::default(),
+            trailing_space_on_double_click: false,
             look: look::LookSpec::default(),
             labels: None,
             scroll_bar: DiffScrollBar::None,
@@ -221,6 +231,7 @@ impl<S: 'static> DiffView<S> {
                 on_comment: None,
                 comment_filter: None,
                 on_visible_file: None,
+                on_file_toggle: None,
             },
         }
     }
@@ -231,6 +242,16 @@ impl<S: 'static> DiffView<S> {
     /// How folded unchanged lines draw: [`FoldRow::Summary`] by default, or Pierre's
     /// [`FoldRow::LineInfo`] as OpenCode Desktop's review has them.
     pub fn fold_row(mut self, fold_row: FoldRow) -> Self { self.fold_row = fold_row; self }
+
+    /// Whether double-clicking a word in a code line on Windows also selects immediately following
+    /// spaces and tabs
+    /// ([`El::trailing_space_on_double_click`](rune::El::trailing_space_on_double_click)).
+    /// Defaults to `false` so code words select without trailing whitespace; pass `true` to
+    /// restore Windows' prose default. Comment annotations are unaffected.
+    pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
+        self.trailing_space_on_double_click = on;
+        self
+    }
 
     /// Localise or rename every visible and accessible string `DiffView` emits.
     ///
@@ -332,6 +353,36 @@ impl<S: 'static> DiffView<S> {
     /// file tree.
     pub fn on_visible_file(mut self, f: impl Fn(&mut S, usize) + 'static) -> Self { self.handlers.on_visible_file = Some(Rc::new(f)); self }
 
+    /// Called when the user expands (`expanded == true`) or collapses (`expanded == false`) a
+    /// file through the built-in file header or sticky header toggle button (pointer, keyboard,
+    /// or assistive `Click` / `Expand` / `Collapse` action), after [`DiffState`] has updated and
+    /// any sticky-header scroll-to-file has been queued.
+    ///
+    /// Does not fire on programmatic [`DiffState::set_collapsed`] or
+    /// [`DiffState::scroll_to_line`] calls, and is unused when [`Self::file_header`] replaces
+    /// the built-in header.
+    ///
+    /// ```
+    /// # use rune_kit::{Kit, diff::{DiffState, DiffView}};
+    /// # struct App { diff: DiffState }
+    /// # impl App { fn load_patch(&mut self, _: usize) {} }
+    /// # let s = &App { diff: DiffState::default() };
+    /// # let k = Kit::neutral(true);
+    /// # let _ =
+    /// DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
+    ///     .on_file_toggle(|s: &mut App, file, expanded, _| {
+    ///         if expanded {
+    ///             s.load_patch(file);
+    ///         }
+    ///     })
+    ///     .build(s, &k)
+    /// # ;
+    /// ```
+    pub fn on_file_toggle(mut self, f: impl Fn(&mut S, usize, bool, &mut Tx) + 'static) -> Self {
+        self.handlers.on_file_toggle = Some(Rc::new(f));
+        self
+    }
+
     /// Draws kit scroll bars on the diff's viewport using [`ScrollBarStyle::from_kit`] when `on`
     /// is true, following [`rune::system_scroll_bars`]. When lines are unwrapped (unified or
     /// split), both vertical and horizontal bars are attached; when lines wrap, only a vertical
@@ -385,6 +436,7 @@ impl<S: 'static> DiffView<S> {
         let view = Rc::new(View {
             look: Look::new(k, self.look),
             fold_row: self.fold_row,
+            trailing_space_on_double_click: self.trailing_space_on_double_click,
             labels: self.labels,
             labels_version,
             scroll_bar,
@@ -426,6 +478,7 @@ impl Cell<'_> {
 struct View {
     look: Look,
     fold_row: FoldRow,
+    trailing_space_on_double_click: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
@@ -567,6 +620,7 @@ impl View {
                     st.selection().map(|s| s.start.side),
                     self.comment_sides(st, r),
                     self.labels_version,
+                    self.trailing_space_on_double_click,
                 );
                 memo(key, version, || self.line(s, st, i))
             }

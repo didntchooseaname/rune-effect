@@ -9,7 +9,7 @@ use rune_core::tok::{Family, TextStyle};
 
 use crate::layout::span::merge_parley_features;
 use crate::layout::span_map::SpanMap;
-use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list};
+use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
 
 /// The family every stack ends in: in a browser, the face the page draws (`platform_face`).
 #[cfg(target_arch = "wasm32")]
@@ -32,6 +32,10 @@ pub(crate) struct ResolvedSpanStyles {
     pub(crate) families: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
     /// Per-`SpanStyle` OpenType feature overrides `(clamped_range, features)`.
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
+    /// Per-`SpanStyle` non-zero baseline offsets `(clamped_range, offset_pt, expand_line_height)`.
+    pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
+    /// Per-`SpanStyle` letter-spacing overrides `(clamped_range, spacing_pt)`.
+    pub(crate) letter_spacings: Vec<(Range<usize>, f32)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
@@ -56,8 +60,13 @@ impl TextSystem {
                 Some(SpanFamily::SystemMono) => needs_sys_mono = true,
                 Some(SpanFamily::Mono) if self.slot_system_mono[1] => needs_sys_mono = true,
                 Some(SpanFamily::Sans) if self.slot_system_mono[0] => needs_sys_mono = true,
-                Some(SpanFamily::Named(list)) if !named_lists.contains(list) => {
-                    named_lists.push(list.clone());
+                Some(SpanFamily::Named(list)) => {
+                    if self.slot_system_mono[0] || named_list_uses_system_mono(list) {
+                        needs_sys_mono = true;
+                    }
+                    if !named_lists.contains(list) {
+                        named_lists.push(list.clone());
+                    }
                 }
                 _ => {}
             }
@@ -122,7 +131,7 @@ impl TextSystem {
                 (out, true)
             }
             SpanFamilyRef::Named(list) => {
-                let mut out = resolve(&mut self.font_cx.collection, named_list(list));
+                let mut out = resolve(&mut self.font_cx.collection, named_list(list, system));
                 out.extend(resolve(
                     &mut self.font_cx.collection,
                     family_list(self.sans.as_str(), system, self.sans.as_str()),
@@ -208,7 +217,15 @@ impl TextSystem {
                     ligated_base.unwrap_or(base_features)
                 };
                 let merged = merge_parley_features(base, s.span_features());
-                resolved.features.push((range, merged));
+                resolved.features.push((range.clone(), merged));
+            }
+            if let Some(offset) = s.span_baseline_offset()
+                && offset != 0.0
+            {
+                resolved.baselines.push((range.clone(), offset, s.expands_line_height()));
+            }
+            if let Some(ls) = s.span_letter_spacing() {
+                resolved.letter_spacings.push((range, ls));
             }
         }
 
@@ -310,5 +327,142 @@ impl<'a> SpanFamilyRef<'a> {
             Family::SystemMono => Self::SystemMono,
             Family::Named(list) => Self::Named(list),
         }
+    }
+}
+
+/// Collects valid UTF-8 byte ranges of `spans` that override font size, when at least one
+/// flattened [`SpanStyle`] requests [`crate::LineHeightMode::Relative`].
+pub(crate) fn resized_span_ranges(
+    text: &str,
+    spans: &[Span],
+    flat_styles: &[SpanStyle],
+) -> Vec<Range<usize>> {
+    if !flat_styles
+        .iter()
+        .any(|s| s.span_line_height_mode() == Some(crate::LineHeightMode::Relative))
+    {
+        return Vec::new();
+    }
+    spans
+        .iter()
+        .filter(|s| s.start < s.end && s.size.is_some())
+        .map(|s| (s.start as usize).min(text.len())..(s.end as usize).min(text.len()))
+        .filter(|r| !r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
+        .collect()
+}
+
+/// Pushes the paragraph-default `LineHeight` (and `VerticalAlign::TOP` across `0..text.len()` for
+/// [`crate::LineHeightMode::TopAligned`]) onto Parley's `RangedBuilder`.
+pub(crate) fn push_default_line_height(
+    b: &mut parley::RangedBuilder<'_, crate::Ink>,
+    mode: crate::LineHeightMode,
+    line_px: f32,
+    text_len: usize,
+) {
+    match mode {
+        crate::LineHeightMode::Relative | crate::LineHeightMode::Absolute => {
+            b.push_default(parley::LineHeight::Absolute(line_px));
+        }
+        crate::LineHeightMode::FontMetrics => {
+            b.push_default(parley::LineHeight::MetricsRelative(1.0));
+        }
+        crate::LineHeightMode::TopAligned => {
+            b.push_default(parley::LineHeight::Absolute(line_px));
+            if text_len > 0 {
+                b.push(parley::StyleProperty::VerticalAlign(parley::VerticalAlign::TOP), 0..text_len);
+            }
+        }
+    }
+}
+
+/// Applies per-range [`SpanStyle::line_height_mode`] overrides from `flat_styles` onto Parley's
+/// `RangedBuilder` after `Span` sizes and defaults have been pushed.
+pub(crate) fn push_span_line_height_modes(
+    b: &mut parley::RangedBuilder<'_, crate::Ink>,
+    text: &str,
+    flat_styles: &[SpanStyle],
+    resized_ranges: &[Range<usize>],
+    paragraph_mode: crate::LineHeightMode,
+    line_px: f32,
+    rel_ratio: f32,
+) {
+    for s in flat_styles {
+        let Some(mode) = s.span_line_height_mode() else { continue };
+        let start = (s.start() as usize).min(text.len());
+        let end = (s.end() as usize).min(text.len());
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        let range = start..end;
+        match mode {
+            crate::LineHeightMode::Relative => {
+                b.push(parley::LineHeight::Absolute(line_px), range.clone());
+                for rr in resized_ranges {
+                    let lo = rr.start.max(range.start);
+                    let hi = rr.end.min(range.end);
+                    if lo < hi {
+                        b.push(parley::LineHeight::FontSizeRelative(rel_ratio), lo..hi);
+                    }
+                }
+                if paragraph_mode == crate::LineHeightMode::TopAligned {
+                    b.push(parley::StyleProperty::VerticalAlign(parley::VerticalAlign::BASELINE), range);
+                }
+            }
+            crate::LineHeightMode::Absolute => {
+                b.push(parley::LineHeight::Absolute(line_px), range.clone());
+                if paragraph_mode == crate::LineHeightMode::TopAligned {
+                    b.push(parley::StyleProperty::VerticalAlign(parley::VerticalAlign::BASELINE), range);
+                }
+            }
+            crate::LineHeightMode::FontMetrics => {
+                b.push(parley::LineHeight::MetricsRelative(1.0), range.clone());
+                if paragraph_mode == crate::LineHeightMode::TopAligned {
+                    b.push(parley::StyleProperty::VerticalAlign(parley::VerticalAlign::BASELINE), range);
+                }
+            }
+            crate::LineHeightMode::TopAligned => {
+                b.push(parley::LineHeight::Absolute(line_px), range.clone());
+                b.push(parley::StyleProperty::VerticalAlign(parley::VerticalAlign::TOP), range);
+            }
+        }
+    }
+}
+
+/// Precomputed per-`SpanStyle` letter-spacing overrides and the exact first-pass `LetterSpacing`
+/// values pushed onto Parley's `RangedBuilder` (override + predicted `trak` correction).
+pub(crate) struct SpanLetterSpacings {
+    pub(crate) pushed: Vec<(Range<usize>, f32)>,
+    pushed_map: SpanMap<f32>,
+    override_map: SpanMap<f32>,
+}
+
+impl SpanLetterSpacings {
+    pub(crate) fn new(
+        overrides: &[(Range<usize>, f32)],
+        base_tracking: f32,
+        given: impl Fn(usize) -> f32,
+    ) -> Self {
+        if overrides.is_empty() {
+            return Self { pushed: Vec::new(), pushed_map: SpanMap::empty(), override_map: SpanMap::empty() };
+        }
+        let pushed: Vec<(Range<usize>, f32)> = overrides
+            .iter()
+            .map(|(r, ls)| (r.clone(), *ls + (given(r.start) - base_tracking)))
+            .collect();
+        let pushed_map = SpanMap::new(pushed.iter().cloned());
+        let override_map = SpanMap::new(overrides.iter().cloned());
+        Self { pushed, pushed_map, override_map }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pushed.is_empty()
+    }
+
+    pub(crate) fn tracking_at(&self, at: usize, default_tracking: f32) -> f32 {
+        self.override_map.get(at).unwrap_or(default_tracking)
+    }
+
+    pub(crate) fn given_at(&self, at: usize, fallback: f32) -> f32 {
+        self.pushed_map.get(at).unwrap_or(fallback)
     }
 }

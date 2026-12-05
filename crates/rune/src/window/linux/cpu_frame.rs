@@ -89,6 +89,13 @@ impl RetiredCpu {
 
 pub(in crate::window) use crate::window::cpu_first::opens_on_cpu;
 
+/// Creation flags forwarded from `Host::try_create` / `Host::create_gpu` into Linux CPU open.
+#[derive(Clone, Copy)]
+pub(in crate::window) struct CpuOpen {
+    pub(in crate::window) built: bool,
+    pub(in crate::window) own_frame: bool,
+}
+
 type HandoverRejected = (
     Arc<Window>,
     Option<crate::a11y::Adapter>,
@@ -108,9 +115,9 @@ impl Host {
         window: Arc<Window>,
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
-        built: bool,
+        open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Waiting { tries: 0, retry_at: None })
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, open, GpuJob::Waiting { tries: 0, retry_at: None })
     }
 
     /// Fallback for a transparent window whose pre-swapchain GPU startup failed: opens on the CPU
@@ -124,9 +131,9 @@ impl Host {
         window: Arc<Window>,
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
-        built: bool,
+        open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
-        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, built, GpuJob::Failed)
+        self.open_on_cpu_with_job(event_loop, window, a11y, wayland_transient, open, GpuJob::Failed)
     }
 
     #[allow(clippy::result_large_err)]
@@ -136,9 +143,10 @@ impl Host {
         window: Arc<Window>,
         a11y: Option<crate::a11y::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
-        built: bool,
+        open: CpuOpen,
         job: GpuJob,
     ) -> Result<(), HandoverRejected> {
+        let CpuOpen { built, own_frame } = open;
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -194,6 +202,7 @@ impl Host {
                 wayland_present_probed: self.frame_presented.wanted(),
                 wayland_transient,
                 float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
+                own_frame,
                 ..Default::default()
             },
             first_frame: FirstFrame::opened(crate::time::now()),
@@ -224,7 +233,7 @@ impl Host {
             let scale = w.window.scale_factor() as f32;
             let rt = self.app.rt_mut();
             if size.width > 0 && size.height > 0 {
-                w.resize_surface(None, size);
+                w.resize_surface(None, size, &mut self.meter);
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(rt, &w.window);
@@ -243,8 +252,8 @@ impl Host {
     /// changed, and only those rectangles go to the display.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
         self.reset_frame_hold();
-        let seq = self.frame_reports.next_seq();
-        let _stage_scope = self.observability.scope_stages(seq);
+        let frame_scope = self.observability.enter_frame(&mut self.frame_reports);
+        let saved_attempt = frame_scope.saved_attempt();
         let mut frame = CpuWindowFrame {
             host: self,
             resizing,
@@ -252,9 +261,10 @@ impl Host {
             now: None,
             encoded: None,
             sent: false,
-            redraw_stage: crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Redraw),
+            frame_scope,
         };
         host_step::run(&mut frame);
+        self.frame_reports.end_attempt(saved_attempt);
     }
 }
 
@@ -267,7 +277,7 @@ struct CpuWindowFrame<'a> {
     encoded: Option<Instant>,
     /// This frame sent pixels to the display.
     sent: bool,
-    redraw_stage: crate::frame::stage::StageGuard,
+    frame_scope: crate::frame::stage::FrameStageScope,
 }
 
 impl FrameHost for CpuWindowFrame<'_> {
@@ -282,7 +292,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         let owed = cpu.frames.exposed(false);
         let covered = !owed && (!self.host.life.uncovered() || l.minimized());
         if covered {
-            self.redraw_stage.end();
+            self.frame_scope.end();
             self.host.covered_frame();
             return Gate::Skip;
         }
@@ -311,6 +321,7 @@ impl FrameHost for CpuWindowFrame<'_> {
 
     fn step_runtime(&mut self) -> StepInfo {
         let _runtime = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Runtime);
+        self.host.frame_reports.latch_input();
         let now = crate::time::now();
         self.now = Some(now);
         let (animating, dt) = self.host.app.clock_advance(&mut self.host.clock, now, false);
@@ -436,6 +447,10 @@ impl FrameHost for CpuWindowFrame<'_> {
         // winit asks the compositor for the next frame's time with what is committed now.
         if owed || !rects.is_empty() { l.window.pre_present_notify(); }
         self.sent = cpu.frames.present(put);
+        #[cfg(x11)]
+        if !self.host.wayland && self.sent {
+            crate::platform::x11::resize_sync::ack_after_present(&l.window);
+        }
         false
     }
 
@@ -477,7 +492,8 @@ impl FrameHost for CpuWindowFrame<'_> {
         let now = self.now.unwrap_or(submitted);
         self.host.meter.presented();
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
-        self.redraw_stage.end();
+        self.frame_scope.end();
+        self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());
         self.host.frame_reports.drawn_with_present(self.encoded, self.encoded, None, now, info.update_ms, false);
         self.host.app.inspect_frame();
         let Some(l) = self.host.win.as_mut() else { return };

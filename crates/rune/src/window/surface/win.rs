@@ -221,7 +221,12 @@ impl Win {
     /// size is zero or exceeds the texture limit (keeping the previous drawable until a valid size
     /// arrives). A surface that refuses the new size is marked so its next frame replaces it
     /// (`Host::reattach`) rather than drawing into a surface wgpu has no presentation for.
-    pub(in crate::window) fn resize_surface(&mut self, gpu: Option<&Gpu>, size: winit::dpi::PhysicalSize<u32>) -> bool {
+    pub(in crate::window) fn resize_surface(
+        &mut self,
+        gpu: Option<&Gpu>,
+        size: winit::dpi::PhysicalSize<u32>,
+        meter: &mut crate::frame::surface_stats::SurfaceMeter,
+    ) -> bool {
         let (width, height) = super::drawable_size(Some((self.config.width, self.config.height)), (size.width, size.height), super::max_surface_dim(gpu));
         if (self.config.width, self.config.height) == (width, height) { return false; }
         self.config.width = width;
@@ -241,6 +246,7 @@ impl Win {
             eprintln!("rune: a window's surface refused its new size: {error}");
             self.surface_ok = false;
         } else {
+            meter.configured();
             if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }
             #[cfg(target_os = "macos")]
             if let Some(shadow) = &self.native.shadow { shadow.redraw(); }
@@ -690,6 +696,23 @@ impl Win {
     pub(in crate::window) fn toggle_maximized(&self) {
         if self.is_panel() { return; }
         crate::window::chrome::toggle_maximized(&self.window);
+    }
+
+    /// Triggers macOS standard window zoom (`performZoom:` / `zoom:`), or toggles maximized state
+    /// on other desktop platforms. Adopted macOS panels ignore it.
+    pub(in crate::window) fn zoom(&self) -> bool {
+        if self.is_panel() { return false; }
+        #[cfg(target_os = "macos")]
+        { crate::window::chrome::mac::zoom(&self.window) }
+        #[cfg(not(target_os = "macos"))]
+        { crate::window::chrome::toggle_maximized(&self.window); true }
+    }
+
+    /// Restores a maximized window before applying an explicit outer frame on non-macOS/non-Win32
+    /// desktop platforms.
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    pub(in crate::window) fn unmaximize(&self) {
+        if self.is_maximized() { self.window.set_maximized(false); }
     }
 
     /// Sets this window's full-screen state (`true` to enter, `false` to exit). Adopted macOS

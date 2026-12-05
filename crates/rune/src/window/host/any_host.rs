@@ -54,9 +54,10 @@ impl AnyHost for Host {
     fn primary_text_wanted(&mut self, source: u64) -> bool {
         #[cfg(target_os = "linux")]
         if self.app.rt_mut().primary_text_wanted(source) {
-            use crate::window::DriverBridge;
-            self.app.driver(|rt, app| rt.serve_primary(app));
-            self.clipboard.flush_core(self.app.rt_mut());
+            self.in_turn(|h| {
+                h.app.driver(|rt, app| rt.serve_primary(app));
+                h.clipboard.flush_core(h.app.rt_mut());
+            });
             return true;
         }
         #[cfg(not(target_os = "linux"))]
@@ -149,6 +150,7 @@ impl AnyHost for Host {
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable()))
+            .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y::Adapter::sync_deadline)))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
             .min()
     }
@@ -175,6 +177,7 @@ impl AnyHost for Host {
         if self.wayland {
             self.idle_inhibit.release();
             self.flush_wayland_external_links(None);
+            self.frame_reports.clear_input();
             self.notify_window_released();
             self.win = None;
         }
@@ -210,7 +213,7 @@ impl AnyHost for Host {
     fn app_drag_screen(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_screen(pos) }
     fn app_drag_last_screen(&self) -> Option<crate::window::app_drag::AppDragScreenPoint> { self.host_app_drag_last_screen() }
     fn app_drag_target_candidate(&self, slot: usize, sx: i32, sy: i32) -> Option<crate::window::app_drag::DragTargetCandidate> { self.host_app_drag_target_candidate(slot, sx, sy) }
-    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.host_deliver_cross_window_app_drag(sx, sy, release) }
+    fn deliver_cross_window_app_drag(&mut self, sx: i32, sy: i32, release: bool) -> bool { self.in_turn(|h| h.host_deliver_cross_window_app_drag(sx, sy, release)) }
     fn clear_cross_window_app_drag_hover(&mut self) { self.host_clear_cross_window_app_drag_hover() }
     fn track_covered_app_drag_move(&mut self, pos: winit::dpi::PhysicalPosition<f64>) { self.host_track_covered_app_drag_move(pos) }
     fn finish_covered_app_drag_release(&mut self, outside: bool, screen: Option<(i32, i32)>) -> bool { self.host_finish_covered_app_drag_release(outside, screen) }
@@ -289,6 +292,7 @@ impl Host {
             return;
         }
         let _input = crate::input::time::arrived_now();
+        self.note_input_now();
         self.app.rt_mut().pointer_motion(mx, my);
         self.reset_frame_hold();
         if let Some(w) = self.win.as_mut() {
@@ -389,11 +393,13 @@ impl Host {
     /// Runs `f` inside the app's turn scope, entered once however deep the turn's calls go.
     fn in_turn<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         if self.turn != Turn::Between || !self.app.enter_turn() { return f(self); }
+        struct Guard<'a>(&'a mut Host);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) { self.0.app.leave_turn(); self.0.turn = Turn::Between; }
+        }
         self.turn = Turn::Within;
-        let result = f(self);
-        self.app.leave_turn();
-        self.turn = Turn::Between;
-        result
+        let guard = Guard(self);
+        f(guard.0)
     }
 
     fn terminate_in_turn(&mut self) {
@@ -407,6 +413,7 @@ impl Host {
         self.close_hook();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.share_cancel();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
@@ -427,6 +434,7 @@ impl Host {
     fn cancel_menus_in_turn(&mut self) {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
+        self.app.share_cancel();
     }
 
     fn reopen_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
@@ -468,6 +476,8 @@ impl Host {
         if let Some(shadow) = self.win.as_ref().and_then(|w| w.native.shadow.as_ref()) { shadow.turn(); }
         self.after_presented_new_turn();
         self.drain_frame_presented();
+        #[cfg(target_os = "macos")]
+        self.poll_macos_launch_display(event_loop);
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &self.win { w.cursor.reassert(); }
         if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
@@ -620,6 +630,7 @@ impl Host {
         self.first_frame_ready(event_loop);
         if !self.win.as_ref().is_some_and(|w| self.life.shown() || w.first_frame.revealing()) {
             self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
+            self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
         }
         self.hidden_input(event_loop);
         self.a11y_turn();
@@ -735,8 +746,13 @@ impl Host {
         #[cfg(target_os = "macos")]
         {
             let mut comps = Vec::new();
-            self.frame_presented.drain_with(|seq, at| comps.push((seq, at)));
+            self.frame_presented.drain_with(|seq, at| {
+                comps.push((seq, crate::frame::present_time::metal_drawable_outcome(at)));
+            });
             self.apply_drawable_after_presented(&comps);
+            if self.after_presented.has_pending_drawable() && !self.frame_presented.has_pending() {
+                self.drain_macos_after_presented_only();
+            }
         }
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();
@@ -748,6 +764,7 @@ impl Host {
     /// Drains landed completions, then drops orphaned in-flight presentation tracking after a
     /// surface replacement, hide, release, or device loss.
     pub(in crate::window) fn reset_frame_presented(&mut self) {
+        self.frame_reports.clear_input();
         self.drain_frame_presented();
         self.frame_presented.reset();
         #[cfg(target_os = "windows")]
@@ -771,14 +788,15 @@ impl Host {
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();
         let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
-        self.apply_drawable_after_presented(&after_comps);
+        let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, crate::PresentedOutcome::Presented(at))).collect();
+        self.apply_drawable_after_presented(&outcomes);
         if stopped { self.resolve_dxgi_after_presented_without_clock(); }
     }
 
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn poll_wayland_present(&mut self) {
-        if !self.wayland || (!self.frame_presented.wanted() && !self.after_presented.has_pending_wayland_presentation()) { return; }
-        let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) else { return };
+        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation();
+        let Some(wp) = self.win.as_mut().filter(|_| self.wayland).and_then(|w| w.native.wayland_present.as_mut()).filter(|wp| waiting || wp.needs_wake_on_read()) else { return };
         let mut outcomes = Vec::new();
         wp.poll_outcomes(&mut outcomes);
         if !outcomes.is_empty() {

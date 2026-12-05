@@ -11,7 +11,7 @@ use crate::fonts::fallback::{self, Route};
 use crate::fonts::{language, system_weight};
 use crate::raster::synthetic_bold;
 use crate::{
-    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
+    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, LineHeightMode, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
     family_list, font_trak, mono_tab_stops, named_list, shape_key,
 };
 use rune_core::tok::{Family, OpticalSize, TextStyle};
@@ -49,7 +49,7 @@ fn variations(style: TextStyle, size: f32) -> Vec<parley::FontVariation> {
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
 /// Excludes `Extend`/`ZWJ` controls such as U+200C (ZWNJ) and U+200D (ZWJ), which attach to
 /// neighbouring clusters and must never split a shaping item.
-fn is_zero_width_format_control(c: char) -> bool {
+pub(super) fn is_zero_width_format_control(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -110,6 +110,8 @@ impl TextSystem {
             let k = hash::mix_no_wrap_ranges(k, no_wrap_ranges);
             let k = hash::mix_span_styles(k, span_styles);
             let k = hash::mix_element_features(k, element_features);
+            let k = hash::mix_mono_tab_columns(k, spec.mono_tab_columns);
+            let k = hash::mix_line_height_mode(k, spec.line_height_mode);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
         // Total-fit text shapes its spaces narrower (`justify`), so it keys apart.
@@ -230,11 +232,11 @@ impl TextSystem {
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);
         let _shape_time = crate::profile::TextScope::enter();
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
-        let tabs = if text.contains('\t') { mono_tab_stops(text, spans, mono_style) } else { Vec::new() };
+        let tabs = if spec.mono_tab_columns.get() > 1 && text.contains('\t') { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { Vec::new() };
         let widen = if tabs.is_empty() { Vec::new() } else { self.mono_tab_widening(&tabs, spans, style, scale) };
         // Parley has no tab stops and fonts draw a tab as a missing glyph (or nothing): shape it
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
-        // then widen to the next 4-column stop through word spacing.
+        // then widen to the next `mono_tab_columns`-column stop through word spacing.
         let spaced;
         let text = if text.contains('\t') {
             spaced = zeroize::Zeroizing::new(text.replace('\t', " "));
@@ -286,15 +288,13 @@ impl TextSystem {
             OpticalSize::Fixed(o) if o.is_finite() && o > 0.0 && style.size > 0.0 => Some(o),
             _ => None,
         };
-        let spacing = |trak: Option<Rc<Trak>>, size: f32| {
+        let trak_spacing = |trak: Option<Rc<Trak>>, size: f32| {
             let px = size * scale;
-            let points = px / scale;
             // `o` itself at the style's size (a run's size comes back through device px).
-            let points = optical.map_or(points, |o| {
-                if (points - style.size).abs() <= style.size * 1e-6 { o } else { o * points / style.size }
-            });
-            style.tracking + trak.map_or(0.0, |t| t.spacing(px, points, tracked) / scale)
+            let points = optical.map_or(size, |o| if (size - style.size).abs() <= style.size * 1e-6 { o } else { o * size / style.size });
+            trak.map_or(0.0, |t| t.spacing(px, points, tracked) / scale)
         };
+        let spacing = |trak: Option<Rc<Trak>>, size: f32| style.tracking + trak_spacing(trak, size);
         let base_spacing = spacing(self.primary_trak(style.family, style.weight, style.italic), style.size);
         let span_spacing: Vec<Option<f32>> = spans
             .iter()
@@ -310,7 +310,7 @@ impl TextSystem {
         // Each style range's predicted first font at its weight, drawn at its named instance.
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         // The strut inline code keeps inside (`inline_fit`).
-        let strut = if mono_style || !has_mono_span { None } else { self.primary_extents(style.family, style.weight, style.italic) };
+        let strut = has_mono_span.then(|| self.primary_extents(style.family, style.weight, style.italic)).flatten();
         let has_text_center = inline_boxes.iter().any(|b| b.slot.alignment() == InlineAlign::TextCenter);
         let center_extents = if has_text_center {
             strut
@@ -381,6 +381,7 @@ impl TextSystem {
         } else {
             Vec::new()
         };
+        // Code never takes ligatures (`->` stays two characters); later features override earlier.
         let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
         let unligated: Vec<parley::FontFeature> = features.iter().chain(&off).copied().collect();
         let resolved_styles = if !flat_styles.is_empty() || !script_runs.is_empty() || self.script_fallbacks.contains_key(b"Zmth") {
@@ -404,7 +405,7 @@ impl TextSystem {
             Family::Mono => with_symbols(&mut self.font_cx.collection, self.mono.as_str(), mono_scripts),
             Family::Named(list) => {
                 let mut families = with_symbols(&mut self.font_cx.collection, self.sans.as_str(), &[]);
-                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list));
+                let named = self.family_aliases.resolve_family_names(&mut self.font_cx.collection, named_list(list, system));
                 families.splice(0..0, named);
                 families
             }
@@ -471,12 +472,14 @@ impl TextSystem {
                 }
             }
         }
+        let line_height_mode = spec.line_height_mode;
+        let line_px = style.line_px();
+        let rel_ratio = if style.size > 0.0 { line_px / style.size } else { 1.25 };
         let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
+        let resized_ranges = super::shape_styles::resized_span_ranges(text, spans, &flat_styles);
         let given_map = SpanMap::new(spans.iter().zip(&span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
+        let span_ls = super::shape_styles::SpanLetterSpacings::new(&resolved_styles.letter_spacings, style.tracking, |at| given_map.get(at).unwrap_or(base_spacing));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
-        // Code never takes ligatures (`->` stays two characters); later features override earlier.
-        let off = [b"liga", b"clig", b"calt", b"dlig"].map(|tag| parley::FontFeature::new(parley::setting::Tag::new(tag), 0));
-        let unligated: Vec<parley::FontFeature> = features.iter().chain(&off).copied().collect();
         type Spacings = [(std::ops::Range<usize>, f32)];
         let build = |lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
             let mut b = lcx.ranged_builder(fcx, text, scale, true);
@@ -510,7 +513,7 @@ impl TextSystem {
             if !settings.is_empty() {
                 b.push_default(parley::FontVariations::List(std::borrow::Cow::Owned(settings)));
             }
-            b.push_default(LineHeight::Absolute(style.line_px()));
+            super::shape_styles::push_default_line_height(&mut b, line_height_mode, line_px, text.len());
             b.push_default(StyleProperty::LineBreak(LINE_BREAK));
             if wrap_anywhere {
                 b.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
@@ -556,9 +559,11 @@ impl TextSystem {
                 }
                 if let Some(sz) = s.size {
                     b.push(StyleProperty::FontSize(sz), r.clone());
-                    // CSS's unitless line-height: a span of its own size (inline code, a smaller run) keeps the
-                    // paragraph's leading ratio, so its box fits inside the line instead of growing it
-                    b.push(LineHeight::FontSizeRelative(style.line_px() / style.size), r.clone());
+                    if line_height_mode == LineHeightMode::Relative {
+                        // CSS's unitless line-height: a span of its own size (inline code, a smaller run) keeps the
+                        // paragraph's leading ratio, so its box fits inside the line instead of growing it
+                        b.push(LineHeight::FontSizeRelative(rel_ratio), r.clone());
+                    }
                 }
                 let resized = s.size.is_some() && style.optical_size == OpticalSize::Auto;
                 if resized || span_axes[i] != base_axes {
@@ -587,6 +592,7 @@ impl TextSystem {
                     b.push(StyleProperty::FontFeatures(feats.as_slice().into()), range.clone());
                 }
             }
+            super::shape_styles::push_span_line_height_modes(&mut b, text, &flat_styles, &resized_ranges, line_height_mode, line_px, rel_ratio);
             for (range, stack) in &resolved_styles.scripts {
                 b.push(FontFamily::from(stack.as_slice()), range.clone());
             }
@@ -596,42 +602,33 @@ impl TextSystem {
             for (range, lh) in fits {
                 b.push(LineHeight::Absolute(*lh), range.clone());
             }
+            for (range, offset, expand) in &resolved_styles.baselines {
+                b.push(StyleProperty::VerticalAlign(parley::VerticalAlign::length(*offset)), range.clone());
+                if !expand {
+                    b.push(LineHeight::Absolute(0.0), range.clone());
+                }
+            }
             for (range, ink) in bold {
                 b.push(StyleProperty::Brush(Ink(*ink)), range.clone());
             }
             for (range, stack) in &routed {
                 b.push(FontFamily::from(stacks[*stack].as_deref().unwrap_or_default()), range.clone());
             }
-            for (range, v) in exact {
-                b.push(StyleProperty::LetterSpacing(*v), range.clone());
-            }
-            for (range, v) in widen {
-                b.push(StyleProperty::WordSpacing(*v), range.clone());
-            }
+            for (range, v) in &span_ls.pushed { b.push(StyleProperty::LetterSpacing(*v), range.clone()); }
+            for (range, v) in exact { b.push(StyleProperty::LetterSpacing(*v), range.clone()); }
+            for (range, v) in widen { b.push(StyleProperty::WordSpacing(*v), range.clone()); }
             // Blink widens each glyph in synthetic bold by a pixel (`SyntheticBoldOffset`).
-            let exact_map = if bold.is_empty() || exact.is_empty() {
-                SpanMap::empty()
-            } else {
-                SpanMap::new(exact.iter().map(|(r, v)| (r.clone(), *v)))
-            };
+            let exact_map = if bold.is_empty() || exact.is_empty() { SpanMap::empty() } else { SpanMap::new(exact.iter().map(|(r, v)| (r.clone(), *v))) };
             for (range, _) in bold {
                 let at = range.start;
-                let v = exact_map.get(at).or_else(|| given_map.get(at)).unwrap_or(base_spacing);
+                let v = exact_map.get(at).unwrap_or_else(|| span_ls.given_at(at, given_map.get(at).unwrap_or(base_spacing)));
                 b.push(StyleProperty::LetterSpacing(v + synthetic_bold::ADVANCE), range.clone());
             }
-            // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing does not apply to invisible zero-width
-            // formatting controls. Parley otherwise adds the run's letter spacing to every
-            // non-newline atom, giving controls a non-zero (and under negative tracking or
-            // `trak` correction, negative) advance.
+            // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing skips invisible zero-width format controls.
             if !zero_spacing.is_empty()
-                && (base_spacing != 0.0
-                    || span_spacing.iter().any(Option::is_some)
-                    || exact.iter().any(|&(_, v)| v != 0.0)
-                    || !bold.is_empty())
+                && (base_spacing != 0.0 || span_spacing.iter().any(Option::is_some) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty())
             {
-                for range in &zero_spacing {
-                    b.push(StyleProperty::LetterSpacing(0.0), range.clone());
-                }
+                for range in &zero_spacing { b.push(StyleProperty::LetterSpacing(0.0), range.clone()); }
             }
             // Boxes before and after a pill's label make room for its chip. The label may break
             // like any text; `break_lines_with_blocks` moves a split pill whole to the next line
@@ -711,7 +708,12 @@ impl TextSystem {
             layout = build(&mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &[], &[]);
         }
         // Inline code keeps inside the line box its text sets, as a browser's does.
-        let fits = strut.map_or_else(Vec::new, |strut| inline_fit::mono_fits(&layout, text, spans, style, scale, strut));
+        let mut fits = if line_height_mode == LineHeightMode::Relative {
+            strut.map_or_else(Vec::new, |strut| inline_fit::mono_fits(&layout, text, spans, style, scale, strut))
+        } else {
+            Vec::new()
+        };
+        fits.retain(|(r, _)| !flat_styles.iter().any(|s| s.span_line_height_mode().is_some_and(|m| m != LineHeightMode::Relative) && (s.start() as usize) < r.end && r.start < (s.end() as usize)));
         // Bold asked of a system face with no bold draws synthetic bold, as Chromium's does.
         let bolds = system && (style.weight >= 600.0 || spans.iter().any(|s| s.weight.is_some_and(|w| w >= 600.0)));
         let bold = if bolds {
@@ -730,15 +732,11 @@ impl TextSystem {
             for run in line.runs() {
                 let font = run.font();
                 let trak = font_trak(&mut self.traks, &font.data, font.index);
-                let needed = spacing(trak, run.font_size() / scale);
                 let range = run.text_range();
-                if range.is_empty() {
-                    continue;
-                }
-                if !zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control) {
-                    continue;
-                }
-                mismatch |= (needed - given(range.start)).abs() > 1e-4;
+                if range.is_empty() { continue; }
+                if !zero_spacing.is_empty() && text[range.clone()].chars().all(is_zero_width_format_control) { continue; }
+                let needed = span_ls.tracking_at(range.start, style.tracking) + trak_spacing(trak, run.font_size() / scale);
+                mismatch |= (needed - span_ls.given_at(range.start, given(range.start))).abs() > 1e-4;
                 match exact.last_mut() {
                     Some((last, v)) if last.end == range.start && *v == needed => last.end = range.end,
                     _ => exact.push((range, needed)),
@@ -749,6 +747,9 @@ impl TextSystem {
             layout = build(&mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &bold);
         }
         layout.align(align, justify::alignment(fit));
+        if !self.has_unresolved_fallback && layout_has_notdef(&layout) {
+            self.has_unresolved_fallback = true;
+        }
         let l = Rc::new(layout);
         self.layout_ids.build(&l);
         if cache {
@@ -760,4 +761,20 @@ impl TextSystem {
         }
         l
     }
+}
+
+fn layout_has_notdef(layout: &Layout<Ink>) -> bool {
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                if crate::is_hidden_size(gr.run().font_size()) {
+                    continue;
+                }
+                if gr.glyphs().any(|g| g.id == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

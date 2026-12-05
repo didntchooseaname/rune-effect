@@ -10,6 +10,7 @@ fn solid_frame(r: u8, g: u8, b: u8, actual_time: f64) -> DecodedFrame {
         width: 2,
         height: 2,
         rgba: vec![r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255],
+        gamut: rune_image::ColorGamut::Srgb,
         actual_time,
     }
 }
@@ -252,12 +253,25 @@ fn explicit_cancel_settles_remaining_slots_and_unblocks_wait() {
 fn cancelled_queued_batches_prune_on_enqueue_while_uncancelled_keep_fifo() {
     let worker_cap = 4usize.min(std::thread::available_parallelism().map_or(1, |n| n.get()));
     let entered = Arc::new((Mutex::new(0usize), Condvar::new()));
-    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_first = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_rest = Arc::new((Mutex::new(false), Condvar::new()));
+
+    struct ReleaseGates(Arc<(Mutex<bool>, Condvar)>, Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseGates {
+        fn drop(&mut self) {
+            for gate in [&self.0, &self.1] {
+                let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                *open = true;
+                gate.1.notify_all();
+            }
+        }
+    }
+    let _release_gates = ReleaseGates(gate_first.clone(), gate_rest.clone());
 
     let mut blockers = Vec::with_capacity(worker_cap);
     for i in 0..worker_cap {
         let entered = entered.clone();
-        let gate = gate.clone();
+        let gate = if i == 0 { gate_first.clone() } else { gate_rest.clone() };
         let opener: TestOpener = Arc::new(move |_, _, _, _| {
             {
                 let mut n = entered.0.lock().unwrap();
@@ -352,17 +366,26 @@ fn cancelled_queued_batches_prune_on_enqueue_while_uncancelled_keep_fifo() {
     let unreleased = cancelled_tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
     let live_queued = live_batches.iter().all(|(t, _)| Arc::strong_count(t) == 2);
 
-    // Always release workers before asserting so a failing assertion cannot leave workers parked.
+    // Release one worker first so the surviving queued batches drain strictly sequentially rather
+    // than racing across multiple concurrent workers when recording `order`, then release the rest.
     {
-        let mut open = gate.0.lock().unwrap();
+        let mut open = gate_first.0.lock().unwrap();
         *open = true;
-        gate.1.notify_all();
+        gate_first.1.notify_all();
     }
-    for blocker in &blockers {
+    blockers[0].wait();
+    for (_, strip) in &live_batches {
+        strip.wait();
+    }
+    {
+        let mut open = gate_rest.0.lock().unwrap();
+        *open = true;
+        gate_rest.1.notify_all();
+    }
+    for blocker in &blockers[1..] {
         blocker.wait();
     }
     for (_, strip) in &live_batches {
-        strip.wait();
         assert!(strip.is_done());
         assert!(strip.frame(0).unwrap().is_ready());
     }
@@ -600,7 +623,7 @@ fn nv12_color_conversions_match_video_wgsl_equations() {
     for format in [Format::Nv12Video, Format::Nv12Full] {
         for matrix in [Matrix::Bt601, Matrix::Bt709] {
             for transfer in [Transfer::Srgb, Transfer::Bt709] {
-                let color = ColorInfo { matrix, transfer };
+                let color = ColorInfo { matrix, transfer, gamut: rune_image::ColorGamut::Srgb };
                 for &(y, cb, cr) in &samples {
                     let frame = ByteFrame {
                         width: 2,
@@ -636,7 +659,7 @@ fn nv12_applies_all_eight_orient_transforms() {
         width: bw as u32,
         height: bh as u32,
         format: Format::Nv12Full,
-        color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb },
+        color: ColorInfo::default(),
         planes: [luma.clone(), chroma],
     };
     let all_orients = [
@@ -842,4 +865,54 @@ fn real_audio_only_missing_and_headers_fail_cleanly_without_blank_images() {
         assert!(!headers.frame(0).unwrap().is_ready());
         assert!(headers.frame(0).unwrap().error().unwrap().contains("headers"));
     }
+}
+
+#[test]
+fn thumbnail_preserves_display_p3_gamut_and_clamps_to_rgba() {
+    use rune_image::ColorGamut;
+
+    let gate = Arc::new(Barrier::new(2));
+    let gate_dec = gate.clone();
+    let strip = Thumbnails::request("p3-clip.mov")
+        .times([0.0, 0.0, 0.5])
+        .start_with_decoder(Arc::new(move |_, _, _, _| {
+            let g = gate_dec.clone();
+            Ok(Box::new(FnDecoder {
+                decode: move |at, _, _| {
+                    if at == 0.0 {
+                        g.wait();
+                    }
+                    let gamut = if at == 0.0 { ColorGamut::DisplayP3 } else { ColorGamut::Srgb };
+                    Ok(DecodedFrame {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![200, 120, 60, 255],
+                        gamut,
+                        actual_time: at,
+                    })
+                },
+                dropped: None,
+            }))
+        }));
+
+    // Unready thumbnail defaults to ColorGamut::Srgb.
+    assert_eq!(strip.frame(0).unwrap().gamut(), ColorGamut::Srgb);
+    gate.wait();
+    strip.wait();
+
+    // Both deduplicated slots at t=0.0 inherit DisplayP3 and raw P3 bytes while to_rgba() returns clamped sRGB.
+    for idx in [0, 1] {
+        let f = strip.frame(idx).unwrap();
+        assert!(f.is_ready());
+        assert_eq!(f.gamut(), ColorGamut::DisplayP3, "slot {idx}");
+        assert_eq!(f.pixels().gamut(), ColorGamut::DisplayP3, "slot {idx}");
+        assert_eq!(f.pixels().with_rgba(|_, _, b| b.to_vec()), Some(vec![200, 120, 60, 255]));
+        let (_, _, srgb) = f.pixels().to_rgba().unwrap();
+        assert!(srgb[0].abs_diff(213) <= 1 && srgb[1].abs_diff(115) <= 1 && srgb[2].abs_diff(42) <= 1, "{srgb:?}");
+    }
+
+    // sRGB slot at t=0.5 stays ColorGamut::Srgb with exact byte round-trip.
+    let srgb_frame = strip.frame(2).unwrap();
+    assert_eq!(srgb_frame.gamut(), ColorGamut::Srgb);
+    assert_eq!(srgb_frame.pixels().to_rgba(), Some((1, 1, vec![200, 120, 60, 255])));
 }

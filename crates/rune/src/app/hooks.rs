@@ -27,20 +27,59 @@ pub enum CloseResponse {
     Defer,
 }
 
-/// `App::turn_scope`'s hooks.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct TurnScope<S> {
-    pub(crate) enter: fn(&mut S),
-    pub(crate) leave: fn(&mut S),
+/// Stored hooks for [`App::turn_scope`] or [`App::turn_scope_with_key`].
+pub(crate) enum TurnScope<S> {
+    Simple {
+        enter: fn(&mut S),
+        leave: fn(&mut S),
+    },
+    WithKey {
+        enter: fn(&mut S, Option<&str>),
+        leave: fn(&mut S, Option<&str>),
+    },
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<S> Clone for TurnScope<S> {
     fn clone(&self) -> Self { *self }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<S> Copy for TurnScope<S> {}
+
+impl<S> TurnScope<S> {
+    pub(crate) fn enter(self, state: &mut S, key: Option<&str>) {
+        match self {
+            Self::Simple { enter, .. } => {
+                #[cfg(feature = "hot")]
+                crate::hot::patched_or_original!("turn_scope::enter", enter, state);
+                #[cfg(not(feature = "hot"))]
+                enter(state);
+            }
+            Self::WithKey { enter, .. } => {
+                #[cfg(feature = "hot")]
+                crate::hot::patched_or_original!("turn_scope::enter", enter, state, key);
+                #[cfg(not(feature = "hot"))]
+                enter(state, key);
+            }
+        }
+    }
+
+    pub(crate) fn leave(self, state: &mut S, key: Option<&str>) {
+        match self {
+            Self::Simple { leave, .. } => {
+                #[cfg(feature = "hot")]
+                crate::hot::patched_or_original!("turn_scope::leave", leave, state);
+                #[cfg(not(feature = "hot"))]
+                leave(state);
+            }
+            Self::WithKey { leave, .. } => {
+                #[cfg(feature = "hot")]
+                crate::hot::patched_or_original!("turn_scope::leave", leave, state, key);
+                #[cfg(not(feature = "hot"))]
+                leave(state, key);
+            }
+        }
+    }
+}
 
 impl<S: 'static> App<S> {
     /// Called once per native focus transition, including while hidden or occluded.
@@ -234,13 +273,60 @@ impl<S: 'static> App<S> {
     /// Runs `enter` before each turn of the window's event handling that can reach its state
     /// (an event, a wake, a frame, a hook), and `leave` after it, so state the app's windows
     /// share can move into the state of the window whose turn it is and back. The windows of
-    /// one event loop take turns, never two at once. Native windows only.
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    /// one event loop take turns, never two at once.
+    ///
+    /// Inherited by shared secondary windows ([App::shared_window], [Tx::open_shared_window])
+    /// and run per call on headless [`Runtime`](crate::Runtime)s (including inside
+    /// [`Runtime::with_window`](crate::Runtime::with_window)). Use [`Self::turn_scope_with_key`]
+    /// to also receive the active window's key. Replaces any earlier `turn_scope` or
+    /// `turn_scope_with_key` on this app.
     pub fn turn_scope(mut self, enter: fn(&mut S), leave: fn(&mut S)) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        { self.turn_scope = Some(TurnScope { enter, leave }); }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (enter, leave);
+        self.runtime.turn_scope = Some(TurnScope::Simple { enter, leave });
+        self
+    }
+
+    /// Like [`Self::turn_scope`], but passes the active window's key (`Option<&str>`, matching
+    /// [`Cx::window_key`](crate::Cx::window_key) and [`Tx::window_key`](crate::Tx::window_key))
+    /// to both `enter` and `leave`.
+    ///
+    /// Lets an app with [`SharedWindowSpec`](crate::SharedWindowSpec) windows swap per-window
+    /// state into `S` once on `enter` and put it back on `leave` so plain `&mut S` handlers
+    /// without a [`Tx`] act on the right window, including during cross-window payload drags and
+    /// headless [`Runtime::with_window`](crate::Runtime::with_window) tests. Scopes never nest
+    /// across windows, and `leave` still runs with the same key when [`Self::recover_panics`]
+    /// catches a panic. Replaces any earlier `turn_scope` or `turn_scope_with_key` on this app.
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// #[derive(Default)]
+    /// struct State {
+    ///     active: Option<u32>,
+    ///     per_window: HashMap<String, u32>,
+    /// }
+    ///
+    /// fn enter(s: &mut State, key: Option<&str>) {
+    ///     if let Some(k) = key {
+    ///         s.active = s.per_window.remove(k).or(Some(0));
+    ///     }
+    /// }
+    ///
+    /// fn leave(s: &mut State, key: Option<&str>) {
+    ///     if let (Some(k), Some(v)) = (key, s.active.take()) {
+    ///         s.per_window.insert(k.to_owned(), v);
+    ///     }
+    /// }
+    ///
+    /// let _app = App::new(AppSpec::new("Main", (480.0, 320.0), State::default, |_, _| el()))
+    ///     .turn_scope_with_key(enter, leave);
+    /// ```
+    pub fn turn_scope_with_key(
+        mut self,
+        enter: fn(&mut S, Option<&str>),
+        leave: fn(&mut S, Option<&str>),
+    ) -> Self {
+        self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave });
         self
     }
 
@@ -263,28 +349,36 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Runs on the UI thread when the system sleeps, wakes, or locks/unlocks the screen:
+    /// Runs on the UI thread when the system sleeps, wakes, locks/unlocks the screen, or changes
+    /// the active console user session:
     /// [`PowerEvent::WillSleep`](crate::PowerEvent::WillSleep),
     /// [`PowerEvent::DidWake`](crate::PowerEvent::DidWake) (`user: false` for an automatic dark
     /// wake, `user: true` when the person is back),
-    /// [`PowerEvent::ScreenLocked`](crate::PowerEvent::ScreenLocked), and
-    /// [`PowerEvent::ScreenUnlocked`](crate::PowerEvent::ScreenUnlocked).
+    /// [`PowerEvent::ScreenLocked`](crate::PowerEvent::ScreenLocked),
+    /// [`PowerEvent::ScreenUnlocked`](crate::PowerEvent::ScreenUnlocked),
+    /// [`PowerEvent::SessionActive`](crate::PowerEvent::SessionActive), and
+    /// [`PowerEvent::SessionInactive`](crate::PowerEvent::SessionInactive).
     ///
     /// - **macOS:** `NSWorkspaceWillSleepNotification`, `NSWorkspaceDidWakeNotification`
     ///   (combined with display sleep state and `NSWorkspaceScreensDidWakeNotification` to
-    ///   separate dark wakes from interactive wakes), and `com.apple.screenIsLocked` /
-    ///   `com.apple.screenIsUnlocked`.
+    ///   separate dark wakes from interactive wakes),
+    ///   `NSWorkspaceSessionDidBecomeActiveNotification` /
+    ///   `NSWorkspaceSessionDidResignActiveNotification` (Fast User Switching), and
+    ///   `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`.
     /// - **Windows:** `WM_POWERBROADCAST` (`PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`,
     ///   `PBT_APMRESUMESUSPEND`, using `IsSystemResumeAutomatic` for `user`) and
-    ///   `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`).
+    ///   `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`). Does not currently
+    ///   emit `SessionActive` or `SessionInactive`.
     /// - **Linux:** systemd-logind D-Bus `PrepareForSleep` and session `LockedHint` (when built
-    ///   with the `dbus` feature and logind is reachable; no-op otherwise).
+    ///   with the `dbus` feature and logind is reachable; no-op otherwise). Does not currently emit
+    ///   `SessionActive` or `SessionInactive`.
     /// - **Web / mobile:** no-op.
     ///
     /// Runs inside a normal update transaction on every live window (including hidden and
     /// windowless apps). Headless scripts deliver it with `{"power": "sleep"}`,
     /// `{"power": "wake"}` (optional `"user": false`), `{"power": "dark-wake"}`,
-    /// `{"power": "lock"}`, and `{"power": "unlock"}`.
+    /// `{"power": "lock"}`, `{"power": "unlock"}`, `{"power": "session-active"}`, and
+    /// `{"power": "session-inactive"}`.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, PowerEvent, el};
@@ -447,12 +541,19 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// First-frame readiness, once per native creation. Launcher panels call this while
-    /// hidden, after GPU completion of its cached surface frame. A window that isn't on screen
-    /// (covered, occluded, hidden or on another Space) doesn't wait to draw: this runs at its
-    /// first frame skipped for that, or a second after it opens with no frame at all.
-    /// Headless tooling skips this unless `--realtime` is passed, which runs it after
-    /// the first frame. May queue a show through the supplied handle.
+    /// First-frame readiness, once per native creation.
+    ///
+    /// Runs at the first `AboutToWait` after the launch turn submits the window's first frame
+    /// (or on Windows, in the idle turn right after) — **not** when the first pixels reach the
+    /// display. To run code once a frame is actually confirmed on screen by the compositor or
+    /// display system, use [`Tx::after_presented`](crate::Tx::after_presented) or
+    /// [`App::on_frame_presented`](Self::on_frame_presented).
+    ///
+    /// Launcher panels call this while hidden, after GPU completion of their cached surface
+    /// frame. A window that isn't on screen (covered, occluded, hidden or on another Space)
+    /// doesn't wait to draw: this runs at its first frame skipped for that, or a second after it
+    /// opens with no frame at all. Headless tooling skips this unless `--realtime` is passed,
+    /// which runs it after the first frame. May queue a show through the supplied handle.
     pub fn on_ready(mut self, f: impl FnMut(&crate::WindowHandle) + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
         self

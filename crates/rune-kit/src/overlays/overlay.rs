@@ -11,7 +11,7 @@ use std::rc::Rc;
 use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, Tx, col, el, row, text};
 use rune_motion::{Spring, Vec2};
 
-use super::popover::{fit, raised_with};
+use super::popover::{PopupSurface, fit, raised_with};
 use crate::{Acts, ControlSize, IconButton, IconButtonVariant, Kit};
 
 /// Where an overlay sits relative to its trigger (Kobalte/Floating UI's 12 placements).
@@ -111,7 +111,7 @@ impl Placement {
     }
 }
 
-fn anchor_origin(side: Side, align: Align) -> Vec2 {
+pub(crate) fn anchor_origin(side: Side, align: Align) -> Vec2 {
     let along = match align {
         Align::Start => 0.0,
         Align::Center => 0.5,
@@ -250,7 +250,8 @@ pub(crate) fn push_raised_anchored(
     if let Some(s) = dismiss {
         layer.push(s);
     }
-    let surface = raised_with(k, content, k.radius.md, backdrop.0, backdrop.1);
+    let surface = PopupSurface { backdrop_blur: backdrop.0, surface_fill: backdrop.1 };
+    let surface = raised_with(k, content, k.radius.md, surface);
     layer.push(anchor_at(k.motion.overlay, surface, anchor, side, align, gutter));
 }
 
@@ -269,9 +270,10 @@ pub struct Popover {
     placement: Placement,
     gutter: f32,
     padding: f32,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
     width: Option<f32>,
-    backdrop_blur: Option<f32>,
-    surface_fill: Option<Color>,
+    surface: PopupSurface,
     modal_wheel_outside: bool,
     close: Acts,
     dismiss: Option<El>,
@@ -292,9 +294,10 @@ impl Popover {
             placement: Placement::Bottom,
             gutter: 4.0,
             padding: 12.0,
+            min_width: None,
+            max_width: None,
             width: None,
-            backdrop_blur: None,
-            surface_fill: None,
+            surface: PopupSurface::default(),
             modal_wheel_outside: false,
             close: Acts::default(),
             dismiss: None,
@@ -344,18 +347,34 @@ impl Popover {
     /// overriding [`Kit::metrics`](crate::Kit::metrics)'s `popup_backdrop`. `0.0` turns blur off;
     /// negative or non-finite values clamp to `0.0`.
     pub fn backdrop_blur(mut self, sigma: f32) -> Self {
-        self.backdrop_blur = Some(crate::tokens::metrics::non_neg(sigma));
+        self.surface = self.surface.backdrop_blur(sigma);
         self
     }
     /// Replaces the popover's surface fill colour (for example a translucent tint over
     /// [`Self::backdrop_blur`]), overriding the theme fill and `Kit::metrics.popup_backdrop`.
     pub fn surface_fill(mut self, fill: Color) -> Self {
-        self.surface_fill = Some(fill);
+        self.surface = self.surface.surface_fill(fill);
         self
     }
-    /// Fixes the surface width in points in place of the default 200..320 clamp.
-    pub(crate) fn width(mut self, w: f32) -> Self {
-        self.width = Some(w);
+    /// Minimum width of the popover surface in points (defaults to
+    /// [`Kit::metrics`](crate::Kit::metrics)'s `popover.min_width`, 200). Overridden by
+    /// [`Self::width`]; negative or non-finite values clamp to `0.0`.
+    pub fn min_width(mut self, w: f32) -> Self {
+        self.min_width = Some(crate::tokens::metrics::non_neg(w));
+        self
+    }
+    /// Maximum width of the popover surface in points (defaults to
+    /// [`Kit::metrics`](crate::Kit::metrics)'s `popover.max_width`, 320). Overridden by
+    /// [`Self::width`]; negative or non-finite values clamp to `0.0`.
+    pub fn max_width(mut self, w: f32) -> Self {
+        self.max_width = Some(crate::tokens::metrics::non_neg(w));
+        self
+    }
+    /// Fixes the surface width in points, overriding [`Self::min_width`], [`Self::max_width`],
+    /// and [`Kit::metrics`](crate::Kit::metrics)'s `popover` clamp. Negative or non-finite values
+    /// clamp to `0.0`.
+    pub fn width(mut self, w: f32) -> Self {
+        self.width = Some(crate::tokens::metrics::non_neg(w));
         self
     }
     /// Close requests: the close button and presses outside, and Escape when the kit asks
@@ -422,7 +441,15 @@ impl Popover {
         let pm = k.popover_metrics();
         content = match self.width {
             Some(w) => content.w(w),
-            None => content.min_w(pm.min_width).max_w(pm.max_width),
+            None => {
+                let (min_w, max_w) = match (self.min_width, self.max_width) {
+                    (Some(min), Some(max)) => (min, max.max(min)),
+                    (Some(min), None) => (min, pm.max_width.max(min)),
+                    (None, Some(max)) => (pm.min_width.min(max), max),
+                    (None, None) => (pm.min_width, pm.max_width),
+                };
+                content.min_w(min_w).max_w(max_w)
+            }
         };
         if let Some(l) = &self.label {
             content = content.label(l.clone());
@@ -465,7 +492,7 @@ impl Popover {
             side,
             align,
             self.gutter,
-            (self.backdrop_blur, self.surface_fill),
+            (self.surface.backdrop_blur, self.surface.surface_fill),
         );
         trigger
     }

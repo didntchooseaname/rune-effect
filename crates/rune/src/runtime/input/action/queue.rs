@@ -70,7 +70,7 @@ impl RuntimeCore {
             | Action::HoverChange(p, _)
             | Action::SelectionChange(p, _)
             | Action::Press(p, ..)
-            | Action::DoublePress(p, _)
+            | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, _)
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
@@ -98,6 +98,7 @@ pub(in crate::runtime) struct Queued {
     pub(in crate::runtime) action: Action,
     pub(in crate::runtime) at: Option<Instant>,
     pub(in crate::runtime) input: bool,
+    pub(in crate::runtime) press_activation: Option<crate::PressActivation>,
 }
 
 /// The actions waiting for the next frame, in order, each with its input's arrival time.
@@ -127,6 +128,7 @@ impl Action {
             | Action::ClipboardFormats(..)
             | Action::ClipboardFormatRead(..)
             | Action::CopyImageDone(..)
+            | Action::Shared(..)
             | Action::UrlOpened(..)
             | Action::FrameCaptured(..)
             | Action::AfterPresented(..)
@@ -178,11 +180,15 @@ impl Action {
 impl ActionQueue {
     /// Queues `action` stamped with the input being dispatched now, if any.
     pub(in crate::runtime) fn push(&mut self, action: Action) {
+        self.push_press(action, None);
+    }
+    /// Queues `action` carrying its originating mouse press's [`crate::PressActivation`] verdict.
+    pub(in crate::runtime) fn push_press(&mut self, action: Action, press_activation: Option<crate::PressActivation>) {
         // A host can dispatch input without a timestamp. Layout, observer, and async query-reply
         // callbacks don't become input unless queued inside an active host input scope.
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
-        self.0.push(Queued { action, at, input });
+        self.0.push(Queued { action, at, input, press_activation });
     }
     /// A stationary pointer was re-hit after layout; no pointer event asked for that hover.
     pub(in crate::runtime) fn observe_since(&mut self, start: usize) {
@@ -312,6 +318,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::ClipboardFormatRead(..) => "a `read_clipboard_format` callback",
         Action::CopyImageDone(..) => "a `copy_image_then` callback",
         Action::FileDialog(..) => "a file dialog callback",
+        Action::Shared(..) => "a `share` callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
         Action::AfterPresented(..) => "an `after_presented` callback",
@@ -355,7 +362,7 @@ pub(crate) fn merge(tx: &mut Tx, one: Tx) {
 /// runs at a time and hosts report ends in order, so each belongs to the oldest open drag: it
 /// runs before any later drag's start, and after its own start when both are queued.
 pub(in crate::runtime) fn order_drag_ends(queue: ActionQueue, ended: Vec<(String, crate::DragOutcome)>, open: &mut usize) -> ActionQueue {
-    let mut ended = ended.into_iter().map(|(path, outcome)| Queued { action: Action::DragEnd(path, outcome), at: None, input: true });
+    let mut ended = ended.into_iter().map(|(path, outcome)| Queued { action: Action::DragEnd(path, outcome), at: None, input: true, press_activation: None });
     let mut out = Vec::with_capacity(queue.len() + ended.len());
     for queued in queue {
         match &queued.action {

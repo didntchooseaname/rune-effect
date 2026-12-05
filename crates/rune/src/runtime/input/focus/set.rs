@@ -32,9 +32,8 @@ impl RuntimeCore {
     }
 
     pub(super) fn finish_focus_tx(&mut self, app: &mut dyn AppDriver, cb_tx: &mut Tx) {
-        let wakes = std::mem::take(&mut cb_tx.wakes);
         self.latch_requests(app, cb_tx);
-        if !wakes.is_empty() { self.schedule_wakes(wakes); }
+        self.schedule_tx_wakes(cb_tx);
         merge(&mut self.frame.pending, std::mem::take(cb_tx));
     }
 
@@ -51,9 +50,8 @@ impl RuntimeCore {
                     let f = if within { h.on_focus_within_change.clone() } else { h.on_focus_change.clone() }?;
                     Some((f, super::super::action::nodes_local_only(nodes, idx)))
                 };
-                self.tree.nodes.iter().enumerate()
-                    .find(|&(i, n)| n.path == path && (allow_old || old_nodes.is_some() || !self.subtree_exiting(i)))
-                    .and_then(|(i, _)| pick(&self.tree.nodes, i))
+                self.tree.find_path(path, |i| allow_old || old_nodes.is_some() || !self.subtree_exiting(i))
+                    .and_then(|i| pick(&self.tree.nodes, i))
                     .or_else(|| {
                         allow_old.then(|| {
                             let old = old_nodes?;
@@ -178,6 +176,7 @@ impl RuntimeCore {
             did || (sync_all && flags_need_sync)
         };
         let mut reveal_caret = false;
+        let mut saw_revealed = false;
         for n in &mut self.tree.nodes {
             if let Some(input) = &mut n.input {
                 let focused = next == Some(n.path.as_str());
@@ -185,7 +184,13 @@ impl RuntimeCore {
                     reveal_caret = true;
                 }
                 changed |= sync_one(n.path.as_str(), input, focused);
+                if input.edit.masking() == crate::edit::Masking::Shown {
+                    saw_revealed = true;
+                }
             }
+        }
+        if saw_revealed {
+            self.commit.note_revealed();
         }
         for (p, input) in &mut self.commit.virtual_inputs {
             let focused = next == Some(p.as_str());
@@ -251,8 +256,9 @@ impl RuntimeCore {
     ///   hands its selection to the neighbour.
     ///
     /// Without a rescue focus fell to nothing: a screen reader went back to the window and Tab
-    /// started over at its top. A modal's own focus is left to the modal machine, which returns
-    /// it where it was.
+    /// started over at its top. Windows that want focus to end with the control that held it can
+    /// opt out with [`Cx::no_focus_rescue`](crate::Cx::no_focus_rescue). A modal's own focus is
+    /// left to the modal machine, which returns it where it was.
     pub(super) fn focus_fallback(&self, nodes: &[Node]) -> Option<String> {
         // A field that Escape blurred and that then closed (a comment box cancelled, gone once
         // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.

@@ -27,6 +27,8 @@ pub(super) struct NativeWindow {
     pub(super) no_activate: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(super) tool_window: AtomicBool,
+    #[cfg(target_os = "windows")]
+    pub(super) skip_taskbar: AtomicBool,
     /// What the host's meter last published.
     pub(super) stats: Arc<Mutex<SurfaceStats>>,
     pub(super) route: Mutex<Route>,
@@ -343,6 +345,23 @@ impl WindowHandle {
         self.reapply_win32_styles(&window);
         Ok(())
     }
+    /// Moves the pointer to `position` in logical window points from the top-left of the
+    /// window's content (view points times [`Cx::zoom`](crate::Cx::zoom), independent of display
+    /// scale), synchronously on the UI thread.
+    ///
+    /// Returns an error rather than silently doing nothing when the pointer cannot be moved:
+    /// - **X11, Windows, macOS:** moves via winit's `set_cursor_position`.
+    /// - **Wayland:** warps pointers over this window via `wp_pointer_warp_v1` (returning an error
+    ///   when `position` is outside the window or no pointer is over it; the compositor may still
+    ///   decline silently). While locked (`El::pointer_lock` or `PointerGrab::Locked`), sets the
+    ///   unlock position hint; without `wp_pointer_warp_v1`, returns an error unless locked.
+    /// - **Non-finite coordinates, before creation, after close, headless, web, iOS, Android:**
+    ///   returns an error.
+    pub fn set_pointer_position(&self, position: (f64, f64)) -> Result<(), String> {
+        let pos = validate_pointer_position(position)?;
+        let window = self.window()?;
+        window.set_cursor_position(pos).map_err(|e| e.to_string())
+    }
     #[cfg(target_os = "windows")]
     fn reapply_win32_styles(&self, window: &Window) {
         if let Some(hwnd) = crate::platform::win32::hwnd(window) {
@@ -351,6 +370,9 @@ impl WindowHandle {
                 self.native.no_activate.load(Ordering::Acquire),
                 self.native.tool_window.load(Ordering::Acquire),
             );
+            if self.native.skip_taskbar.load(Ordering::Acquire) {
+                let _ = crate::platform::win32::apply_hwnd_skip_taskbar(hwnd, true);
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -719,6 +741,14 @@ pub(super) fn native_window_number(window: &Window) -> Option<u32> {
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub(super) fn native_window_number(_: &Window) -> Option<u32> { None }
 
+/// Validates `position` for [`WindowHandle::set_pointer_position`] as finite logical window points.
+pub(super) fn validate_pointer_position(position: (f64, f64)) -> Result<winit::dpi::LogicalPosition<f64>, String> {
+    if !position.0.is_finite() || !position.1.is_finite() {
+        return Err("pointer position must be finite".into());
+    }
+    Ok(winit::dpi::LogicalPosition::new(position.0, position.1))
+}
+
 /// Whether the native window should accept pointer hit-testing given `click_through` and `concealed`.
 pub(super) const fn accepts_pointer_hittest(click_through: bool, concealed: bool) -> bool { !click_through && !concealed }
 
@@ -760,6 +790,20 @@ impl ConcealSeam for NativeConcealSeam<'_> {
         true
     }
 }
+
+mod frame;
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::window) use frame::{MacZoomAction, macos_zoom_action};
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows"), not(target_arch = "wasm32")), test))]
+pub(in crate::window) use frame::outer_to_inner_logical_size;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(in crate::window) use frame::sanitize_outer_frame;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use frame::physical_outer_size_to_logical;
+#[cfg(target_os = "windows")]
+pub(crate) use frame::sanitize_scale;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use frame::top_down_to_appkit_rect;
 
 #[cfg(test)]
 #[path = "handle_tests.rs"]

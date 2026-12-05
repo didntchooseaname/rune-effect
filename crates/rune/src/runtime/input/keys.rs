@@ -5,10 +5,18 @@ impl RuntimeCore {
     /// Offer a logical key that already passed `held_gate` to the app, the focused
     /// input's handler, focus traversal and the focused editor, in that order.
     pub(in crate::runtime) fn route_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
-        use input::KeyOutcome::{Handled, Ignored, Scrolled};
+        let prev_visual = one.replace_input_visual(self.focused_input_visual_for(None));
+        let outcome = self.route_key_inner(app, ev, repeat, one);
+        one.replace_input_visual(prev_visual);
+        outcome
+    }
+
+    fn route_key_inner(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let physical_key = one.physical_key;
         one.by_keys = true;
         one.focused = self.focused_key().map(String::into_boxed_str);
+        one.text_focused = self.text_focused();
         if matches!(ev.key, crate::Key::Modifier { .. }) { return if !repeat && self.route_modifier(app, ev, one) { Handled } else { Ignored }; }
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return Ignored; }
         // Any other key while Ctrl and Shift are down makes them a shortcut, not a direction.
@@ -24,11 +32,8 @@ impl RuntimeCore {
         let composing = self.composing(app);
         if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return Handled; }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
-        if app.has_on_key_capture() && !composing && !app.playground_typing() {
-            one.text_focused = self.focused_input().is_some() && !self.focused_input_read_only() && !self.focused_input_disabled();
-            let took = Tx::took(app.on_key_capture(ev, one), one);
-            one.text_focused = false;
-            if took { return Handled; }
+        if app.has_on_key_capture() && !composing && !app.playground_typing() && Tx::took(app.on_key_capture(ev, one), one) {
+            return Handled;
         }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
@@ -159,7 +164,7 @@ impl RuntimeCore {
         }
         // Selected text takes the Cmd+A and Cmd+C nothing else took, as AppKit's responder chain
         // gives a key equivalent to the menu bar before the text view: an app's shortcut wins.
-        if !repeat && self.selection_key(app, ev, one) { one.local_only = true; return Handled; }
+        if !repeat && self.selection_key(app, ev, one) { one.local_only = true; return Local; }
         if self.selection_extend_key(app, ev, one) { one.local_only = true; return Handled; }
         if !repeat && self.context_menu_key(app, ev, one) { return Handled; }
         if self.page_scroll(app, ev) { return Scrolled; }
@@ -248,17 +253,38 @@ impl RuntimeCore {
 
     pub(in crate::runtime) fn run_input_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> bool {
         if self.focused_input_disabled() { return false; }
-        let Some((f, access)) = self.focused_input().and_then(|input| Some((input.key.clone()?, input.access.clone()))) else {
+        let Some((f, access, input_budget)) = self.focused_input().and_then(|input| Some((input.key.clone()?, input.access.clone(), input.input_budget))) else {
             return false;
         };
-        let before = (!self.edit.caret_follow && self.edit.caret_follow_check.is_none()).then(|| {
-            let path = self.kbd.focus.owned()?;
-            Some(match access {
-                Some(access) => selection::caret::CaretFollowCheck::new(path, access(app.states())),
-                None => selection::caret::CaretFollowCheck::new(path, &self.focused_input()?.edit),
-            })
-        }).flatten();
-        if !Tx::took(f(app.states(), ev, one), one) {
+        let need_before = !self.edit.caret_follow && self.edit.caret_follow_check.is_none();
+        let can_read_live = self.edit.caret_follow_check.is_none()
+            && (need_before || self.focused_index().is_some());
+        let (before, visual) = match (&access, can_read_live) {
+            (Some(access), true) => {
+                let edit = access(app.states());
+                let before = need_before
+                    .then(|| self.kbd.focus.owned().map(|path| selection::caret::CaretFollowCheck::new(path, edit)))
+                    .flatten();
+                (before, self.focused_input_visual_for(Some(edit)))
+            }
+            _ => {
+                let before = need_before
+                    .then(|| Some(selection::caret::CaretFollowCheck::new(self.kbd.focus.owned()?, &self.focused_input()?.edit)))
+                    .flatten();
+                (before, self.focused_input_visual_for(None))
+            }
+        };
+        let prev_visual = one.replace_input_visual(visual);
+        let took = if let Some((access, budget)) = access.as_ref().zip(input_budget) {
+            let overrides = selection::click::ViewEditOverrides { input_budget: Some(budget), ..Default::default() };
+            let saved = selection::click::SavedEditOverrides::apply(access(app.states()), overrides);
+            let guard = selection::click::StateOverrideGuard::new(app, access, saved);
+            Tx::took(f(guard.app.states(), ev, one), one)
+        } else {
+            Tx::took(f(app.states(), ev, one), one)
+        };
+        one.replace_input_visual(prev_visual);
+        if !took {
             return false;
         }
         if self.focused_input_local_only() { one.local_only = true; }
@@ -392,7 +418,7 @@ impl RuntimeCore {
     ) -> bool {
         if self.focused_input_disabled() { return false; }
         let Some(path) = self.kbd.focus.owned() else { return false };
-        let Some((access, submit, change, selection_change, animate_layout, single_line, max_len, secure, revealed_override, line_home_end_override, overrides)) =
+        let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override, overrides)) =
             self.focused_input().map(|i| (
                 i.access.clone(),
                 i.submit.clone(),
@@ -400,7 +426,6 @@ impl RuntimeCore {
                 i.selection_change.clone(),
                 i.animate_layout,
                 i.single_line,
-                i.max_len,
                 i.edit.is_secure(),
                 i.revealed_override,
                 i.line_home_end_override,
@@ -415,7 +440,6 @@ impl RuntimeCore {
         let saved_overrides = {
             let edit = access(app.states());
             edit.set_single_line(single_line);
-            edit.set_max_len(max_len);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
@@ -574,6 +598,11 @@ impl RuntimeCore {
             Some(i) => self.is_node_read_only(i),
             None => self.focused_input().is_some_and(|inp| inp.read_only),
         }
+    }
+
+    /// Whether a text field that takes typing currently has focus (not a read-only or disabled one).
+    pub(in crate::runtime) fn text_focused(&self) -> bool {
+        self.focused_input().is_some() && !self.focused_input_read_only() && !self.focused_input_disabled()
     }
 
     /// What [`Tx::focused`] reports: the focused link's id, else the focused element's key,

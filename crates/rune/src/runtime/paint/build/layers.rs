@@ -50,8 +50,12 @@ pub(super) struct NodeLayers<'a> {
     pub(super) sc: f32,
     pub(super) scale_target: Option<f32>,
     pub(super) m: f32,
+    pub(super) base_own: f32,
+    pub(super) base_opacity: f32,
     pub(super) effective_opacity: f32,
     pub(super) paint_own: f32,
+    pub(super) loop_value: Option<f32>,
+    pub(super) loop_vis: bool,
     pub(super) hairline_alpha: f32,
     pub(super) mark: u32,
     pub(super) visible: bool,
@@ -135,12 +139,7 @@ impl paint_state::PaintState {
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
         } else {
-            let before = sink.instances.len();
-            let opacity = sink.instances[start].fill[3];
-            crate::render::end_layer(sink.instances, sink.surfaces, sink.marks, start, surface_start);
-            if sink.instances.len() < before {
-                self.keep.cycles.layer_folded(start, opacity);
-            }
+            self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start);
         }
     }
 
@@ -148,6 +147,40 @@ impl paint_state::PaintState {
 
 impl RuntimeCore {
     // Phases of `build`'s single paint loop; keep them inlined into it.
+    #[inline(always)]
+    fn clamp_to_scroll_viewport(&self, node_idx: usize, mut mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4] {
+        let n = &self.tree.nodes[node_idx];
+        if !n.vis.cold.get().is_some_and(|c| c.clip_in_scroll) {
+            return mask;
+        }
+        let Some(v) = std::iter::successors(
+            n.parent.filter(|_| n.above.is_none()),
+            |&p| self.tree.nodes[p].parent.filter(|_| self.tree.nodes[p].above.is_none()),
+        )
+        .find(|&p| self.tree.nodes[p].scroll.is_some()) else {
+            return mask;
+        };
+        let [dx, dy, dw, dh] = self.paint.unturned_drawn.get(v)
+            .filter(|_| self.paint.inh_scratch[v].turn != 0)
+            .map_or_else(|| self.paint.drawn[v], |&(b, _)| [b[0], b[1], b[2] - b[0], b[3] - b[1]]);
+        let vr = if snap_disabled || self.tree.nodes[v].vis_flags.no_pixel_snap() {
+            [dx * s, dy * s, (dx + dw) * s, (dy + dh) * s]
+        } else {
+            let snap_px = |pt: f32| grid(pt, s) * s;
+            [snap_px(dx), snap_px(dy), snap_px(dx + dw), snap_px(dy + dh)]
+        };
+        let axes = self.tree.nodes[v].scroll_axes;
+        if axes.x() {
+            mask[0] = mask[0].max(vr[0]);
+            mask[2] = mask[2].min(vr[2]);
+        }
+        if axes.y() {
+            mask[1] = mask[1].max(vr[1]);
+            mask[3] = mask[3].min(vr[3]);
+        }
+        mask
+    }
+
     #[inline(always)]
     pub(super) fn prepare_dissolve(&mut self) {
         let n_nodes = self.tree.nodes.len();
@@ -216,16 +249,18 @@ impl RuntimeCore {
             if let Some(radius) = ancestor.vis.clip_radius {
                 let [x, y, w, h] = self.paint.unturned_drawn.get(p).filter(|_| k != 0)
                     .map_or_else(|| self.paint.drawn[p].map(|v| v * s), |&(b, _)| [b[0] * s, b[1] * s, (b[2] - b[0]) * s, (b[3] - b[1]) * s]);
+                let mask = self.clamp_to_scroll_viewport(p, [x, y, x + w, y + h], pinh.snap_off() || ancestor.vis_flags.no_pixel_snap(), s);
+                let (mw, mh) = ((mask[2] - mask[0]).max(0.0), (mask[3] - mask[1]).max(0.0));
                 let radii = ancestor.vis.clip_corners.unwrap_or_else(|| {
                     if ancestor.vis.radii() != [0.0; 4] {
                         self.scene.presented(ancestor.id).map_or(ancestor.vis.radii(), |p| p.radius.0)
                     } else { [radius; 4] }
                 }).map(|radius| {
-                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(w.min(h) * 0.5);
+                    let radius = (radius.max(0.0) * self.paint.inh_scratch[p].scale * s).min(mw.min(mh) * 0.5);
                     if ancestor.vis_flags.continuous_corners() { -radius } else { radius }
                 });
                 let start = self.instances.len();
-                let mut marker = Instance::begin_layer([x, y, w, h], [x, y, x + w, y + h], Default::default());
+                let mut marker = Instance::begin_layer([mask[0], mask[1], mw, mh], mask, Default::default());
                 marker.round_clip_corners(radii);
                 self.instances.push(marker);
                 layers.push((p, start, surfaces_len));
@@ -265,7 +300,7 @@ impl RuntimeCore {
     pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
         let NodeLayers {
             i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
-            effective_opacity, paint_own, hairline_alpha, mark, visible, dissolve,
+            base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
             additive_parent, is_flight, allow_cache, own_turn, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
             layers, active_cache,
@@ -342,6 +377,8 @@ impl RuntimeCore {
             }
         }
         // A negative clip radius rounds with continuous corners (`render::corner_extent`).
+        let mask_r = self.clamp_to_scroll_viewport(i, r, pinh.snap_off() || n.vis_flags.no_pixel_snap(), s);
+        let (mw, mh) = ((mask_r[2] - mask_r[0]).max(0.0), (mask_r[3] - mask_r[1]).max(0.0));
         let mut own_round = n.vis.clip_corners.or_else(|| {
             n.vis.clip_radius.map(|radius| {
                 if n.vis.radii() != [0.0; 4] {
@@ -351,12 +388,12 @@ impl RuntimeCore {
                 }
             })
         }).map(|radii| {
-            let half = w.min(h) * 0.5;
+            let half = mw.min(mh) * 0.5;
             let radii = radii.map(|radius| {
                 let r = (radius.max(0.0) * sc * s).min(half);
                 if n.vis_flags.continuous_corners() && r > 0.0 { -r } else { r }
             });
-            (r, radii)
+            (mask_r, radii)
         });
         let mut hit_clip = intersect(pinh.clip, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }
@@ -502,7 +539,23 @@ impl RuntimeCore {
                 marker.uv = crate::render::pack_u64_f32(draw.state_hash);
                 self.paint.element_shaders.push(draw);
             }
+            let marker_rect = marker.rect;
+            let node_id = n.id;
             self.instances.push(marker);
+            self.maybe_open_cycle_layer(paint_keep::cycle::CycleLayerOpen {
+                node: i,
+                layer_start: start_idx,
+                rect: marker_rect,
+                base_own,
+                base_opacity,
+                pinh_paint_opacity: pinh.paint_opacity,
+                loop_value,
+                visible,
+                loop_vis,
+                blocked_layer: open_cache || in_cache || pinh.in_cache() || pinh.skip_paint()
+                    || pinh.turn != 0 || own_turn.is_some() || p.blur > 0.0 || dissolve
+                    || additive_parent || shader_isolate || is_flight,
+            });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
             if open_cache {
@@ -518,8 +571,8 @@ impl RuntimeCore {
                     h.finish()
                 };
                 let (scale, pass, frame) =
-                    if let Some(entry) = self.paint.node_caches.get(&n.id) {
-                        let is_resident = self.text.atlas.resident_caches.get(&n.id.0) == Some(&entry.signature);
+                    if let Some(entry) = self.paint.node_caches.get(&node_id) {
+                        let is_resident = self.text.atlas.resident_caches.get(&node_id.0) == Some(&entry.signature);
                         entry.open(eff_scale, s, self.settled, now, self.commit.commit_gen(), is_resident,
                             scale_motion, paint_hash, || self.paint.cache_check_scratch[i], glyph_count)
                     } else {
@@ -531,7 +584,7 @@ impl RuntimeCore {
                 }
                 *active_cache = Some(ActiveCache {
                     node_index: i,
-                    node_id: n.id,
+                    node_id,
                     instance_start: start_idx,
                     origin: [r[0], r[1]],
                     size: [w, h],
@@ -553,7 +606,7 @@ impl RuntimeCore {
         let primitive_start = self.instances.len();
         let surface_start = self.surfaces.len();
         // Include native surface geometry, which lives beside the primitive stream.
-        if !skip_paint && n.vis.surface.is_some() {
+        if !skip_paint && self.tree.nodes[i].vis.surface.is_some() {
             for &(_, at, _) in layers.iter() {
                 let b = &mut self.instances[at].rect;
                 let hi = [(b[0] + b[2]).max(r[2].min(clip[2])), (b[1] + b[3]).max(r[3].min(clip[3]))];

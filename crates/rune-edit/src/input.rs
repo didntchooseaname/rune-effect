@@ -11,8 +11,13 @@ impl TextEdit {
             return;
         }
         self.sync_invariants();
-        let before = self.snapshot();
         let (a, b) = self.range();
+        if let Some(budget) = self.active_budget(EditOrigin::User)
+            && self.fit_with(budget, a, b, "\n").is_empty()
+        {
+            return;
+        }
+        let before = self.snapshot();
         let inserted_marks = self.typing.take_at((self.anchor, self.focus)).unwrap_or_else(|| self.inherited_marks_at(a));
         self.apply_text_and_attr_replace((a, b), "\n", &inserted_marks, Some(block_for_new_line), soft);
         self.record_change_with_shifts(
@@ -136,12 +141,12 @@ impl TextEdit {
         match &ev.key {
             Key::Text(_) if read_only => {}
             Key::Text(s) => {
-                if s.chars().any(|c| !c.is_control() || (!self.is_single_line() && matches!(c, '\n' | '\r' | '\t'))) {
+                if s.chars().any(|c| !c.is_control() || c == '\t' || (!self.is_single_line() && matches!(c, '\n' | '\r'))) {
                     let s = self.sanitize(s);
                     if !s.is_empty() {
                         let kind = if s.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
                         if !self.secondary.is_empty() && !self.secure {
-                            self.multi_insert(&s, kind);
+                            self.multi_insert(&s, kind, EditOrigin::User);
                         } else {
                             self.replace(self.range(), &s, kind);
                         }
@@ -162,7 +167,7 @@ impl TextEdit {
                     }
                 } else if !self.secondary.is_empty() {
                     if m.shift || m.alt {
-                        self.multi_insert("\n", EditKind::LineBreak);
+                        self.multi_insert("\n", EditKind::LineBreak, EditOrigin::User);
                     } else {
                         out.submit = true;
                     }
@@ -183,44 +188,22 @@ impl TextEdit {
                         let next_blk = if blk == Block::Rule { Block::Paragraph } else { blk };
                         self.insert_newline(next_blk, false);
                     } else {
+                        let empty = a == b && line_range.is_empty();
                         match blk {
-                            Block::Code => {
-                                // Return on a blank last line leaves the block, as on an empty
-                                // list item; anywhere else it inserts a newline.
-                                if a == b && line_range.is_empty() && self.blocks.get(line_idx + 1) != Some(&Block::Code) {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Code, false);
-                                }
-                            }
-                            Block::Bullet(_) | Block::Numbered(_) => {
-                                // Return in an empty list item ends the list; otherwise continues it.
-                                if a == b && line_range.is_empty() {
+                            Block::Code | Block::Bullet(_) | Block::Numbered(_) | Block::Quote => {
+                                let next_is_code = self.blocks.get(line_idx + 1) == Some(&Block::Code);
+                                if empty && !continues_on_empty_line(blk, next_is_code) {
                                     self.set_block(Block::Paragraph);
                                 } else {
                                     self.insert_newline(blk, false);
                                 }
                             }
-                            Block::Quote => {
-                                if a == b && line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Quote, false);
-                                }
-                            }
-                            Block::Heading(_) => {
-                                if a == b && line_range.is_empty() {
-                                    self.set_block(Block::Paragraph);
-                                } else {
-                                    self.insert_newline(Block::Paragraph, false);
-                                }
-                            }
-                            Block::Rule => {
-                                self.insert_newline(Block::Paragraph, false);
-                            }
-                            Block::Paragraph => {
-                                out.submit = true;
-                            }
+                            // A heading's Return starts a paragraph whether or not it is empty;
+                            // an empty one leaves the heading.
+                            Block::Heading(_) if empty => self.set_block(Block::Paragraph),
+                            Block::Heading(_) => self.insert_newline(Block::Paragraph, false),
+                            Block::Rule => self.insert_newline(Block::Paragraph, false),
+                            Block::Paragraph => out.submit = true,
                         }
                     }
                 }
@@ -426,9 +409,14 @@ impl TextEdit {
     /// one undo step.
     fn leave_trailing_block(&mut self) {
         self.sync_invariants();
+        let n = self.text.len();
+        if let Some(budget) = self.active_budget(EditOrigin::User)
+            && self.fit_with(budget, n, n, "\n").is_empty()
+        {
+            return;
+        }
         self.break_history_group();
         let before = self.snapshot();
-        let n = self.text.len();
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((n, n), "\n", &[], Some(Block::Paragraph), false);
         self.record_change_with_shifts(
@@ -544,10 +532,21 @@ impl TextEdit {
         if clean.is_empty() { return; }
         let kind = if clean.contains(['\r', '\n']) { EditKind::LineBreak } else { EditKind::Text };
         if !self.secondary.is_empty() && !self.secure {
-            self.multi_insert(&clean, kind);
+            self.multi_insert(&clean, kind, EditOrigin::User);
         } else {
             self.replace(self.range(), &clean, kind);
         }
+    }
+
+    /// Inserts `s` as user-originated input (subject to [`BudgetScope::UserInputOnly`]), used
+    /// by host bridges such as browser DOM input mirrors.
+    #[doc(hidden)]
+    pub fn insert_user(&mut self, s: &str) {
+        if !self.secondary.is_empty() && !self.secure {
+            self.multi_insert(s, EditKind::Other, EditOrigin::User);
+            return;
+        }
+        self.replace_with_origin(self.range(), s, EditKind::Other, EditOrigin::User);
     }
 
     pub fn paste(&mut self, s: &str) -> EditOutcome {
@@ -556,7 +555,7 @@ impl TextEdit {
         if !self.secondary.is_empty() && !self.secure {
             self.multi_paste(&s);
         } else {
-            self.insert(&s);
+            self.replace_with_origin(self.range(), &s, EditKind::Other, EditOrigin::User);
         }
         EditOutcome::default()
     }
@@ -578,7 +577,7 @@ impl TextEdit {
 
     fn paste_rich(&mut self, html_str: &str, plain: &str, pills: bool) -> EditOutcome {
         // A field with a limit takes the plain text, cut to fit (`replace`).
-        if self.secure || html_str.trim().is_empty() || self.max_len.is_some() {
+        if self.secure || html_str.trim().is_empty() || self.active_budget(EditOrigin::User).is_some() {
             return self.paste(plain);
         }
         let mut frag = html::parse_html(html_str).rich();
@@ -618,7 +617,7 @@ impl TextEdit {
             let mut byte_map = vec![0usize; frag.text.len() + 1];
             for (i, ch) in frag.text.char_indices() {
                 byte_map[i] = clean.len();
-                if !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}') {
+                if !is_line_break(ch) {
                     clean.push(ch);
                 } else if ch == '\n' && !clean.ends_with(' ') && !clean.is_empty() {
                     clean.push(' ');
@@ -724,6 +723,15 @@ impl TextEdit {
         self.record_change_with_shifts(before, EditKind::Other, &shifts);
         EditOutcome::default()
     }
+}
+
+/// Whether Return on a block's empty line continues the block rather than ending it.
+///
+/// A list item, quote and code line all end their block there (the empty line becomes a
+/// paragraph, so Return twice ends a list). A code run alone keeps going, and only while its next
+/// line is code too, so the blank line that ends a code block leaves it.
+fn continues_on_empty_line(block: Block, next_is_code: bool) -> bool {
+    matches!(block, Block::Code) && next_is_code
 }
 
 #[cfg(test)]

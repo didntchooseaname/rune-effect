@@ -39,9 +39,16 @@ pub(crate) struct KeyInput {
 pub(crate) struct WheelInput {
     pub dx: f32,
     pub dy: f32,
-    /// Vertical wheel ticks (notches) for line-delta wheels, independent of OS scroll-lines
-    /// scaling; `None` for pixel-precise deltas or Shift-turned horizontal wheels.
+    /// Raw vertical wheel ticks (notches for line-delta wheels, page counts for browser
+    /// `DOM_DELTA_PAGE`), independent of OS scroll-lines scaling and preserved under Shift
+    /// re-routing and page-scroll modes; `None` for pixel-precise deltas.
     pub ticks: Option<f32>,
+    /// Pre-shift vertical delta in window points (before dividing by `rt.zoom()`) when Shift
+    /// re-routed a vertical wheel delta into `dx`; `None` when no Shift re-routing occurred.
+    pub unrouted_dy: Option<f32>,
+    /// Whether this input came from a page-granularity wheel event (Windows
+    /// `SPI_GETWHEELSCROLLLINES == WHEEL_PAGESCROLL` or browser `DOM_DELTA_PAGE`).
+    pub page: bool,
     pub mods: crate::Mods,
     pub phase: crate::GesturePhase,
     pub precise: bool,
@@ -135,6 +142,18 @@ pub(crate) fn mouse_button_action(
     }
 }
 
+/// Whether a `Ctrl` + primary press at view point `at` should be translated into a secondary
+/// press on this platform (`ctrl_click_is_secondary`), honoring [`crate::El::control_click_presses`].
+#[inline]
+pub(crate) fn is_control_click(
+    rt: &RuntimeCore,
+    at: Option<(f32, f32)>,
+    ctrl_held: bool,
+    ctrl_click_is_secondary: bool,
+) -> bool {
+    ctrl_click_is_secondary && ctrl_held && !at.is_some_and(|(x, y)| rt.control_click_presses_at(x, y))
+}
+
 /// Dispatches a host-neutral mouse button event through the runtime, returning the resolved
 /// [`ButtonAction`] so callers can run host-specific side effects.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -144,11 +163,16 @@ pub(crate) fn mouse_button_core(
     input: MouseButtonInput,
     control_click: &mut bool,
 ) -> ButtonAction {
+    let ctrl_click_is_secondary = if input.pressed && input.button == crate::PointerButton::Primary {
+        is_control_click(rt, Some((input.x, input.y)), input.mods.ctrl, input.ctrl_click_is_secondary)
+    } else {
+        input.ctrl_click_is_secondary
+    };
     let action = mouse_button_action(
         input.button,
         input.pressed,
         input.mods.ctrl,
-        input.ctrl_click_is_secondary,
+        ctrl_click_is_secondary,
         control_click,
     );
     match action {

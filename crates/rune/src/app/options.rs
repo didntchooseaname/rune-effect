@@ -571,6 +571,52 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Customizes the `wgpu::Limits` requested for GPU devices created from here on, process-wide
+    /// (see [`crate::set_gpu_limits`]).
+    ///
+    /// `modify(adapter, limits)` starts from Rune's baseline limits; results are clamped to
+    /// `[runes_own, adapter]` with feature-gated limits guarded by `required_features`. Restarts
+    /// or discards any prewarmed or parked device so windows and overlays get the new limits.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_limits(|adapter, limits| {
+    ///         limits.max_texture_array_layers = adapter.max_texture_array_layers;
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn gpu_limits(
+        self,
+        modify: impl Fn(&wgpu::Limits, &mut wgpu::Limits) + Send + Sync + 'static,
+    ) -> Self {
+        crate::render::set_gpu_limits(modify);
+        self
+    }
+
+    /// Sets the preferred GPU power class (`wgpu::PowerPreference`) for adapters chosen from now
+    /// on, process-wide (see [`crate::set_gpu_power_preference`]).
+    ///
+    /// Without a call (or with [`wgpu::PowerPreference::None`]), Rune keeps its default automatic
+    /// selection (compositor device, primary display GPU, then `LowPower` on native; browser
+    /// default on the web). Passing [`wgpu::PowerPreference::HighPerformance`] or
+    /// [`wgpu::PowerPreference::LowPower`] applies right after `WGPU_ADAPTER_NAME` and
+    /// `WGPU_POWER_PREF` so users can still override it, and restarts or discards any prewarmed or
+    /// parked device built under a different preference.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el, wgpu};
+    ///
+    /// App::new(AppSpec::new("CAD", (640.0, 480.0), || (), |_, _| el()))
+    ///     .gpu_power_preference(wgpu::PowerPreference::HighPerformance)
+    ///     .run();
+    /// ```
+    pub fn gpu_power_preference(self, preference: wgpu::PowerPreference) -> Self {
+        crate::render::set_gpu_power_preference(preference);
+        self
+    }
+
     /// Sets how many idle worker threads Rune's shared native task pool keeps alive indefinitely
     /// (default `2`).
     ///
@@ -605,9 +651,14 @@ impl<S: 'static> App<S> {
     /// Redo ⇧⌘Z, Cut, Copy, Paste, Select All) and Window › Minimize ⌘M and Close ⌘W, each
     /// sent to the first responder. AppKit windows in the process (an open panel, an updater)
     /// get their editing and close keys back. In a Rune window every one of these keys still
-    /// reaches text fields, `on_key` and shortcuts first, once, exactly as without the menu;
-    /// a ⌘W or ⌘M nothing takes then closes or minimizes a window that has that title-bar
-    /// button, as a click on it would (`on_close` and `keep_running` apply). No Quit item.
+    /// reaches focused [`El::on_physical_input`](crate::El::on_physical_input) handlers, text
+    /// fields, `on_key` and shortcuts first, once, exactly as without the menu; a ⌘W or ⌘M
+    /// nothing takes then closes or minimizes a window that has that title-bar button, as a
+    /// click on it would (`on_close` and `keep_running` apply). Elements that consume raw keys in
+    /// `on_physical_input` (VM consoles, terminals, remote desktops) can check
+    /// [`Tx::key_fallback`](crate::Tx::key_fallback) and return `false` when `Some(_)` so
+    /// handed-over Close/Minimize keys (including menu clicks and System Settings remaps) still
+    /// reach the window. No Quit item.
     /// Existing menus and custom `MenuItem`s are kept; items go into menus of the same title.
     /// Installed once per process when the first window of an app with it starts. A regular
     /// (non-accessory) app whose menu bar is still winit's default gets these items without
