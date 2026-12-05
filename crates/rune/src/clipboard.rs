@@ -14,12 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::OnceLock;
 use std::time::Duration;
-use crate::time::Instant;
+use crate::{machine::Seq, time::Instant, Waker};
 use zeroize::Zeroizing;
-use crate::machine::Seq;
 #[cfg(any(test, target_arch = "wasm32"))]
 use crate::Runtime;
-use crate::Waker;
 
 #[cfg(any(target_os = "android", test))]
 mod android;
@@ -32,6 +30,7 @@ mod ios;
 #[cfg(test)]
 mod ios_tests;
 mod memory;
+pub(crate) mod mime;
 mod offer;
 #[cfg(test)]
 mod offer_tests;
@@ -39,6 +38,7 @@ mod secret;
 #[cfg(test)]
 mod secret_tests;
 pub(crate) mod tx;
+pub(crate) mod uri_list;
 #[cfg(any(target_os = "windows", test))]
 mod windows;
 #[cfg(any(x11, test))]
@@ -58,8 +58,11 @@ mod web;
 pub(crate) mod web_file;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::tiff_to_png;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::decode_utf16_nul;
 pub use content::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, MAX_IMAGE_BYTES};
-pub(crate) use content::valid_image_size;
+#[cfg_attr(any(target_arch = "wasm32", target_os = "windows"), allow(unused_imports))]
+pub(crate) use content::{ReadForms, valid_image_size};
 pub use html::sanitize_html;
 pub use memory::{MemoryClipboard, memory};
 #[cfg(test)]
@@ -83,7 +86,7 @@ pub use web_file::{MAX_WEB_FILES, WebFile};
 use offer::LostNotice;
 use secret::{Alarm, Hold, HoldEffect, HoldEvent, Slot, Unwritten, step_hold};
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { rune_core::sync::lock_unpoisoned(m) }
 
 /// Monotonic generation and OS clipboard revision captured when a write was queued, so a slow
 /// background encode never overwrites a newer in-app or external-app clipboard write.
@@ -162,8 +165,12 @@ impl ClipboardWrite {
     pub(crate) fn pixels(pixels: crate::Pixels) -> Self {
         Self { image: Some(PendingImage::Pixels(pixels)), ..Self::new(ClipboardContent::default()) }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
     fn has_pending_image(&self) -> bool { self.image.is_some() }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    fn has_own_pills(&self) -> bool {
+        self.content.html().is_some_and(|h| h.contains("<span data-pill="))
+    }
     /// Copies mip-0 or straight RGBA bytes directly into a `Uint8Array` for off-main-thread
     /// un-premultiplication and PNG encoding in a Web Worker, avoiding per-pixel work on the UI thread.
     #[cfg(target_arch = "wasm32")]
@@ -324,6 +331,9 @@ enum Request {
     Shutdown,
     #[cfg(not(target_arch = "wasm32"))]
     Wake,
+    /// A focused Wayland write ran directly on winit's connection; drop any worker hold/lost notice.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    SupersedeWrite,
     Write(ClipboardWrite, Option<Notify>),
     #[cfg(not(target_arch = "wasm32"))]
     WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
@@ -524,6 +534,11 @@ pub(crate) fn shutdown() {
     native::shutdown();
 }
 
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+pub(crate) fn native_worker_started() -> bool {
+    native::worker_started()
+}
+
 trait Backend {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String>;
     fn write_offer(&mut self, offer: &ClipboardOffer, _secret: bool) -> Result<(), String> {
@@ -670,6 +685,12 @@ impl Core {
             Request::Shutdown => self.fire_active_lost(),
             #[cfg(not(target_arch = "wasm32"))]
             Request::Wake => {},
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            Request::SupersedeWrite => {
+                self.fire_active_lost();
+                self.apply(cb, HoldEvent::Lost);
+                self.own_pills = None;
+            }
         }
     }
 

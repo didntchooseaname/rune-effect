@@ -36,7 +36,7 @@ pub(in crate::runtime) enum Action {
     /// `El::on_visible`: the element came on screen or left it.
     Visible(String, bool),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
-    DoublePress(String, Option<PointerEvent>),
+    DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
     MiddlePress(String, Option<PointerEvent>),
     /// `El::on_any_press`: passive window-wide mouse button-down observer.
@@ -99,10 +99,12 @@ pub(in crate::runtime) enum Action {
     /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
     /// and the dialog's answer.
     FileDialog(u64, crate::file_dialog::DialogOutcome),
+    /// A `Tx::share` callback and what the share sheet answered.
+    Shared(crate::share::DoneFn, crate::ShareResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
-    /// A `Tx::capture_frame` or `Tx::capture_frame_rect` callback's id and captured pixels.
-    FrameCaptured(u64, Result<crate::FramePixels, crate::CaptureError>),
+    /// A `Tx::capture_frame*` callback's id and captured pixels.
+    FrameCaptured(u64, Result<crate::frame::capture::CapturedData, crate::CaptureError>),
     /// A `Tx::after_presented` or `OverlayHandle::after_presented` callback's id and outcome.
     AfterPresented(u64, crate::PresentedOutcome),
     /// A `Tx::capture_subtree` callback's id and the captured pixels or error.
@@ -134,12 +136,18 @@ pub(in crate::runtime) struct WheelRepost {
 
 impl RuntimeCore {
     /// Runs `action`'s handlers; debug builds warn when they block the main thread.
-    pub(in crate::runtime) fn run_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
+    pub(in crate::runtime) fn run_action(
+        &mut self,
+        app: &mut dyn AppDriver,
+        action: Action,
+        press_activation: Option<crate::PressActivation>,
+        tx: &mut Tx,
+    ) -> ActionResult {
         #[cfg(debug_assertions)]
         let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
-        let res = self.dispatch_action(app, action, tx);
+        let res = self.dispatch_action(app, action, press_activation, tx);
         if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
         if res.ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
@@ -169,11 +177,18 @@ impl RuntimeCore {
         }
     }
 
-    fn dispatch_action(&mut self, app: &mut dyn AppDriver, action: Action, tx: &mut Tx) -> ActionResult {
+    fn dispatch_action(
+        &mut self,
+        app: &mut dyn AppDriver,
+        action: Action,
+        press_activation: Option<crate::PressActivation>,
+        tx: &mut Tx,
+    ) -> ActionResult {
         // A caret key or a press reads the field's layout where it lands: a long paste's
         // paragraphs still waiting there are shaped first. Typing at the caret needs none.
         if !self.paint.text_rows.is_empty() && reads_text_layout(&action) { self.fill_text_near(); }
         let mut one = self.transaction(app);
+        one.press_activation = press_activation;
         // Debug builds name the element too, for the stale-view warning.
         #[cfg(debug_assertions)]
         let live_label = live_only_handler(&action).map(|h| match action_path(&action) {
@@ -342,9 +357,10 @@ impl RuntimeCore {
                 f(app.states(), one);
                 true
             }
-            Action::DoublePress(path, point) => {
+            Action::DoublePress(path, touch, point) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_double_press.clone()) else { return false };
                 log_event!(self, "double press {path}");
+                one.touch_tap = touch;
                 one.press_point = point;
                 f(app.states(), one);
                 true
@@ -396,9 +412,13 @@ impl RuntimeCore {
                 one.button = button;
                 one.drag_repeat = repeat;
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.drag_data() };
+                d.data_xy = if d.phase == Phase::Down { [0.0; 2] } else { self.pointer.drag_data_xy() };
+                d.data_rect = if d.phase == Phase::Down { [0.0; 4] } else { self.pointer.drag_data_rect() };
                 f(app.states(), &mut d, one);
                 self.pointer.set_drag_data(d.data);
-                if let Some(after) = one.drag_repeat_after.take() {
+                self.pointer.set_drag_data_xy(d.data_xy);
+                self.pointer.set_drag_data_rect(d.data_rect);
+                if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
                     self.arm_press_repeat(&path, after);
                 }
                 if d.phase != Phase::Move {
@@ -422,8 +442,12 @@ impl RuntimeCore {
                     one.commit = one.commit.instant();
                 }
                 d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.touch.edge_data };
+                d.data_xy = if d.phase == Phase::Down { [0.0; 2] } else { self.pointer.touch.edge_data_xy };
+                d.data_rect = if d.phase == Phase::Down { [0.0; 4] } else { self.pointer.touch.edge_data_rect };
                 f(app.states(), &mut d, one);
                 self.pointer.touch.edge_data = d.data;
+                self.pointer.touch.edge_data_xy = d.data_xy;
+                self.pointer.touch.edge_data_rect = d.data_rect;
                 if d.phase != Phase::Move {
                     log_event!(self, "edge drag {:?} {path}", d.phase);
                 }
@@ -525,6 +549,10 @@ impl RuntimeCore {
                     false
                 }
             }
+            Action::Shared(f, result) => {
+                f(app.states(), result, one);
+                true
+            }
             Action::UrlOpened(f, result) => {
                 f(app.states(), result, one);
                 true
@@ -564,7 +592,11 @@ impl RuntimeCore {
     }
 
     /// Queues capture `id`'s result for the next frame's action drain.
-    pub(crate) fn answer_frame_capture(&mut self, id: u64, result: Result<crate::FramePixels, crate::CaptureError>) {
+    pub(crate) fn answer_frame_capture(
+        &mut self,
+        id: u64,
+        result: Result<crate::frame::capture::CapturedData, crate::CaptureError>,
+    ) {
         self.frame.queue.push(Action::FrameCaptured(id, result));
     }
 
@@ -572,7 +604,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         id: u64,
-        result: Result<crate::FramePixels, crate::CaptureError>,
+        result: Result<crate::frame::capture::CapturedData, crate::CaptureError>,
         one: &mut Tx,
     ) -> bool {
         let Some(f) = self.host.frame_captures.take_callback(id) else { return false };

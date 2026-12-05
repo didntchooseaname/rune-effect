@@ -61,6 +61,7 @@ pub(crate) struct NodeCold {
     pub(super) matched_motion: Option<Box<rune_motion::Anim>>,
     pub(super) above: Option<crate::el::Anchor>,
     pub(super) above_boundary: Option<String>,
+    pub(super) span_y_of: Option<Rc<str>>,
     pub(super) resolved_anchor: Option<(crate::Side, crate::Align)>,
     pub(crate) scroll: Option<ScrollSpec>,
     pub(super) scroll_axes: crate::el::ScrollAxes,
@@ -94,6 +95,8 @@ pub(crate) struct NodeCold {
     pub(super) help_open: bool,
     /// `El::data`.
     pub(super) data: Vec<crate::el::data::ElData>,
+    /// `El::trailing_space_on_double_click`.
+    pub(in crate::runtime) trailing_space_on_double_click: Option<bool>,
     #[cfg(debug_assertions)]
     pub(super) scroll_source: Option<&'static std::panic::Location<'static>>,
 }
@@ -119,10 +122,10 @@ impl crate::cold::Empty for NodeCold {
         enter_in_instant: false,
         matched: None,
         matched_motion: None,
-        above: None, above_boundary: None, resolved_anchor: None,
+        above: None, above_boundary: None, span_y_of: None, resolved_anchor: None,
         scroll: None,
         scroll_axes: crate::el::ScrollAxes::Y,
-        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, drag_auto_scroll: None },
+        scroll_edges: crate::el::ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, drag_auto_scroll: None },
         wheel_scrolls: None,
         sticky: None,
         growth: None,
@@ -139,6 +142,7 @@ impl crate::cold::Empty for NodeCold {
         help_anchor: None,
         help_open: false,
         data: Vec::new(),
+        trailing_space_on_double_click: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
     };
@@ -385,6 +389,9 @@ pub(super) enum GlideTo {
     Bottom,
     /// An offset an app or a reveal asked for (`Tx::scroll_to`), while the content reaches it.
     Offset(f64),
+    /// Like [`Self::Offset`], but keeps a `stick_bottom` viewport detached if landing clamps to
+    /// the bottom (from a reveal composed with `Tx::release_stick_bottom`).
+    OffsetDetached(f64),
     /// The end a growth stack shrinks to under a reader who scrolled up (`ease_to_shrunk_end`),
     /// retargeted as its rows move.
     ShrunkEnd(f64),
@@ -395,7 +402,7 @@ impl GlideTo {
     pub(super) fn offset(self) -> Option<f64> {
         match self {
             GlideTo::Bottom => None,
-            GlideTo::Offset(to) | GlideTo::ShrunkEnd(to) => Some(to),
+            GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) => Some(to),
         }
     }
 }
@@ -467,7 +474,7 @@ pub(crate) struct AxisScroll {
 impl AxisScroll {
     /// How far left the content draws, in points: `offset`, or less it in a right-to-left
     /// viewport.
-    pub(super) fn shift(&self) -> f64 {
+    pub(in crate::runtime) fn shift(&self) -> f64 {
         match self.flow { crate::el::Flow::Ltr => self.offset, crate::el::Flow::Rtl => -self.offset }
     }
 

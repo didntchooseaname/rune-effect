@@ -41,6 +41,7 @@ pub(crate) struct PaintState {
     /// Current node painted a live animated icon (moving or waiting): prevents `PaintKeep` from
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     pub(super) node_animated_icon: bool,
+    pub(super) node_image: paint_keep::NodeImage,
     /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
     pub(in crate::runtime) caret_blink_seen: bool,
     /// Last `step_motion` wrote a changed rect to a bound `El::drawn_rect_into` live value.
@@ -182,6 +183,7 @@ impl PaintState {
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
+            node_image: paint_keep::NodeImage::None,
             caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,
@@ -349,7 +351,7 @@ impl PaintState {
         changed
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     #[inline]
     pub(crate) fn native_materials(&self) -> bool {
         self.native_materials
@@ -391,6 +393,15 @@ impl PaintState {
         {
             0
         }
+    }
+
+    pub(in crate::runtime) fn reset_keep_frame_counts(&mut self) {
+        self.keep.frame_hits = 0;
+        self.keep.frame_misses = 0;
+    }
+
+    pub(in crate::runtime) fn keep_frame_counts(&self) -> (u32, u32) {
+        (self.keep.frame_hits, self.keep.frame_misses)
     }
 
     #[cfg(test)]

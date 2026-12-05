@@ -1,6 +1,8 @@
 //! Virtual-row text selection: pinned ends, identity-based endpoints, and pruning.
 #[path = "selection_collect.rs"]
 mod collect;
+#[path = "document_copy.rs"]
+mod document_copy;
 
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -142,7 +144,7 @@ fn walk_row_el<'a>(
             order_in_row: *order_in_row,
             rel_path: rel_path.to_owned(),
             path: path.to_owned(),
-            key: el.key.clone(),
+            key: el.key.to_string_opt(),
             group_path: group.map(str::to_owned),
             spec,
             tab_before: false,
@@ -241,7 +243,7 @@ impl RuntimeCore {
         match end {
             EndRef::Offscreen(vi, ti) => {
                 let t = self.offscreen_text(vi, ti);
-                let list_node = self.live(&t.list_path).unwrap_or(0);
+                let list_node = self.selection_live(&t.list_path).unwrap_or(0);
                 let row_index = self.commit.virtuals.get(&t.list_path)
                     .and_then(|v| v.index_of(&t.row_key))
                     .unwrap_or(t.row_index);
@@ -376,6 +378,7 @@ impl RuntimeCore {
             self.edit.selectable.mounted_between.clear();
             for v in self.commit.virtuals.values_mut() {
                 v.selection.pins.sync(PinsEvent::Clear);
+                v.retain_row_reads();
             }
             return;
         };
@@ -395,6 +398,7 @@ impl RuntimeCore {
             let anchor = a_end.as_ref().filter(|a| &a.list_path == list_path).map(|a| a.row_key.as_str());
             let focus = f_end.as_ref().filter(|f| &f.list_path == list_path).map(|f| f.row_key.as_str());
             v.selection.pins.sync(PinsEvent::Select { anchor, focus });
+            v.retain_row_reads();
         }
     }
 
@@ -463,6 +467,9 @@ impl RuntimeCore {
             if let Some(v) = self.commit.virtuals.get(&list_path) && r1 < v.keys.len() {
                 v.keys[r0..=r1].hash(&mut hasher);
             }
+            if let Some(rev) = self.virtual_document_copy_revision_for(first, last) {
+                (true, rev).hash(&mut hasher);
+            }
             return hasher.finish();
         }
         match (first, last) {
@@ -504,8 +511,9 @@ impl RuntimeCore {
             && let Some(v) = self.commit.virtuals.get(&list_path)
         {
             let range = v.range.clone();
-            let keys: Vec<String> = ((r0 + 1)..r1)
-                .filter(|r| range.contains(r))
+            let start = r0.saturating_add(1).max(range.start);
+            let end = r1.min(range.end);
+            let keys: Vec<String> = (start..end)
                 .filter_map(|r| v.keys.get(r).cloned())
                 .collect();
             for key in keys {
@@ -529,8 +537,9 @@ impl RuntimeCore {
             && let Some(v) = self.commit.virtuals.get(&list_path)
         {
             let range = v.range.clone();
-            let keys: Vec<String> = ((r0 + 1)..r1)
-                .filter(|r| range.contains(r))
+            let start = r0.saturating_add(1).max(range.start);
+            let end = r1.min(range.end);
+            let keys: Vec<String> = (start..end)
                 .filter_map(|r| v.keys.get(r).cloned())
                 .collect();
             for key in keys {
@@ -670,3 +679,7 @@ impl RuntimeCore {
         self.select_step(phase::Event::Select(sel));
     }
 }
+
+#[cfg(test)]
+#[path = "dependency_tests.rs"]
+mod dependency_tests;

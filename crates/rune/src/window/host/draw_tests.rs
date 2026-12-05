@@ -99,7 +99,7 @@ impl MockWindowFrame {
             on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-            turn_scope: None,
+            turn_scope: None, turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -322,7 +322,7 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -692,7 +692,7 @@ fn window_app_forwards_release_compositor_gpu() {
         on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -797,7 +797,7 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
         on_open_args: None,
         on_spotlight_open: None,
         on_geometry: None, on_placement: None,
-        turn_scope: None,
+        turn_scope: None, turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
@@ -963,4 +963,25 @@ fn window_frame_acquire_skips_minimized_syncs_stale_size_and_resumes_cleanly_on_
     assert_eq!(host_step::run(&mut host), Outcome::Missed);
     assert!(!host.inner.surface_ok);
     assert_eq!((host.configure_calls, host.acquire_calls), (2, 2));
+}
+
+#[test]
+fn quiet_adjusted_timing_excludes_display_link_and_acquire_waits() {
+    use std::time::Duration;
+    let t0 = crate::time::now();
+    // Step took 0.5 ms, then DisplayLink + Acquire waited 12 ms, post-acquire sync took 0.1 ms,
+    // and GPU encode finished 1.0 ms later.
+    let quiet = Duration::from_micros(500);
+    let post_acquire = t0 + Duration::from_micros(12_500);
+    let sync_at = post_acquire + Duration::from_micros(100);
+    let encoded = sync_at + Duration::from_millis(1);
+    let (update_ms, started) = super::quiet_adjusted_timing(post_acquire, sync_at, Some(quiet));
+    let encode_ms = (encoded.saturating_duration_since(started).as_secs_f64() * 1000.0 - update_ms).max(0.0);
+    assert!((update_ms - 0.6).abs() < 1e-6, "update_ms={update_ms}");
+    assert!((encode_ms - 1.0).abs() < 1e-6, "encode_ms={encode_ms}");
+
+    // Normal Gate::Draw frame leaves post_acquire untouched.
+    let (plain_update, plain_started) = super::quiet_adjusted_timing(post_acquire, sync_at, None);
+    assert!((plain_update - 0.1).abs() < 1e-6);
+    assert_eq!(plain_started, post_acquire);
 }

@@ -39,6 +39,18 @@ pub struct Placed {
     pub rect: [u32; 4],
     pub page: usize,
     pub premultiplied: bool,
+    pub gamut: crate::ColorGamut,
+}
+
+/// Confirmed placement of a still image in [`ImageAtlas`], passed back to [`ImageAtlas::can_hold`]
+/// or [`ImageAtlas::hold_all`] so paint keep can reuse an image instance without re-placing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Held {
+    id: u64,
+    level: usize,
+    generation: u64,
+    limit: u32,
+    placed: Placed,
 }
 
 /// Whether `ImageAtlas` retains a full-page CPU copy (`ImagePage::data`) beside GPU textures.
@@ -56,7 +68,7 @@ pub enum Backing {
 struct AnimTrack {
     start: f64,
     #[cfg(not(target_arch = "wasm32"))]
-    stream: Option<std::sync::Weak<crate::animated::StreamMotion>>,
+    stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
 }
 
 impl AnimTrack {
@@ -64,13 +76,15 @@ impl AnimTrack {
         Self {
             start,
             #[cfg(not(target_arch = "wasm32"))]
-            stream: _motion.stream_weak(),
+            stream: _motion.stream_id().zip(_motion.stream_weak()),
         }
     }
 
     fn trim(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(stream) = self.stream.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some((_, stream)) = &self.stream
+            && let Some(stream) = stream.upgrade()
+        {
             stream.trim();
         }
     }
@@ -129,6 +143,19 @@ impl ImageAtlas {
         now: Option<f64>,
         filter: ImageFilter,
     ) -> Option<(Placed, Option<f64>)> {
+        self.place_at_inner(pixels, drawn, now, filter, |_| {}).map(|(p, next, _)| (p, next))
+    }
+
+    /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
+    /// animations) so paint keep can verify and touch the slot without re-placing.
+    #[doc(hidden)]
+    pub fn place_at_filtered_held(
+        &mut self,
+        pixels: &Pixels,
+        drawn: [f32; 2],
+        now: Option<f64>,
+        filter: ImageFilter,
+    ) -> Option<(Placed, Option<f64>, Option<Held>)> {
         self.place_at_inner(pixels, drawn, now, filter, |_| {})
     }
 
@@ -140,7 +167,7 @@ impl ImageAtlas {
         now: Option<f64>,
         on_copy_row: impl FnMut(usize),
     ) -> Option<(Placed, Option<f64>)> {
-        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, on_copy_row)
+        self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, on_copy_row).map(|(p, next, _)| (p, next))
     }
 
     fn place_at_inner(
@@ -150,63 +177,78 @@ impl ImageAtlas {
         now: Option<f64>,
         filter: ImageFilter,
         mut on_copy_row: impl FnMut(usize),
-    ) -> Option<(Placed, Option<f64>)> {
+    ) -> Option<(Placed, Option<f64>, Option<Held>)> {
+        let existing_slot = self.slots.get(&(pixels.id, 0))
+            .filter(|s| !s.relocate && s.generation != 0)
+            .map(|s| (s.w, s.h, s.generation));
         #[cfg(test)]
         let lock_start = rune_core::time::now();
-        let (frame_w, frame_h, generation, data) = {
+        let (frame_w, frame_h, generation, data, dirty_rects) = {
             let frame = pixels.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             if frame.width == 0 || frame.height == 0 || frame.width > crate::MAX_SIDE || frame.height > crate::MAX_SIDE {
                 #[cfg(test)]
                 { self.last_lock_hold = lock_start.elapsed(); }
                 return None;
             }
-            (frame.width, frame.height, frame.generation, frame.data.clone())
+            let dirty_rects = match (&frame.data, existing_slot) {
+                (FrameData::Rgba(..), Some((sw, sh, sgen)))
+                    if sw == frame.width && sh == frame.height && sgen != frame.generation =>
+                {
+                    frame.dirty.rects_since(sgen, frame.width, frame.height)
+                }
+                _ => None,
+            };
+            (frame.width, frame.height, frame.generation, frame.data.clone(), dirty_rects)
         };
         #[cfg(test)]
         { self.last_lock_hold = lock_start.elapsed(); }
+        let limit = max_side();
         let (mut w, mut h) = (frame_w, frame_h);
         let mut level = 0;
         let mut shown = 0;
         let mut next = None;
+        let mut animated = false;
         let mut stream_frame: Option<Arc<Vec<crate::Mip>>> = None;
         let premultiplied = matches!(data, FrameData::Mips(_));
+        let gamut = data.gamut();
         let bytes: &[u8] = match &data {
             FrameData::Mips(decoded) => {
-                let mips: &[crate::Mip] = match (&decoded.motion, now) {
-                    (Some(motion), Some(now)) => {
+                animated = decoded.motion.is_some();
+                let mips: &[crate::Mip] = match (&decoded.motion, &pixels.control, now) {
+                    (Some(motion), Some(control), now) => {
+                        if motion.is_stream_backed() {
+                            self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now.unwrap_or(0.0), motion));
+                        }
+                        let target_level = crate::mips::pick_mip_level(&decoded.mips, drawn, filter, limit);
+                        let (mw, mh) = (decoded.mips[target_level].width, decoded.mips[target_level].height);
+                        let existing = self.slots.get(&(pixels.id, target_level))
+                            .filter(|s| s.generation == generation && s.w == mw && s.h == mh && !s.relocate)
+                            .map(|s| s.frame);
+                        let (i, change, streamed) = control.select_for_atlas(motion, now, existing, &pixels.source);
+                        (shown, next) = (i, change);
+                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                        else if existing == Some(i) { &decoded.mips[..] }
+                        else { motion.eager_frame(&decoded.mips, i) }
+                    }
+                    (Some(motion), None, Some(now)) => {
                         let start = self.starts.entry(pixels.id).or_insert_with(|| AnimTrack::new(now, motion)).start;
                         let (i, change, streamed) = motion.select(now - start);
                         (shown, next) = (i, change.map(|t| start + t));
-                        if let Some(arc) = streamed {
-                            stream_frame.insert(arc).as_slice()
-                        } else {
-                            motion.eager_frame(&decoded.mips, i)
-                        }
+                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                        else { motion.eager_frame(&decoded.mips, i) }
                     }
                     _ => &decoded.mips[..],
                 };
-                // Choose the smallest prefiltered level that still covers both device-pixel axes
-                // when linearly filtered. Nearest-neighbour requests mip 0 so downsampled linear
-                // mips never blur hard pixel edges. No mip construction happens on the render thread.
-                if filter == ImageFilter::Linear {
-                    while let Some(next) = mips.get(level + 1) {
-                        if (next.width as f32) < drawn[0].clamp(1.0, frame_w as f32)
-                            || (next.height as f32) < drawn[1].clamp(1.0, frame_h as f32) { break; }
-                        level += 1;
-                    }
-                }
-                // A level past the GPU's largest texture can't go up: draw from the largest that fits.
-                let limit = max_side();
-                while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() { level += 1; }
+                level = crate::mips::pick_mip_level(mips, drawn, filter, limit);
                 let mip = &mips[level];
                 (w, h) = (mip.width, mip.height);
                 &mip.pixels
             }
-            FrameData::Rgba(rgba) => rgba,
-            FrameData::SharedRgba(rgba) => rgba,
+            FrameData::Rgba(rgba, _) => rgba,
+            FrameData::SharedRgba(rgba, _) => rgba,
             FrameData::Empty => return None,
         };
-        if w > max_side() || h > max_side() { return None; }
+        if w > limit || h > limit { return None; }
         let key = (pixels.id, level);
         if self.slots.get(&key).is_some_and(|s| s.w != w || s.h != h)
             && let Some(old) = self.slots.remove(&mut self.pages, &key)
@@ -243,18 +285,38 @@ impl ImageAtlas {
         slot.last_frame = self.frame;
         self.pages[slot.page].touched = true;
         if slot.generation != generation || slot.frame != shown {
+            let prev_gen = slot.generation;
             slot.generation = generation;
             slot.frame = shown;
             #[cfg(debug_assertions)]
             { self.copies += 1; }
+            let partial = dirty_rects.filter(|_| level == 0 && shown == 0 && prev_gen != 0);
             let page = &mut self.pages[slot.page];
             if !page.data.is_empty() {
-                let row = (page.width * 4) as usize;
-                for line in 0..h as usize {
-                    let dst = (slot.y as usize + line) * row + slot.x as usize * 4;
-                    let src = line * w as usize * 4;
-                    page.data[dst..dst + w as usize * 4].copy_from_slice(&bytes[src..src + w as usize * 4]);
-                    on_copy_row(line);
+                if let Some(rects) = partial {
+                    for r in rects {
+                        page.copy_subrect_cpu(slot.x, slot.y, w, r, bytes, &mut on_copy_row);
+                    }
+                } else {
+                    page.copy_subrect_cpu(slot.x, slot.y, w, [0, 0, w, h], bytes, &mut on_copy_row);
+                }
+            } else if let Some(rects) = partial {
+                for r in rects {
+                    let [rx, ry, rw, rh] = r;
+                    let patch = crate::pixels::extract_subrect(bytes, w, r);
+                    page.queue_pending(crate::shelf::PendingWrite {
+                        x: slot.x + rx,
+                        y: slot.y + ry,
+                        w: rw,
+                        h: rh,
+                        slot_x: slot.x,
+                        slot_y: slot.y,
+                        slot_w: slot.w,
+                        level: 0,
+                        frame: 0,
+                        data: crate::shelf::PendingData::Patch(patch),
+                    });
+                    page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -272,15 +334,58 @@ impl ImageAtlas {
                     y: slot.y,
                     w,
                     h,
+                    slot_x: slot.x,
+                    slot_y: slot.y,
+                    slot_w: slot.w,
                     level,
                     frame: shown,
                     data: pending_data,
                 });
+                page.mark_dirty_rows(slot.y, slot.y + h);
             }
-            let (y0, y1) = (slot.y, slot.y + h);
-            page.dirty = Some(page.dirty.map_or((y0, y1), |(a, b)| (a.min(y0), b.max(y1))));
         }
-        Some((Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied }, next))
+        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut };
+        let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
+        Some((placed, next, held))
+    }
+
+    /// Whether placing the still image `held` describes would yield the same placement without
+    /// copying or relocating, without touching the slot.
+    #[doc(hidden)]
+    pub fn can_hold(&self, held: &Held) -> bool {
+        if max_side() != held.limit { return false; }
+        let Some(slot) = self.slots.get(&(held.id, held.level)) else { return false; };
+        slot.page == held.placed.page
+            && [slot.x, slot.y, slot.w, slot.h] == held.placed.rect
+            && slot.generation == held.generation
+            && slot.frame == 0
+            && !slot.relocate
+            && slot.live.upgrade().is_some_and(|i| i.generation.load(Ordering::Acquire) == held.generation)
+    }
+
+    /// Confirms `held` still sits unchanged in the atlas and marks its slot and page used this frame.
+    #[doc(hidden)]
+    pub fn hold(&mut self, held: &Held) -> bool {
+        if !self.can_hold(held) { return false; }
+        let Some(slot) = self.slots.get_mut(&(held.id, held.level)) else { return false; };
+        slot.touched = true;
+        slot.last_frame = self.frame;
+        self.pages[slot.page].touched = true;
+        true
+    }
+
+    /// Confirms every still image in `held` and marks all used this frame, or touches none if any fails.
+    #[doc(hidden)]
+    pub fn hold_all(&mut self, held: &[Held]) -> bool {
+        if !held.iter().all(|h| self.can_hold(h)) { return false; }
+        for h in held {
+            if let Some(slot) = self.slots.get_mut(&(h.id, h.level)) {
+                slot.touched = true;
+                slot.last_frame = self.frame;
+                self.pages[slot.page].touched = true;
+            }
+        }
+        true
     }
 
     /// Whether the atlas currently holds a slot for `pixels` at mip `level`.
@@ -367,9 +472,18 @@ impl ImageAtlas {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
         let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let live_streams: HashSet<u64> = self.starts.iter()
+            .filter(|(id, _)| held.contains(id))
+            .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
+            .collect();
         self.starts.retain(|id, track| {
             let keep = held.contains(id);
-            if !keep { track.trim(); }
+            #[cfg(not(target_arch = "wasm32"))]
+            let shared = track.stream.as_ref().is_some_and(|(sid, _)| live_streams.contains(sid));
+            #[cfg(target_arch = "wasm32")]
+            let shared = false;
+            if !keep && !shared { track.trim(); }
             keep
         });
     }
@@ -496,7 +610,7 @@ impl ImageAtlas {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
                     continue;
                 }
-                if pending.iter().any(|p| p.x == slot.x && p.y == slot.y && p.w == slot.w && p.h == slot.h) {
+                if pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
                     continue;
                 }
                 let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
@@ -504,6 +618,12 @@ impl ImageAtlas {
             }
         }
         for p in &pending {
+            if need_full
+                && p.data.is_patch()
+                && !pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
+            {
+                continue;
+            }
             if p.x + p.w <= page_w && p.y + p.h <= page_h
                 && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
             {
@@ -533,12 +653,17 @@ impl ImageAtlas {
             if slot.page != index || slot.x + slot.w > page.width || slot.y + slot.h > page.height {
                 continue;
             }
-            if page.pending.iter().any(|p| p.x == slot.x && p.y == slot.y && p.w == slot.w && p.h == slot.h) {
+            if page.pending.iter().any(|p| p.is_full_slot(slot.x, slot.y, slot.w, slot.h)) {
                 continue;
             }
             self.with_live_slot_bytes(slot, level, |bytes| blit(&mut out, slot.x, slot.y, slot.w, slot.h, bytes));
         }
         for p in &page.pending {
+            if p.data.is_patch()
+                && !page.pending.iter().any(|q| !q.data.is_patch() && q.same_slot(p.slot_x, p.slot_y, p.slot_w))
+            {
+                continue;
+            }
             if p.x + p.w <= page.width && p.y + p.h <= page.height
                 && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
             {
@@ -582,13 +707,13 @@ impl ImageAtlas {
         }
         match &data {
             FrameData::Empty => None,
-            FrameData::Rgba(rgba) => {
+            FrameData::Rgba(rgba, _) => {
                 if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
                     f(rgba.as_slice());
                 }
                 None
             }
-            FrameData::SharedRgba(rgba) => {
+            FrameData::SharedRgba(rgba, _) => {
                 if frame_w == slot.w && frame_h == slot.h && rgba.len() == need {
                     f(rgba.as_ref());
                 }

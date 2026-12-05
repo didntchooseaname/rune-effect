@@ -18,14 +18,19 @@ use std::sync::Weak;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 use image::{AnimationDecoder, ImageDecoder};
 
+pub(crate) mod control;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod control_tests;
 pub(crate) mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod stream;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 pub(crate) mod web;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+
+pub use control::AnimationControl;
 
 use super::{Decoded, ImageError, ImageLimits, Mip};
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
@@ -172,6 +177,61 @@ impl Motion {
         }
     }
 
+    /// Cumulative end timestamps in seconds for currently valid frames.
+    pub(crate) fn effective_ends(&self) -> &[f64] {
+        match self {
+            Motion::Eager(m) => &m.ends,
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.effective_ends(),
+        }
+    }
+
+    /// Selects an explicit frame index for a controlled view. Returns `(index, mips, exact)`.
+    pub(crate) fn select_controlled(
+        &self,
+        target: usize,
+        _prefetch: Option<usize>,
+        _wake_source: &Arc<rune_core::live::Source>,
+    ) -> (usize, Option<Arc<Vec<Mip>>>, bool) {
+        match self {
+            Motion::Eager(m) => (target.min(m.ends.len().saturating_sub(1)), None, true),
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.select_target(target, _prefetch, _wake_source),
+        }
+    }
+
+    /// Requests silent background prefetch on a streamed animation without altering `shown`.
+    pub(crate) fn prefetch_stream(&self, _next_frame: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Motion::Stream(s) = self {
+            s.prefetch(_next_frame);
+        }
+    }
+
+    /// Whether this animation is backed by a bounded `StreamMotion`.
+    pub(crate) fn is_stream_backed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { matches!(self, Motion::Stream(_)) }
+        #[cfg(target_arch = "wasm32")]
+        { false }
+    }
+
+    /// Extracts frame `index` as straight-alpha RGBA8 in the animation's native colour gamut.
+    pub(crate) fn frame_rgba(&self, first: &[Mip], index: usize) -> Option<(u32, u32, Vec<u8>)> {
+        if index == 0 {
+            let mip = first.first()?;
+            return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
+        }
+        match self {
+            Motion::Eager(m) => {
+                let mip = m.frames.get(index - 1)?.first()?;
+                Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Motion::Stream(s) => s.decode_frame_rgba(index),
+        }
+    }
+
     pub(crate) fn attach_source(&self, _source: &Arc<rune_core::live::Source>) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Motion::Stream(s) = self {
@@ -179,10 +239,25 @@ impl Motion {
         }
     }
 
+    pub(crate) fn attach_extra_source(&self, _source: &Arc<rune_core::live::Source>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Motion::Stream(s) = self {
+            s.attach_extra_source(_source);
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_stream(&self) {
         if let Motion::Stream(s) = self {
-            s.notify();
+            s.notify_all();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn stream_id(&self) -> Option<u64> {
+        match self {
+            Motion::Eager(_) => None,
+            Motion::Stream(s) => Some(s.id()),
         }
     }
 
@@ -400,7 +475,31 @@ pub(super) fn decode_with_limits(
             (w, h)
         }
     };
-    let transform = icc_profile.as_deref().and_then(icc::Transform::to_srgb);
+    let cicp = if kind == Kind::Png { icc::png_cicp_gamut(bytes) } else { None };
+    let (gamut, transform) = match icc::classify_rgba(icc_profile.as_deref(), cicp) {
+        icc::RgbaColorAction::Keep(gamut) => (gamut, None),
+        icc::RgbaColorAction::Convert(t) => (crate::ColorGamut::Srgb, Some(t)),
+    };
+    if limits.first_frame_only() {
+        if !alive() { return AnimatedDecode::Cancelled; }
+        let first = match frames.next() {
+            Some(Ok(frame)) => {
+                if !alive() { return AnimatedDecode::Cancelled; }
+                match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px, limits) {
+                    Ok(mips) => mips,
+                    Err(e) => return AnimatedDecode::Done(Err(e)),
+                }
+            }
+            Some(Err(e)) => return AnimatedDecode::Done(Err(error(e))),
+            None => return AnimatedDecode::NotAnimated,
+        };
+        return AnimatedDecode::Done(Ok(Decoded {
+            mips: first,
+            motion: None,
+            intrinsic: None,
+            gamut,
+        }));
+    }
     let per_frame = eager_frame_bytes(out_w, out_h);
     let cap = BUDGET.min(limits.max_alloc());
     let stream_threshold = limits.stream_animations_over().map(|t| t.min(cap));
@@ -436,6 +535,7 @@ pub(super) fn decode_with_limits(
                 mips: first,
                 motion: Some(Box::new(Motion::Stream(stream))),
                 intrinsic: None,
+                gamut,
             }));
         }
     }
@@ -475,9 +575,10 @@ pub(super) fn decode_with_limits(
                     mips: first,
                     motion: Some(Box::new(Motion::Stream(stream))),
                     intrinsic: None,
+                    gamut,
                 }));
             }
-            return AnimatedDecode::Done(still(chains));
+            return AnimatedDecode::Done(still(chains, gamut));
         }
         let (numer, denom) = frame.delay().numer_denom_ms();
         let ms = f64::from(numer) / f64::from(denom.max(1));
@@ -492,7 +593,7 @@ pub(super) fn decode_with_limits(
         return if chains.is_empty() {
             AnimatedDecode::NotAnimated
         } else {
-            AnimatedDecode::Done(still(chains))
+            AnimatedDecode::Done(still(chains, gamut))
         };
     }
     let mut chains = chains.into_iter();
@@ -501,14 +602,15 @@ pub(super) fn decode_with_limits(
         mips: first,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, plays))),
         intrinsic: None,
+        gamut,
     }))
 }
 
 /// The first frame alone, for an animation too large to hold.
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
-fn still(chains: Vec<Vec<Mip>>) -> Result<Decoded, ImageError> {
+fn still(chains: Vec<Vec<Mip>>, gamut: crate::ColorGamut) -> Result<Decoded, ImageError> {
     let first = chains.into_iter().next().ok_or_else(|| ImageError("animation has no frames".into()))?;
-    Ok(Decoded { mips: first, motion: None, intrinsic: None })
+    Ok(Decoded { mips: first, motion: None, intrinsic: None, gamut })
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]

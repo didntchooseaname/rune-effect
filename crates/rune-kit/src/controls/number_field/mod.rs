@@ -21,6 +21,7 @@ pub use self::scrub::ScrubPhase;
 use self::spec::{Spec, format_number, normalize_zero};
 use self::wiring::Wiring;
 use crate::controls::text_input::{field_shell, kit_rich_style, name_field};
+use crate::controls::time_field::field_look_setters;
 use crate::{Kit, State, glyphs};
 
 /// State for an editable [`NumberField`]: owns the [`TextEdit`] buffer alongside the last
@@ -161,6 +162,7 @@ pub struct NumberField {
     plain: bool,
     invalid: bool,
     read_only: bool,
+    autofocus: bool,
     caret_color: Option<Color>,
     caret_blink: Option<bool>,
     selection_color: Option<Color>,
@@ -204,6 +206,7 @@ impl NumberField {
             plain: false,
             invalid: false,
             read_only: false,
+            autofocus: false,
             caret_color: None,
             caret_blink: None,
             selection_color: None,
@@ -333,60 +336,7 @@ impl NumberField {
         self
     }
 
-    /// Accessible name for assistive technology (not drawn; wrap in [`crate::Field`] for a visible label).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Accessible description for assistive technology (not drawn).
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Uses the large field height (`FieldMetrics::large_height`, 32 pt by default).
-    pub fn large(mut self) -> Self {
-        self.large = true;
-        self
-    }
-
-    /// Overrides the editor text style (defaults to `k.ty.ui_compact`).
-    pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = Some(style);
-        self
-    }
-
-    /// Overrides the box height in points (clamped to at least the text style's line height).
-    pub fn height(mut self, points: f32) -> Self {
-        self.height = Some(points.max(1.0));
-        self
-    }
-
-    /// Width in points (default `Some(160.0)`); pass `None` to fill the parent (such as a [`crate::Field`]).
-    pub fn width(mut self, width: Option<f32>) -> Self {
-        self.width = width;
-        self
-    }
-
-    /// Borderless appearance with no fill, shadow, hover tint, or focus outline (matching [`crate::TextInput::plain`]).
-    pub fn plain(mut self) -> Self {
-        self.plain = true;
-        self
-    }
-
-    /// Marks the field invalid in addition to internal draft validation errors.
-    pub fn invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
-        self
-    }
-
-    /// Keeps focus, caret, selection, and Copy while refusing typing, stepping, stepper buttons,
-    /// and assistive `SetValue`.
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
+    field_look_setters!(label, description, large, text_style, height, width, plain, invalid, read_only);
 
     /// Overrides the insertion caret colour, keeping the kit's selection highlight
     /// ([`El::caret_color`](rune::El::caret_color)). Defaults to the field's text colour.
@@ -414,6 +364,14 @@ impl NumberField {
     /// [`Self::selection_color`].
     pub fn selection_style(mut self, style: SelectionStyle) -> Self {
         self.selection_style = Some(style);
+        self
+    }
+
+    /// Mark the inner editor as the control an enclosing [`El::modal`](rune::El::modal) (or
+    /// popover under [`Cx::focus_into_popovers`](rune::Cx::focus_into_popovers)) focuses when it
+    /// opens ([`El::autofocus`](rune::El::autofocus)).
+    pub fn autofocus(mut self) -> Self {
+        self.autofocus = true;
         self
     }
 
@@ -531,6 +489,9 @@ impl NumberField {
         }
         if let Some(sel_style) = self.selection_style {
             field = field.selection_style(sel_style);
+        }
+        if self.autofocus {
+            field = field.autofocus();
         }
         field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
             .invalid(show_invalid)

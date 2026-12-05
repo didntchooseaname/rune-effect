@@ -31,7 +31,7 @@ fn build_indexed_row(
     key_warnings: &mut Option<Vec<String>>,
 ) -> El {
     let tag = crate::memo::virtual_row_tag(path, key);
-    let mut row = crate::memo::in_virtual_row(tag, || (rows.build)(state, i)).key(key.to_owned());
+    let mut row = crate::memo::in_virtual_row(tag, || rows.build_row(state, i)).key(key.to_owned());
     if crate::input::key_diagnostics::clean(&row) {
         return row;
     }
@@ -112,7 +112,7 @@ impl Measurement<'_> {
             let horizontal = v.horizontal;
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
             let old_scroll = self.scrolls.get(&scroll_id);
-            let held = if horizontal { false } else { old_scroll.map_or(sticky, |s| s.pinned()) };
+            let held = !horizontal && sticky && old_scroll.map_or(true, |s| s.pinned());
             let offset = if horizontal { old_scroll.map_or(0.0, |s| s.x.offset as f32) } else { old_scroll.map_or(0.0, |s| s.offset as f32) };
             v.viewport = if horizontal { self.nodes[scroll_idx].local.w } else { self.nodes[scroll_idx].local.h };
             let (mut offset, pinned) = v.locate(offset, held);
@@ -120,8 +120,8 @@ impl Measurement<'_> {
             let owned = self.scroll_requests.owns(&v.scroll_path);
             let delta = if held || owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
-            if let Some(st) = self.scrolls.get_mut(&scroll_id) && !held && !owned {
-                if horizontal { st.shift_anchor_x(delta); } else { st.shift_anchor(delta); }
+            if !held && !owned {
+                scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta);
             }
             let shown = std::mem::take(&mut v.shown);
             v.select(offset, pinned, Some(&shown));
@@ -153,6 +153,8 @@ impl Measurement<'_> {
                 .filter_map(|key| v.index_of(key))
                 .filter(|&i| !v.is_mounted(i))
                 .collect();
+
+            rows.retain_rows(|i| v.is_mounted(i) || focused == Some(i) || pinned_rows.contains(&i));
 
             let unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
                 && focused.is_none()
@@ -299,6 +301,7 @@ impl Measurement<'_> {
             self.system_accent,
             self.system_reduced_motion,
             self.system_reduced_transparency,
+            self.system_increased_contrast,
             self.languages_gen,
             crate::theme::blends_srgb(),
             self.memo_chrome_bits(),
@@ -482,7 +485,7 @@ impl Measurement<'_> {
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root_id, nodes, &reused);
-        if self.measure_virtuals(&nodes, false) {
+        if self.measure_virtuals(&nodes, false, None) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, &[]);
             nodes.clear();
             *self.spare_nodes = nodes;

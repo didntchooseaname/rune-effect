@@ -1,10 +1,10 @@
-//! Spinner, Loader, Progress and ProgressCircle (`@opencode/ui` components/spinner,
-//! feedback/loader, components/progress, feedback/progress-circle).
+//! Spinner, Loader, Progress, ProgressCircle and Skeleton (`@opencode/ui` components/spinner,
+//! feedback/loader, components/progress, feedback/progress-circle, plus loading skeletons).
 //!
-//! Renderer-owned loops cool through presence on removal; the spinner's run on the wall clock,
-//! so every spinner on screen keeps one phase.
+//! Renderer-owned loops cool through presence on removal; the spinner's and skeleton's run on the
+//! wall clock, so every instance on screen keeps one phase.
 
-use rune::{Color, El, Icon, col, el, icon, row, spacer, text};
+use rune::{Color, Cycle, El, Icon, col, el, icon, row, spacer, text};
 
 use crate::Kit;
 
@@ -73,17 +73,28 @@ static ARC: Icon = Icon {
     body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
 };
 
+const LOADER_DEFAULT_PERIOD: f64 = 0.9;
+
 /// The v2 loader, for loading that isn't AI activity (`Loader`): a 2-unit ring at 0.2 with a
-/// third of it, round-capped from 12 o'clock, turning once every 900 ms; it stops at 12 o'clock
-/// under reduced motion. 16 points by default, in `icon_muted`.
+/// third of it, round-capped from 12 o'clock, turning once every 900 ms by default; it stops at
+/// 12 o'clock under reduced motion. 16 points by default, in `icon_muted`.
 pub struct Loader {
     size: f32,
     color: Option<Color>,
+    period: f64,
+    fps: f32,
+    paused: bool,
 }
 
 impl Loader {
     pub fn new() -> Loader {
-        Loader { size: 16.0, color: None }
+        Loader {
+            size: 16.0,
+            color: None,
+            period: LOADER_DEFAULT_PERIOD,
+            fps: Cycle::DISPLAY_RATE,
+            paused: false,
+        }
     }
     pub fn size(mut self, s: f32) -> Self {
         self.size = s;
@@ -94,13 +105,42 @@ impl Loader {
         self.color = Some(c);
         self
     }
+    /// Sample rate in Hz for the rotating arc (`Cycle::DISPLAY_RATE` / full display rate by
+    /// default). Forwarded to [`rune_motion::LoopSpec::fps`]: positive finite values clamp to
+    /// `>= 1.0` Hz and wake on their own timer; `0.0`, non-positive, or non-finite values
+    /// return to display-rate sampling.
+    pub fn fps(mut self, fps: f32) -> Self {
+        self.fps = fps;
+        self
+    }
+    /// Full-turn period in seconds (`0.9` s by default). Non-positive or non-finite values fall
+    /// back to `0.9` s.
+    pub fn period(mut self, seconds: f64) -> Self {
+        self.period = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            LOADER_DEFAULT_PERIOD
+        };
+        self
+    }
+    /// Freeze the rotating arc in place when `true`, stopping frame requests and timer wakes
+    /// until unpaused.
+    pub fn paused(mut self, paused: bool) -> Self {
+        self.paused = paused;
+        self
+    }
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.icon_muted);
+        let spec = rune_motion::LoopSpec::rotation(self.period).fps(self.fps);
+        let mut arc = icon(&ARC, self.size).absolute(0.0, 0.0).color(ink).looping(spec);
+        if self.paused {
+            arc = arc.time_scale(0.0);
+        }
         el().role("progressbar")
             .label(rune::labels::label(rune::Label::Loading))
             .size(self.size, self.size)
             .child(icon(&RING, self.size).absolute(0.0, 0.0).color(ink).opacity(0.2))
-            .child(icon(&ARC, self.size).absolute(0.0, 0.0).color(ink).looping(rune_motion::LoopSpec::rotation(0.9)))
+            .child(arc)
     }
 }
 
@@ -251,4 +291,159 @@ fn arc_icon(v: f32) -> &'static Icon {
     let i: &'static Icon = Box::leak(Box::new(Icon { name: "kit-progress-arc", view: 16.0, body }));
     cache[step] = Some(i);
     i
+}
+
+/// Smooth ease-in-out opacity curve (1.0 -> 0.5 -> 1.0 over 2 s), sampled symmetrically from a
+/// cosine wave to match CSS `animate-pulse` (2 s ease-in-out) while staying in phase across the
+/// window on the wall clock.
+const SKELETON_PULSE_STOPS: &[(f32, f32)] = &[
+    (0.0, 1.0),
+    (0.0625, 0.981),
+    (0.125, 0.927),
+    (0.1875, 0.846),
+    (0.25, 0.75),
+    (0.3125, 0.654),
+    (0.375, 0.573),
+    (0.4375, 0.519),
+    (0.5, 0.5),
+    (0.5625, 0.519),
+    (0.625, 0.573),
+    (0.6875, 0.654),
+    (0.75, 0.75),
+    (0.8125, 0.846),
+    (0.875, 0.927),
+    (0.9375, 0.981),
+    (1.0, 1.0),
+];
+
+const SKELETON_PULSE: Cycle = Cycle {
+    period: 2.0,
+    phase: 0.0,
+    stops: SKELETON_PULSE_STOPS,
+    still: 1.0,
+    fps: Cycle::DISPLAY_RATE,
+};
+
+const SKELETON_DEFAULT_HEIGHT: f32 = 14.0;
+const SKELETON_LINE_GAP: f32 = 8.0;
+const SKELETON_LAST_LINE_FRAC: f32 = 0.6;
+
+fn non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+/// A pulsing loading placeholder for blocks, circles and multi-line text (`Skeleton`).
+///
+/// Fills with `k.c.surface_base` at `k.radius.sm` by default and pulses on a shared wall-clock
+/// opacity [`Cycle`] (1.0 → 0.5 → 1.0 over 2 s at [`Cycle::DISPLAY_RATE`]), so every skeleton on
+/// screen stays in phase and rides the runtime's loop-only step without repainting. Offscreen
+/// placeholders cost no frames, reduced motion holds opacity `1.0`, and every bar is hidden from
+/// assistive technology (`.a11y_hidden()`).
+pub struct Skeleton {
+    width: Option<f32>,
+    height: f32,
+    radius: Option<f32>,
+    color: Option<Color>,
+    lines: Option<usize>,
+}
+
+impl Skeleton {
+    pub fn new() -> Skeleton {
+        Skeleton {
+            width: None,
+            height: SKELETON_DEFAULT_HEIGHT,
+            radius: None,
+            color: None,
+            lines: None,
+        }
+    }
+
+    /// Fixed width in points (stretches to fill its container width when unset).
+    pub fn width(mut self, w: f32) -> Self {
+        self.width = Some(non_neg(w));
+        self
+    }
+
+    /// Bar height in points (14 pt by default; applied to each bar when [`Self::lines`] is set).
+    pub fn height(mut self, h: f32) -> Self {
+        self.height = non_neg(h);
+        self
+    }
+
+    /// Fixed width and height in points.
+    pub fn size(mut self, w: f32, h: f32) -> Self {
+        self.width = Some(non_neg(w));
+        self.height = non_neg(h);
+        self
+    }
+
+    /// A circular placeholder of `diameter` points (`d × d` with radius `d / 2`).
+    pub fn circle(mut self, diameter: f32) -> Self {
+        let d = non_neg(diameter);
+        self.width = Some(d);
+        self.height = d;
+        self.radius = Some(d * 0.5);
+        self.lines = None;
+        self
+    }
+
+    /// Corner radius in points (`k.radius.sm` by default).
+    pub fn radius(mut self, r: f32) -> Self {
+        self.radius = Some(non_neg(r));
+        self
+    }
+
+    /// Fill colour (`k.c.surface_base` by default).
+    pub fn color(mut self, c: Color) -> Self {
+        self.color = Some(c);
+        self
+    }
+
+    /// Stack `count` keyed bars vertically, with the final bar at 60% width when `count > 1` so
+    /// it reads as a paragraph of text.
+    pub fn lines(mut self, count: usize) -> Self {
+        self.lines = Some(count);
+        self
+    }
+
+    pub fn build(self, k: &Kit) -> El {
+        let fill = self.color.unwrap_or(k.c.surface_base);
+        let radius = self.radius.unwrap_or(k.radius.sm);
+        // Put `.a11y_hidden()` and `.cycle(...)` on every leaf bar so `CyclePaint` records each
+        // bar for zero-repaint `loop_step` ticks (containers with children cannot take a cycle).
+        let bar = |base: El| base.h(self.height).radius(radius).fill(fill).a11y_hidden().cycle(SKELETON_PULSE);
+
+        match self.lines {
+            None => {
+                let e = match self.width {
+                    Some(w) => el().w(w),
+                    None => el().w_full(),
+                };
+                bar(e)
+            }
+            Some(n) => {
+                let mut stack = col().gap(SKELETON_LINE_GAP).a11y_hidden();
+                stack = match self.width {
+                    Some(w) => stack.w(w),
+                    None => stack.w_full(),
+                };
+                for i in 0..n {
+                    let line = el().key(format!("line-{i}"));
+                    let line = if n > 1 && i + 1 == n {
+                        line.w_frac(SKELETON_LAST_LINE_FRAC)
+                    } else {
+                        line.w_full()
+                    };
+                    stack = stack.child(bar(line));
+                }
+                stack
+            }
+        }
+    }
+}
+
+impl Default for Skeleton {
+    fn default() -> Self {
+        Self::new()
+    }
 }

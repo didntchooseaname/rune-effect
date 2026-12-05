@@ -6,6 +6,10 @@ use crate::color::Color;
 use crate::el::{El, InputKeyFn, Outline, PressFn, RoleTag, SetValueFn, StepFn, StepLimitFn, Tx};
 use crate::states::downcast;
 
+/// Per-element pointer-press focus policy (overrides [`crate::Cx::keyboard_focus_only`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressFocus { Default, KeyboardOnly, OnPress }
+
 #[derive(Clone)]
 pub(crate) struct FocusSpec {
     pub physical: Option<crate::input::physical_input::Handler>,
@@ -17,10 +21,12 @@ pub(crate) struct FocusSpec {
     /// `El::disabled(true)`: hard-disabled for focus regardless of builder order (unlike
     /// `El::aria_disabled`, which leaves focusability untouched).
     pub disabled: bool,
-    /// [`crate::El::keyboard_focus_only`]: Tab, modals and assistive tech can focus it, not pointer clicks.
-    pub keyboard_only: bool,
+    /// [`crate::El::keyboard_focus_only`] / [`crate::El::focus_on_press`].
+    pub press_focus: PressFocus,
     /// [`crate::El::autofocus`].
     pub autofocus: bool,
+    /// [`crate::El::tab_always`]: stay in `Tab` order even when Full Keyboard Access is off.
+    pub tab_always: bool,
     pub order: i32,
     pub group: bool,
     /// [`crate::El::directional_focus`]: unhandled arrow keys move focus geometrically among
@@ -87,8 +93,9 @@ impl crate::cold::Empty for FocusSpec {
         enabled: false,
         opt_out: false,
         disabled: false,
-        keyboard_only: false,
+        press_focus: PressFocus::Default,
         autofocus: false,
+        tab_always: false,
         order: 0,
         group: false,
         directional: false,
@@ -228,13 +235,53 @@ impl El {
     ///     .on_press(|s: &mut App| s.runs += 1);
     /// ```
     pub fn keyboard_focus_only(mut self) -> Self {
-        self.cold_mut().focus.keyboard_only = true;
+        self.cold_mut().focus.press_focus = PressFocus::KeyboardOnly;
+        self
+    }
+    /// Take pointer-press focus even under [`Cx::keyboard_focus_only`](crate::Cx::keyboard_focus_only)
+    /// (or overriding an earlier [`El::keyboard_focus_only`]). Has no effect on an unfocusable
+    /// element or in a window without `Cx::keyboard_focus_only`.
+    pub fn focus_on_press(mut self) -> Self {
+        self.cold_mut().focus.press_focus = PressFocus::OnPress;
         self
     }
     /// Positive overrides precede document order (0); negative values skip Tab only.
     pub fn tab_index(mut self, order: i32) -> Self {
         if order != 0 || !self.cold.focus.is_empty() {
             self.cold_mut().focus.order = order;
+        }
+        self
+    }
+    /// Keep this control in the `Tab` / `Shift+Tab` order even when system Full Keyboard Access
+    /// is off and [`App::tab_visits_controls`](crate::App::tab_visits_controls) is `false`.
+    ///
+    /// On macOS with Keyboard navigation off, `Tab` visits only text fields, caret-browsing text,
+    /// list groups (`listbox`, `list`, `tree`, `grid`), and controls with [`El::on_key`]. Set this
+    /// to opt an individual focusable control (such as an [`El::press_on_return`] action) into
+    /// that restricted ring without turning on `App::tab_visits_controls(true)` window-wide or
+    /// attaching a dummy `on_key` handler. On a [`El::focus_group`] container, admits the group's
+    /// active Tab stop item as list groups do.
+    ///
+    /// Does not make an element focusable on its own, alter pointer-press focus or accessibility
+    /// roles, or bypass [`El::disabled`], [`El::focusable(false)`](Self::focusable),
+    /// [`El::tab_index(-1)`](Self::tab_index), [`El::inert`], or modal/key-layer boundaries.
+    /// Passing `false` clears an earlier `tab_always(true)`.
+    ///
+    /// ```
+    /// use rune::{El, el};
+    ///
+    /// struct App { refreshes: usize }
+    /// let _btn: El = el()
+    ///     .role("button")
+    ///     .label("Refresh")
+    ///     .focusable(true)
+    ///     .press_on_return()
+    ///     .tab_always(true)
+    ///     .on_press(|s: &mut App| s.refreshes += 1);
+    /// ```
+    pub fn tab_always(mut self, enabled: bool) -> Self {
+        if enabled || !self.cold.focus.is_empty() {
+            self.cold_mut().focus.tab_always = enabled;
         }
         self
     }

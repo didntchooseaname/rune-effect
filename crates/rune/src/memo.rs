@@ -19,7 +19,8 @@
 //!   rows are inserted or removed above it while the memo keeps the old handler.
 //! - **Live values and pixels** stay bound: a `Live`, `LiveText` or `Pixels` is a shared handle,
 //!   so a reused subtree shows its newest value or image without a rebuild.
-//! - **Environment.** The window's dark mode, scale, reduced-motion preference, system accent
+//! - **Environment.** The window's dark mode, scale, reduced-motion, reduced-transparency and
+//!   increased-contrast preferences, system accent
 //!   (`Cx::accent`, `Cx::focus_color`) and blend mode (`theme::blends_srgb`, which theme
 //!   colours resolve by) are part of every version, so changing any of them builds
 //!   again. App state the closure reads (a theme, a locale, a selection) must be part of
@@ -56,6 +57,13 @@ use crate::runtime::HashMap;
 use crate::runtime::layout_read::LayoutRects;
 
 mod built;
+pub(crate) mod deferred;
+#[cfg(test)]
+mod deferred_tests;
+#[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
+mod derived_tests;
 mod reads;
 mod region;
 pub(crate) mod snapshot;
@@ -78,7 +86,8 @@ pub(crate) use reads::read_layout_with;
 pub(crate) use reads::read_selection;
 pub(crate) use reads::read_window_size;
 pub(crate) use reads::recording;
-use reads::{Read, Seen, dedup_states, note_reads, replay_cx};
+pub(crate) use reads::recording_with;
+use reads::{Read, Seen, dedup_states, note_reads};
 
 pub use reads::anchor_placement;
 pub use reads::layout;
@@ -130,6 +139,8 @@ pub(crate) struct MemoCache {
     nested_scratch: Vec<(Rc<str>, u64)>,
     pub(crate) present_len: usize,
     pass: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
     #[cfg(test)]
     pub(crate) builds: usize,
 }
@@ -184,7 +195,7 @@ impl MemoCache {
 
     /// No memos, counting passes on from this cache's, for a build that must start from scratch.
     pub(crate) fn emptied(&self) -> MemoCache {
-        MemoCache { pass: self.pass, ..MemoCache::default() }
+        MemoCache { pass: self.pass, hits: self.hits, misses: self.misses, ..MemoCache::default() }
     }
 
     #[cfg(test)]
@@ -231,6 +242,8 @@ impl crate::runtime::RuntimeCore {
 }
 
 struct Scope {
+    /// Debug comparison can query the environment but never changes cache or dependency state.
+    verifying: bool,
     cache: MemoCache,
     env: u64,
     scale: f32,
@@ -258,6 +271,7 @@ pub(crate) fn enter(
     accent: crate::SystemAccent,
     reduced_motion: bool,
     reduced_transparency: bool,
+    increased_contrast: bool,
     languages_gen: u64,
     srgb_blend: bool,
     chrome: [u32; 6],
@@ -273,8 +287,9 @@ pub(crate) fn enter(
     // So does a change to what the window's controls take (`Cx::chrome_insets`), to the icon
     // swap (`text::set_icon_swap_size`), and to overridden languages (`Runtime::set_languages`).
     let icons = crate::text::icon::swap_state();
-    let env = hash_of(&(env.system_dark, scale.to_bits(), reduced_motion, reduced_transparency, languages_gen, accent, crate::platform::scroll_bars::scoped(), srgb_blend, chrome, icons));
+    let env = hash_of(&(env.system_dark, scale.to_bits(), reduced_motion, reduced_transparency, increased_contrast, languages_gen, accent, crate::platform::scroll_bars::scoped(), srgb_blend, chrome, icons));
     let scope = Scope {
+        verifying: false,
         cache,
         env,
         scale,
@@ -329,6 +344,7 @@ pub(crate) fn enter_partial(
     accent: crate::SystemAccent,
     reduced_motion: bool,
     reduced_transparency: bool,
+    increased_contrast: bool,
     languages_gen: u64,
     srgb_blend: bool,
     chrome: [u32; 6],
@@ -349,7 +365,7 @@ pub(crate) fn enter_partial(
         keep_nested_rows(&mut cache, &mut nested, next);
     }
     cache.nested_scratch = nested;
-    enter(cache, env, accent, reduced_motion, reduced_transparency, languages_gen, srgb_blend, chrome, window_size, caret, layout)
+    enter(cache, env, accent, reduced_motion, reduced_transparency, increased_contrast, languages_gen, srgb_blend, chrome, window_size, caret, layout)
 }
 
 /// Ends the view build [`enter`] began; dropped without [`Guard::finish`] (a panicking view),
@@ -384,7 +400,7 @@ pub(crate) fn hash_of(v: &impl Hash) -> u64 {
 #[cfg_attr(debug_assertions, track_caller)]
 fn keyed(el: El, key: String) -> El {
     #[cfg(debug_assertions)]
-    if let Some(existing) = &el.key {
+    if let Some(existing) = el.key.as_deref() {
         crate::tooling::perf_warn::memo_key_replaced(&key, existing, std::panic::Location::caller());
     }
     el.key(key)
@@ -392,7 +408,7 @@ fn keyed(el: El, key: String) -> El {
 
 fn bump_pass() {
     SCOPES.with_borrow_mut(|s| {
-        if let Some(s) = s.last_mut() {
+        if let Some(s) = s.last_mut().filter(|s| !s.verifying) {
             s.cache.pass += 1;
         }
     });
@@ -464,7 +480,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         Plain,
     }
     let step = SCOPES.with_borrow_mut(|scopes| {
-        let Some(s) = scopes.last_mut() else { return Step::Plain };
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
         let version = hash_of(&(version, s.env));
         let name: &str = if let Some(p) = s.path.last() {
             s.cache.id_scratch.clear();
@@ -485,13 +501,12 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
             } else {
                 report_miss(&key, e.version == version, &e.reads, &s.seen);
                 let hit = e.version == version
-                    && crate::tracked::all_hold(&e.reads.states)
-                    && e.reads.cx.iter().all(|r| s.seen.holds(r));
+                    && e.reads.holds(Some(&s.seen));
                 if hit {
                     e.pass = pass;
                     e.virtual_row = s.virtual_row;
-                    replay_cx(&e.reads.cx, &mut s.replayed);
-                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+                    e.reads.replay_cx(&mut s.replayed);
+                    note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
                     if let Some(parent) = s.nested.last_mut() {
                         parent.push(e.id.clone());
                     }
@@ -503,6 +518,7 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
             }
         }
         if let Some(built) = reused {
+            s.cache.hits = s.cache.hits.wrapping_add(1);
             if !s.cache.nested_scratch.is_empty() {
                 let mut scratch = std::mem::take(&mut s.cache.nested_scratch);
                 keep_nested_rows(&mut s.cache, &mut scratch, pass);
@@ -531,13 +547,12 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
     // A region's `Tracked` reads join its reads; a memo's closure records none of its own (a
     // region inside it still does, and they reach it as any nested read does).
     let (el, states) = if region {
-        crate::tracked::begin();
+        let scope = crate::tracked::ReadScope::new();
         let el = keyed(build(), key);
-        (el, crate::tracked::end())
+        (el, scope.finish())
     } else {
-        let paused = crate::tracked::pause();
+        let _paused = crate::tracked::Paused::new();
         let el = keyed(build(), key);
-        crate::tracked::resume(paused);
         (el, Vec::new())
     };
     SCOPES.with_borrow_mut(|scopes| {
@@ -547,7 +562,8 @@ fn memo_inner(key: String, version: u64, region: bool, build: &mut dyn FnMut() -
         let mut reads = s.reads.pop().unwrap_or_default();
         reads.states.extend(states);
         dedup_states(&mut reads.states);
-        note_reads(&mut s.reads, &reads.cx, &reads.states);
+        note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
+        s.cache.misses = s.cache.misses.wrapping_add(1);
         #[cfg(test)]
         {
             s.cache.builds += 1;
@@ -597,20 +613,24 @@ static DIGEST_SEEDS: std::sync::LazyLock<(
 });
 
 /// Two independent 128-bit-keyed SipHash-1-3 lanes fed in a single traversal of the input.
-struct PairHasher {
+///
+/// Shared with `rune-kit`'s Markdown memoising so a subtree digest hashes each input once in
+/// both crates.
+#[doc(hidden)]
+pub struct PairHasher {
     a: std::collections::hash_map::DefaultHasher,
     b: std::collections::hash_map::DefaultHasher,
 }
 
 impl PairHasher {
     #[inline]
-    fn new() -> Self {
+    pub fn new() -> Self {
         use std::hash::BuildHasher;
         let (sa, sb) = &*DIGEST_SEEDS;
         Self { a: sa.build_hasher(), b: sb.build_hasher() }
     }
     #[inline]
-    fn finish128(&self) -> (u64, u64) {
+    pub fn finish128(&self) -> (u64, u64) {
         (self.a.finish(), self.b.finish())
     }
 }
@@ -650,7 +670,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         Plain,
     }
     let step = SCOPES.with_borrow_mut(|scopes| {
-        let Some(s) = scopes.last_mut() else { return Step::Plain };
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else { return Step::Plain };
         let occ = *s
             .cache
             .pure_counts
@@ -672,13 +692,12 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         if let Some(e) = s.cache.entries.get_mut(s.cache.id_scratch.as_str())
             && e.pass != pass
             && e.version == version
-            && crate::tracked::all_hold(&e.reads.states)
-            && e.reads.cx.iter().all(|r| s.seen.holds(r))
+            && e.reads.holds(Some(&s.seen))
         {
             e.pass = pass;
             e.virtual_row = s.virtual_row;
-            replay_cx(&e.reads.cx, &mut s.replayed);
-            note_reads(&mut s.reads, &e.reads.cx, &e.reads.states);
+            e.reads.replay_cx(&mut s.replayed);
+            note_reads(&mut s.reads, &e.reads.cx, &e.reads.states, &e.reads.deferred);
             if let Some(parent) = s.nested.last_mut() {
                 parent.push(e.id.clone());
             }
@@ -688,6 +707,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
             reused = Some((e.built.clone(), e.key.clone()));
         }
         if let Some((built, key)) = reused {
+            s.cache.hits = s.cache.hits.wrapping_add(1);
             if !s.cache.nested_scratch.is_empty() {
                 let mut scratch = std::mem::take(&mut s.cache.nested_scratch);
                 keep_nested_rows(&mut s.cache, &mut scratch, pass);
@@ -709,14 +729,15 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         Step::Plain => return build(),
         Step::Build { id, version } => (id, version),
     };
-    let el = build();
+    let el = { let _paused = crate::tracked::Paused::new(); build() };
     SCOPES.with_borrow_mut(|scopes| {
         let Some(s) = scopes.last_mut() else { return el };
         s.path.pop();
         let nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
         dedup_states(&mut reads.states);
-        note_reads(&mut s.reads, &reads.cx, &reads.states);
+        note_reads(&mut s.reads, &reads.cx, &reads.states, &reads.deferred);
+        s.cache.misses = s.cache.misses.wrapping_add(1);
         #[cfg(test)]
         {
             s.cache.builds += 1;

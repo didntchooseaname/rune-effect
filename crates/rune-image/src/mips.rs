@@ -1,9 +1,20 @@
 //! Linear-light mip chains, built whole on a cache worker or a slice at a time where the
 //! same thread also draws frames (the browser's main thread), so it can stop between slices.
-use super::{Decoded, ImageError, Mip};
+use super::{ColorGamut, Decoded, ImageError, Mip};
 
 pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
-    mip_chain_with_intrinsic(width, height, bytes, None)
+    mip_chain_with_gamut(width, height, bytes, ColorGamut::Srgb)
+}
+
+pub(super) fn mip_chain_with_gamut(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    gamut: ColorGamut,
+) -> Result<Decoded, ImageError> {
+    let mut decoded = mip_chain_with_intrinsic(width, height, bytes, None)?;
+    decoded.gamut = gamut;
+    Ok(decoded)
 }
 
 pub(super) fn mip_chain_with_intrinsic(
@@ -17,6 +28,23 @@ pub(super) fn mip_chain_with_intrinsic(
     let mut decoded = steps.finish();
     decoded.intrinsic = intrinsic;
     Ok(decoded)
+}
+
+/// Chooses the smallest prefiltered mip level in `mips` whose dimensions still cover both axes of
+/// `drawn` (in target device pixels, clamped to `[1, base_side]`; `NaN` behaves as `1.0`).
+/// Returns `None` when `mips` is empty.
+pub(crate) fn select_mip_level(mips: &[Mip], drawn: [f32; 2]) -> Option<usize> {
+    let base = mips.first()?;
+    let target_w = if drawn[0].is_nan() { 1.0 } else { drawn[0].clamp(1.0, base.width as f32) };
+    let target_h = if drawn[1].is_nan() { 1.0 } else { drawn[1].clamp(1.0, base.height as f32) };
+    let mut level = 0;
+    while let Some(next) = mips.get(level + 1) {
+        if (next.width as f32) < target_w || (next.height as f32) < target_h {
+            break;
+        }
+        level += 1;
+    }
+    Some(level)
 }
 
 /// Target dimensions fitting `(w, h)` inside `max_px` square while preserving aspect ratio.
@@ -334,7 +362,9 @@ impl<'a> MipSteps<'a> {
         }
     }
 
-    pub(super) fn finish(self) -> Decoded { Decoded { mips: self.mips, motion: None, intrinsic: None } }
+    pub(super) fn finish(self) -> Decoded {
+        Decoded { mips: self.mips, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
+    }
 }
 
 /// Pure-integer `u16` linear-light 2×2 box halving for straight-alpha sRGB RGBA8 (`mip 0 → mip 1`),
@@ -487,23 +517,101 @@ fn downsample_rows_odd(
         out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
     }}
 }
-/// Mip 0's linear-premultiplied bytes back to straight-alpha sRGB RGBA8, undoing
-/// [`MipSteps::new`]: opaque pixels are unchanged, and a translucent one keeps the colour its
-/// premultiplied bytes still hold.
-pub(super) fn straight_rgba(pixels: &[u8]) -> Vec<u8> {
+/// Chooses the mip level for `drawn` under `filter`, stepping down until both sides fit `limit`
+/// (or reaching the smallest available level).
+pub(crate) fn pick_mip_level(
+    mips: &[Mip],
+    drawn: [f32; 2],
+    filter: crate::place::ImageFilter,
+    limit: u32,
+) -> usize {
+    let mut level = if filter == crate::place::ImageFilter::Linear {
+        select_mip_level(mips, drawn).unwrap_or(0)
+    } else {
+        0
+    };
+    while mips[level].width.max(mips[level].height) > limit && level + 1 < mips.len() {
+        level += 1;
+    }
+    level
+}
+
+/// Linear-premultiplied mip bytes back to straight-alpha RGBA8 in the stored pixels' native
+/// [`ColorGamut`] (sRGB or Display P3, both sharing the sRGB transfer curve) without gamut
+/// conversion or Display P3 clipping.
+///
+/// Opaque pixels (`a == 255`) pass through unchanged, translucent pixels (`1..=254`) undo
+/// linear-light premultiplication, and fully transparent pixels (`a == 0`) zero RGB.
+pub(crate) fn straight_rgba_native(pixels: &[u8]) -> Vec<u8> {
+    straight_rgba_for_gamut(pixels, ColorGamut::Srgb)
+}
+
+/// Linear-premultiplied mip bytes back to straight-alpha sRGB RGBA8, undoing [`MipSteps::new`]:
+/// opaque sRGB pixels are unchanged, translucent ones un-premultiply in linear light, and
+/// [`ColorGamut::DisplayP3`] pixels convert to clamped sRGB in linear light.
+pub(super) fn straight_rgba_for_gamut(pixels: &[u8], gamut: ColorGamut) -> Vec<u8> {
     let srgb = &*SRGB;
     let mut out = pixels.to_vec();
-    for p in out.as_chunks_mut::<4>().0 {
-        match p[3] {
-            255 => {}
-            0 => *p = [0; 4],
-            alpha => {
-                let a = alpha as f32 / 255.0;
-                for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
+    match gamut {
+        ColorGamut::Srgb => {
+            for p in out.as_chunks_mut::<4>().0 {
+                match p[3] {
+                    255 => {}
+                    0 => *p = [0; 4],
+                    alpha => {
+                        let a = alpha as f32 / 255.0;
+                        for c in &mut p[..3] { *c = srgb.encode(srgb.decode[*c as usize] / a, 255); }
+                    }
+                }
+            }
+        }
+        ColorGamut::DisplayP3 => {
+            for p in out.as_chunks_mut::<4>().0 {
+                match p[3] {
+                    0 => *p = [0; 4],
+                    alpha => {
+                        let lin = if alpha == 255 {
+                            [
+                                srgb.decode[p[0] as usize],
+                                srgb.decode[p[1] as usize],
+                                srgb.decode[p[2] as usize],
+                            ]
+                        } else {
+                            let inv_a = 255.0 / alpha as f32;
+                            [
+                                srgb.decode[p[0] as usize] * inv_a,
+                                srgb.decode[p[1] as usize] * inv_a,
+                                srgb.decode[p[2] as usize] * inv_a,
+                            ]
+                        };
+                        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+                        p[0] = srgb.encode(sr, 255);
+                        p[1] = srgb.encode(sg, 255);
+                        p[2] = srgb.encode(sb, 255);
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// Converts straight-alpha Display P3 RGBA8 pixels in place to clamped sRGB RGBA8 (for sRGB-only
+/// callers such as `png_rgba8` on `cICP`-tagged Display P3 PNGs and `Pixels::to_rgba` /
+/// `Pixels::with_copy_pixels` on Display P3 `Pixels` buffers).
+pub(super) fn convert_straight_p3_to_srgb(rgba: &mut [u8]) {
+    let srgb = &*SRGB;
+    for p in rgba.as_chunks_mut::<4>().0 {
+        let lin = [
+            srgb.decode[p[0] as usize],
+            srgb.decode[p[1] as usize],
+            srgb.decode[p[2] as usize],
+        ];
+        let [sr, sg, sb] = rune_core::color::linear_p3_to_srgb(lin);
+        p[0] = srgb.encode(sr, 255);
+        p[1] = srgb.encode(sg, 255);
+        p[2] = srgb.encode(sb, 255);
+    }
 }
 
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 }

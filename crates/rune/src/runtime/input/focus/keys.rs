@@ -195,10 +195,15 @@ impl RuntimeCore {
                 order.retain(|&i| path_inside(&self.tree.nodes, i, layer));
             }
             if !self.kbd.tab_visits_all() && !option_tab {
-                // A control that owns its keyboard (`El::on_key`) is a list of its own.
-                order.retain(|&i| self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.key.is_some()
+                // A control that owns its keyboard (`El::on_key`) is a list of its own;
+                // `El::tab_always(true)` opts an individual control (or roving focus group) in.
+                order.retain(|&i| self.tree.nodes[i].input.is_some()
+                    || self.tree.nodes[i].focus.key.is_some()
+                    || self.tree.nodes[i].focus.tab_always
                     || self.is_caret_browsing_node(&self.tree.nodes[i])
-                    || self.focus_group(i).is_some_and(|g| LIST_ROLES.contains(&self.tree.nodes[g].role)));
+                    || self.focus_group(i).is_some_and(|g| {
+                        LIST_ROLES.contains(&self.tree.nodes[g].role) || self.tree.nodes[g].focus.tab_always
+                    }));
             }
             if order.is_empty() {
                 if trap_modal.is_some() { tx.local_only = true; return true; }
@@ -213,8 +218,14 @@ impl RuntimeCore {
             let next = match (current, from) {
                 (Some(i), _) if ev.mods.shift => (i + order.len() - 1) % order.len(),
                 (Some(i), _) => (i + 1) % order.len(),
-                (None, Some(k)) if ev.mods.shift => order.iter().rposition(|&j| j < k).unwrap_or(order.len() - 1),
-                (None, Some(k)) => order.iter().position(|&j| j > k).unwrap_or(0),
+                (None, Some(k)) if ev.mods.shift => {
+                    let key = tab_sort_key(&self.tree.nodes, k);
+                    order.iter().rposition(|&j| tab_sort_key(&self.tree.nodes, j) < key).unwrap_or(order.len() - 1)
+                }
+                (None, Some(k)) => {
+                    let key = tab_sort_key(&self.tree.nodes, k);
+                    order.iter().position(|&j| tab_sort_key(&self.tree.nodes, j) > key).unwrap_or(0)
+                }
                 (None, None) if ev.mods.shift => order.len() - 1,
                 (None, None) => 0,
             };
@@ -376,20 +387,37 @@ impl RuntimeCore {
     }
 }
 
+/// Whether `hay` starts with `prefix`, comparing lowercased on the fly: one candidate's
+/// label costs no allocation (Unicode lowercases to any number of chars, as `str::to_lowercase`
+/// and `char::to_lowercase` agree on).
+pub(super) fn lower_starts_with(hay: &str, prefix: &str) -> bool {
+    let mut want = prefix.chars().flat_map(char::to_lowercase);
+    let mut next = want.next();
+    for c in hay.chars().flat_map(char::to_lowercase) {
+        match next {
+            None => return true,
+            Some(w) if c == w => next = want.next(),
+            Some(_) => return false,
+        }
+    }
+    next.is_none()
+}
+
 impl focus_machine::KeyboardState {
     /// Type-select: the typed prefix picks the first item whose label starts with it. A
     /// repeated letter cycles the items starting with it. The prefix resets after a pause.
     /// When `pos` is `None` (focus is on the group container itself), search starts at index 0.
     pub(in crate::runtime::input) fn type_select(&mut self, nodes: &[Node], items: &[usize], pos: Option<usize>, typed: &str, now: f64) -> Option<usize> {
         let buffer = self.type_select.typed(typed, now).to_owned();
-        let label = |j: usize| nodes[items[j]].label.as_deref().unwrap_or("").to_lowercase();
         let first = buffer.chars().next()?;
         let cycle = buffer.chars().all(|c| c == first);
         let order = (0..items.len()).map(|k| match pos {
             Some(p) if cycle => (p + 1 + k) % items.len(),
             _ => k,
         });
-        let prefix = if cycle { first.to_string() } else { buffer.clone() };
-        order.into_iter().find(|&j| label(j).starts_with(&prefix))
+        let mut one = [0u8; 4];
+        let cycle_prefix: &str = first.encode_utf8(&mut one);
+        let prefix: &str = if cycle { cycle_prefix } else { buffer.as_str() };
+        order.into_iter().find(|&j| lower_starts_with(nodes[items[j]].label.as_deref().unwrap_or(""), prefix))
     }
 }

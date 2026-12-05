@@ -24,6 +24,7 @@ mod pick;
 mod press;
 mod rects;
 mod scroll;
+mod wake;
 mod window;
 
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
@@ -31,6 +32,10 @@ pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
 pub(crate) use focus::{FocusAsk, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
+pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
+pub use press::PressActivation;
+pub use wake::WakeKey;
+pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
 pub use window::Shell;
 
@@ -50,12 +55,12 @@ pub struct Tx {
     pub(crate) key_repeat: bool,
     /// `Tx::key_inferred`.
     pub(crate) key_inferred: bool,
+    /// `Tx::key_fallback`.
+    pub(crate) key_fallback: Option<crate::KeyFallback>,
     /// `Tx::key_direction`.
     pub(crate) key_rtl: bool,
     /// `Tx::drag_repeat`.
     pub(crate) drag_repeat: bool,
-    /// `Tx::drag_repeat_after`.
-    pub(crate) drag_repeat_after: Option<std::time::Duration>,
     /// `Tx::input_time`.
     pub(crate) input_time: Option<crate::time::Instant>,
     /// `Tx::input_waiting`.
@@ -71,8 +76,6 @@ pub struct Tx {
     pub(crate) focused_link: Option<Box<str>>,
     /// Hovered element(s) and link snapshot, for [`Tx::hovered`] and [`Tx::is_hovered`].
     pub(crate) hover: Option<Rc<HoverSnapshot>>,
-    /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`].
-    pub(crate) app_drag_pointer: Option<[f32; 2]>,
     /// What this change does with motion ([`Tx::instant`], [`Tx::animated`], [`Tx::settle`]).
     pub(crate) commit: Commit,
     /// The motion this change's layout moves on ([`Tx::motion`], [`Tx::motion_curve`]).
@@ -112,10 +115,10 @@ pub struct Tx {
     /// Whether any mouse button was held down anywhere in the window ([`Tx::pressing`]).
     pub(crate) pressing: bool,
     pub(crate) touch_tap: bool,
+    /// [`Tx::press_activation`].
+    pub(crate) press_activation: Option<PressActivation>,
     /// `Tx::press_point`.
     pub(crate) press_point: Option<PointerEvent>,
-    /// `Tx::link_rect`.
-    pub(crate) link_rect: Option<[f32; 4]>,
     /// Modifier keys held as the handler runs.
     pub(crate) mods: crate::Mods,
     /// Extended lock and modifier state as the handler runs (`Tx::key_modifier_state`).
@@ -123,6 +126,8 @@ pub struct Tx {
     pub(crate) blur: bool,
     /// `Tx::focus_visible`.
     pub(crate) focus_visible: bool,
+    /// `Tx::keyboard_focus_only`.
+    pub(crate) keyboard_focus_only: bool,
     /// `Tx::assistive_technology`.
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
@@ -189,9 +194,9 @@ impl Tx {
     /// or a text flight. A `wake_after` only schedules.
     pub(crate) fn frame_work(&self) -> bool {
         self.cold().is_some_and(|cold| {
-            !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty()
-                || !cold.scroll_stops.is_empty() || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
-                || !cold.pick_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic
+            cold.scrolls()
+                || !cold.keep_on_screen.is_empty() || !cold.text_flights.is_empty() || !cold.launches.is_empty()
+                || !cold.pick_reads.is_empty() || !cold.highlight_reads.is_empty() || !cold.subtree_captures.is_empty() || !cold.haptics.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || cold.select.is_some() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.recover_panic
         })
     }
 
@@ -214,7 +219,7 @@ impl Tx {
     /// Whether a scroll this change asked for moves a viewport: a reveal, an end, a page or
     /// an offset (a stop or a hold doesn't).
     pub(crate) fn scroll_asked(&self) -> bool {
-        self.cold().is_some_and(|cold| !cold.scroll_to.is_empty() || !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty())
+        self.cold().is_some_and(TxCold::scroll_requested)
     }
 
     /// Forgets the live growth and unclipped flights a commit already carried, as the next
@@ -531,6 +536,6 @@ impl Tx {
     /// pointer's current position in this window's logical points, when inside the window).
     #[inline]
     pub fn active_app_drag(&self) -> Option<crate::ActiveAppDragInfo> {
-        crate::app_drag::active_info_at(self.app_drag_pointer)
+        crate::app_drag::active_info_at(self.cold().and_then(|cold| cold.app_drag_pointer))
     }
 }

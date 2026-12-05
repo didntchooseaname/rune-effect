@@ -52,16 +52,78 @@ impl From<RgbaError> for ImageError {
     }
 }
 
+/// Minimum cache misses between dead weak-entry sweeps on [`ImageCache`]. Larger live sets scale
+/// the interval to `entries.len() / SWEEP_DIVISOR` so bulk admission stays O(1) amortized while
+/// dead weak shells remain bounded to roughly `max(MIN_SWEEP_INTERVAL, live / SWEEP_DIVISOR)`.
+const MIN_SWEEP_INTERVAL: usize = 64;
+/// Divisor for scaling the dead-entry sweep interval with the current map size (`len / 8`).
+const SWEEP_DIVISOR: usize = 8;
+
+pub(crate) struct CacheEntries {
+    map: HashMap<ImageId, Weak<State>>,
+    inserts_since_sweep: usize,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    sweeps: usize,
+}
+
+impl CacheEntries {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            inserts_since_sweep: 0,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            sweeps: 0,
+        }
+    }
+
+    pub(crate) fn get(&self, id: &ImageId) -> Option<&Weak<State>> {
+        self.map.get(id)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn sweeps(&self) -> usize {
+        self.sweeps
+    }
+
+    fn insert(&mut self, id: ImageId, state: Weak<State>) {
+        self.inserts_since_sweep = self.inserts_since_sweep.saturating_add(1);
+        let threshold = (self.map.len() / SWEEP_DIVISOR).max(MIN_SWEEP_INTERVAL);
+        if self.inserts_since_sweep >= threshold {
+            self.map.retain(|_, value| value.strong_count() > 0);
+            let max_cap = self.map.len().saturating_mul(4).max(MIN_SWEEP_INTERVAL * 4);
+            if self.map.capacity() > max_cap {
+                self.map.shrink_to(self.map.len().saturating_mul(2).max(MIN_SWEEP_INTERVAL));
+            }
+            self.inserts_since_sweep = 0;
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            {
+                self.sweeps += 1;
+            }
+        }
+        self.map.insert(id, state);
+    }
+}
+
 /// Construct once during app setup. The cache deduplicates by content, not a path or pointer;
 /// dropping all handles releases decoded pixels. Its images decode on the process's decoder
 /// threads, which every cache shares. The waker should be the one supplied by `AppSpec::setup`.
 pub struct ImageCache {
-    pub(crate) entries: Mutex<HashMap<ImageId, Weak<State>>>,
+    pub(crate) entries: Mutex<CacheEntries>,
     waker: rune_core::Waker,
 }
 impl ImageCache {
     pub fn new(waker: rune_core::Waker) -> Self {
-        Self { entries: Mutex::new(HashMap::new()), waker }
+        Self { entries: Mutex::new(CacheEntries::new()), waker }
     }
 
     /// PNG (APNG animates), JPEG, GIF and WebP (both animate), BMP, ICO, AVIF (with the `avif`
@@ -109,6 +171,69 @@ impl ImageCache {
         hash_limits(&mut hash, limits);
         hash.update(&bytes);
         self.request(*hash.finalize().as_bytes(), Input::EncodedLimited(bytes, limits))
+    }
+
+    /// Like [`ImageCache::load`], but deduplicates by a caller-supplied 32-byte `key` instead of
+    /// hashing `bytes` on the calling thread.
+    ///
+    /// Use this when an asset browser, disk cache, or thumbnail slab already holds a stable
+    /// content-addressed key (such as a precomputed BLAKE3/SHA-256 digest or versioned slab entry
+    /// ID). The cache hashes `key` under a dedicated domain prefix so caller keys never collide
+    /// with [`ImageCache::load`] or other cache methods, and checks for a live entry before
+    /// calling `bytes.into()`: a cache hit returns in O(1) without hashing, allocating, or copying
+    /// `bytes`. On a miss, `bytes` are converted once and decoded off the calling thread
+    /// identically to [`ImageCache::load`] (on both native and `wasm32`).
+    ///
+    /// Callers must ensure distinct payloads use distinct keys, or drop all existing [`Image`]
+    /// handles for `key` before reloading updated bytes under the same key.
+    ///
+    /// # Example
+    /// ```
+    /// # #[cfg(feature = "svg")]
+    /// # {
+    /// use std::sync::Arc;
+    /// use rune_image::ImageCache;
+    ///
+    /// let cache = ImageCache::new(Arc::new(|| {}));
+    /// let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#000"/></svg>"##;
+    /// let key = [7u8; 32];
+    /// let first = cache.load_keyed(key, &svg[..]);
+    /// let hit = cache.load_keyed(key, &svg[..]);
+    /// assert_eq!(first.id(), hit.id());
+    /// assert_eq!(first.wait(), Ok([16, 16]));
+    /// # }
+    /// ```
+    pub fn load_keyed(&self, key: ImageId, bytes: impl Into<Arc<[u8]>>) -> Image {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-keyed\0");
+        hash.update(&key);
+        let id = *hash.finalize().as_bytes();
+        self.request_lazy(id, || Input::Encoded(bytes.into()))
+    }
+
+    /// Like [`ImageCache::load_keyed`], but enforces caller-supplied per-load [`ImageLimits`]
+    /// (clamped to Rune's global ceiling) during preflight, inside native decoders, and before
+    /// raster buffer allocation, matching [`ImageCache::load_with_limits`].
+    ///
+    /// Default limits share cache entries with [`ImageCache::load_keyed`]; tighter or customized
+    /// limits derive a distinct cache key so a rejected preview load never poisons a full-budget
+    /// load for the same `key`. Like [`ImageCache::load_keyed`], a cache hit returns in O(1)
+    /// without converting `bytes` into `Arc<[u8]>`.
+    pub fn load_keyed_with_limits(
+        &self,
+        key: ImageId,
+        bytes: impl Into<Arc<[u8]>>,
+        limits: ImageLimits,
+    ) -> Image {
+        if limits.is_default() {
+            return self.load_keyed(key, bytes);
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rune-keyed-limited\0");
+        hash_limits(&mut hash, limits);
+        hash.update(&key);
+        let id = *hash.finalize().as_bytes();
+        self.request_lazy(id, || Input::EncodedLimited(bytes.into(), limits))
     }
 
     /// Like [`ImageCache::load`], but downsamples raster images to fit `size_pt` points square at
@@ -416,6 +541,19 @@ impl ImageCache {
         ticket
     }
 
+    /// Looks up `id` under `self.entries` before invoking `make_input`, so pre-keyed cache hits
+    /// avoid allocating or copying `bytes`. On a miss, `make_input` runs outside the cache lock
+    /// and `request_set` re-checks `self.entries` so concurrent misses still share one `State`.
+    fn request_lazy(&self, id: ImageId, make_input: impl FnOnce() -> Input) -> Image {
+        {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+                return Image::new(state);
+            }
+        }
+        self.request(id, make_input())
+    }
+
     pub(crate) fn request(&self, id: ImageId, input: Input) -> Image {
         self.request_set(id, input, None)
     }
@@ -442,13 +580,11 @@ impl ImageCache {
             if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
                 return Image::new(state);
             }
-            entries.retain(|_, value| value.strong_count() > 0);
             entries.insert(id, Arc::downgrade(image.state()));
             drop(entries);
             (self.waker)();
             return image;
         }
-        entries.retain(|_, value| value.strong_count() > 0);
         let url: Option<Arc<str>> = match &input {
             Input::Url(url, _) => Some(url.as_str().into()),
             #[cfg(target_arch = "wasm32")]
@@ -492,7 +628,8 @@ impl ImageCache {
                         }
                     }
                     Input::EncodedLimited(bytes, limits) if browser_decodes(&bytes) => {
-                        match decode_encoded_in_browser(&bytes, limits, None, true, &alive).await {
+                        let allow_anim = crate::animated::web::allow_browser_animation(None, limits);
+                        match decode_encoded_in_browser(&bytes, limits, None, allow_anim, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),
                             None => return,
                         }
@@ -504,7 +641,7 @@ impl ImageCache {
                         }
                     }
                     Input::EncodedScaledLimited(bytes, max_px, limits) if browser_decodes(&bytes) => {
-                        let allow_anim = limits.stream_animations_over().is_some();
+                        let allow_anim = crate::animated::web::allow_browser_animation(Some(max_px), limits);
                         match decode_encoded_in_browser(&bytes, limits, Some(max_px), allow_anim, &alive).await {
                             Some(res) => res.map_err(DecodeFailure::from),
                             None => return,

@@ -9,6 +9,7 @@ use super::*;
 
 pub(crate) struct Trace {
     out: Out,
+    header: Option<Value>,
     next_id: u32,
     ids: HashMap<String, u32>,
     described: HashMap<u32, (String, &'static str, &'static str)>,
@@ -73,7 +74,12 @@ enum TraceMsg {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TraceOut {
-    pub(super) fn new(mut sink: impl Write + Send + 'static) -> TraceOut {
+    #[cfg(test)]
+    pub(super) fn new(sink: impl Write + Send + 'static) -> TraceOut {
+        Self::try_new(sink).unwrap_or_else(|e| die(&e))
+    }
+
+    pub(super) fn try_new(mut sink: impl Write + Send + 'static) -> Result<TraceOut, String> {
         let (lines, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("rune-trace".into())
@@ -91,8 +97,8 @@ impl TraceOut {
                 }
                 sink.flush().ok();
             })
-            .unwrap_or_else(|e| die(&format!("trace writer thread: {e}")));
-        TraceOut { line: Vec::new(), lines: Some(lines), thread: Some(thread) }
+            .map_err(|e| format!("trace writer thread: {e}"))?;
+        Ok(TraceOut { line: Vec::new(), lines: Some(lines), thread: Some(thread) })
     }
 
     fn send_line(&mut self) {
@@ -140,24 +146,47 @@ fn r2_f64(v: f64) -> f64 {
 }
 
 impl Trace {
+    #[cfg(test)]
     pub(crate) fn open(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32) -> Trace {
         Self::open_clock(path, size, fps, scale, "virtual")
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn try_open(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32) -> Result<Trace, String> {
+        Self::try_open_clock(path, size, fps, scale, "virtual")
+    }
+
     pub(crate) fn open_clock(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32, clock: &str) -> Trace {
+        Self::try_open_clock(path, size, fps, scale, clock).unwrap_or_else(|e| die(&e))
+    }
+
+    pub(crate) fn try_open_clock(path: &PathBuf, size: (f32, f32), fps: f64, scale: f32, clock: &str) -> Result<Trace, String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).ok();
         }
-        let file = std::fs::File::create(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
-        let mut out = Out::new(file);
+        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = TraceOut::try_new(file)?;
+        #[cfg(target_arch = "wasm32")]
+        let out = std::io::BufWriter::new(file);
         let mut header = json!({
             "type": "header", "launch": "rune", "width": size.0, "height": size.1,
             "hz": fps, "scale": scale, "platform": "rune", "units": "pt", "clock": clock,
         });
         if clock == "wall" { header["timestamp"] = "cpu-submit".into(); }
-        writeln!(out, "{header}").ok();
-        Trace { out, next_id: 1, ids: HashMap::new(), described: HashMap::new(), states: HashMap::new(), scrolled: HashMap::new(), effects: HashMap::new(),
-            goals: HashMap::new(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) }
+        Ok(Trace { out, header: Some(header), next_id: 1, ids: HashMap::new(), described: HashMap::new(), states: HashMap::new(), scrolled: HashMap::new(), effects: HashMap::new(),
+            goals: HashMap::new(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) })
+    }
+
+    pub(crate) fn crop(&mut self, rect: Option<[u32; 4]>, scale: f32) {
+        if let (Some(header), Some(rect)) = (&mut self.header, rect) {
+            header["cropPx"] = json!(rect);
+            header["cropOriginPt"] = json!([rect[0] as f64 / f64::from(scale), rect[1] as f64 / f64::from(scale)]);
+        }
+    }
+
+    fn write_header(&mut self) {
+        if let Some(header) = self.header.take() { writeln!(self.out, "{header}").ok(); }
     }
 
     /// Holds each frame's line until its present time arrives from `source`, then writes
@@ -215,6 +244,7 @@ impl Trace {
     }
 
     pub(crate) fn frame_timed_core(&mut self, rt: &mut crate::runtime::RuntimeCore, t_ms: f64, cpu_ms: f64, timing: FrameTiming) {
+        self.write_header();
         let els = rt.elements();
         let settled = rt.settled;
         let mut metas = Vec::new();
@@ -445,6 +475,7 @@ impl Trace {
 
 impl Drop for Trace {
     fn drop(&mut self) {
+        self.write_header();
         if let Some((stats, app)) = &self.surface {
             eprintln!("rune: frames {}", crate::frame::surface_stats::read(stats).summary());
             if let Some(app) = app { eprintln!("rune: app {}", app()); }
@@ -623,6 +654,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
     });
     if let Some(menu) = rt.popup_json() { tree["popupMenu"] = menu; }
     if let Some(dialog) = rt.file_dialog_json() { tree["fileDialog"] = dialog; }
+    if let Some(share) = rt.share_json() { tree["share"] = share; }
     // Where the input method's candidate window opens: the window's IME area, in view points.
     if let Some(area) = rt.ime_area { tree["imeArea"] = area.map(r2).to_vec().into(); }
     // The focused field's open composition, not yet part of its text.

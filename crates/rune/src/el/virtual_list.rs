@@ -11,6 +11,7 @@ use crate::runtime::HashSet;
 mod append;
 mod axis;
 mod heights;
+mod mounted;
 mod places;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 use places::Places;
@@ -360,7 +361,7 @@ impl VirtualList {
     }
 
     /// The rows' extent, their padding included.
-    fn extent(&self) -> f32 {
+    pub(crate) fn extent(&self) -> f32 {
         self.pad_start() + self.prefix(self.row_count()) + self.pad_end()
     }
 
@@ -805,6 +806,9 @@ mod overscan_tests;
 
 #[cfg(test)]
 mod rekey_tests;
+
+#[cfg(test)]
+mod mounted_tests;
 
 #[cfg(test)]
 mod sticky_tests;

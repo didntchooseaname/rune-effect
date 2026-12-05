@@ -4040,6 +4040,20 @@ test('macOS right-click armMenu flushes layout synchronously and does not suppre
         prevented = false;
         doc.dispatchEvent({ type: 'contextmenu', target: canvas, button: 2, preventDefault() { prevented = true; } });
         assert.equal(prevented, true, 'un-armed canvas contextmenu remains prevented');
+
+        // 6. El::control_click_presses (secondary === 'primary') suppresses browser menu on macOS
+        //    Ctrl+click without sending secondary_browser, even when Shift is held.
+        for (const shiftKey of [false, true]) {
+            events.length = 0;
+            bridge.syncSecondary(h, 'primary');
+            canvas.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'mouse', button: 0, ctrlKey: true, clientX: 50, clientY: 20, shiftKey, preventDefault() {} });
+            assert.equal(h.menu, 'rune');
+            assert.deepEqual(events.filter(e => e.kind !== 'mods'), []);
+            prevented = false;
+            doc.dispatchEvent({ type: 'contextmenu', target: canvas, button: 0, ctrlKey: true, shiftKey, preventDefault() { prevented = true; } });
+            assert.equal(prevented, true, `control_click_presses must suppress browser contextmenu (shiftKey=${shiftKey})`);
+            assert.equal(h.menu, '');
+        }
     } finally {
         bridge.destroy(h);
     }
@@ -6292,6 +6306,49 @@ test('web drop target takes precedence over focused text field and falls back to
             const a11yDrop = seen.find(e => e.kind === 'file_drop');
             assert.ok(a11yDrop, 'drop on a11y mirror must route to file_drop');
             for (const f of a11yDrop.files) bridge.releasePickedFile(f.id);
+        } finally {
+            bridge.destroy(h);
+        }
+    } finally {
+        bridge.destroy(ctx.h);
+    }
+});
+
+test('canvas text dragover/drop routes to text_drag_over and text_drop only when accepted/claimed', async () => {
+    const ctx = setup();
+    try {
+        const seen = [];
+        let dropEffect = 'copy';
+        let claim = true;
+        const h = bridge.mount(ctx.canvas, raw => {
+            const ev = JSON.parse(raw);
+            seen.push(ev);
+            if (ev.kind === 'text_drag_over') bridge.syncDrop(h, dropEffect);
+            if (ev.kind === 'text_drop') bridge.syncDropClaimed(h, claim);
+        }, false, false, false);
+        try {
+            let prevented = false;
+            const dt = { types: ['text/plain'], files: [], effectAllowed: 'copy', dropEffect: '', getData: t => t === 'text/plain' ? 'dragged snippet' : '' };
+            ctx.canvas.dispatchEvent({ type: 'dragover', clientX: 25, clientY: 15, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(seen.at(-1).kind, 'text_drag_over');
+            assert.equal(prevented, true);
+            assert.equal(dt.dropEffect, 'copy');
+
+            dropEffect = 'none';
+            prevented = false;
+            ctx.canvas.dispatchEvent({ type: 'dragover', clientX: 120, clientY: 80, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(prevented, false);
+
+            prevented = false;
+            ctx.canvas.dispatchEvent({ type: 'drop', clientX: 25, clientY: 15, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(seen.at(-1).kind, 'text_drop');
+            assert.equal(seen.at(-1).text, 'dragged snippet');
+            assert.equal(prevented, true);
+
+            claim = false;
+            prevented = false;
+            ctx.canvas.dispatchEvent({ type: 'drop', clientX: 120, clientY: 80, dataTransfer: dt, preventDefault() { prevented = true; } });
+            assert.equal(prevented, false);
         } finally {
             bridge.destroy(h);
         }

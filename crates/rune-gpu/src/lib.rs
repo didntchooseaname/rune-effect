@@ -16,6 +16,7 @@ pub mod health;
 mod indirect;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod lazy_init;
+pub mod limits;
 pub mod memory;
 #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
 pub mod metal;
@@ -23,6 +24,7 @@ pub mod metal;
 mod naga_override_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
+pub mod power;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 pub mod springs;

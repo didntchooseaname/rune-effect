@@ -86,6 +86,9 @@ impl Host {
         } else {
             l.apply_cursor_core(app.rt(), l.window.has_focus());
         }
+        if redraw && crate::input::time::current().is_some() {
+            self.note_input_now();
+        }
     }
 
     pub(super) fn on_cursor_left(&mut self) {
@@ -169,10 +172,20 @@ impl Host {
         }
         if state == ElementState::Pressed {
             crate::marks::input_arrived(false);
-            self.control_click = cfg!(target_os = "macos") && self.mods.control_key();
+            self.control_click = false;
         }
+        let _activation = (state == ElementState::Pressed)
+            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let mut dispatched = false;
         if let Some((x, y)) = button_at(app, &l.window) {
+            if state == ElementState::Pressed {
+                self.control_click = host_events::is_control_click(
+                    app.rt(),
+                    Some((x, y)),
+                    self.mods.control_key(),
+                    cfg!(target_os = "macos"),
+                );
+            }
             dispatched = true;
             match (state, self.control_click) {
                 (ElementState::Pressed, true) => app.rt_mut().secondary_down(x, y),
@@ -210,6 +223,8 @@ impl Host {
         if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
             crate::platform::wayland::serial::wire::drain_window(&l.window);
         }
+        let _activation = (state == ElementState::Pressed)
+            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let mut dispatched = false;
         if let Some((x, y)) = button_at(app, &l.window) {
             dispatched = true;
@@ -237,6 +252,8 @@ impl Host {
         if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
             crate::platform::wayland::serial::wire::drain_window(&l.window);
         }
+        let _activation = (state == ElementState::Pressed)
+            .then(|| crate::input::press_activation::scope(crate::input::press_activation::for_window(&l.window)));
         let mut dispatched = false;
         if let Some((x, y)) = button_at(app, &l.window) {
             dispatched = true;

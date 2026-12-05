@@ -1,5 +1,6 @@
 //! Screen-reader live-region announcement formatting for [`SortableState`](super::SortableState).
 
+use super::labels::{LabelsFn, SortableLabel, resolve};
 use super::layout::SortableLayout;
 use super::machine::SortableTarget;
 
@@ -14,12 +15,28 @@ fn target_set_size(target: &SortableTarget, layout: &SortableLayout, from_group:
     }
 }
 
-fn group_name<'a>(target: &'a SortableTarget, layout: &'a SortableLayout) -> Option<&'a str> {
-    let gid = target.group.as_deref()?;
-    layout
-        .group(Some(gid))
-        .map(|g| if g.label.is_empty() { gid } else { g.label.as_str() })
-        .or(Some(gid))
+/// A resolved drop position: one-based slot, the size of the destination set, and the destination
+/// group's display name when the list is grouped.
+struct Placement<'a> {
+    pos: usize,
+    total: usize,
+    group: Option<&'a str>,
+}
+
+impl<'a> Placement<'a> {
+    fn new(
+        target: &'a SortableTarget,
+        layout: &'a SortableLayout,
+        from_group: Option<&str>,
+    ) -> Self {
+        let group = target.group.as_deref().and_then(|gid| {
+            layout
+                .group(Some(gid))
+                .map(|g| if g.label.is_empty() { gid } else { g.label.as_str() })
+                .or(Some(gid))
+        });
+        Self { pos: target.index + 1, total: target_set_size(target, layout, from_group), group }
+    }
 }
 
 pub(super) fn format_lift_announcement(
@@ -27,17 +44,18 @@ pub(super) fn format_lift_announcement(
     target: &SortableTarget,
     layout: &SortableLayout,
     from_group: Option<&str>,
+    labels: Option<&LabelsFn>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!(
-            "Picked up {label} in {g}, position {pos} of {total}. Use Up and Down arrows to move, Enter or Space to drop, Escape to cancel."
-        ),
-        None => format!(
-            "Picked up {label}, position {pos} of {total}. Use Up and Down arrows to move, Enter or Space to drop, Escape to cancel."
-        ),
-    }
+    let place = Placement::new(target, layout, from_group);
+    resolve(
+        labels,
+        SortableLabel::AnnounceLift {
+            item: label,
+            group: place.group,
+            position: place.pos,
+            total: place.total,
+        },
+    )
 }
 
 pub(super) fn format_move_preview_announcement(
@@ -45,13 +63,18 @@ pub(super) fn format_move_preview_announcement(
     target: &SortableTarget,
     layout: &SortableLayout,
     from_group: Option<&str>,
+    labels: Option<&LabelsFn>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("{label}, {g}, position {pos} of {total}"),
-        None => format!("{label}, position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    resolve(
+        labels,
+        SortableLabel::AnnounceMovePreview {
+            item: label,
+            group: place.group,
+            position: place.pos,
+            total: place.total,
+        },
+    )
 }
 
 pub(super) fn format_drop_announcement(
@@ -59,13 +82,18 @@ pub(super) fn format_drop_announcement(
     target: &SortableTarget,
     layout: &SortableLayout,
     from_group: Option<&str>,
+    labels: Option<&LabelsFn>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("Dropped {label} in {g}, position {pos} of {total}"),
-        None => format!("Dropped {label} at position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    resolve(
+        labels,
+        SortableLabel::AnnounceDrop {
+            item: label,
+            group: place.group,
+            position: place.pos,
+            total: place.total,
+        },
+    )
 }
 
 pub(super) fn format_kept_announcement(
@@ -73,13 +101,18 @@ pub(super) fn format_kept_announcement(
     target: &SortableTarget,
     layout: &SortableLayout,
     from_group: Option<&str>,
+    labels: Option<&LabelsFn>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("{label} kept in {g}, position {pos} of {total}"),
-        None => format!("{label} kept at position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    resolve(
+        labels,
+        SortableLabel::AnnounceKept {
+            item: label,
+            group: place.group,
+            position: place.pos,
+            total: place.total,
+        },
+    )
 }
 
 pub(super) fn format_direct_move_announcement(
@@ -87,11 +120,20 @@ pub(super) fn format_direct_move_announcement(
     target: &SortableTarget,
     layout: &SortableLayout,
     from_group: Option<&str>,
+    labels: Option<&LabelsFn>,
 ) -> String {
-    let pos = target.index + 1;
-    let total = target_set_size(target, layout, from_group);
-    match group_name(target, layout) {
-        Some(g) => format!("Moved {label} to {g}, position {pos} of {total}"),
-        None => format!("Moved {label} to position {pos} of {total}"),
-    }
+    let place = Placement::new(target, layout, from_group);
+    resolve(
+        labels,
+        SortableLabel::AnnounceDirectMove {
+            item: label,
+            group: place.group,
+            position: place.pos,
+            total: place.total,
+        },
+    )
+}
+
+pub(super) fn format_cancel_announcement(label: &str, labels: Option<&LabelsFn>) -> String {
+    resolve(labels, SortableLabel::AnnounceCancelled { item: label })
 }
