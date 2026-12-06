@@ -33,7 +33,7 @@ mod outer_frame;
 mod show;
 
 #[cfg(test)]
-pub(in crate::window) use close::should_park_released_gpu;
+pub(in crate::window) use close::{quit_cleanup_hook_core, should_defer_close_for_quit_cleanup, should_park_released_gpu};
 
 /// What `Host::shell` does with the pending shell, user-close, and minimize requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,11 +388,11 @@ impl Host {
     /// pop-up or file dialog (a tracking menu holds the event loop until it ends), and exits the
     /// event loop unless suppressed.
     pub(in crate::window::host) fn quit_from(&mut self, event_loop: &ActiveEventLoop, after: crate::quit::After) {
-        let suppress = crate::quit::start_programmatic_quit(after);
+        let exit_now = crate::quit::request_programmatic_quit(after);
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
-        if !suppress {
+        if exit_now {
             event_loop.exit();
         }
     }
@@ -492,7 +492,7 @@ impl Host {
                 if !requested && self.frame_hold.is_holding() {
                     self.idle = false;
                     if let Some(w) = self.win.as_mut() {
-                        w.presented = None;
+                        crate::window::Presented::invalidate(&mut w.presented);
                         w.timer_frame.no_longer_quiet();
                         w.loop_frame.touched();
                     }
@@ -600,7 +600,7 @@ impl Host {
                 ShellCloseAction::Minimize => self.minimize(),
                 ShellCloseAction::None => {}
             }
-            if self.life.finished() || event_loop.exiting() {
+            if self.life.finished() || event_loop.exiting() || crate::quit::cleanup::has_pending_quit() {
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
                 self.app.share_cancel();
@@ -746,13 +746,17 @@ impl Host {
     }
 
     fn trim_unused(&mut self) {
+        self.app.rt_mut().trim_unused();
         if let Some((gpu, renderer)) = &mut self.gpu {
-            self.retire.give_back(gpu, renderer, self.app.rt_mut(), false, crate::time::now());
+            self.retire.trim_unused(gpu, renderer, self.app.rt_mut());
         }
         crate::window::rest::maybe_trim_heap();
     }
 
     fn give_back(&mut self, all: bool) {
+        if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
+            w.presented = None;
+        }
         if all && !self.launcher() {
             self.app.rt_mut().drop_images();
         }

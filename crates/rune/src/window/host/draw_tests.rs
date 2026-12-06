@@ -94,6 +94,8 @@ impl MockWindowFrame {
             on_close: None,
             on_rest: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_args: None,
@@ -317,6 +319,8 @@ fn cursor_moved_skips_redraw_within_same_hovered_row_and_keeps_quiet_timer_and_l
         on_close: None,
         on_rest: None,
         on_quit: None,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
             on_power: None,
         on_open_args: None,
@@ -608,7 +612,7 @@ fn wheel_scroll_settles_into_coasting_with_zero_idle_draws_and_drops_stale_redra
     redraw = next;
     assert!(satisfied, "stale RedrawRequested after DisplayTick must be recognized as satisfied");
     let skip_stale = satisfied
-        && presented.is_some()
+        && Presented::is_valid(&presented)
         && !rt.core().stale()
         && !rt.core().live_pending()
         && !rt.core().has_pending_input()
@@ -687,6 +691,8 @@ fn window_app_forwards_release_compositor_gpu() {
         on_close: None,
         on_rest: None,
         on_quit: None,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
             on_power: None,
         on_open_args: None,
@@ -792,6 +798,8 @@ fn cursor_moved_core_wakes_and_produces_drag_when_deferred_titlebar_press_crosse
         on_close: None,
         on_rest: None,
         on_quit: None,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
             on_power: None,
         on_open_args: None,

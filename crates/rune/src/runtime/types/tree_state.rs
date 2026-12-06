@@ -63,10 +63,21 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
     pub(in crate::runtime) fade_stops: [f32; 2],
-    /// Incremented on each `build()`, for invalidating cached hover snapshots.
+    /// Incremented on each `build()`.
     pub(in crate::runtime) build_gen: u64,
+    /// Incremented in `finish_paint_frame` only when hit targets, hover-relevant node geometry,
+    /// clips, visibility across the `0.001` opacity threshold, turns, scale, or order state changed.
+    pub(in crate::runtime) hit_geom_gen: u64,
+    /// Incremented in `finish_paint_frame` only when titlebar `.window_drag()` hit/help geometry
+    /// (or overlapping hits/tooltips, scale, tree identity, or window-modal state) changed.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) drag_hit_gen: u64,
+    /// Previous paint's `(scale_bits, flags)` snapshot used to detect non-slice hit/order changes.
+    pub(in crate::runtime) hit_geom_meta: (u32, u8),
     /// The nodes each frame's scans visit (`node_lists.rs`).
     pub(in crate::runtime) lists: super::super::node_lists::KeptLists,
+    /// Indices of mounted nodes carrying a passive revisioned shape builder (`El::shape_with_rev`).
+    pub(in crate::runtime) versioned_shape_nodes: Vec<usize>,
 }
 
 impl TreeState {
@@ -115,7 +126,12 @@ impl TreeState {
             key_index: Default::default(),
             fade_stops: [0.0; 2],
             build_gen: 0,
+            hit_geom_gen: 0,
+            #[cfg(any(target_os = "windows", test))]
+            drag_hit_gen: 0,
+            hit_geom_meta: (0, 0),
             lists: Default::default(),
+            versioned_shape_nodes: Vec::new(),
         }
     }
 
@@ -124,6 +140,8 @@ impl TreeState {
     pub(crate) fn has_sticky(&self) -> bool { self.has_sticky }
     #[inline]
     pub(in crate::runtime) fn has_drawn_layout(&self) -> bool { self.has_drawn_layout }
+    #[inline]
+    pub(in crate::runtime) fn has_versioned_shapes(&self) -> bool { !self.versioned_shape_nodes.is_empty() }
     #[inline]
     pub(in crate::runtime) fn is_built(&self) -> bool { self.built }
     /// Marks this tree as hosting a live playground so [`Self::app_root`] tracks the story root.

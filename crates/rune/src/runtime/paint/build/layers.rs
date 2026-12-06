@@ -229,7 +229,9 @@ impl RuntimeCore {
         // outside that layer too. Reopen only the masks and turns, not opacity or blur.
         pcold.rounded = None;
         let surfaces_len = self.surfaces.len();
-        let mut chain = Vec::new();
+        // Reuse `order_above` scratch (only live inside `update_layer_paint_order`, cleared at entry there, and shrunk in `PaintState::rest`).
+        let mut chain = std::mem::take(&mut self.paint.order_above);
+        chain.clear();
         let mut parent = node_parent;
         while let Some(p) = parent {
             chain.push(p);
@@ -266,6 +268,8 @@ impl RuntimeCore {
                 layers.push((p, start, surfaces_len));
             }
         }
+        chain.clear();
+        self.paint.order_above = chain;
     }
 
     /// Closes every open paint layer (`to_parent: None`), or those outside node parent
@@ -454,16 +458,21 @@ impl RuntimeCore {
                 *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
             }
         }
-        // Live/truncated text adds a glyph-only rectangle below. Consume the inherited
-        // rounded mask first so the text clip cannot move its corner centres, unless that
-        // rectangle sits clear of the corners and the glyphs can skip the mask.
-        let glyphs_clear = rounded.is_some_and(|(mask, radii)| {
-            self.text_clip(i, (r, r_exact), sc, *clip).is_some_and(|(text, ..)| inside_rounded(text, mask, radii))
-        });
-        let rounded_isolate = rounded.is_some() && (n.text.as_ref().is_some_and(|t| (t.truncate_fade || t.cold.live.is_some()) && !glyphs_clear)
-            || n.input.as_ref().is_some_and(|i| i.single_line)
-            || self.truncate_clip(i, (r, r_exact), sc, *clip).is_some()
-            || (n.collapsing && n.vis.clip.is_none() && n.scroll.is_none()));
+        // Live/truncated text adds a glyph-only rectangle below when it overflows. Consume the
+        // inherited rounded mask first so the text clip cannot move its corner centres, unless
+        // its conservative ink bounds sit clear of the corners and the glyphs can skip the mask.
+        let (glyphs_clear, rounded_isolate) = if let Some((mask, radii)) = *rounded {
+            let text_clip = self.text_clip(i, (r, r_exact), sc, *clip);
+            let trunc_clip = text_clip.is_none().then(|| self.truncate_clip(i, (r, r_exact), sc, *clip)).flatten();
+            let clear = text_clip.is_some_and(|(tc, ..)| inside_rounded(self.text_ink_bounds(i, (r, r_exact), sc, tc), mask, radii));
+            let isolate = (text_clip.is_some() && !clear)
+                || n.input.as_ref().is_some_and(|i| i.single_line)
+                || trunc_clip.is_some()
+                || (n.collapsing && n.vis.clip.is_none() && n.scroll.is_none());
+            (clear, isolate)
+        } else {
+            (false, false)
+        };
         let shader_isolate = own_shader.is_some() && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
         *isolate |= open_cache || rounded_isolate || shader_isolate;
         // A soft clip fades each primitive on its own, so where one paints over another (an
@@ -498,11 +507,10 @@ impl RuntimeCore {
                     ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                     (*clip, *fade, *fade_origin),
                     *rounded,
-                    sc * s,
-                    slot_o,
+                    (sc * s, slot_o, n.vis.slant),
                 );
                 self.paint.has_compositor_markers = true;
-                if blur_hole.is_none() {
+                if blur_hole.is_none() && n.vis.slant == 0.0 {
                     blur_hole = Some(hole);
                 }
             }
@@ -627,6 +635,37 @@ impl RuntimeCore {
             hit_origin,
             primitive_start,
             surface_start,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Color, Cx, El, Env, Live, Runtime, col, el};
+
+    #[test]
+    fn reopen_raised_layers_reuses_order_above_scratch() {
+        struct S { fill: Live<Color> }
+        fn view(s: &S, _: &mut Cx<S>) -> El {
+            col().size(120.0, 120.0).clip_rounded(8.0).child(
+                col().size(100.0, 100.0).child(
+                    col().size(80.0, 80.0).child(
+                        el().key("raised").size(40.0, 40.0).live_fill(&s.fill).raise(),
+                    ),
+                ),
+            )
+        }
+        let mut rt = Runtime::new(S { fill: Live::new(Color::WHITE) }, view, (120.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let cap = rt.core().paint.order_above.capacity();
+        assert!(cap > 0, "raised node warmed order_above scratch");
+        assert!(rt.core().paint.order_above.is_empty(), "order_above cleared after build");
+
+        for k in 0..5 {
+            rt.state.fill.set(if k % 2 == 0 { Color::BLACK } else { Color::WHITE });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.core().paint.order_above.capacity(), cap, "frame {k}: order_above reused without realloc");
+            assert!(rt.core().paint.order_above.is_empty(), "frame {k}: order_above stays cleared");
         }
     }
 }

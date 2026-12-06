@@ -83,8 +83,8 @@ impl OverlayCore {
         if !was_dirty && rt.stale() {
             self.dirty = true;
         }
-        self.accent_changed(rt, crate::system_accent());
-        self.scroll_bars_changed(rt, crate::platform::scroll_bars::current());
+        self.accent_changed(rt, crate::platform::accent::reread());
+        self.scroll_bars_changed(rt, crate::platform::scroll_bars::reread());
     }
 
     pub(super) fn show_fading(&mut self, app: &mut dyn OverlayApp, event_loop: &ActiveEventLoop, fade: Duration) {
@@ -471,16 +471,17 @@ impl OverlayCore {
     pub(super) fn rest_step(&mut self, app: &mut dyn OverlayApp, event: crate::window::RestEvent, now: Instant) {
         for effect in crate::window::rest::step(&mut self.rest, event) {
             match effect {
-                crate::window::RestEffect::TrimUnused => self.trim_unused(app, now),
+                crate::window::RestEffect::TrimUnused => self.trim_unused(app),
                 crate::window::RestEffect::GiveBackUnused => self.give_back(app, false, now),
                 crate::window::RestEffect::GiveBackAll => self.give_back(app, true, now),
             }
         }
     }
 
-    fn trim_unused(&mut self, app: &mut dyn OverlayApp, now: Instant) {
+    fn trim_unused(&mut self, app: &mut dyn OverlayApp) {
+        app.rt_mut().trim_unused();
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-            self.retire.give_back(gpu, renderer, app.rt_mut(), false, now);
+            self.retire.trim_unused(gpu, renderer, app.rt_mut());
         }
         crate::window::rest::maybe_trim_heap();
     }

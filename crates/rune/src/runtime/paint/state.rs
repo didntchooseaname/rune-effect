@@ -42,6 +42,8 @@ pub(crate) struct PaintState {
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     pub(super) node_animated_icon: bool,
     pub(super) node_image: paint_keep::NodeImage,
+    /// How `El::shape_with_rev` nodes sample their passive revision cell during this paint pass.
+    pub(crate) passive_shape_mode: crate::el::PassiveShapeMode,
     /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
     pub(in crate::runtime) caret_blink_seen: bool,
     /// Last `step_motion` wrote a changed rect to a bound `El::drawn_rect_into` live value.
@@ -184,6 +186,7 @@ impl PaintState {
             animated_icons_shown: false,
             node_animated_icon: false,
             node_image: paint_keep::NodeImage::None,
+            passive_shape_mode: crate::el::PassiveShapeMode::Live,
             caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,
@@ -664,19 +667,32 @@ impl PaintState {
                 else { 0 };
             (i32::from(nd.vis.paint_order), place)
         };
+        let prepend = |first: &mut [usize], next: &mut [usize], i: usize| {
+            let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
+            next[i] = first[parent]; first[parent] = i;
+        };
+        let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
             self.order_ranks.clear();
-            self.order_ranks.extend((0..n).map(|i| (rank(i), i)));
-            self.order_ranks.sort_unstable();
-            for &(_, i) in self.order_ranks.iter().rev() {
-                let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
-                self.order_next[i] = self.order_first[parent]; self.order_first[parent] = i;
+            for i in (0..n).rev() { let r = rank(i); if r != (0, 0) { self.order_ranks.push((r, i)); } }
+            if !self.order_ranks.is_empty() {
+                used_ranked = true;
+                // Reuse `order_lifted` (cleared immediately below) for descending non-default indices.
+                self.order_lifted.clear();
+                self.order_lifted.extend(self.order_ranks.iter().map(|&(_, i)| i));
+                self.order_ranks.sort_unstable();
+                let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
+                for &(_, i) in self.order_ranks[split..].iter().rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
+                let mut skip = 0usize;
+                for i in (0..n).rev() {
+                    if self.order_lifted.get(skip) == Some(&i) { skip += 1; } else { prepend(&mut self.order_first, &mut self.order_next, i); }
+                }
+                debug_assert_eq!(skip, self.order_lifted.len());
+                for &(_, i) in self.order_ranks[..split].iter().rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
             }
-        } else {
-            for i in (0..n).rev() {
-                let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
-                self.order_next[i] = self.order_first[parent]; self.order_first[parent] = i;
-            }
+        }
+        if !used_ranked {
+            for i in (0..n).rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
         }
         self.order_lifted.clear();
         self.order_lifted.extend(flying.iter()
@@ -908,3 +924,7 @@ impl PaintState {
         self.text_quads.len()
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

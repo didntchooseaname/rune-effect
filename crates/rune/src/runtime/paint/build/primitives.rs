@@ -159,6 +159,11 @@ impl RuntimeCore {
         } else {
             0.0
         };
+        let (group_fill, group_border) = n.vis.cold.get().map_or((None, None), |c| (c.group_fill, c.group_border));
+        let grp_v = if group_fill.is_some() || group_border.is_some() {
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+        } else { 0.0 };
+        let resolve_fill = |rest| paint_tracks::replace_color(rest, (group_fill, grp_v), (if focus_flat { None } else { n.vis.hover_fill }, hov_v), (n.vis.press_fill, prs_v));
         let mut wayland_blur_hole = None;
         let mut windows_blur_hole = None;
         #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
@@ -172,10 +177,7 @@ impl RuntimeCore {
         let (resolved_fill, fill_replace_w) = if native_material.is_some() {
             (Color::TRANSPARENT, 0.0)
         } else if let Some((radius, hole_r, material_opacity)) = wayland_candidate {
-            let rest_fill = self.color(n.id, P_FILL, n.vis.fill);
-            let (resolved, w_rep) = paint_tracks::replace_color(
-                rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-            );
+            let (resolved, w_rep) = resolve_fill(self.color(n.id, P_FILL, n.vis.fill));
             if resolved.a * o < 1.0 {
                 // Translucent tint or missing fill: punch the outer-shadow interior hole and
                 // add to Wayland's blur region while opacity stays at or above the threshold.
@@ -192,10 +194,7 @@ impl RuntimeCore {
         } else if let Some((draw, hole_r)) = windows_candidate {
             #[cfg(not(any(test, all(target_os = "windows", feature = "windows-system-material"))))]
             let _ = draw;
-            let rest_fill = self.color(n.id, P_FILL, n.vis.fill);
-            let (resolved, w_rep) = paint_tracks::replace_color(
-                rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-            );
+            let (resolved, w_rep) = resolve_fill(self.color(n.id, P_FILL, n.vis.fill));
             if resolved.a * o < 1.0 {
                 // Wayland-aligned fill rules for Windows 11 Acrylic: opaque fills stay opaque and
                 // unblurred; translucent fills tint above Acrylic; empty fills paint transparent so
@@ -211,11 +210,7 @@ impl RuntimeCore {
                 // Even before Windows Acrylic activates (Frame 1 or while effects are off), record
                 // non-opaque material elements so opaque-only windows stay Idle with zero DWM/WinRT
                 // calls while non-opaque materials can activate on Frame 1 or when effects return.
-                let authored = self.color(n.id, P_FILL, n.vis.fill);
-                let (authored_resolved, _) = paint_tracks::replace_color(
-                    authored, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v,
-                );
-                if authored_resolved.a * o < 1.0 {
+                if resolve_fill(self.color(n.id, P_FILL, n.vis.fill)).0.a * o < 1.0 {
                     self.paint.windows_material_draws.push(draw);
                 }
             }
@@ -223,7 +218,7 @@ impl RuntimeCore {
                 Some(_) => self.color(n.id, P_FILL, crate::system_material::fallback_fill(n.vis.fill, self.env.system_dark)),
                 None => self.color(n.id, P_FILL, n.vis.fill),
             };
-            paint_tracks::replace_color(rest_fill, if focus_flat { None } else { n.vis.hover_fill }, hov_v, n.vis.press_fill, prs_v)
+            resolve_fill(rest_fill)
         };
         let casts = !n.vis.shadows.is_empty() && native_material.is_none() && wayland_blur_hole.is_none() && windows_blur_hole.is_none() && blur_hole.is_none() && n.material.is_none();
         let fill_a = if casts { resolved_fill.a } else { 0.0 };
@@ -232,9 +227,11 @@ impl RuntimeCore {
         // (`El::dim`), or filled with a translucent colour, it leaves that middle clear, as
         // CSS clips box-shadow to outside the box: a 6% white button shows the surface
         // under it, not its own shadows.
-        let opaque = solid && o >= 1.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && n.vis.surface.is_none();
+        let slant = n.vis.slant;
+        let slant_uv = if slant != 0.0 { [slant, 0.0, 0.0, -1.0] } else { [0.0; 4] };
+        let opaque = solid && o >= 1.0 && slant == 0.0 && n.vis.gradient.is_none() && n.vis.radial.is_none() && n.vis.surface.is_none();
         let see_through = casts && fill_a > 0.0 && fill_a < 1.0;
-        let dim_hole = ((solid && o < 1.0) || see_through).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
+        let dim_hole = (slant == 0.0 && ((solid && o < 1.0) || see_through)).then(|| crate::system_material::clamp_radius(radii, w, h) * if n.vis_flags.continuous_corners() { -1.0 } else { 1.0 });
         let cast = shadow_paint::Caster {
             rect: [r[0], r[1], w, h], radii, shape: if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii },
             k_px, scale: s, opacity: o, srgb, clip, fade, hole: native_material.or(wayland_blur_hole).or(windows_blur_hole).or(blur_hole).or(dim_hole), opaque,
@@ -274,12 +271,11 @@ impl RuntimeCore {
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
         let bw = pixel_snap::line_width(n.vis.border_width() * s) * sc;
         let focus_border = n.focus.border.filter(|_| self.focus_ring_visible(i));
-        let hover_border = if focus_flat { None } else { n.vis.hover_border };
-        let press_border = n.vis.press_border;
+        let resolve_border = |rest| paint_tracks::replace_color(rest, (group_border, grp_v), (if focus_flat { None } else { n.vis.hover_border }, hov_v), (n.vis.press_border, prs_v));
         let (resolved_border, border_replace_w) = if let Some(fb) = focus_border {
             (fb, 1.0)
         } else if bw > 0.0 {
-            paint_tracks::replace_color(self.color(n.id, P_BORDER, n.vis.border()), hover_border, hov_v, press_border, prs_v)
+            resolve_border(self.color(n.id, P_BORDER, n.vis.border()))
         } else {
             (Color::TRANSPARENT, 0.0)
         };
@@ -292,8 +288,7 @@ impl RuntimeCore {
         let border_bottom = (bw > 0.0 && focus_border.is_none() && (n.vis.border_bottom.is_some() || springing))
             .then(|| {
                 let rest_bot = self.color(n.id, P_BORDER_BOTTOM, n.vis.border_bottom.unwrap_or(n.vis.border()));
-                let (resolved_bot, _) = paint_tracks::replace_color(rest_bot, hover_border, hov_v, press_border, prs_v);
-                premul(resolved_bot, o, srgb)
+                premul(resolve_border(rest_bot).0, o, srgb)
             })
             .filter(|b| (n.vis.border_bottom.is_some() && border_replace_w < 1.0) || *b != border);
         let (border_kind, border_uv) = border_bottom.map_or((KIND_RECT, [0.0; 4]), |b| (KIND_GRADIENT, b));
@@ -322,13 +317,14 @@ impl RuntimeCore {
         // The border's own instance, `o` in `params.w` so the shader knows how much it
         // hides the fill under it (shader.wgsl `border_over`). With inset shadows it draws
         // apart, over them, as CSS layers an inset box-shadow between background and border.
+        let upright_border = slant != 0.0 && bw > 0.0 && border_a > 0.0005 && (sides.is_some() || border_kind != KIND_RECT);
         let ring = Instance {
             rect: [r[0], r[1], w, h],
             radii,
             fill: [0.0; 4],
             border,
             params: [bw, border_kind, blur * s, o],
-            uv: if border_kind == KIND_RECT { sides.unwrap_or([0.0; 4]) } else { border_uv },
+            uv: if border_kind != KIND_RECT { border_uv } else if bw > 0.0 { sides.unwrap_or(slant_uv) } else { slant_uv },
             clip,
             fade: crate::render::pack_fade(fade, clip, clip),
         };
@@ -345,7 +341,7 @@ impl RuntimeCore {
                     fill,
                     border: [0.0; 4],
                     params: [0.0, KIND_RECT, blur * s, 1.0],
-                    uv: [0.0; 4],
+                    uv: slant_uv,
                     clip,
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
@@ -422,7 +418,7 @@ impl RuntimeCore {
                             let (sin, cos) = angle.sin_cos();
                             let (dx, dy) = (sin, -cos);
                             let span = (dx.abs() * w + dy.abs() * h).max(1e-3);
-                            ([r[0], r[1], w, h], radii, [dx / span, dy / span, 0.0, 0.0])
+                            ([r[0], r[1], w, h], radii, [dx / span, dy / span, 0.0, slant])
                         }
                         crate::el::GradientGeometry::Conic { center, from_angle } => {
                             let cx = center[0] * w;
@@ -467,19 +463,29 @@ impl RuntimeCore {
             }
             let ov = overlay.map(|c| c * o);
             if apart && ov[3] > 0.0005 {
-                let under = border_paint::fill_under(Instance { fill: ov, ..ring }, false);
+                let mut under = border_paint::fill_under(Instance { fill: ov, ..ring }, false);
+                if upright_border { under.uv = slant_uv; }
                 if under.rect[2] > 0.0 && under.rect[3] > 0.0 { self.instances.push(under); }
             } else if has_area && !apart && (ov[3] > 0.0005 || border_a > 0.0005) {
-                self.instances.push(Instance { fill: ov, ..ring });
+                if upright_border && ov[3] > 0.0005 {
+                    self.instances.push(Instance { fill: ov, border: [0.0; 4], params: [0.0, KIND_RECT, blur * s, 1.0], uv: slant_uv, ..ring });
+                    self.instances.push(ring);
+                } else {
+                    self.instances.push(Instance { fill: ov, ..ring });
+                }
             }
         } else if apart {
             if fill[3] > 0.0005 {
-                let under = border_paint::fill_under(Instance { fill, ..ring }, true);
+                let mut under = border_paint::fill_under(Instance { fill, ..ring }, true);
+                if upright_border { under.uv = slant_uv; }
                 if under.rect[2] > 0.0 && under.rect[3] > 0.0 { self.instances.push(under); }
             }
         } else if has_area && (fill[3] > 0.0005 || border_a > 0.0005) {
             if fill == [0.0; 4] && border_kind == KIND_RECT && bw > 0.0 && sides.is_none() {
                 bands::push_ring(&mut self.instances, ring);
+            } else if upright_border && fill[3] > 0.0005 {
+                self.instances.push(Instance { fill, border: [0.0; 4], params: [0.0, KIND_RECT, blur * s, 1.0], uv: slant_uv, ..ring });
+                self.instances.push(ring);
             } else {
                 if let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind)
                     && !self.reduced_motion && n.a11y.hidden && !next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
@@ -487,7 +493,7 @@ impl RuntimeCore {
                     && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle()
                     && pinh.paint_opacity > 0.0 && loop_value.is_some_and(|v| v > 0.0) && n.vis.layer_opacity == 1.0
                     && n.vis.paint_alpha == 1.0 && bw == 0.0 && raw_border_a == 0.0 && overlay == [0.0; 4]
-                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press()
+                    && !n.vis.tracks_hover_paint() && !n.vis.tracks_press() && group_fill.is_none() && group_border.is_none()
                     && self.instances.len() == primitive_start && n.text.is_none() && n.vis.icon.is_none()
                     && n.vis.grid.is_none() && n.vis.outline.is_none() && n.input.is_none()
                     && !n.vis.has_shape() && n.vis.pixels.is_none() && n.vis.web_image.is_none() && n.vis.effect.is_none()
@@ -535,7 +541,7 @@ impl RuntimeCore {
         if !effect_emitted && let Some(effect) = n.vis.effect {
             let fade = crate::render::pack_fade(fade, clip, clip);
             let before_effect = self.instances.len();
-            faded_slot = paint_slots::push_effect(&mut self.instances, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), k_px, o);
+            faded_slot = paint_slots::push_effect(&mut self.instances, (effect, mark), ([r[0], r[1], w, h], radii, clip, fade), k_px, o, slant);
             if self.instances.len() > before_effect {
                 self.paint.has_compositor_markers = true;
             }
@@ -558,13 +564,17 @@ impl RuntimeCore {
                 _ => radii.map(|v| if v != 0.0 { v + g.copysign(v) } else { 0.0 }),
             };
             if c.a > 0.0 && ol.width > 0.0 {
+                let (gx, ol_uv) = if slant != 0.0 && h > 0.0 {
+                    let t = slant.clamp(-(w / h), w / h);
+                    (g * ((1.0 + t * t).sqrt() + t.abs()), [t, 0.0, 0.0, -1.0])
+                } else { (g, [0.0; 4]) };
                 self.instances.push(Instance {
-                    rect: [r[0] - g, r[1] - g, w + 2.0 * g, h + 2.0 * g],
+                    rect: [r[0] - gx, r[1] - g, w + 2.0 * gx, h + 2.0 * g],
                     radii: ring_radii,
                     fill: [0.0; 4],
                     border: premul(c, o, srgb),
                     params: [ow, KIND_RECT, 0.0, 1.0],
-                    uv: [0.0; 4],
+                    uv: ol_uv,
                     clip,
                     fade: crate::render::pack_fade(fade, clip, clip),
                 });
@@ -780,3 +790,11 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "primitives_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "group_paint_tests.rs"]
+mod group_paint_tests;
+
+#[cfg(test)]
+#[path = "slant_tests.rs"]
+mod slant_tests;

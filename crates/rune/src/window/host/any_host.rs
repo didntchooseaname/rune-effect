@@ -83,6 +83,15 @@ impl AnyHost for Host {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
         self.app.take_pending_shared_windows()
     }
+    fn has_pending_focus_window(&self) -> bool { self.app.rt().host.pending_focus_window.is_some() }
+    fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> {
+        self.app.rt_mut().host.pending_focus_window.take()
+    }
+    fn focus(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !self.started || self.life.finished() || self.shown_win().is_none() { return false; }
+        Host::focus(self, event_loop);
+        true
+    }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
     fn keeps_loop(&self) -> bool { self.keeps_loop }
@@ -164,6 +173,9 @@ impl AnyHost for Host {
         self.in_turn(|h| h.quit_request_in_turn(event_loop, reason))
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { self.app.quit_cleanup_timeout() }
+    fn keep_visible_during_quit_cleanup(&self) -> bool { self.app.keep_visible_during_quit_cleanup() }
+    fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
         self.idle_inhibit.release();
         if let Some(w) = self.shown_win() { w.hide(); }
@@ -410,7 +422,10 @@ impl Host {
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
         self.life.finish();
-        self.close_hook();
+        if !self.closed_for_quit_cleanup {
+            self.closed_for_quit_cleanup = true;
+            self.close_hook();
+        }
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();

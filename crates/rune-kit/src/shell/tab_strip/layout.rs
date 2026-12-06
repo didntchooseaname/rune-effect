@@ -1,6 +1,7 @@
 //! Non-generic layout, virtualization band and assembly for [`TabStrip`](super::TabStrip).
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{Color, El, Icon, ScrollFade, ScrollSpec, Spring, col, el, row};
@@ -41,6 +42,7 @@ pub(super) struct TabItemCore<'a> {
     pub id: Cow<'a, str>,
     pub title: Cow<'a, str>,
     pub subtitle: Option<Cow<'a, str>>,
+    pub help: Option<String>,
     pub avatar: Option<El>,
     pub icon: Option<&'static Icon>,
     pub status: Option<TabItemStatus>,
@@ -60,6 +62,7 @@ impl<'a> TabItemCore<'a> {
             id,
             title,
             subtitle: None,
+            help: None,
             avatar: None,
             icon: None,
             status: None,
@@ -103,6 +106,8 @@ pub(super) struct Strip {
     pub close_tab_stop: bool,
     /// `TabStrip::hover_none`.
     pub hover_none: bool,
+    /// `TabStrip::help_when_truncated`.
+    pub help_when_truncated: bool,
     pub busy: fn(&Kit) -> El,
     pub words: TabWords,
     pub scroll_key: String,
@@ -145,6 +150,7 @@ pub(super) struct TabStripCore<'a> {
     pub close_icon: Option<&'static Icon>,
     pub close_tab_stop: bool,
     pub hover_none: bool,
+    pub help_when_truncated: bool,
     pub busy: fn(&Kit) -> El,
     pub label: String,
     pub words: TabWords,
@@ -178,6 +184,7 @@ impl<'a> TabStripCore<'a> {
             close_icon: None,
             close_tab_stop: false,
             hover_none: false,
+            help_when_truncated: true,
             busy: busy_ring,
             label: "Tabs".into(),
             words: TabWords::default(),
@@ -358,6 +365,7 @@ impl<'a> TabStripCore<'a> {
             close_icon: self.close_icon,
             close_tab_stop: self.close_tab_stop,
             hover_none: self.hover_none,
+            help_when_truncated: self.help_when_truncated,
             busy: self.busy,
             words: self.words,
             auto,
@@ -463,6 +471,7 @@ impl<'a> TabStripCore<'a> {
                 *prev_was_tab = false;
             }
         };
+        let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
         for i in 0..count {
             if broken[i] || group_starts[i] {
                 space(&mut tabs, &mut run, i);
@@ -490,12 +499,9 @@ impl<'a> TabStripCore<'a> {
                 Some(if pin { pinned_w } else { tab_w })
             };
             let tab_pitch = width.map_or(pitches[i], |w| w + gap);
-            let (lo, hi) = if pin { (0, pinned) } else { (pinned, count) };
             // A single-tab drag stops at breaks and group boundaries: tabs inside a group stay
             // inside their group, and ungrouped tabs stay outside groups.
-            let barrier = |j: usize| broken[j] || prepared.boundaries[j];
-            let lo = (lo..=i).rev().find(|&j| barrier(j)).unwrap_or(lo);
-            let hi = (i + 1..hi).find(|&j| barrier(j)).unwrap_or(hi);
+            let Range { start: lo, end: hi } = rune_headless::tab_strip::partition_bounds(i, count, pinned, pin, &barriers);
             let owning_group = prepared.tab_group[i];
             let at = tab::Place {
                 index: i,
@@ -539,7 +545,7 @@ impl<'a> TabStripCore<'a> {
         }
         let fade = overflow.fade();
         let root = if vertical {
-            let list = col().key(st.list_key.clone()).role("tablist").label(self.label).focus_group().w_full().pb(fade).children(tabs);
+            let list = rune_headless::tab_strip::aria_tab_list(col().key(st.list_key.clone()), self.label, None).w_full().pb(fade).children(tabs);
             let scroll = col()
                 .key(st.scroll_key.clone())
                 .w_full()
@@ -552,7 +558,7 @@ impl<'a> TabStripCore<'a> {
             let scroll = auto_scroll::watch(scroll, &st.auto);
             col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing)
         } else {
-            let list = row().key(st.list_key.clone()).role("tablist").label(self.label).focus_group().gap(gap).center_y().children(tabs);
+            let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
             let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).child(list);
             let scroll = auto_scroll::watch(scroll, &st.auto);
             // It grows into the space it's given, so its width is what the tabs may share.
@@ -607,9 +613,7 @@ fn scroll_bounds(min_opt: Option<f32>, max_opt: Option<f32>, pinned_opt: Option<
 /// Clamps a raw intrinsic tab width against `(min_w, max_w)` without panicking on inverted or
 /// `NaN` bounds (`min_w` wins when `min_w > max_w` or `max_w` is `NaN`).
 fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
-    let base = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
-    let hi = max_w.max(min_w);
-    base.max(min_w).min(hi)
+    rune_headless::tab_strip::clamp_tab_width(raw, min_w, max_w)
 }
 
 /// The slot a tab dragged in from another strip lands in at `point` (view points): after each
@@ -618,16 +622,5 @@ fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
 fn landing_slot(pitches: &[f32], room: &[f32], pinned: usize, point: [f32; 2], auto: &auto_scroll::View, vertical: bool) -> usize {
     let a = usize::from(vertical);
     let along = point[a] - auto_scroll::rect(auto)[a] + auto_scroll::offset(auto, vertical);
-    let mut start = 0.0;
-    for (i, &pitch) in pitches.iter().enumerate() {
-        start += room[i];
-        if pitch == 0.0 {
-            continue;
-        }
-        if i >= pinned && along < start + pitch / 2.0 {
-            return i;
-        }
-        start += pitch;
-    }
-    pitches.len()
+    rune_headless::tab_strip::landing_slot_along(pitches, room, pinned, along)
 }

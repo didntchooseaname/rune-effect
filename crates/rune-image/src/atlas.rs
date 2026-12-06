@@ -12,11 +12,11 @@ pub use crate::shelf::ImagePage;
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
-pub const IMAGE_ATLAS_MAX_PAGES: usize = 16;
-/// Maximum retained decoded CPU pixel bytes across atlas pages (64 MiB: 16 full 1024×1024 pages).
-pub const IMAGE_ATLAS_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const IMAGE_ATLAS_MAX_PAGES: usize = 10;
+/// Maximum retained decoded pixel bytes across atlas pages (40 MiB: 10 full 1024×1024 pages).
+pub const IMAGE_ATLAS_MAX_BYTES: usize = 40 * 1024 * 1024;
 /// Maximum retained slot entries in the atlas.
-pub const IMAGE_ATLAS_MAX_SLOTS: usize = 4096;
+pub const IMAGE_ATLAS_MAX_SLOTS: usize = 2560;
 
 /// The largest texture side of any GPU that draws images in this process (`limit_side`).
 static LIMIT: AtomicU32 = AtomicU32::new(crate::MAX_SIDE);
@@ -32,7 +32,8 @@ pub fn max_side() -> u32 {
     LIMIT.load(Ordering::Relaxed)
 }
 /// Rows a shelf page starts with (`ImagePage::new`).
-pub(crate) const IMAGE_PAGE_START_ROWS: u32 = 128;
+#[doc(hidden)]
+pub const IMAGE_PAGE_START_ROWS: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {
@@ -463,8 +464,81 @@ impl ImageAtlas {
         }
         let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
         self.pages.truncate(keep);
+        self.shrink_sparse_tables();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): evicts
+    /// unshown slots, empties pages left with zero live slots and no deferred rects, forgets
+    /// orphaned animation starts without calling `StreamMotion::trim` on decoders another window's
+    /// atlas may share, and shrinks sparse table capacities.
+    ///
+    /// Unlike [`Self::rest`], keeps currently `shown` slots intact (even if a transient `Pixels`
+    /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
+    /// `deferred_this_frame` rects, and skips `shrink_to_fit_rows` so live GPU textures are not
+    /// dropped and re-uploaded mid-animation.
+    pub fn trim_unused(&mut self) {
+        let Self { pages, slots, .. } = self;
+        slots.retain(pages, |_, s, pages| {
+            let keep = s.shown || s.touched;
+            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
+            keep
+        });
+        if !self.starts.is_empty() {
+            let starts = &self.starts;
+            let held: HashSet<u64> = self.slots.iter()
+                .map(|(&(id, _), _)| id)
+                .filter(|id| starts.contains_key(id))
+                .collect();
+            self.starts.retain(|id, _| held.contains(id));
+        }
+        let deferred = self.all_deferred_pages();
+        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            if page.live_slots == 0 && !held(i) {
+                page.empty();
+            }
+        }
+        let keep = self.pages.iter().enumerate()
+            .rposition(|(i, page)| page.live_slots > 0 || held(i))
+            .map_or(0, |i| i + 1);
+        self.pages.truncate(keep);
+        self.shrink_sparse_tables();
+        #[cfg(test)]
+        self.slots.check_live_slots(&self.pages);
+    }
+
+    fn shrink_sparse_tables(&mut self) {
+        let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
+        if self.pages.capacity() > pages_cap {
+            self.pages.shrink_to(pages_cap);
+        }
+        self.slots.shrink_sparse();
+        let starts_cap = (self.starts.len().saturating_mul(2)).max(16);
+        if self.starts.capacity() > starts_cap {
+            self.starts.shrink_to(starts_cap);
+        }
+        let prev_cap = (self.deferred_prev_frame.len().saturating_mul(2)).max(32);
+        if self.deferred_prev_frame.capacity() > prev_cap {
+            self.deferred_prev_frame.shrink_to(prev_cap);
+        }
+        let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
+        if self.deferred_this_frame.capacity() > this_cap {
+            self.deferred_this_frame.shrink_to(this_cap);
+        }
+    }
+
+    /// Per page, whether either deferred-free list still references a rect on it.
+    fn all_deferred_pages(&self) -> Vec<bool> {
+        if self.deferred_this_frame.is_empty() && self.deferred_prev_frame.is_empty() {
+            return Vec::new();
+        }
+        let mut deferred = vec![false; self.pages.len()];
+        for &(p, ..) in self.deferred_this_frame.iter().chain(&self.deferred_prev_frame) {
+            if let Some(d) = deferred.get_mut(p) { *d = true; }
+        }
+        deferred
     }
 
     /// Forgets the animation start (trimming its stream) of every image left without a slot.

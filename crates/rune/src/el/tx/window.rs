@@ -63,6 +63,20 @@ impl Tx {
         handle
     }
 
+    /// Requests activation of the currently open window keyed `key` at the end of the turn,
+    /// restoring a minimized target and respecting the platform's activation rules.
+    ///
+    /// Matches the primary window key (for example `"main"`) and any open secondary shared window
+    /// key (from `App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
+    /// Calling this with the running window's own key focuses or restores that window. Unknown,
+    /// empty, hidden, or already-closed keys are ignored as a no-op. When called more than once in
+    /// the same turn, the last call wins.
+    ///
+    /// Has no effect on single-canvas `wasm32` hosts.
+    pub fn focus_window(&mut self, key: impl Into<String>) {
+        self.cold_mut().focus_window = Some((crate::app::window_request_order(), key.into()));
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {
@@ -116,8 +130,11 @@ impl Tx {
     /// its display, which hides a custom titlebar's caption buttons (`Cx::chrome_insets`).
     /// Does nothing for overlays, macOS non-activating panels, and headless runs. When both
     /// `toggle_full_screen` and [`Self::set_full_screen`] run in one turn, the last call wins.
+    /// On web (`wasm32`), calls the browser Fullscreen API synchronously on input commits
+    /// (targeting `document.documentElement` for full-window pages and the canvas container for
+    /// inline `App::canvas_id` embeds); entering requires transient user activation.
     /// Read the current full-screen state with [`crate::Cx::is_full_screen`] (flips at transition
-    /// start on macOS and on OS confirmation on Windows and Linux).
+    /// start on macOS, on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     pub fn toggle_full_screen(&mut self) {
         self.cold_mut().full_screen = Some(FullScreenRequest::Toggle);
     }
@@ -127,9 +144,12 @@ impl Tx {
     /// its display, on macOS a native full-screen Space. Does nothing for overlays, macOS
     /// non-activating panels, and headless runs, and is a no-op when the window is already in
     /// the requested state. When multiple calls to `set_full_screen` or
-    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. Read the current
-    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS
-    /// and on OS confirmation on Windows and Linux).
+    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. On web (`wasm32`),
+    /// calls the browser Fullscreen API synchronously on input commits (targeting
+    /// `document.documentElement` for full-window pages and the canvas container for inline
+    /// `App::canvas_id` embeds); entering requires transient user activation. Read the current
+    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS,
+    /// on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     ///
     /// ```
     /// # use rune::{el, Tx};

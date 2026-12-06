@@ -8,108 +8,14 @@
 
 use std::rc::Rc;
 
-use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, Tx, col, el, row, text};
+use rune::{Align, Color, El, Shadow, Side, TextStyle, Transition, Tx, col, row, text};
 use rune_motion::{Spring, Vec2};
 
 use super::popover::{PopupSurface, fit, raised_with};
 use crate::{Acts, ControlSize, IconButton, IconButtonVariant, Kit};
 
-/// Where an overlay sits relative to its trigger (Kobalte/Floating UI's 12 placements).
-///
-/// ```
-/// use rune_kit::{HoverCard, Placement};
-///
-/// let _card = HoverCard::new("preview").placement(Placement::LeftStart);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Placement {
-    Top,
-    TopStart,
-    TopEnd,
-    Bottom,
-    BottomStart,
-    BottomEnd,
-    Left,
-    /// To the left of its trigger, top-aligned with the trigger's start edge.
-    ///
-    /// ```
-    /// use rune_kit::{Placement, popover};
-    ///
-    /// let r = popover::anchor_rect([200.0, 100.0, 260.0, 130.0], (80.0, 40.0), Placement::LeftStart, 4.0, (400.0, 300.0));
-    /// assert_eq!(r, [116.0, 100.0, 196.0, 140.0]);
-    /// ```
-    LeftStart,
-    /// To the left of its trigger, bottom-aligned with the trigger's end edge.
-    ///
-    /// ```
-    /// use rune_kit::{Placement, popover};
-    ///
-    /// let r = popover::anchor_rect([200.0, 100.0, 260.0, 130.0], (80.0, 40.0), Placement::LeftEnd, 4.0, (400.0, 300.0));
-    /// assert_eq!(r, [116.0, 90.0, 196.0, 130.0]);
-    /// ```
-    LeftEnd,
-    Right,
-    RightStart,
-    /// To the right of its trigger, bottom-aligned with the trigger's end edge.
-    ///
-    /// ```
-    /// use rune_kit::{Placement, popover};
-    ///
-    /// let r = popover::anchor_rect([40.0, 100.0, 100.0, 130.0], (80.0, 40.0), Placement::RightEnd, 4.0, (400.0, 300.0));
-    /// assert_eq!(r, [104.0, 90.0, 184.0, 130.0]);
-    /// ```
-    RightEnd,
-}
-
-impl Placement {
-    /// Splits this placement into its primary [`Side`] and cross-axis [`Align`].
-    pub const fn split(self) -> (Side, Align) {
-        match self {
-            Placement::Top => (Side::Top, Align::Center),
-            Placement::TopStart => (Side::Top, Align::Start),
-            Placement::TopEnd => (Side::Top, Align::End),
-            Placement::Bottom => (Side::Bottom, Align::Center),
-            Placement::BottomStart => (Side::Bottom, Align::Start),
-            Placement::BottomEnd => (Side::Bottom, Align::End),
-            Placement::Left => (Side::Left, Align::Center),
-            Placement::LeftStart => (Side::Left, Align::Start),
-            Placement::LeftEnd => (Side::Left, Align::End),
-            Placement::Right => (Side::Right, Align::Center),
-            Placement::RightStart => (Side::Right, Align::Start),
-            Placement::RightEnd => (Side::Right, Align::End),
-        }
-    }
-
-    /// Reconstructs a [`Placement`] from its [`Side`] and [`Align`].
-    pub const fn from_parts(side: Side, align: Align) -> Self {
-        match (side, align) {
-            (Side::Top, Align::Center) => Placement::Top,
-            (Side::Top, Align::Start) => Placement::TopStart,
-            (Side::Top, Align::End) => Placement::TopEnd,
-            (Side::Bottom, Align::Center) => Placement::Bottom,
-            (Side::Bottom, Align::Start) => Placement::BottomStart,
-            (Side::Bottom, Align::End) => Placement::BottomEnd,
-            (Side::Left, Align::Center) => Placement::Left,
-            (Side::Left, Align::Start) => Placement::LeftStart,
-            (Side::Left, Align::End) => Placement::LeftEnd,
-            (Side::Right, Align::Center) => Placement::Right,
-            (Side::Right, Align::Start) => Placement::RightStart,
-            (Side::Right, Align::End) => Placement::RightEnd,
-        }
-    }
-
-    /// Returns this placement flipped to the opposite side while preserving alignment.
-    pub const fn opposite_side(self) -> Self {
-        let (side, align) = self.split();
-        let opp = match side {
-            Side::Top => Side::Bottom,
-            Side::Bottom => Side::Top,
-            Side::Left => Side::Right,
-            Side::Right => Side::Left,
-        };
-        Self::from_parts(opp, align)
-    }
-}
+pub use rune_headless::{Placement, scrim, scrim_tx};
+pub(crate) use rune_headless::{Modal, anchor_trigger, content_key, dismissal, dismissal_tx, scrim_key, trigger_key};
 
 pub(crate) fn anchor_origin(side: Side, align: Align) -> Vec2 {
     let along = match align {
@@ -134,72 +40,10 @@ pub(crate) fn anchor_at(motion: Spring, content: El, anchor: &str, side: Side, a
         .token_motion(motion)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn anchor_with(motion: Spring, content: El, anchor: &str, placement: Placement, gap: f32) -> El {
     let (side, align) = placement.split();
     anchor_at(motion, content, anchor, side, align, gap)
-}
-
-/// A transparent full-window press target under an open overlay: pressing outside closes it.
-pub fn scrim<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S) + 'static) -> El {
-    scrim_tx(key, move |s: &mut S, _| close(s))
-}
-
-/// [`scrim`] whose close callback receives the change's [`Tx`], so an outside press can focus,
-/// scroll, or announce in the same commit.
-///
-/// ```
-/// use rune::Tx;
-/// use rune_kit::scrim_tx;
-///
-/// struct App { open: bool }
-/// let _scrim = scrim_tx("popover-scrim", |s: &mut App, tx: &mut Tx| {
-///     s.open = false;
-///     tx.focus("after", true);
-/// });
-/// ```
-pub fn scrim_tx<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-    let close = Rc::new(close);
-    let secondary = close.clone();
-    el().key(key).role("none").absolute(0.0, 0.0).w_full().h_full()
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| close(s, tx))
-        .on_secondary_press(move |s: &mut S, _, tx: &mut Tx| secondary(s, tx))
-}
-
-/// Makes an open surface modal: it takes focus, Escape and outside presses dismiss it, and
-/// focus returns to the trigger when it closes.
-pub(crate) type Modal = Box<dyn FnOnce(El) -> El>;
-
-/// Standard overlay sub-element keys: `{key}-trigger`, `{key}-scrim`, `{key}-content`.
-pub(crate) fn trigger_key(key: &str) -> String {
-    format!("{key}-trigger")
-}
-
-pub(crate) fn scrim_key(key: &str) -> String {
-    format!("{key}-scrim")
-}
-
-pub(crate) fn content_key(key: &str) -> String {
-    format!("{key}-content")
-}
-
-/// Wraps an optional trigger element in its keyed anchor row (`{key}-trigger`).
-pub(crate) fn anchor_trigger(anchor_key: String, trigger: Option<El>) -> El {
-    row().key(anchor_key).children(trigger)
-}
-
-/// The outside-press scrim and the modal wrapper for a close request.
-pub(crate) fn dismissal<S: 'static>(key: String, close: impl Fn(&mut S) + 'static) -> (El, Modal) {
-    dismissal_tx(key, move |s: &mut S, _| close(s))
-}
-
-/// [`dismissal`] whose close callback receives the change's [`Tx`].
-pub(crate) fn dismissal_tx<S: 'static>(key: String, close: impl Fn(&mut S, &mut Tx) + 'static) -> (El, Modal) {
-    let close = Rc::new(close);
-    let outside = close.clone();
-    (
-        scrim_tx(key, move |s: &mut S, tx: &mut Tx| outside(s, tx)),
-        Box::new(move |e: El| e.modal_tx(true, move |s: &mut S, tx: &mut Tx| close(s, tx))),
-    )
 }
 
 /// Mounts a dismissal's scrim into `layer` and hands back its modal wrapper.
@@ -235,6 +79,7 @@ pub(crate) fn push_anchored_modal(
 /// Pushes an optional outside-press scrim and a raised surface anchored with [`anchor_at`]
 /// (scale-and-fade entrance), with optional per-instance `(backdrop_blur, surface_fill)`
 /// overrides for [`super::popover::raised_with`].
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_raised_anchored(
     k: &Kit,
@@ -276,10 +121,11 @@ pub struct Popover {
     surface: PopupSurface,
     modal_wheel_outside: bool,
     close: Acts,
-    dismiss: Option<El>,
-    /// Escape's close (`El::on_escape`), from `on_close`.
-    escape: Option<Box<dyn FnOnce(El) -> El>>,
+    dismiss: Option<CloseDismiss>,
 }
+
+/// Builds a non-modal [`crate::headless::Dismiss`] strategy using `(scrim_key, popover_escape)`.
+type CloseDismiss = Box<dyn FnOnce(String, bool) -> crate::headless::Dismiss>;
 
 impl Popover {
     pub fn new(key: impl Into<String>) -> Popover {
@@ -301,7 +147,6 @@ impl Popover {
             modal_wheel_outside: false,
             close: Acts::default(),
             dismiss: None,
-            escape: None,
         }
     }
     pub fn trigger(mut self, t: El) -> Self {
@@ -380,9 +225,14 @@ impl Popover {
     /// Close requests: the close button and presses outside, and Escape when the kit asks
     /// ([`Kit::popover_escape`]).
     pub fn on_close<S: 'static>(mut self, f: impl Fn(&mut S) + Clone + 'static) -> Self {
-        self.dismiss = Some(scrim(scrim_key(&self.key), f.clone()));
-        let escape = f.clone();
-        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, _: &mut Tx| escape(s))));
+        let close = f.clone();
+        self.dismiss = Some(Box::new(move |key, escape| {
+            if escape {
+                crate::headless::Dismiss::non_modal(key, close)
+            } else {
+                crate::headless::Dismiss::outside_only(key, close)
+            }
+        }));
         self.close.press(f);
         self
     }
@@ -401,9 +251,14 @@ impl Popover {
     /// ```
     pub fn on_close_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         let f = Rc::new(f);
-        let (outside, escape) = (f.clone(), f.clone());
-        self.dismiss = Some(scrim_tx(scrim_key(&self.key), move |s: &mut S, tx: &mut Tx| outside(s, tx)));
-        self.escape = Some(Box::new(move |e: El| e.on_escape(move |s: &mut S, tx: &mut Tx| escape(s, tx))));
+        let dismiss = Rc::clone(&f);
+        self.dismiss = Some(Box::new(move |key, escape| {
+            if escape {
+                crate::headless::Dismiss::non_modal_tx(key, move |s: &mut S, tx: &mut Tx| dismiss(s, tx))
+            } else {
+                crate::headless::Dismiss::outside_only_tx(key, move |s: &mut S, tx: &mut Tx| dismiss(s, tx))
+            }
+        }));
         self.close.press_tx(move |s: &mut S, tx: &mut Tx| f(s, tx));
         self
     }
@@ -427,20 +282,33 @@ impl Popover {
     }
 
     pub fn build(self, k: &Kit, layer: &mut Vec<El>) -> El {
-        let c = &k.c;
-        let anchor_key = trigger_key(&self.key);
-        // The trigger (a button) reads as open or closed; the wrapper only anchors the content.
-        let open = self.open;
-        let trigger = anchor_trigger(anchor_key.clone(), self.trigger.map(|t| t.expanded(open)));
-        if !self.open {
-            return trigger;
+        // The trigger reads as open or closed; omit has_popup/controls to keep existing a11y
+        // trees stable across Popover and Combobox callers.
+        let mut pop = crate::headless::Popover::new(self.key.as_str())
+            .open(self.open)
+            .has_popup(None)
+            .controls(false);
+        if let Some(t) = self.trigger {
+            pop = pop.trigger(t);
         }
-        let mut content = col().key(content_key(&self.key)).role("dialog")
-            .description(self.description.clone().unwrap_or_default())
-            .focus_return(&anchor_key);
+        if !self.open {
+            return pop.build(layer);
+        }
+        pop = pop
+            .floating(crate::headless::FloatingPlacement::new(self.placement).gap(self.gutter))
+            .modal(false)
+            .modal_wheel_outside(self.modal_wheel_outside)
+            .description(self.description.clone().unwrap_or_default());
+        if let Some(l) = self.label {
+            pop = pop.label(l);
+        }
+        if let Some(t) = &self.title {
+            pop = pop.label(t.as_str());
+        }
+        let c = &k.c;
         let pm = k.popover_metrics();
-        content = match self.width {
-            Some(w) => content.w(w),
+        let mut content = match self.width {
+            Some(w) => col().w(w),
             None => {
                 let (min_w, max_w) = match (self.min_width, self.max_width) {
                     (Some(min), Some(max)) => (min, max.max(min)),
@@ -448,19 +316,16 @@ impl Popover {
                     (None, Some(max)) => (pm.min_width.min(max), max),
                     (None, None) => (pm.min_width, pm.max_width),
                 };
-                content.min_w(min_w).max_w(max_w)
+                col().min_w(min_w).max_w(max_w)
             }
         };
-        if let Some(l) = &self.label {
-            content = content.label(l.clone());
-        }
         if let Some(t) = &self.title {
             let close = IconButton::new(k.glyph.close)
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .label(rune::labels::label(rune::Label::Close));
             let close = self.close.apply(close.build(k).key("close"), true);
-            content = content.label(t.clone()).child(
+            content = content.child(
                 row()
                     .key("header")
                     .padding(12.0)
@@ -478,23 +343,15 @@ impl Popover {
             );
         }
         content = content.child(col().key("body").padding(self.padding).shrink().min_h(0.0).children(self.body));
-        if let Some(escape) = self.escape.filter(|_| k.popover_escape) {
-            content = escape(content);
-        }
         let (side, align) = self.placement.split();
-        let dismiss = self.dismiss.map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
-        push_raised_anchored(
-            k,
-            layer,
-            dismiss,
-            content,
-            &anchor_key,
-            side,
-            align,
-            self.gutter,
-            (self.surface.backdrop_blur, self.surface.surface_fill),
-        );
-        trigger
+        let surface = raised_with(k, content, k.radius.md, self.surface)
+            .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
+            .token_motion(k.motion.overlay);
+        pop = pop.content(surface);
+        if let Some(make_dismiss) = self.dismiss {
+            pop = pop.dismiss(make_dismiss(scrim_key(&self.key), k.popover_escape));
+        }
+        pop.build(layer)
     }
 }
 
@@ -752,9 +609,14 @@ impl Tooltip {
 
     /// Builds with `style` instead of a kit's tokens (the appearance is then up to the style).
     pub fn render(self, style: &TooltipStyle, layer: &mut Vec<El>) -> El {
-        let anchor_key = trigger_key(&self.key);
+        let mut tip = crate::headless::Tooltip::new(self.key.as_str())
+            .open(self.open)
+            .floating(crate::headless::FloatingPlacement::new(self.placement).gap(4.0));
+        if let Some(t) = self.trigger {
+            tip = tip.trigger(t);
+        }
         if !self.open {
-            return anchor_trigger(anchor_key, self.trigger);
+            return tip.build(layer);
         }
         // While it shows, the tooltip's text describes its trigger (ARIA `aria-describedby`).
         let words: Vec<&str> = self.value.iter().filter_map(|c| match c {
@@ -762,11 +624,9 @@ impl Tooltip {
             Content::El(_) => None,
         }).collect();
         let described = words.join(" ");
-        let named = described.clone();
-        let trigger = anchor_trigger(
-            anchor_key.clone(),
-            self.trigger.map(|t| if described.is_empty() { t } else { t.description(described) }),
-        );
+        if !described.is_empty() {
+            tip = tip.label(described);
+        }
         let value = self.value.into_iter().map(|c| match c {
             // Wrapping text may shrink below its one-line width, so it wraps inside the box.
             Content::El(e) if style.max_w.is_some() && e.wraps() => e.shrink(),
@@ -778,10 +638,7 @@ impl Tooltip {
                 if style.max_w.is_some() { t.wrap().shrink() } else { t }
             }
         });
-        let mut body = row().key(format!("{}-tooltip", self.key)).role("tooltip").center_y().gap(6.0).children(value);
-        if !named.is_empty() {
-            body = body.label(named);
-        }
+        let mut body = row().center_y().gap(6.0).children(value);
         if let Some(w) = style.max_w {
             body = body.max_w(w);
         }
@@ -792,8 +649,11 @@ impl Tooltip {
         for s in &style.shadows {
             body = body.box_shadow(*s);
         }
-        layer.push(anchor_with(style.motion, body, &anchor_key, self.placement, 4.0));
-        trigger
+        let (side, align) = self.placement.split();
+        body = body
+            .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
+            .token_motion(style.motion);
+        tip.content(body).build(layer)
     }
 }
 
