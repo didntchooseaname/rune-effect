@@ -27,8 +27,12 @@ pub(crate) trait WindowApp {
     fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
     fn has_quit_request(&self) -> bool;
     fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
+    fn run_on_open_failed(&mut self, reason: &str);
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self) -> bool;
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration>;
+    fn keep_visible_during_quit_cleanup(&self) -> bool;
+    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) -> bool;
     fn run_on_rest(&mut self);
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
     fn has_power(&self) -> bool;
@@ -50,7 +54,7 @@ pub(crate) trait WindowApp {
     fn sync_shared_state(&mut self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
-    fn close_shared_windows(&mut self);
+    fn close_shared(&mut self);
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn compositor_animating(&self) -> bool;
@@ -58,6 +62,9 @@ pub(crate) trait WindowApp {
     /// `Compositor::partial_frames`.
     fn compositor_partial_frames(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;
+    fn compositor_offscreen_pending(&self) -> bool;
+    fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate>;
+    fn compositor_offscreen_wake_finished(&mut self);
     fn release_compositor_gpu(&mut self);
     fn inspect_frame(&mut self);
     fn text_idle_owed(&self) -> bool;
@@ -101,12 +108,20 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.resting_wake(app))
     }
 
+    pub(in crate::window) fn app_wake(&mut self) -> Option<bool> {
+        self.driver(|rt, app| rt.app_wake(app))
+    }
+
     pub(in crate::window) fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
         self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }
 
     pub(in crate::window) fn share_cancel(&mut self) {
         self.driver(|rt, app| rt.cancel_shares(app));
+    }
+
+    pub(in crate::window) fn user_presence_cancel(&mut self) {
+        self.driver(|rt, app| rt.cancel_user_presence(app));
     }
 
     pub(in crate::window) fn frame_capture_cancel(&mut self, error: crate::CaptureError) {
@@ -151,9 +166,12 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_frame_drawn: None,
         on_close_request,
         on_quit_request: on_quit_request.map(crate::app::QuitRequestHook::Simple),
+        on_open_failed: None,
         on_close,
         on_rest: None,
         on_quit,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen: None,
         on_power: None,
         on_open_args: None,
@@ -179,9 +197,12 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_frame_drawn: Option<OnFrameDrawn<S>>,
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
     pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
+    pub(super) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_quit_cleanup: Option<crate::app::QuitCleanupHook<S>>,
+    pub(super) keep_visible_during_quit_cleanup: bool,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
@@ -209,9 +230,12 @@ impl<S: 'static> TypedWindowApp<S> {
             on_frame_drawn,
             on_close_request: None,
             on_quit_request: None,
+            on_open_failed: None,
             on_close: None,
             on_rest: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_args: None,
@@ -264,9 +288,12 @@ impl<S: 'static> TypedWindowApp<S> {
             on_frame_drawn: None,
             on_close_request: spec.on_close_request,
             on_quit_request: None,
+            on_open_failed: spec.on_open_failed,
             on_close: spec.on_close,
             on_rest: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_args: None,
@@ -284,8 +311,8 @@ impl<S: 'static> TypedWindowApp<S> {
 
     #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
-        let (on_close_request, on_quit_request, on_close, on_rest, on_reopen, on_power, on_quit) = (
-            app.on_close_request, app.on_quit_request, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit,
+        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_reopen, on_power, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
+            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_reopen, app.on_power, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
@@ -307,7 +334,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_close, on_rest, on_quit, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_open_args, on_spotlight_open, on_geometry, on_placement, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -415,6 +442,15 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         Some(response)
     }
 
+    fn run_on_open_failed(&mut self, reason: &str) {
+        if let Some(f) = self.on_open_failed {
+            #[cfg(feature = "hot")]
+            self.rt.update(|s, tx| crate::hot::patched_or_original!("on_open_failed", f, s, reason, tx));
+            #[cfg(not(feature = "hot"))]
+            self.rt.update(|s, tx| f(s, reason, tx));
+        }
+    }
+
     fn run_on_close(&mut self) {
         self.keep_layout();
         if let Some(f) = self.on_close {
@@ -432,6 +468,28 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.rt.update(|s, tx| crate::hot::patched_or_original!("on_quit", f, s, tx));
         #[cfg(not(feature = "hot"))]
         self.rt.update(f);
+        true
+    }
+
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> {
+        self.on_quit_cleanup.map(|h| h.timeout)
+    }
+
+    fn keep_visible_during_quit_cleanup(&self) -> bool {
+        self.keep_visible_during_quit_cleanup
+    }
+
+    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) -> bool {
+        self.keep_layout();
+        let Some(hook) = self.on_quit_cleanup else {
+            return false;
+        };
+        let mut token = Some(cleanup);
+        self.rt.update(|s, tx| {
+            if let Some(cleanup) = token.take() {
+                (hook.f)(s, cleanup, tx);
+            }
+        });
         true
     }
 
@@ -563,8 +621,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         specs
     }
 
-    fn close_shared_windows(&mut self) {
-        self.shared.close_shared_windows();
+    fn close_shared(&mut self) {
+        self.shared.close_host();
     }
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
@@ -588,6 +646,21 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
         self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+    }
+
+    fn compositor_offscreen_pending(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.offscreen_work_pending())
+    }
+
+    fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate> {
+        let comp = self.comp.as_mut()?;
+        self.rt.with_runtime_mut(|rt| comp.offscreen_wake(rt, gpu))
+    }
+
+    fn compositor_offscreen_wake_finished(&mut self) {
+        if let Some(c) = self.comp.as_mut() {
+            self.rt.with_runtime_mut(|rt| c.offscreen_wake_finished(rt));
+        }
     }
 
     fn release_compositor_gpu(&mut self) {

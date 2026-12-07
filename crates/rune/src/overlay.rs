@@ -453,6 +453,15 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
     /// Wayland layer-shell outside-press catcher namespace from `ConfiguredOverlay::outside`.
     pub(in crate::overlay) outside_namespace: Option<String>,
+    /// Cover every connected `wl_output` with a catcher (`ConfiguredOverlay::outside_all_outputs`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::overlay) outside_all_outputs: bool,
+    /// Optional fixed `WaylandLayer` for catchers (`ConfiguredOverlay::outside_layer`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::overlay) outside_layer: Option<crate::WaylandLayer>,
+    /// Coordinate frame for `OutsideArea::holes` (`ConfiguredOverlay::outside_hole_frame`).
+    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    pub(in crate::overlay) outside_hole_frame: crate::OutsideHoleFrame,
     /// Wayland surface role from `ConfiguredOverlay::wayland`.
     pub(in crate::overlay) wayland_surface: crate::WaylandSurface,
     /// Latest requested outside-press catcher area from `OverlayHandle::set_outside`.
@@ -601,6 +610,9 @@ impl OverlayCore {
             after_presented: crate::frame::after_presented::AfterPresentedTracker::default(),
             activation_tokens: requests::ActivationTokens::default(),
             outside_namespace: None,
+            outside_all_outputs: false,
+            outside_layer: None,
+            outside_hole_frame: crate::OutsideHoleFrame::Catcher,
             wayland_surface: crate::WaylandSurface::Layer,
             outside_area: None,
             closed: false,
@@ -1063,9 +1075,13 @@ impl OverlayCore {
             let rect = sizing::local_rect_for(at, self.options.placement, area, mode);
             let mut next = (rect[2], rect[3]);
             if stretched.any() && !matches!(self.options.placement, Some(OverlayPlacement::FullScreen)) {
-                let inset = wayland_layer::inset_for_placement(self.at, self.options.placement);
+                let insets = wayland_layer::span_insets_for_placement(
+                    self.at,
+                    self.options.placement,
+                    self.wayland_layer.span_insets,
+                );
                 let live_size = self.has_live_wayland_layer_surface().then_some(self.at.size);
-                let base = wayland_layer::stretched_base_size(stretched, next, live_size, Some(area), inset);
+                let base = wayland_layer::stretched_base_size(stretched, next, live_size, Some(area), insets);
                 if stretched.width { next.0 = base.0; }
                 if stretched.height { next.1 = base.1; }
             }

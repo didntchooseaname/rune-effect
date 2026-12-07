@@ -3,6 +3,32 @@
 
 use super::*;
 
+/// Admits `spec` when its key is non-empty and not held by any live (`!finished`) host.
+/// Otherwise rejects it by closing its returned [`WindowHandle`] (and independent `AppHandle`
+/// queues) with a failure message naming the error.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn admit_open_spec<H: ?Sized>(
+    hosts: &[Option<Box<H>>],
+    spec: AnyWindowSpec,
+    is_finished: impl Fn(&H) -> bool,
+    key_of: impl Fn(&H) -> Option<&str>,
+) -> Option<AnyWindowSpec> {
+    let key = spec.key();
+    if key.is_empty() {
+        let reason = "empty window key".to_owned();
+        eprintln!("rune: {reason}");
+        spec.reject(reason);
+        return None;
+    }
+    if hosts.iter().flatten().any(|h| !is_finished(h) && key_of(h) == Some(key)) {
+        let reason = format!("a window keyed {key:?} is already open");
+        eprintln!("rune: {reason}");
+        spec.reject(reason);
+        return None;
+    }
+    Some(spec)
+}
+
 /// Collects startup creation errors from finished hosts and returns whether any loop-keeping host
 /// remains alive. When another loop-keeping host stays alive or one has already created a window,
 /// a finished host's startup error is logged to stderr; otherwise the first error is stored in
@@ -133,9 +159,13 @@ pub(super) struct Windows {
     pub(super) focus_order: app_drag::FocusOrder,
     /// Closed overlay host slots available for reuse by subsequent overlays.
     pub(super) free_overlay_slots: Vec<usize>,
+    /// Bounded background cleanup phase controller (`App::on_quit_cleanup`).
+    pub(super) quit_cleanup: crate::quit::cleanup::CleanupDriver,
     /// Desktop dev-restart state handoff (`App::dev_state` + `RUNE_DEV_STATE_FILE`).
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     pub(super) dev_state: Option<dev_state::DevStateBridge>,
+    /// Optional live inspector and synthetic input socket (`--inspect-socket`, Unix v1).
+    pub(super) inspect: Option<host::inspect::InspectBridge>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Windows {
@@ -182,10 +212,9 @@ impl Windows {
             if specs.is_empty() { return; }
             let wayland = is_wayland(event_loop);
             for spec in specs {
-                if self.hosts.iter().flatten().any(|h| !h.finished() && h.key() == Some(spec.key())) {
-                    eprintln!("rune: a window keyed {:?} is already open", spec.key());
+                let Some(spec) = admit_open_spec(&self.hosts, spec, |h| h.finished(), |h| h.key()) else {
                     continue;
-                }
+                };
                 let mut args = self.args.clone();
                 (args.scene, args.size) = (None, None);
                 let mut overlays = Vec::new();
@@ -193,14 +222,20 @@ impl Windows {
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 let mut empty_dev_states = std::collections::HashMap::new();
                 let slot = self.hosts.len();
-                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
+                let host = spec.start(args, Start { proxy: self.proxy.clone(), slot, gpu: self.gpu.clone(), wayland, traced: false, dynamic: true, overlays: &mut overlays, on_display_close: &mut self.on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut empty_dev_states });
                 self.hosts.push(host);
+                let mut live = false;
                 if let Some(Some(host)) = self.hosts.get_mut(slot) {
                     host.resumed(event_loop);
-                    self.focus_order.promote(slot);
+                    live = !host.finished();
+                    if live {
+                        self.focus_order.promote(slot);
+                    }
                 }
-                self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
-                self.connect_overlays(overlays, event_loop);
+                if live {
+                    self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
+                    self.connect_overlays(overlays, event_loop);
+                }
             }
             app_events::sync_quit_request_hooks(&self.hosts);
             self.power_watch.sync(&self.hosts, &self.proxy);
@@ -259,6 +294,21 @@ impl Windows {
         }
     }
 
+    /// Drains any `Tx::focus_window(key)` requests queued this turn and activates the latest
+    /// matching live shown host via `Host::focus`.
+    pub(super) fn focus_requested(&mut self, event_loop: &ActiveEventLoop) {
+        if self.factory.is_some() { return; }
+        if let Some(slot) = app_events::focus_requested_host(
+            &mut self.hosts,
+            |h| h.take_pending_focus_window(),
+            |h| h.finished(),
+            |h| h.key(),
+            |h| h.focus(event_loop),
+        ) {
+            self.focus_order.promote(slot);
+        }
+    }
+
     pub(super) fn cleanup(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         if self.panic.is_panicking() {
@@ -266,17 +316,56 @@ impl Windows {
         }
         if !event_loop.exiting() {
             self.session_lock.poll(event_loop);
-            self.open_requested(event_loop);
-            self.connect_requested_overlays(event_loop);
+            if !self.quit_cleanup.is_active() {
+                self.open_requested(event_loop);
+                self.connect_requested_overlays(event_loop);
+            }
+            self.focus_requested(event_loop);
         }
         let _ = collect_startup_errors(&mut self.hosts, &mut self.any_shown, &mut self.startup_error);
         let ok = self.startup_error.is_none();
+        if let Some(pending) = crate::quit::cleanup::take_pending_quit()
+            && !event_loop.exiting()
+            && ok
+        {
+            self.begin_quit_cleanup(event_loop, pending.after, pending.reason, pending.terminate_open);
+        }
+        if self.quit_cleanup.is_active() {
+            self.focus_order.retain(|slot| {
+                self.hosts
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|h| !h.finished())
+            });
+            app_events::sync_quit_request_hooks(&self.hosts);
+            return;
+        }
+        if matches!(self.quit_cleanup.state, crate::quit::cleanup::CleanupState::Done { .. }) {
+            self.focus_order.retain(|slot| {
+                self.hosts
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|h| !h.finished())
+            });
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let fast_exit = ok && crate::quit::fast_exit_hook().is_some();
         #[cfg(target_arch = "wasm32")]
         let fast_exit = false;
         let exiting = event_loop.exiting();
         let no_main = !self.hosts.iter().flatten().any(|h| h.keeps_loop() && !h.finished());
+        if no_main && !exiting && ok && !app_events::collect_quit_cleanup_hooks(&self.hosts).0.is_empty() {
+            self.begin_quit_cleanup(event_loop, crate::quit::After::Exit, crate::QuitReason::User, true);
+            self.focus_order.retain(|slot| {
+                self.hosts
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|h| !h.finished())
+            });
+            app_events::sync_quit_request_hooks(&self.hosts);
+            return;
+        }
         if no_main && !exiting {
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             if ok && self.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart()) {
@@ -386,6 +475,8 @@ pub(crate) struct Start<'a> {
     pub(super) wayland: bool,
     /// Whether this window records `--native` traces.
     pub(super) traced: bool,
+    /// True for windows opened dynamically (`open_window` / `open_shared_window`).
+    pub(super) dynamic: bool,
     pub(super) overlays: &'a mut Vec<Box<dyn crate::overlay::PendingOverlay>>,
     pub(super) on_display_close: &'a mut Vec<crate::app::OnDisplayClose>,
     pub(super) on_displays: &'a mut Vec<crate::app::OnDisplays>,

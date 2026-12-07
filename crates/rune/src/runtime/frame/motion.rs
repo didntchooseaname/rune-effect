@@ -16,6 +16,7 @@ impl RuntimeCore {
     pub(crate) fn loops_shown(&self) -> bool {
         (!self.reduced_motion && self.paint.animated_icons_shown())
             || self.paint.shader_clocks_active()
+            || self.edit.caret_blink.is_pulsing()
             || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
     }
 
@@ -46,7 +47,7 @@ impl RuntimeCore {
 
     /// Wakes for a paced animated SVG icon without marking `cycles.mixed`, so icon-only wakes take
     /// the zero-paint-walk `loop_step` / `arm_loop` fast path.
-    fn wake_for_icon_anim(&mut self, at: f64) {
+    pub(in crate::runtime) fn wake_for_icon_anim(&mut self, at: f64) {
         if !self.frame.live.visible() || self.time_scale <= 0.0 { return; }
         let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
         self.motion.arm_loop_wake(wake, at);
@@ -85,8 +86,8 @@ impl RuntimeCore {
         self.motion.step_loops_into_scene(&self.tree.nodes, &self.tree.node_index, &mut self.scene, self.reduced_motion);
         self.end_unseen_exits();
         let out = self.scene.frame();
-        let (mut animating, exited) = (out.animating, !out.exited.is_empty());
-        self.paint.begin_frame();
+        let (out_animating, exited) = (out.animating, !out.exited.is_empty());
+        let mut animating = out_animating;
         // Tracks that only wait for a delayed start (`El::enter_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.
         let mut waits = if animating { self.scene.store().waiting_until() } else { None };
@@ -112,8 +113,10 @@ impl RuntimeCore {
             self.scene.present();
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
-        animating |= source(self.step_growth(step as f32), AnimSource::GROWTH);
-        animating |= source(self.step_scroll(step as f32), AnimSource::SCROLL);
+        let growth_anim = self.step_growth(step as f32);
+        let scroll_anim = self.step_scroll(step as f32);
+        animating |= source(growth_anim, AnimSource::GROWTH);
+        animating |= source(scroll_anim, AnimSource::SCROLL);
         // A hold draws nothing while it waits: its wake asks for the one frame that ends it.
         let hold_wake = self.step_nudges();
         for stack in self.motion.stacks.values_mut() { stack.grown = 0.0; }
@@ -122,7 +125,8 @@ impl RuntimeCore {
             animating |= source(reveals, AnimSource::REVEAL);
         }
         // Values set from `on_scroll_offset` show in the frame that scrolled.
-        if self.tell_scroll_offsets(instant_scroll) {
+        let told_scroll = self.tell_scroll_offsets(instant_scroll);
+        if told_scroll {
             let took = self.take_live_wake();
             let live = self.latch_live(took);
             if live { sources |= AnimSource::LIVE; }
@@ -133,7 +137,18 @@ impl RuntimeCore {
             self.scene.present();
         }
         self.paint.record_moved(self.scene.changed().iter().map(|p| p.node));
-        if self.fill_text() { animating = true; sources |= AnimSource::TEXT_FILL; }
+        let filled_text = self.fill_text();
+        if filled_text { animating = true; sources |= AnimSource::TEXT_FILL; }
+        if self.caret_blink_eligible() {
+            self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
+        }
+        let motion_clean = !out_animating && !exited && !gate_flipped && !pruned
+            && waits.is_none() && !growth_anim && !scroll_anim && hold_wake.is_none()
+            && !reveals && !told_scroll && !filled_text;
+        if self.try_skip_idle_build(motion_clean) {
+            return false;
+        }
+        self.paint.begin_frame();
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         self.begin_exit_mask();
         let mut build_anim = self.build();
@@ -182,6 +197,7 @@ impl RuntimeCore {
         animating |= source(self.paint.videos_active(), AnimSource::VIDEO);
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
         animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
+        animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
         let flights_active = self.paint.draw_text_flights(
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
@@ -210,6 +226,7 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), 0);
         }
         self.motion.set_anim_sources(sources);
+        self.record_idle_paint_stamp(animating, build_anim);
         animating
     }
 

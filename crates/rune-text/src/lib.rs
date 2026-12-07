@@ -170,6 +170,8 @@ pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
 pub use layout::hash::mix_line_height_mode;
 #[doc(hidden)]
+pub use layout::hash::mix_line_layouts;
+#[doc(hidden)]
 pub use layout::hash::mix_line_widgets;
 #[doc(hidden)]
 pub use layout::hash::mix_mono_tab_columns;
@@ -186,6 +188,9 @@ pub use layout::hash::text_hash;
 pub use layout::id::LayoutId;
 #[doc(hidden)]
 pub use layout::indent::HangingIndent;
+pub use layout::indent::LineLayout;
+#[doc(hidden)]
+pub use layout::indent::trim_line_layouts;
 pub use layout::line_metrics::last_line_fill;
 pub use layout::line_metrics::layout_height;
 pub use layout::line_metrics::layout_height_with_mode;
@@ -451,6 +456,10 @@ pub struct TextSystem {
     family_aliases: fonts::aliases::FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
+    /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
+    installed_lists: rune_core::HashSet<String>,
+    #[cfg(test)]
+    installed_list_parses: u32,
     pub atlas: Atlas,
     color_glyphs: GlyphMap<ColorGlyph>,
     /// The faces the platform draws colour glyphs from (`raster::color_glyph`), a bounded few.

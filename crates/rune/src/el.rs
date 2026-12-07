@@ -75,6 +75,7 @@ pub(crate) use crate::clipboard::tx::{
     FormatReadFn, FormatsFn, PrimaryReadFn, PrimarySelectionRead, ReadFn,
 };
 pub use crate::cursor::{Cursor, CursorImage};
+pub use crate::states::{StateAccess, StateRef};
 pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
@@ -82,11 +83,21 @@ pub(crate) use drop::{DropHoverFn, DropSpec};
 pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers};
 pub use grid::{GridRow, grid};
-pub use handlers::{Drag, Phase, PointerEvent, PointerPress, SwipeEdge};
+pub use handlers::{
+    A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, BoolHandler, Drag, DragHandler,
+    DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler,
+    DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler,
+    InputPasteHandler, InputPressHandler, KeyHandler, LayoutHandler, LinkHandler, LinkHoverHandler,
+    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler, PayloadDragEndHandler,
+    PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler,
+    PillPressHandler, PointerEvent, PointerHandler, PointerPress, StepHandler, SwipeEdge,
+    TxHandler, ValueHandler, WheelHandler,
+};
 pub(crate) use handlers::{A11yActionFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag};
 pub use help::{HelpKey, TextHelp};
 pub(crate) use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
 pub use input::{Autofill, InputMode, InputSpec, TextGeometryLine, auto_grow, edit_access, text_input};
+pub use text::InputPress;
 pub(crate) use input::InputModelFlags;
 pub use items::VirtualItems;
 pub use layout::GridTrack;
@@ -102,7 +113,7 @@ pub use scroll::ScrollFade;
 pub use scroll::ScrollSpec;
 pub(crate) use scroll::{AtBottomFn, ScrollAxes, ScrollEdges, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, selection_off};
-pub use selection_style::SelectionStyle;
+pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::ElementShader;
 pub use shader::MAX_SHADER_UNIFORM_BYTES;
 pub use shader::MAX_SHADER_UNIFORM_FLOATS;
@@ -114,9 +125,9 @@ pub use text_spec::LineFill;
 pub use text_spec::TextShadow;
 pub use text_spec::TextSpec;
 pub use text_spec::TextStroke;
-pub(crate) use tx::{Commit, FocusAsk, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
-pub use tx::{PressActivation, Shell, Tx, WakeKey};
-pub(crate) use visual::{PaintContain, VisualFlags};
+pub(crate) use tx::{Commit, FocusAsk, MenuReturnFocusOp, FullScreenRequest, HoverSnapshot, InputVisualSnapshot, InputVisualSource, KeyedWake, KeyedWakeOp, MotionSource, SelectRequest, SharedWindowRequest, SubtreeCaptureFn, SubtreeCaptureRequest, TraceCalls, innermost_hover_key, normalize_wake_deadline};
+pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
+pub(crate) use visual::{PaintContain, PassiveShapeMode, ShapeBuilder, VisualFlags};
 pub use visual::{Visual, VisualCold};
 pub(crate) use visuals::{GradientGeometry, RadialGradient};
 pub use visuals::{Outline, RadialRadius, Shadow};
@@ -177,8 +188,8 @@ pub use rune_image::Align;
 
 /// [`El::on_link`]'s handler.
 #[derive(Clone)]
-pub(crate) struct LinkFn(pub LinkHandler);
-pub(crate) type LinkHandler = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)>;
+pub(crate) struct LinkFn(pub LinkHandlerFn);
+pub(crate) type LinkHandlerFn = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)>;
 
 impl std::fmt::Debug for LinkFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -187,15 +198,17 @@ impl std::fmt::Debug for LinkFn {
 }
 /// [`El::on_link_secondary`]'s handler.
 #[derive(Clone)]
+pub(crate) struct LinkSecondaryFn(pub LinkSecondaryHandlerFn);
 #[allow(clippy::type_complexity)]
-pub(crate) struct LinkSecondaryFn(pub Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>);
+pub(crate) type LinkSecondaryHandlerFn = Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>;
 impl std::fmt::Debug for LinkSecondaryFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkSecondaryFn") }
 }
 /// [`El::on_link_hover`]'s handler.
 #[derive(Clone)]
+pub(crate) struct LinkHoverFn(pub LinkHoverHandlerFn);
 #[allow(clippy::type_complexity)]
-pub(crate) struct LinkHoverFn(pub Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>);
+pub(crate) type LinkHoverHandlerFn = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
 impl std::fmt::Debug for LinkHoverFn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("LinkHoverFn") }
 }
@@ -338,6 +351,7 @@ impl PillStyle {
         self
     }
 }
+pub(crate) type InputPressFn = Rc<dyn Fn(crate::states::States<'_>, &InputPress, &mut Tx) -> bool>;
 pub(crate) type InputPasteFn = Rc<dyn Fn(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx) -> bool>;
 pub(crate) type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx) -> Option<crate::ClipboardContent>>;
 pub(crate) type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;
@@ -550,6 +564,27 @@ pub fn canvas_with(build: impl Fn([f32; 2], f32) -> Shape + 'static) -> El {
     e
 }
 
+/// An element whose [`Shape`] follows a live, thread-safe [`LiveShape`](crate::LiveShape)
+/// handle without rebuilding or laying out the view; size it like any element.
+pub fn canvas_live(shape: &crate::LiveShape) -> El {
+    let mut e = base(FlexDirection::Row).live_shape(shape);
+    e.role = RoleTag::IMAGE;
+    e
+}
+
+/// An element whose [`Shape`] is built from its laid-out size `[width, height]` (in points),
+/// device `scale`, and a cleared, capacity-recycled [`Shape`] buffer whenever `(size, scale)`
+/// changes or `rev` is bumped via [`LiveRev::bump`](crate::LiveRev::bump); size it like any
+/// element.
+pub fn canvas_with_live(
+    rev: &crate::LiveRev,
+    build: impl Fn([f32; 2], f32, Shape) -> Shape + 'static,
+) -> El {
+    let mut e = base(FlexDirection::Row).shape_with_live(rev, build);
+    e.role = RoleTag::IMAGE;
+    e
+}
+
 impl El {
 
     /// Bind opacity directly to a latest-wins value, without rebuilding or laying out the view.
@@ -715,5 +750,7 @@ impl El {
     }
 }
 
+#[cfg(test)]
+mod chain_tests;
 #[cfg(test)]
 mod key_tests;

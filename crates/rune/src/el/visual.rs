@@ -1,5 +1,4 @@
 //! `Visual`: hot inline paint fields on `El` and `Node`, with rarely set extras behind `Cold`.
-use std::cell::RefCell;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -21,38 +20,7 @@ pub(crate) enum PaintContain {
     SelfOrigin,
 }
 
-/// Paint-time [`Shape`] builder (`El::shape_with`, `canvas_with`), cached per `(size, scale)`
-/// so scrolling or unrelated repaints do not re-invoke the closure while size and scale hold.
-pub(crate) struct ShapeBuilder {
-    build: Box<dyn Fn([f32; 2], f32) -> Shape>,
-    cached: RefCell<Option<([u32; 3], Rc<Shape>)>>,
-}
-
-impl std::fmt::Debug for ShapeBuilder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ShapeBuilder(..)")
-    }
-}
-
-impl ShapeBuilder {
-    pub(crate) fn new(build: impl Fn([f32; 2], f32) -> Shape + 'static) -> Self {
-        Self { build: Box::new(build), cached: RefCell::new(None) }
-    }
-
-    pub(crate) fn resolve(&self, size: [f32; 2], scale: f32) -> Option<Rc<Shape>> {
-        let key = [size[0].to_bits(), size[1].to_bits(), scale.to_bits()];
-        let mut cache = self.cached.borrow_mut();
-        if let Some((k, sh)) = cache.as_ref()
-            && *k == key
-        {
-            return (!sh.is_empty()).then(|| Rc::clone(sh));
-        }
-        let sh = Rc::new((self.build)(size, scale));
-        let out = (!sh.is_empty()).then(|| Rc::clone(&sh));
-        *cache = Some((key, sh));
-        out
-    }
-}
+pub(crate) use crate::el::visuals::shape_builder::{PassiveShapeMode, ShapeBuilder};
 
 /// Rarely set visual extras shared behind `Cold<VisualCold>` so common boxes and text pay 8 bytes.
 #[doc(hidden)]
@@ -146,6 +114,10 @@ pub struct VisualCold {
     pub group_opacity: Option<[f32; 2]>,
     /// Text or icon colour while the nearest ancestor group is hovered.
     pub group_color: Option<Color>,
+    /// `El::group_fill`: replacement fill colour while the nearest ancestor hover group is lit.
+    pub(crate) group_fill: Option<Color>,
+    /// `El::group_border`: replacement border colour while the nearest ancestor hover group is lit.
+    pub(crate) group_border: Option<Color>,
     /// `El::hover_alone`: while the pointer is on this element, the hover tracks of the
     /// elements it sits inside stay off.
     pub hover_alone: bool,
@@ -171,6 +143,8 @@ pub struct VisualCold {
     pub(crate) rotate_motion: Option<Box<Anim>>,
     /// `El::child_exit`: how children removed in a commit leave, in place of their own.
     pub(crate) child_exit: Option<Box<Transition>>,
+    /// `El::child_exit_motion`: explicit exit curve override for children removed in a commit.
+    pub(crate) child_exit_motion: Option<Box<Anim>>,
     /// `El::enter_delay`: seconds a new element holds its insertion effect before entering.
     pub(crate) enter_delay: f32,
     /// `El::motion_intent`: authored motion traits inherited by this subtree.
@@ -226,6 +200,9 @@ pub struct VisualCold {
     pub blur: f32,
     /// `El::rotate`, in radians clockwise.
     pub(crate) rotate: f32,
+    /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
+    /// edge right; `0.0` is upright.
+    pub(crate) slant: f32,
     /// App-defined tag a compositor reads per instance (`Runtime::marks`); 0 inherits the parent's.
     pub mark: u32,
     /// `El::mirror_in_rtl`: its icon flips left to right in a right-to-left element.
@@ -278,6 +255,8 @@ impl Empty for VisualCold {
         press_motion: None,
         group_opacity: None,
         group_color: None,
+        group_fill: None,
+        group_border: None,
         hover_alone: false,
         hover_share: None,
         hover_pointer_only: false,
@@ -290,6 +269,7 @@ impl Empty for VisualCold {
         origin: None,
         rotate_motion: None,
         child_exit: None,
+        child_exit_motion: None,
         enter_delay: 0.0,
         motion_intent: crate::el::motion::MotionIntent::NONE,
         instant_motion: false,
@@ -316,6 +296,7 @@ impl Empty for VisualCold {
         layer_opacity: 1.0,
         blur: 0.0,
         rotate: 0.0,
+        slant: 0.0,
         mark: 0,
         mirror_rtl: false,
         paint_order: 0,
@@ -442,12 +423,12 @@ impl Visual {
         self.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some())
     }
 
-    pub(crate) fn resolve_shape(&self, size: [f32; 2], scale: f32) -> Option<Rc<Shape>> {
+    pub(crate) fn resolve_shape(&self, size: [f32; 2], scale: f32, mode: PassiveShapeMode) -> Option<Rc<Shape>> {
         let cold = self.cold.get()?;
         if let Some(sh) = &cold.shape {
             return Some(Rc::clone(sh));
         }
-        cold.shape_builder.as_ref()?.resolve(size, scale)
+        cold.shape_builder.as_ref()?.resolve(size, scale, mode)
     }
 }
 

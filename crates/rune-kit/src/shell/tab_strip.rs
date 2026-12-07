@@ -17,6 +17,8 @@ mod drag_out_scroll_tests;
 mod group;
 #[cfg(test)]
 mod group_tests;
+#[cfg(test)]
+mod help_tests;
 mod layout;
 mod tab;
 #[cfg(test)]
@@ -92,12 +94,7 @@ impl TabOverflow {
     /// bound open. `f32::INFINITY` for `Scroll`.
     pub fn tab_width(&self, available: f32, unpinned: usize, pinned: usize, gap: f32) -> f32 {
         let Self::ShrinkThenScroll { min_width, max_width, pinned_width, .. } = *self else { return f32::INFINITY };
-        let hi = max_width.max(min_width);
-        if unpinned == 0 {
-            return hi;
-        }
-        let gaps = (unpinned + pinned).saturating_sub(1) as f32 * gap;
-        ((available - pinned as f32 * pinned_width - gaps) / unpinned as f32).max(min_width).min(hi)
+        rune_headless::tab_strip::shrink_tab_width(available, unpinned, pinned, pinned_width, min_width, max_width, gap)
     }
 
     pub(super) fn fade(&self) -> f32 {
@@ -330,6 +327,10 @@ impl<'a, S: 'static> TabItem<'a, S> {
     /// A second, muted line under the title in a vertical strip (a project's name); the row
     /// grows to 45 points.
     pub fn subtitle(mut self, subtitle: impl Into<Cow<'a, str>>) -> Self { self.core.subtitle = Some(subtitle.into()); self }
+    /// Explicit hover tooltip ([`El::help`]) on the tab slot. When set, skips the strip's
+    /// automatic truncated-title and hidden-title tooltips (including vertical subtitles) so
+    /// inner labels never shadow it. Pass `""` to suppress tooltips on this tab.
+    pub fn help(mut self, text: impl Into<String>) -> Self { self.core.help = Some(text.into()); self }
     /// A 16 point leading element: a project's avatar.
     pub fn avatar(mut self, avatar: El) -> Self { self.core.avatar = Some(avatar); self }
     /// A 16 point leading icon in place of an avatar (a draft's pencil), muted until active.
@@ -649,6 +650,11 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// The overflow policy (default [`TabOverflow::HORIZONTAL_DEFAULT`] or
     /// [`TabOverflow::VERTICAL_DEFAULT`]).
     pub fn overflow(mut self, policy: TabOverflow) -> Self { self.core.overflow = Some(policy); self }
+    /// Whether an unconsumed plain vertical mouse wheel scrolls an overflowing horizontal strip
+    /// sideways (default `true`; ignored on vertical strips). Pass `false` to opt out and let
+    /// plain vertical wheels pass through to enclosing vertical scrollers (see
+    /// [`El::scroll_x_wheel`]).
+    pub fn scroll_x_wheel(mut self, enabled: bool) -> Self { self.core.scroll_x_wheel = enabled; self }
     /// Minimum width (points) for unpinned horizontal tabs under [`TabOverflow::Scroll`] (default
     /// `28.0`, matching [`TabOverflow::HORIZONTAL_DEFAULT`]). Ignored for vertical strips and
     /// [`TabOverflow::ShrinkThenScroll`], whose variant carries its own bounds. When greater than
@@ -666,7 +672,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// Points between tabs (default 6 horizontal, 3 vertical).
     pub fn gap(mut self, points: f32) -> Self { self.core.gap = Some(points.max(0.0)); self }
     /// A tab's height (default 28).
-    pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = points.max(1.0); self }
+    pub fn row_height(mut self, points: f32) -> Self { self.core.row_height = Some(points.max(1.0)); self }
     /// Whether a press selects the tab as the button goes down, so a drag selects it too (default
     /// true, as tab-nav.tsx's onMouseDown does in either orientation), or the release does and
     /// a drag leaves the selection (for touch, where a long press opens a menu).
@@ -684,7 +690,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// scrolling, with the space past it left bare.
     pub fn trailing_action(mut self, action: El) -> Self { self.core.trailing = Some(action); self }
     /// The trailing action's width, which the tabs leave it (default 28, a large icon button).
-    pub fn trailing_width(mut self, points: f32) -> Self { self.core.trailing_width = points.max(0.0); self }
+    pub fn trailing_width(mut self, points: f32) -> Self { self.core.trailing_width = Some(points.max(0.0)); self }
     /// The strip's gestures, kept in the app's state; `access` finds them there. Without it the
     /// tabs select and close but don't drag, and closing doesn't lock their width.
     pub fn drag_state(mut self, state: &TabDragState, access: impl for<'s> Fn(&'s mut S) -> &'s mut TabDragState + 'static) -> Self {
@@ -704,6 +710,12 @@ impl<'a, S: 'static> TabStrip<'a, S> {
     /// fades clear of both, as a hover shows them.
     pub fn hover_none(mut self, on: bool) -> Self { self.core.hover_none = on; self }
     pub fn close_tab_stop(mut self, on: bool) -> Self { self.core.close_tab_stop = on; self }
+    /// Whether tabs without an explicit [`TabItem::help`] automatically show hover tooltips when
+    /// their title or vertical subtitle is truncated (`Full` density, via
+    /// [`El::help_when_truncated`]) or hidden/omitted (`Compact`, `IconOnly`, and pinned tabs,
+    /// via [`El::help`]). Suppressed while inline-editing via [`TabItem::editor`]. Default
+    /// `true`; pass `false` for strips using a `HoverCard` or custom [`TabItem::decorate`] tips.
+    pub fn help_when_truncated(mut self, enabled: bool) -> Self { self.core.help_when_truncated = enabled; self }
     /// What a busy tab shows (default the kit's spinner at 14 points).
     pub fn busy_indicator(mut self, f: fn(&Kit) -> El) -> Self { self.core.busy = f; self }
     /// The tab list's accessible name (default "Tabs").

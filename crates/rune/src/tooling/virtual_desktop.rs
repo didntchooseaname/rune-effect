@@ -182,10 +182,13 @@ impl Desk {
             for spec in specs {
                 if spec.key().is_empty() {
                     eprintln!("rune: empty window key");
+                    spec.reject("empty window key".into());
                     continue;
                 }
                 if self.members.iter().any(|m| !m.finished() && m.key() == spec.key()) {
-                    eprintln!("rune: a window keyed {:?} is already open", spec.key());
+                    let reason = format!("a window keyed {:?} is already open", spec.key());
+                    eprintln!("rune: {reason}");
+                    spec.reject(reason);
                     continue;
                 }
                 let is_target = args.window.as_deref() == Some(spec.key());
@@ -412,9 +415,18 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     };
     let members = &desk.members;
     desk.z.sort_by_key(|&i| members[i].on_top());
-    let initial = desk.topmost_visible();
+    let initial = if args.window.is_some() && let Some(sel) = selected && desk.can_key(sel) {
+        desk.front(sel);
+        Some(sel)
+    } else {
+        desk.topmost_visible()
+    };
     desk.focus(initial, true);
     desk.drain_opened(&args, &desktop, &mut selected, None, true)?;
+    if args.window.is_some() && let Some(sel) = selected && desk.can_key(sel) {
+        desk.front(sel);
+        desk.focus(Some(sel), true);
+    }
     let mut trace = selected.and_then(|sel| {
         args.trace.as_ref().map(|p| -> Result<Trace, String> {
             let f = desk.members[sel].frame();
@@ -474,8 +486,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let crops_px = crate::tooling::crops_px(&args.crops, scale, (wp, hp)).map_err(StartError::Headless)?;
     let gap = (4.0 * scale) as u32;
     let mut frames_written = 0usize;
-    let has_video = writer.has_video();
-    let mut deliver = |shot: Shot, px: Vec<u8>| -> Result<(), StartError> {
+    let mut pending_sink = selected.and_then(|i| desk.members[i].take_frame_sink())
+        .or_else(|| desk.members.iter_mut().find_map(|m| m.take_frame_sink()));
+    let (has_video, has_sink) = (writer.has_video(), pending_sink.is_some());
+    let mut deliver = |shot: Shot, mut px: Vec<u8>| -> Result<(), StartError> {
         if shot.dump {
             if args.strip.is_some() { strip.push(crate::tooling::tile(&px, wp, hp, &crops_px, gap)); }
             if let Some(dir) = &args.out {
@@ -485,6 +499,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         }
         if shot.snap {
             writer.png(args.snap.clone().unwrap(), px.clone()).map_err(StartError::Headless)?;
+        }
+        if shot.sink {
+            if let Some(s) = pending_sink.take() { writer.attach_sink(s).map_err(StartError::Headless)?; }
+            let rgba = if shot.video { px.clone() } else { std::mem::take(&mut px) };
+            let frame = crate::tooling::CapturedFrame { width: wp, height: hp, scale, index: shot.k - start_frame, time_s: shot.k as f64 * dt, rgba };
+            writer.sink_frame(frame).map_err(StartError::Headless)?;
         }
         if shot.video {
             frames_written += 1;
@@ -592,6 +612,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     desk.members[i].resolve_file_dialog_files(Some(paths.clone()))
                         .map_err(|e| StartError::Headless(format!("script file dialog: {e}")))?;
                 }
+                Kind::UserPresence(res) => {
+                    let open = desk.focus.key().into_iter().chain(desk.z.iter().rev().copied()).find(|&i| desk.members[i].user_presence_open());
+                    let i = open.or(desk.focus.key()).or(selected).unwrap_or(0);
+                    desk.members[i].resolve_user_presence(res.clone())
+                        .map_err(|e| StartError::Headless(format!("script user presence: {e}")))?;
+                }
                 // While another app is active, as after a click on the backdrop, keys go to it.
                 Kind::Key(..) | Kind::KeyUp(_) | Kind::Physical(_) | Kind::PhysicalKey(..) | Kind::Paste(_) | Kind::Ime(_) | Kind::PointerMotion(..) | Kind::FocusKey { .. } => {
                     if let Some(i) = desk.focus.focused() { desk.members[i].input(&e.kind, (x, y)); }
@@ -678,10 +704,11 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             k,
             dump: in_range && (args.out.is_some() || args.strip.is_some()) && (k - start_frame).is_multiple_of(args.every),
             video: in_range && has_video,
+            sink: in_range && has_sink,
             snap: k == snap_frame && args.snap.is_some(),
         };
         let first_pixels = args.first_pixels && k == 0;
-        let want_pixels = shot.dump || shot.video || shot.snap || first_pixels;
+        let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
         if want_pixels {
             for (shot, px) in readback.try_make_room(&gpu.device).map_err(StartError::Headless)? { deliver(shot, px)?; }
             readback.copy(&mut enc, &target, shot);

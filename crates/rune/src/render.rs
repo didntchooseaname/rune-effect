@@ -96,11 +96,15 @@ mod webgl_shader_tests;
 use pass::{ActivePass, Backdrop};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use damaged::KeptDraw;
+pub(crate) use damaged::{KeptDraw, restore_via_copy as damage_restore_via_copy};
 pub(crate) use damaged::MAX_RECTS;
 pub(crate) use damaged::supports_clear;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use pipelines::cache::without_cache as without_pipeline_cache;
+#[cfg(target_os = "android")]
+pub(crate) use pipelines::cache::flush_pipeline_cache_async;
+#[cfg(target_os = "android")]
+pub(crate) use uber_wgsl::android_shader_fingerprint;
 pub(crate) use shader_check::ShaderError;
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -153,6 +157,8 @@ pub use first_use::builtin_wgsl_hash;
 pub use first_use::make_layer_blur;
 pub use first_use::make_straight_alpha;
 pub use first_use::precompiled_misses;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use gpu_loss::RecoverWake;
 pub use instance::Instance;
 pub use instance::KIND_BACKDROP_BLUR;
 pub use instance::KIND_DASHED;
@@ -237,7 +243,7 @@ impl Default for LayerSpec {
     fn default() -> Self { Self { opacity: 1.0, blend: Blend::SourceOver, blur: 0.0, clip_radius: 0.0 } }
 }
 
-/// WGSL for clipping like Rune does: `sd_rounded`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
+/// WGSL for clipping like Rune does: `sd_rounded`, `sd_slanted`, `ramp` and `clip_alpha(p, clip, fade)`. `p` is
 /// a window device-pixel position, `clip` an instance's `clip` and `fade` (`vec4<u32>`) its packed
 /// soft edges and rounded-clip radius, so a compositor shader cuts its effect with the same
 /// rectangle, feathers and circular or continuous corners as the primitives around it. Prepend it
@@ -272,6 +278,10 @@ pub struct EffectSite<'a> {
     /// and is fading on its own; when `in_layer` is `true`, any enclosing layer's opacity is
     /// still applied by Rune when that layer composites.
     pub opacity: f32,
+    /// Tangent of the slot's horizontal box slant (`El::slant(radians).tan()`, `instance.border[2]`),
+    /// positive leaning the top edge right and `0.0` when upright. Pass directly to `sd_slanted`
+    /// in [`CLIP_WGSL`].
+    pub slant: f32,
     /// Format of the pass being recorded.
     pub format: wgpu::TextureFormat,
     /// Window device-pixel position of this pass's top-left pixel: zero in the frame target,

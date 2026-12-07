@@ -65,6 +65,7 @@ impl RuntimeCore {
         let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
         let (mut node_index, mut path_ids, mut memo) = (NodeIndex::default(), HashMap::default(), crate::memo::MemoCache::default());
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
+        let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
         let scroll_requests = scroll::requests::Requests::default();
         let mut resize_proportions = measure::ResizeProportions::default();
@@ -75,6 +76,8 @@ impl RuntimeCore {
         panic.set_enabled(self.commit.panic.enabled());
         let m = measurement!(self, {
             app,
+            a11y_active: false,
+            a11y_view: None,
             viewport: size,
             window_size: size,
             content_sizing: crate::ContentSizing::Fixed,
@@ -105,6 +108,7 @@ impl RuntimeCore {
             resize_proportions: &mut resize_proportions,
             touch_scroll: &mut touch_scroll,
             virtuals: &mut virtuals,
+            recent_virtuals: &mut recent_virtuals,
             virtual_items: &mut virtual_items,
             virtual_culled: &mut virtual_culled,
             virtual_inputs: &mut virtual_inputs,

@@ -6,6 +6,7 @@ mod finish;
 mod layers;
 pub(in crate::runtime) mod pose;
 mod primitives;
+pub(in crate::runtime) mod scaled;
 pub(in crate::runtime) mod subtree;
 
 impl RuntimeCore {
@@ -54,9 +55,8 @@ impl RuntimeCore {
             self.close_layers(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.keep_open(i, glyph_count);
             let n = &self.tree.nodes[i];
-            if n.material.is_some() {
-                self.paint.has_materials = true;
-            }
+            if n.material.is_some() { self.paint.has_materials = true; }
+            if n.vis.surface.is_some() { self.paint.fast.had_any_surface = true; }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
             let presented_y = p.rect.y;
             let mut pinh = n.parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
@@ -210,7 +210,7 @@ impl RuntimeCore {
             let mut isolate = effective_opacity > 0.001 && (p.blur > 0.0 || dissolve
                 || additive_parent || (paint_own > 0.001 && (paint_own < 1.0 || cycle_iso)
                     && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
-                        || n.vis.resolve_shape(shape_size, s).is_some_and(|sh| sh.overlaps())
+                        || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                         || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade) = (pinh.paint_clip, pcold.paint_fade);
             let mut fade_origin = pcold.paint_fade_origin;
@@ -492,7 +492,7 @@ impl RuntimeCore {
             };
             // A node the visibility test below culls paints nothing, and any clip it hands down is
             // off screen too, so it keeps its exact edges.
-            let rigid = [pinh.rigid[0] * s, pinh.rigid[1] * s + pcold.snap_phase];
+            let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase)];
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
                 self.paint.pixel_snap.layer(n.id, (r_paint_exact, raw_edges.map(snap_px)), rigid, pinh.in_cache() || n.vis_flags.cache())
@@ -630,15 +630,16 @@ impl RuntimeCore {
                 }
             }
             let m = filter_margin + 2.0;
+            let vis_r = paint_content::clip::expand_text_line_layout_x(n, screen_r, sc, s);
             let visible = match node_turn {
                 None => {
                     let vis_clip = if pinh.in_cache() { intersect(pinh.clip, clip) } else { clip };
                     // Under a clip with no area nothing draws, however near its edge.
                     vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1]
-                        && screen_r[2] >= vis_clip[0].max(vp[0]) - m
-                        && screen_r[0] <= vis_clip[2].min(vp[2]) + m
-                        && screen_r[3] >= vis_clip[1].max(vp[1]) - m
-                        && screen_r[1] <= vis_clip[3].min(vp[3]) + m
+                        && vis_r[2] >= vis_clip[0].max(vp[0]) - m
+                        && vis_r[0] <= vis_clip[2].min(vp[2]) + m
+                        && vis_r[3] >= vis_clip[1].max(vp[1]) - m
+                        && vis_r[1] <= vis_clip[3].min(vp[3]) + m
                 }
                 Some(t) => {
                     let lc = if direct_shape_turn.is_some() { NO_CLIP } else { intersect(pinh.clip, clip) };
@@ -727,14 +728,16 @@ impl RuntimeCore {
                 self.edit.ime_purpose = n.ime_purpose;
             }
             let paint_visible = if in_cache {
-                r[2] >= clip[0] - filter_margin - 2.0
-                    && r[0] <= clip[2] + filter_margin + 2.0
-                    && r[3] >= clip[1] - filter_margin - 2.0
-                    && r[1] <= clip[3] + filter_margin + 2.0
+                let cr = paint_content::clip::expand_text_line_layout_x(n, r, sc, s);
+                cr[2] >= clip[0] - filter_margin - 2.0
+                    && cr[0] <= clip[2] + filter_margin + 2.0
+                    && cr[3] >= clip[1] - filter_margin - 2.0
+                    && cr[1] <= clip[3] + filter_margin + 2.0
             } else {
                 visible
             };
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && paint_visible;
+            if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.had_painted_loop = true; }
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
@@ -782,6 +785,7 @@ impl RuntimeCore {
                 hit_press_off, press_off_by, anchor, anchor_to, blur, m, visible, isolate,
                 in_cache, open_cache, skip_paint, is_flight, raised, own_scale_moving,
                 scale_motion, cover, own_turn, node_turn, turn_index, growth_bottom,
+                in_open_layer: !layers.is_empty(), own_faded: paint_own < 1.0 || cycle_iso,
             });
         }
         self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient)

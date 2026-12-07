@@ -34,11 +34,15 @@ use crate::tooling::{AppSpec, Args};
 
 mod config;
 pub(crate) mod dev_state;
+mod frame_sink;
 mod handle;
 mod hooks;
 mod observability;
 mod options;
 mod quit_request;
+pub(crate) mod remote_notification;
+#[cfg(test)]
+mod remote_notification_tests;
 mod requests;
 mod run;
 mod settle;
@@ -48,6 +52,7 @@ mod web_island;
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
 pub use quit_request::QuitResponse;
+pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use web::{GpuFallback, GpuFallbackStage};
 pub use web_island::{IslandHandle, WebIsland};
 #[cfg(target_arch = "wasm32")]
@@ -57,7 +62,7 @@ pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeCo
 #[cfg(any(debug_assertions, test))]
 pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;
-pub(crate) use quit_request::QuitRequestHook;
+pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
 #[cfg(test)]
@@ -104,8 +109,14 @@ pub struct App<S: 'static> {
     pub(crate) keep_running: bool,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) on_quit_cleanup: Option<QuitCleanupHook<S>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) keep_visible_during_quit_cleanup: bool,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
@@ -115,6 +126,10 @@ pub struct App<S: 'static> {
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) on_remote_notification_token: Option<remote_notification::OnRemoteNotificationToken<S>>,
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) on_remote_notification: Option<remote_notification::OnRemoteNotification<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) single_instance_dbus: bool,
     pub(crate) shared: Arc<Shared<S>>,
@@ -200,6 +215,8 @@ pub struct App<S: 'static> {
     pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    pub(crate) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     #[cfg(debug_assertions)]
     #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) dev_state: Option<DevState<S>>,
@@ -232,8 +249,11 @@ impl<S: 'static> App<S> {
             keep_running: false,
             on_close_request: None,
             on_quit_request: None,
+            on_open_failed: None,
             on_close: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_rest: None,
             on_memory_warning: None,
             on_reopen: None,
@@ -242,6 +262,8 @@ impl<S: 'static> App<S> {
             on_open_files: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_remote_notification_token: None,
+            on_remote_notification: None,
             single_instance_dbus: true,
             shared,
             shared_state: None,
@@ -300,6 +322,7 @@ impl<S: 'static> App<S> {
             playground: None,
             attach_playground: None,
             settle_ready: None,
+            frame_sink: None,
             #[cfg(debug_assertions)]
             dev_state: None,
         }

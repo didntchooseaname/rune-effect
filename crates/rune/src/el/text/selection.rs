@@ -189,6 +189,30 @@ impl El {
         }
         self
     }
+    /// Customizes the insertion caret's geometry (width, vertical inset, corner radius) and
+    /// optional smooth opacity pulse for a text field or [`El::caret_browsing`] selectable text.
+    ///
+    /// [`CaretStyle::default()`](crate::CaretStyle::default) preserves Rune's built-in 1.5 pt
+    /// sharp blinking caret without allocating extra text state. Non-finite and out-of-range
+    /// values are clamped via [`CaretStyle::sanitized`](crate::CaretStyle::sanitized). When
+    /// [`CaretStyle::pulse`](crate::CaretStyle::pulse) is `Some`, opacity eases smoothly with a
+    /// cosine curve and resets to full opacity on typing or caret movement, staying solid under
+    /// reduced motion, when the window is unfocused, when the OS disables caret blinking, when
+    /// [`El::caret_blink`]`(false)` is set, or after 60 s idle.
+    pub fn caret_style(mut self, style: crate::CaretStyle) -> Self {
+        let normalized = style.sanitized();
+        let stored = (!normalized.is_default()).then_some(normalized);
+        if let Some(i) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            i.caret_style = stored;
+        }
+        if self.text.as_ref().is_some_and(|t| {
+            stored.is_some() || t.cold.get().is_some_and(|c| c.caret_style.is_some())
+        }) && let Some(t) = &mut self.text
+        {
+            t.cold.caret_style = stored;
+        }
+        self
+    }
     /// Lets people select this read-only text and copy it, as SwiftUI's
     /// `.textSelection(.enabled)`: drag across it, double-click a word, triple-click a paragraph,
     /// shift-click to extend; Cmd+C (Ctrl+C elsewhere) copies and Cmd+A selects all of it while it
@@ -370,6 +394,32 @@ impl El {
             revision,
             call: Rc::new(f),
         });
+        self
+    }
+    /// Opts a virtualized list ([`El::virtual_rows`](crate::El::virtual_rows) or
+    /// [`El::virtualize`](crate::El::virtualize)) out of eagerly building unmounted rows during
+    /// ordinary event / [`Runtime::update`](crate::Runtime::update) transactions and
+    /// [`El::on_selection_change`](crate::El::on_selection_change) dispatch.
+    ///
+    /// Default is `false` (preserving eager [`Tx::text_selection`](crate::Tx::text_selection)
+    /// collection across unmounted rows). When set to `true` and a selection spans unmounted rows
+    /// of this list without an [`El::virtual_document_copy`](crate::El::virtual_document_copy)
+    /// provider:
+    /// - [`Tx::text_selection`](crate::Tx::text_selection) returns already-mounted and pinned
+    ///   pieces only, with [`TextSelection::truncated`](crate::TextSelection::truncated) set when
+    ///   any unmounted, unpinned row was skipped.
+    /// - [`El::on_selection_change`](crate::El::on_selection_change) delivers logical endpoints via
+    ///   [`SelectionChange::virtual_document_selection`](crate::SelectionChange::virtual_document_selection)
+    ///   without collected text ([`SelectionChange::selection`](crate::SelectionChange::selection)
+    ///   is `None` while both endpoints lie inside the virtual list), avoiding spurious callbacks
+    ///   when scrolling.
+    /// - Full reads via [`Runtime::selection`](crate::Runtime::selection), normal copy
+    ///   (`Cmd/Ctrl+C`), and incremental copy
+    ///   ([`Runtime::begin_selection_copy`](crate::Runtime::begin_selection_copy) /
+    ///   [`Runtime::step_selection_copy`](crate::Runtime::step_selection_copy)) still collect
+    ///   unmounted rows.
+    pub fn virtual_selection_skip_eager(mut self, skip: bool) -> Self {
+        self.cold_mut().virtual_selection_skip_eager = skip;
         self
     }
     /// Hears the [`El::selectable`] text selection change inside this element: when one starts

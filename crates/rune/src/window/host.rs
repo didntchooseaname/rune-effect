@@ -27,6 +27,7 @@ pub(in crate::window) mod draw;
 pub(in crate::window) mod events;
 pub(in crate::window) mod gpu_loss;
 mod init;
+pub(in crate::window) mod inspect;
 pub(in crate::window) mod lifecycle;
 pub(in crate::window) mod render;
 pub(in crate::window) mod shared;
@@ -79,6 +80,15 @@ pub(in crate::window) struct Host {
     /// Requested whole-window system backdrop (`App::window_backdrop`, `Tx::set_window_backdrop`,
     /// `WindowHandle::set_window_backdrop`), retained across native window recreation.
     pub(in crate::window) window_backdrop: crate::WindowBackdrop,
+    /// Pending automatic opaque -> transparent switch triggered by `set_window_backdrop` while a
+    /// `CpuFirst` window was still waiting for background GPU handover.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub(in crate::window) backdrop_wants_transparent: bool,
+    /// `true` only while `Host::recreate_for_transparency` calls `try_create`, so Windows holds
+    /// its cloak with DWM transitions suppressed and X11 keeps the replacement window unmapped
+    /// until its first frame lands.
+    #[cfg_attr(not(any(target_os = "windows", x11)), allow(dead_code))]
+    pub(in crate::window) recreating_for_transparency: bool,
     /// Fixed edge or corner for programmatic/content resizes (`App::resize_anchor`,
     /// `Tx::set_resize_anchor`, `WindowHandle::set_resize_anchor`), retained across recreation.
     pub(in crate::window) resize_anchor: crate::ResizeAnchor,
@@ -114,11 +124,17 @@ pub(in crate::window) struct Host {
     pub(in crate::window) placement_watch: super::placement::PlacementWatch,
     pub(in crate::window) args: Args,
     pub(in crate::window) keep_running: bool,
+    /// True for windows opened dynamically (`open_window` / `open_shared_window`): a failed first
+    /// create always finishes the host and frees its key, even when `keep_running` is set.
+    pub(in crate::window) dynamic: bool,
     /// What the window still owes after its first frame (`post_frame`).
     #[cfg(target_os = "windows")]
     pub(in crate::window) chores: super::win32::post_frame::Chores,
     /// Its close ends the app (`Windows::window_event`): the last window of a fast-exiting app.
     pub(in crate::window) ends_app: bool,
+    /// `on_close` already ran for a non-`keep_running` close (including a last-main-window close
+    /// kept visible for `on_quit_cleanup`), so `terminate` must not invoke `on_close` again.
+    pub(in crate::window) closed_for_quit_cleanup: bool,
     /// Whether a turn is inside `App::turn_scope` now.
     pub(in crate::window) turn: any_host::Turn,
     /// Its place among the windows receiving links (`App::on_open_url`) and files (`App::on_open_files`).
@@ -132,6 +148,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) resize_sync: crate::ResizeSync,
     /// Per-window terminal GPU-loss state (`App::gpu_loss_policy`).
     pub(in crate::window) terminal_loss: crate::render::loss_latch::TerminalLoss,
+    /// Per-window one-shot device-loss wake guard under `GpuLossPolicy::Recover` (drops before `gpu`).
+    pub(in crate::window) recover_wake: gpu_loss::RecoverLossWake,
     pub(in crate::window) prewarm_effects: crate::PrewarmEffects,
     pub(in crate::window) open_at_start: bool,
     /// `App::float_on_open`: each window maps at a fixed size, then takes its own limits.
@@ -159,6 +177,8 @@ pub(in crate::window) struct Host {
     pub(in crate::window) trace_frames: usize,
     /// `--window-script`: the script this window replays (`window_script`).
     pub(in crate::window) window_script: Option<window_script::WindowScript>,
+    /// `--inspect-socket`: per-window synthetic pointer anchor and optional virtual clock.
+    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,

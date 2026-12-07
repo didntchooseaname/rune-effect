@@ -58,6 +58,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
+            this.poll_quit_cleanup(event_loop);
             for host in this.hosts.iter_mut().flatten() { host.new_events(event_loop, cause); }
             // Before resumed there are no hosts to clean up.
             if this.factory.is_none() { this.cleanup(event_loop); }
@@ -89,7 +90,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let mut on_displays = Vec::new();
             this.hosts = start_all(specs, |slot, spec| {
                 let traced = trace_window.as_deref() == Some(spec.key());
-                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
+                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
             for (slot, host) in this.hosts.iter().enumerate() {
                 if host.is_some() {
@@ -161,8 +162,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 return;
             }
             let slot = match &event {
-                WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i)
-                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
+                WakeEvent::DisplayTick(i) | WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
+                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _)
                     | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) => *i,
                 WakeEvent::Reopen => {
                     this.reopen(event_loop);
@@ -176,6 +177,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     return;
                 }
                 WakeEvent::QuitRequest => { this.quit_request(event_loop); this.cleanup(event_loop); return; }
+                WakeEvent::QuitCleanup => { this.poll_quit_cleanup(event_loop); return; }
                 WakeEvent::Turn => { #[cfg(not(target_arch = "wasm32"))] this.turn(event_loop); return; }
                 WakeEvent::FileDrop => return,
                 WakeEvent::AppColorScheme => {
@@ -212,6 +214,13 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 WakeEvent::SaveDevState(_) => return,
+                WakeEvent::InspectSocket => {
+                    if let Some(inspect) = this.inspect.as_mut() {
+                        inspect.drain_requests(&mut this.hosts, crate::time::now());
+                    }
+                    this.cleanup(event_loop);
+                    return;
+                }
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 WakeEvent::SaveDevStateAndExit => {
                     let needs_save = this.dev_state.as_ref().is_some_and(|b| !b.saved_for_restart());
@@ -254,6 +263,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // The last window's close ends a fast-exiting app: the window can go at once.
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(event, WindowEvent::CloseRequested) && crate::quit::fast_exit_hook().is_some()
+                && !crate::quit::cleanup::has_hooks()
                 && !this.hosts.iter().flatten().any(|h| !h.owns(id) && !h.finished() && h.keeps_loop())
                 && let Some(host) = this.hosts.iter_mut().flatten().find(|h| h.owns(id) && h.keeps_loop())
             {
@@ -325,7 +335,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // the app goes on with a window shown. One that came as the app ended (its last window
             // already closing, the quit not started) isn't: the process starts the app again for it.
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-            if crate::open_url::instance::launches_waiting() && !event_loop.exiting() {
+            if crate::open_url::instance::launches_waiting() && !event_loop.exiting() && !crate::quit::quitting() {
                 let windows: Vec<_> = this.hosts.iter().map(|h| h.as_ref().map(|h| h.reopen_candidate()).unwrap_or_default()).collect();
                 if crate::platform::reopen::has_visible(&windows) {
                     crate::open_url::instance::served();
@@ -370,9 +380,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
             }
             // A window or overlay that closed, or an overlay queued via `AppHandle::overlay`,
             // is reconciled before the loop sleeps.
-            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays()) {
+            if this.hosts.iter().flatten().any(|host| host.finished() || host.has_pending_overlays() || host.has_pending_focus_window())
+                || crate::quit::cleanup::has_pending_quit()
+            {
                 this.cleanup(event_loop);
             }
+            this.poll_quit_cleanup(event_loop);
             #[cfg(not(target_os = "macos"))]
             if !event_loop.exiting() {
                 this.reconcile_parked_gpus();
@@ -380,7 +393,16 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // The frames windows want next (`redraw`), and on Windows the paints the system keeps
             // putting off behind another window's.
             let now = crate::time::now();
+            if !event_loop.exiting()
+                && let Some(inspect) = this.inspect.as_mut()
+            {
+                inspect.drain_requests(&mut this.hosts, now);
+                inspect.poll_waits(&mut this.hosts, now);
+            }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() && this.hosts.iter().flatten().any(|host| host.has_pending_focus_window()) {
+                this.cleanup(event_loop);
+            }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             let (primary_watch, primary_pending, clipboard_watch, clipboard_pending) =
                 if wayland && !event_loop.exiting() {
@@ -411,7 +433,14 @@ impl ApplicationHandler<WakeEvent> for Windows {
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
             // paces the loop). Hosts whose only motion is an ambient loop sleep until its next step.
-            let deadline = this.hosts.iter().flatten().filter_map(|host| host.wake_deadline()).min();
+            let deadline = this
+                .hosts
+                .iter()
+                .flatten()
+                .filter_map(|host| host.wake_deadline())
+                .chain(this.quit_cleanup.deadline())
+                .chain(this.inspect.as_ref().and_then(|i| i.next_deadline()))
+                .min();
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
                 else { deadline.map_or(ControlFlow::Wait, |at| ControlFlow::WaitUntil(crate::time::for_winit(at))) });
         });
@@ -427,6 +456,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             return;
         }
         let _handling = crate::quit::handling();
+        self.quit_cleanup.on_exiting();
         crate::marks::mark("loop.exiting");
         #[cfg(not(target_arch = "wasm32"))]
         crate::render::cancel_prewarm();
@@ -439,14 +469,16 @@ impl ApplicationHandler<WakeEvent> for Windows {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let has_display_error = self.display_error.is_some();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if has_display_error
-            && let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
-            && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
-        {
-            let ptr = wl.display.as_ptr() as usize;
-            crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-            crate::platform::wayland::drop::mark_display_dead(ptr);
-            crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+        if has_display_error {
+            if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
+                && let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw()
+            {
+                let ptr = wl.display.as_ptr() as usize;
+                crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
+                crate::platform::wayland::drop::mark_display_dead(ptr);
+                crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+            }
+            self.session_lock.mark_display_dead();
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let has_display_error = false;
@@ -471,6 +503,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
             if let Some(bridge) = self.dev_state.as_mut() {
                 bridge.shutdown();
             }
+        }
+        if let Some(inspect) = self.inspect.as_mut() {
+            inspect.shutdown();
         }
         self.session_lock.exiting();
         self.display_watch.shutdown();

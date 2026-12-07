@@ -63,6 +63,20 @@ impl Tx {
         handle
     }
 
+    /// Requests activation of the currently open window keyed `key` at the end of the turn,
+    /// restoring a minimized target and respecting the platform's activation rules.
+    ///
+    /// Matches the primary window key (for example `"main"`) and any open secondary shared window
+    /// key (from `App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
+    /// Calling this with the running window's own key focuses or restores that window. Unknown,
+    /// empty, hidden, or already-closed keys are ignored as a no-op. When called more than once in
+    /// the same turn, the last call wins.
+    ///
+    /// Has no effect on single-canvas `wasm32` hosts.
+    pub fn focus_window(&mut self, key: impl Into<String>) {
+        self.cold_mut().focus_window = Some((crate::app::window_request_order(), key.into()));
+    }
+
     /// Close the window after this handler (`App::on_close` runs; bypasses
     /// `App::on_close_request` so an approved close completes without re-asking).
     pub fn close_window(&mut self) {
@@ -116,8 +130,11 @@ impl Tx {
     /// its display, which hides a custom titlebar's caption buttons (`Cx::chrome_insets`).
     /// Does nothing for overlays, macOS non-activating panels, and headless runs. When both
     /// `toggle_full_screen` and [`Self::set_full_screen`] run in one turn, the last call wins.
+    /// On web (`wasm32`), calls the browser Fullscreen API synchronously on input commits
+    /// (targeting `document.documentElement` for full-window pages and the canvas container for
+    /// inline `App::canvas_id` embeds); entering requires transient user activation.
     /// Read the current full-screen state with [`crate::Cx::is_full_screen`] (flips at transition
-    /// start on macOS and on OS confirmation on Windows and Linux).
+    /// start on macOS, on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     pub fn toggle_full_screen(&mut self) {
         self.cold_mut().full_screen = Some(FullScreenRequest::Toggle);
     }
@@ -127,9 +144,12 @@ impl Tx {
     /// its display, on macOS a native full-screen Space. Does nothing for overlays, macOS
     /// non-activating panels, and headless runs, and is a no-op when the window is already in
     /// the requested state. When multiple calls to `set_full_screen` or
-    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. Read the current
-    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS
-    /// and on OS confirmation on Windows and Linux).
+    /// [`Self::toggle_full_screen`] run in one turn, the last call wins. On web (`wasm32`),
+    /// calls the browser Fullscreen API synchronously on input commits (targeting
+    /// `document.documentElement` for full-window pages and the canvas container for inline
+    /// `App::canvas_id` embeds); entering requires transient user activation. Read the current
+    /// full-screen state with [`crate::Cx::is_full_screen`] (flips at transition start on macOS,
+    /// on OS confirmation on Windows and Linux, and on `fullscreenchange` on web).
     ///
     /// ```
     /// # use rune::{el, Tx};
@@ -177,12 +197,20 @@ impl Tx {
     /// Requests a whole-window system backdrop material ([`WindowBackdrop`](crate::WindowBackdrop))
     /// after this handler, retained across native window recreation (last call in a turn wins).
     ///
-    /// On Windows 11 Build 22621+ transparent DirectComposition GPU windows and overlays, this
-    /// applies `DWMWA_SYSTEMBACKDROP_TYPE`. Never flips
-    /// [`Cx::window_backdrop`](crate::Cx::window_backdrop) optimistically: views observe the new
-    /// backdrop only once the OS accepts the attribute (Windows draws the live material only while
-    /// the window is the foreground window and shows a flat fallback while unfocused). Ignored on
-    /// web and headless.
+    /// When a non-[`None`](crate::WindowBackdrop::None) backdrop is supported by the operating
+    /// system or compositor and the window is currently opaque, Rune automatically switches the
+    /// window to transparent (reconfiguring in place on Wayland, or recreating the cloaked native
+    /// window under the same [`WindowHandle`](crate::WindowHandle) on Windows while preserving
+    /// placement, maximized state, focus, and in-view keyboard focus). Calling this with an
+    /// unsupported backdrop on an opaque window is a no-op. Passing
+    /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) clears the backdrop without switching
+    /// a transparent window back to opaque; call [`Self::set_window_transparent`] with `false` to
+    /// return to an opaque window and re-enable `ResizeSync`.
+    ///
+    /// Never flips [`Cx::window_backdrop`](crate::Cx::window_backdrop) optimistically: views
+    /// observe the new backdrop only once the OS accepts the attribute (Windows draws the live
+    /// material only while the window is the foreground window and shows a flat fallback while
+    /// unfocused). Ignored on web and headless.
     ///
     /// ```no_run
     /// use rune::{El, WindowBackdrop, el};
@@ -194,6 +222,34 @@ impl Tx {
     /// ```
     pub fn set_window_backdrop(&mut self, backdrop: crate::WindowBackdrop) {
         self.cold_mut().window_backdrop = Some(backdrop);
+    }
+
+    /// Toggles this window's native surface transparency at runtime
+    /// ([`WindowOptions::transparent`](crate::WindowOptions::transparent)) after this handler,
+    /// retained across native window recreation (last call in a turn wins).
+    ///
+    /// A no-op when already in the requested state. On macOS and Linux Wayland GPU windows, the
+    /// native window and swapchain alpha mode reconfigure in place. On Windows
+    /// (`WS_EX_NOREDIRECTIONBITMAP`) and X11 (24-bit vs 32-bit visual depth), Rune recreates the
+    /// native window under the same [`WindowHandle`](crate::WindowHandle)—firing
+    /// `on_window_released` then `on_window` (never `on_close`), holding the replacement cloaked
+    /// until its first frame, and preserving placement, maximized/full-screen state, window focus,
+    /// and in-view keyboard focus. Switching back to opaque (`false`) on Windows restores
+    /// `ResizeSync` eligibility.
+    ///
+    /// Ignored on overlays, web, and headless (use
+    /// [`Runtime::set_transparent`](crate::Runtime::set_transparent) in headless tests).
+    ///
+    /// ```no_run
+    /// use rune::{El, el};
+    ///
+    /// let button: El = el().on_press_tx(|_: &mut (), tx| {
+    ///     tx.set_window_transparent(true);
+    /// });
+    /// let _ = button;
+    /// ```
+    pub fn set_window_transparent(&mut self, transparent: bool) {
+        self.cold_mut().window_transparent = Some(transparent);
     }
 
     /// Sets or clears this window's represented document path on macOS (`NSWindow.representedURL`),
@@ -265,6 +321,19 @@ impl Tx {
         let url = crate::open_url::check_same_tab(url)?;
         self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, opened: None });
         Ok(())
+    }
+
+    /// iOS: asks UIKit to register for remote (APNs) notifications via
+    /// `UIApplication.sharedApplication.registerForRemoteNotifications` once this handler's
+    /// transaction commits.
+    ///
+    /// The resulting device token or error arrives asynchronously at
+    /// [`App::on_remote_notification_token`](crate::App::on_remote_notification_token). On iOS,
+    /// apps can also call `rune::ios::register_remote_notifications()` directly outside a
+    /// transaction (for example inside `App::on_ready`). Safe no-op on non-iOS platforms and in
+    /// headless runs.
+    pub fn register_remote_notifications(&mut self) {
+        self.cold_mut().register_remote_notifications = true;
     }
 
     /// Sets which edge or corner of this window stays fixed when Rune resizes it

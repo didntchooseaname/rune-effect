@@ -376,6 +376,15 @@ impl Glides {
         }
     }
 
+    pub(in crate::runtime) fn rest(&mut self, node_index: &crate::runtime::NodeIndex) {
+        self.glides.retain(|id, _| node_index.contains_key(id));
+        self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
+        self.layers.retain(|id, _| node_index.contains_key(id));
+        crate::runtime::rest::shrink_map(&mut self.glides, 16);
+        crate::runtime::rest::shrink_map(&mut self.layers, 16);
+        crate::runtime::rest::shrink_vec(&mut self.now, 16);
+    }
+
     /// Whether a scaled layer's correction is still easing in or out: the last paint asks for
     /// another frame.
     pub(in crate::runtime) fn easing(&self) -> bool {
@@ -696,9 +705,9 @@ pub(in crate::runtime) fn line_width(w: f32) -> f32 {
 /// cost a pixel of size for nothing.
 pub(in crate::runtime) fn frames(v: &crate::el::Visual) -> bool {
     let border = v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some()
-        || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0));
+        || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0));
     v.fill.a > 0.0 || v.hover().a > 0.0 || v.press().a > 0.0
-        || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0)
+        || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0)
         || v.gradient.is_some() || v.radial.is_some() || border
 }
 

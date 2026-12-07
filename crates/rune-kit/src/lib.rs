@@ -22,11 +22,8 @@ mod containers;
 mod controls;
 pub mod diff;
 mod feedback;
-pub mod grip;
-pub mod headless;
 pub mod image_zoom;
 pub mod line_selection;
-pub mod list_nav;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "math")]
@@ -40,6 +37,7 @@ mod scroll_bar;
 pub mod search;
 pub mod shell;
 pub mod sortable;
+pub mod swipe_row;
 pub mod syntax;
 mod tokens;
 mod tree;
@@ -60,10 +58,13 @@ pub use containers::callout::Callout;
 pub use containers::callout::CalloutVariant;
 pub use containers::card::Card;
 pub use containers::collapsible::Collapsible;
+pub use containers::description_list::DescriptionList;
+pub use containers::description_list::DescriptionListLayout;
 pub use containers::keybind::Keybind;
 pub use containers::keybind::KeybindVariant;
 pub use containers::list::List;
 pub use containers::list::ListItem;
+pub use containers::list_row::ListRow;
 pub use containers::rolling_text::{Cascade, RollingText};
 pub use containers::table::Cell;
 pub use containers::table::SortDir;
@@ -102,9 +103,16 @@ pub use controls::find_bar::FindBarAppearance;
 pub use controls::link::Link;
 pub use controls::link::LinkUnderline;
 pub use controls::link::LinkVariant;
+pub use controls::number_field::CodecDraft;
+pub use controls::number_field::FixedDecimalCodec;
+pub use controls::number_field::Int64Codec;
 pub use controls::number_field::NumberField;
+pub use controls::number_field::NumberFieldCodec;
+pub use controls::number_field::NumberFieldScrubTextHandler;
 pub use controls::number_field::NumberFieldState;
+pub use controls::number_field::NumberFieldTextHandler;
 pub use controls::number_field::ScrubPhase;
+pub use controls::number_field::Uint64Codec;
 pub use controls::radio::RadioGroup;
 pub use controls::radio::RadioItem;
 pub use controls::radio::RadioSurface;
@@ -113,7 +121,9 @@ pub use controls::range_slider::RangeSlider;
 pub use controls::segmented::SegmentedControl;
 pub use controls::shortcut_recorder::ShortcutRecorder;
 pub use controls::shortcut_recorder::ShortcutRecorderState;
+pub use controls::shortcut_recorder::ShortcutRejection;
 pub use controls::shortcut_recorder::shortcut_error_message;
+pub use controls::shortcut_recorder::shortcut_rejection_message;
 pub use controls::slider::Slider;
 pub use controls::switch::Switch;
 pub use controls::text_input::TextArea;
@@ -135,7 +145,13 @@ pub use feedback::Progress;
 pub use feedback::ProgressCircle;
 pub use feedback::Skeleton;
 pub use feedback::Spinner;
-pub use grip::Grip;
+pub use rune_headless as headless;
+pub use rune_headless::Acts;
+pub use rune_headless::Grip;
+pub use rune_headless::grip;
+pub use rune_headless::list_nav;
+pub use rune_headless::root;
+pub(crate) use rune_headless::nonblank;
 pub use headless::DisclosureEffect;
 pub use headless::DisclosureEvent;
 pub use headless::DisclosurePhase;
@@ -208,7 +224,21 @@ pub use overlays::popup_list::PopupItem;
 pub use overlays::popup_list::PopupList;
 pub use overlays::select::Select;
 pub use overlays::select::SelectAppearance;
+pub use overlays::select::SelectEvent;
 pub use overlays::select::SelectOption;
+pub use overlays::select::SelectPhase;
+pub use overlays::select::SelectState;
+pub use overlays::sheet::Sheet;
+pub use overlays::sheet::SheetConfig;
+pub use overlays::sheet::SheetDesktopPresentation;
+pub use overlays::sheet::SheetDetent;
+pub use overlays::sheet::SheetEffect;
+pub use overlays::sheet::SheetEvent;
+pub use overlays::sheet::SheetLayout;
+pub use overlays::sheet::SheetMetrics;
+pub use overlays::sheet::SheetPhase;
+pub use overlays::sheet::SheetPresentation;
+pub use overlays::sheet::SheetState;
 pub use overlays::toast::Toast;
 pub use overlays::toast::ToastRegion;
 pub use overlays::toast::stack as toast_stack;
@@ -223,6 +253,29 @@ pub use overlays::toast::stack::ToastTimer;
 pub use scroll_bar::ScrollBar;
 pub use scroll_bar::ScrollBarStyle;
 pub use scroll_bar::scroll_bar;
+pub use shell::Dock;
+pub use shell::DockAxis;
+pub use shell::DockBranch;
+pub use shell::DockDropPreview;
+pub use shell::DockDropTarget;
+pub use shell::DockEdge;
+pub use shell::DockLayout;
+pub use shell::DockNode;
+pub use shell::DockOutcome;
+pub use shell::DockPath;
+pub use shell::DockZoneConfig;
+pub use shell::MinApplies;
+pub use shell::NAV_BAR_HEIGHT;
+pub use shell::NavigationDirection;
+pub use shell::NavigationEffect;
+pub use shell::NavigationEvent;
+pub use shell::NavigationKeyAction;
+pub use shell::NavigationOffsets;
+pub use shell::NavigationPage;
+pub use shell::NavigationPhase;
+pub use shell::NavigationStack;
+pub use shell::NavigationStackState;
+pub use shell::NavigationSwipeConfig;
 pub use shell::Page;
 pub use shell::PaneState;
 pub use shell::Reorder;
@@ -259,6 +312,19 @@ pub use sortable::SortableReveal;
 pub use sortable::SortableState;
 pub use sortable::SortableTarget;
 pub use sortable::watch_scroll_viewport;
+pub use swipe_row::SwipeAction;
+pub use swipe_row::SwipeActionTone;
+pub use swipe_row::SwipeActions;
+pub use swipe_row::SwipeConfig;
+pub use swipe_row::SwipeContextMenu;
+pub use swipe_row::SwipeEffect;
+pub use swipe_row::SwipeEvent;
+pub use swipe_row::SwipePhase;
+pub use swipe_row::SwipeRow;
+pub use swipe_row::SwipeRowBounds;
+pub use swipe_row::SwipeSide;
+pub use swipe_row::SwipeState;
+pub use swipe_row::swipe_context_menu;
 pub use tokens::css;
 pub use tokens::glyphs;
 pub use tokens::kit;
@@ -269,6 +335,8 @@ pub use tokens::kit::Motion;
 pub use tokens::kit::Palette;
 pub use tokens::kit::Radius;
 pub use tokens::kit::StateColors;
+pub use tokens::kit::TextRole;
+pub use tokens::kit::TextRoles;
 pub use tokens::kit::Type;
 pub use tokens::metrics::ButtonMetrics;
 pub use tokens::metrics::BySize;
@@ -291,6 +359,10 @@ pub use tokens::metrics::SwitchMetrics;
 pub use tokens::metrics::TextAreaMetrics;
 pub use tokens::palette::PaletteFocus;
 pub use tokens::palette::PaletteSeed;
+pub use tokens::text_scale::TEXT_SCALES;
+pub use tokens::theme::KitCx;
+pub use tokens::theme::KitEnv;
+pub use tokens::theme::KitTheme;
 pub use tree::FileNode;
 pub use tree::FileTree;
 pub use tree::Tree;
@@ -304,7 +376,7 @@ pub use tree::natural_cmp;
 pub use zoom_pan::Canvas;
 pub use zoom_pan::ZoomPan;
 
-use rune::{Color, El, Shadow, Tx};
+use rune::{Color, El, Shadow};
 
 /// A forced visual state (Storybook's `data-state`). `Rest` lets the runtime drive hover/press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -328,44 +400,6 @@ pub enum ControlSize {
     Regular,
     Large,
     ExtraLarge,
-}
-
-type Apply = Box<dyn FnOnce(El) -> El>;
-
-/// Handlers collected by a builder and attached to its root once built (unless disabled).
-#[derive(Default)]
-pub struct Acts(Vec<Apply>);
-
-impl Acts {
-    /// Creates an empty handler collection.
-    pub fn new() -> Self {
-        Self(Vec::new())
-    }
-    /// Returns whether no handlers have been registered.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-    /// Queues a state-typed press handler.
-    pub fn press<S: 'static>(&mut self, f: impl Fn(&mut S) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press(f)));
-    }
-    /// Queues a state-typed press handler receiving [`Tx`].
-    pub fn press_tx<S: 'static>(&mut self, f: impl Fn(&mut S, &mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx(f)));
-    }
-    /// Queues a state-independent press handler receiving [`Tx`].
-    pub fn press_tx_any(&mut self, f: impl Fn(&mut Tx) + 'static) {
-        self.0.push(Box::new(move |e: El| e.on_press_tx_any(f)));
-    }
-    /// Attaches all queued handlers to `e` when `enabled` is true; drops them when disabled.
-    pub fn apply(self, mut e: El, enabled: bool) -> El {
-        if enabled {
-            for f in self.0 {
-                e = f(e);
-            }
-        }
-        e
-    }
 }
 
 /// Paints a list of box-shadow layers on `e`.
@@ -403,20 +437,6 @@ pub fn over(top: Color, bottom: Color) -> Color {
     Color { r: mix(top.r, bottom.r), g: mix(top.g, bottom.g), b: mix(top.b, bottom.b), a }
 }
 
-/// `s` when it says something after trimming, else `None`: one rule for every accessible name a
-/// builder takes, where a blank title means "unnamed".
-pub(crate) fn nonblank(s: impl Into<String>) -> Option<String> {
-    let s = s.into();
-    (!s.trim().is_empty()).then_some(s)
-}
-
-/// Mounts overlays above `base`: `base` fills the window and each overlay follows it in paint
-/// and hit order. Place dialog/popover/menu/select/tooltip contents and toast regions here.
-pub fn root(base: El, overlays: impl IntoIterator<Item = El>) -> El {
-    let within = base.hover_within_curves();
-    let root = rune::el().key("kit-root").w_full().h_full().child(base.w_full().h_full()).children(overlays);
-    match within {
-        Some((enter, exit)) => root.hover_motion_within(enter, exit),
-        None => root,
-    }
-}
+#[cfg(test)]
+#[path = "headless_parity_tests.rs"]
+mod headless_parity_tests;

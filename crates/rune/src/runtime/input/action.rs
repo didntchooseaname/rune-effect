@@ -101,6 +101,8 @@ pub(in crate::runtime) enum Action {
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::share` callback and what the share sheet answered.
     Shared(crate::share::DoneFn, crate::ShareResult),
+    /// A `Tx::request_user_presence` callback's id and outcome.
+    UserPresence(u64, crate::UserPresenceResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame*` callback's id and captured pixels.
@@ -147,10 +149,14 @@ impl RuntimeCore {
         let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
+        #[cfg(debug_assertions)]
+        let checks = self.frame.live_checks();
         let res = self.dispatch_action(app, action, press_activation, tx);
         if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
-        if res.ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
+        if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
+            self.commit.watch.meter.handler(name, path.as_deref(), at);
+        }
         #[cfg(debug_assertions)]
         stall.end(|| match path {
             Some(path) => (crate::tooling::perf_warn::handler_site(name, &path), format!("`{name}` on {path:?}")),
@@ -240,8 +246,13 @@ impl RuntimeCore {
         let repeat = matches!(action, Action::DragRepeat(..));
         match action {
             Action::WindowFocus(focused) => {
-                if !focused { self.kbd.clear_held(); }
-                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return false };
+                let mut cues_changed = false;
+                if !focused {
+                    self.kbd.clear_held();
+                    cues_changed = self.kbd.access_keys.clear_transient();
+                    if cues_changed { self.commit.dirty = true; }
+                }
+                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return cues_changed };
                 f(app.states(), focused, one);
                 true
             }
@@ -404,8 +415,17 @@ impl RuntimeCore {
                 self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
             }
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
-                let gone = (d.phase == Phase::Up && d.cancelled).then(|| self.pointer.take_drag_gone(&path)).flatten();
-                let Some(f) = gone.or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone())) else { return false };
+                let gone = (d.phase == Phase::Up).then(|| self.pointer.take_drag_gone(&path)).flatten();
+                let Some(f) = gone
+                    .or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone()))
+                    .or_else(|| {
+                        self.pointer
+                            .press_held()
+                            .filter(|h| h.path == path && self.virtual_drag_alive(&path))
+                            .and_then(|h| h.drag_handler.clone())
+                    })
+                    .or_else(|| (d.phase == Phase::Move).then(|| self.pointer.peek_drag_gone(&path)).flatten())
+                else { return false };
                 if d.phase == Phase::Move {
                     one.commit = one.commit.instant();
                 }
@@ -540,6 +560,7 @@ impl RuntimeCore {
                 true
             }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(id, result) => {
                 if let Some(f) = self.edit.take_copy_image_callback(id) {
@@ -574,6 +595,9 @@ impl RuntimeCore {
 
     pub(crate) fn queue_a11y(&mut self, path: String, act: crate::a11y::actions::A11yAct) {
         self.frame.queue.push(Action::A11y(path, act));
+    }
+    pub(crate) fn clear_a11y_proxy_actions(&mut self) {
+        self.frame.queue.retain(|a| !matches!(a, Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { proxy: Some(_), .. })));
     }
     pub(crate) fn clear_a11y_steps(&mut self, path: &str) -> bool {
         let before = self.frame.queue.len();

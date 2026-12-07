@@ -1,5 +1,6 @@
 //! Standalone iOS application entry point (`rune::run` / `App::run` -> `UIApplicationMain`) and
-//! `UIApplicationDelegate` / `UISceneDelegate` URL scheme + universal link hooks.
+//! `UIApplicationDelegate` / `UIWindowSceneDelegate` launch, lifecycle, URL scheme, and universal
+//! link hooks.
 
 use std::sync::Mutex;
 
@@ -8,6 +9,9 @@ use std::sync::Mutex;
 #[cfg(target_os = "ios")]
 #[path = "objc.rs"]
 pub(super) mod objc;
+
+/// `UIWindowSceneSessionRoleApplication` string value identifying a primary app window scene.
+pub(super) const APP_WINDOW_SCENE_ROLE: &str = "UIWindowSceneSessionRoleApplication";
 
 /// Action `RuneIosAppDelegate::application:didFinishLaunchingWithOptions:` takes for `PENDING_APP`
 /// based on whether the app's `Info.plist` declares `UIApplicationSceneManifest`.
@@ -34,37 +38,58 @@ pub(super) fn take_for_app_launch<A>(
     AppLaunchStep::LegacyWindow(crate::sync::lock_unpoisoned(slot).take())
 }
 
-/// Consumes `slot` for `scene:willConnectToSession:options:` when `is_window_scene` is true.
+/// Consumes `slot` for `scene:willConnectToSession:options:` only when connecting a `UIWindowScene`
+/// to a delegate that does not already hold a `UIWindow`.
 pub(super) fn take_for_scene_connect<A>(
     slot: &Mutex<Option<A>>,
     is_window_scene: bool,
+    already_has_window: bool,
 ) -> Option<A> {
-    if !is_window_scene {
+    if !is_window_scene || already_has_window {
         return None;
     }
     crate::sync::lock_unpoisoned(slot).take()
+}
+
+/// Returns `true` when `application:configurationForConnectingSceneSession:options:` should attach
+/// `RuneIosSceneDelegate` as the default delegate class for a scene configuration (primary
+/// application window scene with no delegate class already set by `Info.plist`).
+pub(super) fn should_assign_default_scene_delegate(
+    has_delegate_class: bool,
+    role: Option<&str>,
+) -> bool {
+    !has_delegate_class && role == Some(APP_WINDOW_SCENE_ROLE)
 }
 
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod native {
     use std::cell::RefCell;
-    use std::ffi::{c_char, c_int};
+    use std::ffi::{CStr, c_char, c_int, c_void};
     use std::ptr;
     use std::sync::Mutex;
 
+    use block2::Block;
     use objc2::rc::{Allocated, Retained};
-    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
-    use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
+    use objc2::{
+        ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, extern_protocol,
+        msg_send,
+    };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::NSString;
 
     use crate::app::App;
 
-    use super::{AppLaunchStep, take_for_app_launch, take_for_scene_connect};
+    use super::{
+        AppLaunchStep, should_assign_default_scene_delegate, take_for_app_launch,
+        take_for_scene_connect,
+    };
     use crate::platform::ios::driver::{BoxedApp, IosApp};
     use crate::platform::ios::links;
-    use crate::platform::ios::view::create_rune_view;
+    use crate::platform::ios::machine::Event;
+    use crate::platform::ios::remote_notification;
+    use crate::platform::ios::view::{create_rune_view, step_view_retained};
 
     #[link(name = "UIKit", kind = "framework")]
     unsafe extern "C" {
@@ -75,6 +100,24 @@ mod native {
             delegate_class_name: *const AnyObject,
         ) -> c_int;
     }
+
+    extern_protocol!(
+        // SAFETY: `UIApplicationDelegate` is a UIKit protocol inheriting from `NSObject`; every
+        // method and property on it is `@optional`.
+        unsafe trait UIApplicationDelegate: NSObjectProtocol {}
+    );
+
+    extern_protocol!(
+        // SAFETY: `UISceneDelegate` is a UIKit protocol inheriting from `NSObject`; every method
+        // on it is `@optional`.
+        unsafe trait UISceneDelegate: NSObjectProtocol {}
+    );
+
+    extern_protocol!(
+        // SAFETY: `UIWindowSceneDelegate` is a UIKit protocol inheriting from `UISceneDelegate`;
+        // every method and property on it is `@optional`.
+        unsafe trait UIWindowSceneDelegate: UISceneDelegate {}
+    );
 
     /// Wraps the pending `Box<dyn IosApp>` handed from `run()` into `RuneAppDelegate` (or
     /// `RuneIosSceneDelegate` when an app's `Info.plist` uses `UIApplicationSceneManifest`) on the
@@ -87,6 +130,11 @@ mod native {
     unsafe impl Send for MainThreadApp {}
 
     static PENDING_APP: Mutex<Option<MainThreadApp>> = Mutex::new(None);
+
+    fn settle_incoming() {
+        crate::open_url::incoming::settle();
+        crate::app::remote_notification::settle();
+    }
 
     fn has_scene_manifest() -> bool {
         let Some(bundle_cls) = AnyClass::get(c"NSBundle") else {
@@ -101,26 +149,115 @@ mod native {
             }
             let key = NSString::from_str("UIApplicationSceneManifest");
             let val: *mut AnyObject = msg_send![bundle, objectForInfoDictionaryKey: &*key];
-            !val.is_null()
+            if val.is_null() {
+                return false;
+            }
+            AnyClass::get(c"NSDictionary").is_some_and(|dict_cls| {
+                let is_dict: Bool = msg_send![val, isKindOfClass: dict_cls];
+                is_dict.as_bool()
+            })
+        }
+    }
+
+    /// Reads an `NSString *`'s UTF-8 contents within the current autorelease scope.
+    ///
+    /// # Safety
+    /// `ns_str` must be null or a live `NSString *` that stays alive while the slice is borrowed.
+    unsafe fn nsstring_to_str<'a>(ns_str: *mut AnyObject) -> Option<&'a str> {
+        if ns_str.is_null() {
+            return None;
+        }
+        // SAFETY: caller guarantees `ns_str` is a live `NSString *`; `UTF8String` returns a
+        // NUL-terminated UTF-8 buffer tied to the string / autorelease pool lifetime.
+        unsafe {
+            let utf8: *const c_char = msg_send![ns_str, UTF8String];
+            if utf8.is_null() {
+                return None;
+            }
+            CStr::from_ptr(utf8).to_str().ok()
         }
     }
 
     #[derive(Default)]
-    struct DelegateIvars {
+    struct AppDelegateIvars {
         window: RefCell<Option<Retained<AnyObject>>>,
+    }
+
+    #[derive(Default)]
+    struct SceneDelegateIvars {
+        window: RefCell<Option<Retained<AnyObject>>>,
+        rune_view: RefCell<Option<Retained<AnyObject>>>,
+    }
+
+    fn step_scene_view(ivars: &SceneDelegateIvars, event: Event) {
+        let view = ivars.rune_view.borrow().clone();
+        if let Some(view) = view {
+            // SAFETY: called on UIKit's main thread with a strongly retained live `RuneView` and
+            // no `RefCell` borrows held across the callback.
+            unsafe { step_view_retained(&view, event) };
+        }
+    }
+
+    /// Resolves the `UISceneConfiguration` for a connecting `UISceneSession`, preserving any
+    /// delegate class declared in `Info.plist` and defaulting primary application window scenes
+    /// with no configured delegate class to `RuneIosSceneDelegate`.
+    fn scene_configuration_for_session(session: *mut AnyObject) -> Option<Retained<AnyObject>> {
+        if session.is_null() {
+            return None;
+        }
+        // SAFETY: UIKit invokes `application:configurationForConnectingSceneSession:options:`
+        // on the main thread with a live `UISceneSession *`.
+        unsafe {
+            let existing: *mut AnyObject = msg_send![session, configuration];
+            let existing_name: *mut AnyObject = if !existing.is_null() {
+                let existing_delegate: *const AnyClass = msg_send![existing, delegateClass];
+                if !existing_delegate.is_null() {
+                    return Retained::retain(existing);
+                }
+                msg_send![existing, name]
+            } else {
+                ptr::null_mut()
+            };
+
+            let role: *mut AnyObject = msg_send![session, role];
+            let Some(cfg_cls) = AnyClass::get(c"UISceneConfiguration") else {
+                return Retained::retain(existing);
+            };
+            let config: Option<Retained<AnyObject>> = msg_send![
+                cfg_cls,
+                configurationWithName: existing_name,
+                sessionRole: role
+            ];
+            if let Some(ref config) = config {
+                let delegate_cls: *const AnyClass = msg_send![&**config, delegateClass];
+                let role_str = nsstring_to_str(role);
+                if should_assign_default_scene_delegate(!delegate_cls.is_null(), role_str) {
+                    let _: () = msg_send![&**config, setDelegateClass: RuneSceneDelegate::class()];
+                }
+            }
+            config
+        }
     }
 
     define_class!(
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
         #[name = "RuneIosAppDelegate"]
-        #[ivars = DelegateIvars]
+        #[ivars = AppDelegateIvars]
         struct RuneAppDelegate;
+
+        // SAFETY: `RuneAppDelegate` subclasses `NSObject`, which implements `NSObjectProtocol`.
+        unsafe impl NSObjectProtocol for RuneAppDelegate {}
+
+        // SAFETY: `RuneAppDelegate` is `MainThreadOnly`, implements optional
+        // `UIApplicationDelegate` selectors with matching Objective-C ABIs, and `UIKit`'s
+        // `UIApplicationDelegate` protocol has no required methods.
+        unsafe impl UIApplicationDelegate for RuneAppDelegate {}
 
         impl RuneAppDelegate {
             #[unsafe(method_id(init))]
             fn init(this: Allocated<Self>) -> Option<Retained<Self>> {
-                let this = this.set_ivars(DelegateIvars::default());
+                let this = this.set_ivars(AppDelegateIvars::default());
                 // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
                 unsafe { msg_send![super(this), init] }
             }
@@ -138,7 +275,8 @@ mod native {
             fn set_window(&self, window: *mut AnyObject) {
                 // SAFETY: UIKit retains/passes a valid `UIWindow *` or `nil`.
                 let retained = unsafe { Retained::retain(window) };
-                *self.ivars().window.borrow_mut() = retained;
+                let old_window = std::mem::replace(&mut *self.ivars().window.borrow_mut(), retained);
+                drop(old_window);
             }
 
             #[unsafe(method(application:didFinishLaunchingWithOptions:))]
@@ -152,30 +290,44 @@ mod native {
                     AppLaunchStep::LegacyWindow(pending) => pending,
                 };
                 let Some(MainThreadApp(app)) = pending else {
-                    crate::open_url::incoming::settle();
+                    settle_incoming();
                     return Bool::YES;
                 };
                 // SAFETY: running on UIKit's main thread inside `didFinishLaunchingWithOptions:`.
                 unsafe {
                     let bounds = main_screen_bounds();
                     let Some(window_cls) = AnyClass::get(c"UIWindow") else {
-                        crate::open_url::incoming::settle();
+                        settle_incoming();
                         return Bool::NO;
                     };
                     let window_alloc: *mut AnyObject = msg_send![window_cls, alloc];
                     let window_raw: *mut AnyObject = msg_send![window_alloc, initWithFrame: bounds];
                     let Some(window) = Retained::from_raw(window_raw) else {
-                        crate::open_url::incoming::settle();
+                        settle_incoming();
                         return Bool::NO;
                     };
-                    if !attach_root_rune_view(&window, app, bounds) {
-                        crate::open_url::incoming::settle();
+                    if attach_root_rune_view(&window, app, bounds).is_none() {
+                        settle_incoming();
                         return Bool::NO;
                     }
-                    *self.ivars().window.borrow_mut() = Some(window);
+                    let window_to_show = window.clone();
+                    let old_window = self.ivars().window.borrow_mut().replace(window);
+                    drop(old_window);
+                    let _: () = msg_send![&*window_to_show, makeKeyAndVisible];
                 }
-                crate::open_url::incoming::settle();
+                settle_incoming();
                 Bool::YES
+            }
+
+            #[unsafe(method_id(application:configurationForConnectingSceneSession:options:))]
+            fn configuration_for_connecting_scene_session(
+                &self,
+                _app: *mut AnyObject,
+                session: *mut AnyObject,
+                _options: *mut AnyObject,
+            ) -> Option<Retained<AnyObject>> {
+                // Delegate to a helper so early returns avoid `method_id`'s `RetainedReturnValue` wrapper.
+                scene_configuration_for_session(session)
             }
 
             #[unsafe(method(application:openURL:options:))]
@@ -199,6 +351,43 @@ mod native {
                 // SAFETY: UIKit delivers a live `NSUserActivity *` on the main thread.
                 Bool::new(unsafe { links::handle_user_activity(activity) })
             }
+
+            #[unsafe(method(application:didRegisterForRemoteNotificationsWithDeviceToken:))]
+            fn did_register_for_remote_notifications(
+                &self,
+                _app: *mut AnyObject,
+                device_token: *mut AnyObject,
+            ) {
+                // SAFETY: UIKit delivers a live `NSData *` device token on the main thread.
+                unsafe { remote_notification::did_register_device_token(device_token) };
+            }
+
+            #[unsafe(method(application:didFailToRegisterForRemoteNotificationsWithError:))]
+            fn did_fail_to_register_for_remote_notifications(
+                &self,
+                _app: *mut AnyObject,
+                error: *mut AnyObject,
+            ) {
+                // SAFETY: UIKit delivers a live `NSError *` on the main thread.
+                unsafe { remote_notification::did_fail_to_register(error) };
+            }
+
+            #[unsafe(method(application:didReceiveRemoteNotification:fetchCompletionHandler:))]
+            fn did_receive_remote_notification(
+                &self,
+                _app: *mut AnyObject,
+                user_info: *mut AnyObject,
+                completion_handler: *mut Block<dyn Fn(usize)>,
+            ) {
+                // SAFETY: UIKit delivers a live `NSDictionary *` and
+                // `void (^)(UIBackgroundFetchResult)` completion block on the main thread.
+                unsafe {
+                    remote_notification::did_receive_remote_notification(
+                        user_info,
+                        completion_handler,
+                    );
+                }
+            }
         }
     );
 
@@ -206,13 +395,26 @@ mod native {
         #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
         #[name = "RuneIosSceneDelegate"]
-        #[ivars = DelegateIvars]
+        #[ivars = SceneDelegateIvars]
         struct RuneSceneDelegate;
+
+        // SAFETY: `RuneSceneDelegate` subclasses `NSObject`, which implements `NSObjectProtocol`.
+        unsafe impl NSObjectProtocol for RuneSceneDelegate {}
+
+        // SAFETY: `RuneSceneDelegate` is `MainThreadOnly`, implements optional `UISceneDelegate`
+        // selectors with matching Objective-C ABIs, and `UISceneDelegate` has no required methods.
+        // Registering both `UISceneDelegate` and `UIWindowSceneDelegate` before
+        // `objc_registerClassPair` satisfies UIKit's `conformsToProtocol:` check on iOS 13..27.
+        unsafe impl UISceneDelegate for RuneSceneDelegate {}
+
+        // SAFETY: `RuneSceneDelegate` exposes `window` / `setWindow:` and `UIWindowSceneDelegate`
+        // inherits `UISceneDelegate` with no required methods.
+        unsafe impl UIWindowSceneDelegate for RuneSceneDelegate {}
 
         impl RuneSceneDelegate {
             #[unsafe(method_id(init))]
             fn init(this: Allocated<Self>) -> Option<Retained<Self>> {
-                let this = this.set_ivars(DelegateIvars::default());
+                let this = this.set_ivars(SceneDelegateIvars::default());
                 // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
                 unsafe { msg_send![super(this), init] }
             }
@@ -230,7 +432,20 @@ mod native {
             fn set_window(&self, window: *mut AnyObject) {
                 // SAFETY: UIKit retains/passes a valid `UIWindow *` or `nil`.
                 let retained = unsafe { Retained::retain(window) };
-                *self.ivars().window.borrow_mut() = retained;
+                let clear_view = self
+                    .ivars()
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cur| Retained::as_ptr(cur) as *mut AnyObject != window);
+                let old_view = if clear_view {
+                    self.ivars().rune_view.borrow_mut().take()
+                } else {
+                    None
+                };
+                let old_window = std::mem::replace(&mut *self.ivars().window.borrow_mut(), retained);
+                drop(old_view);
+                drop(old_window);
             }
 
             #[unsafe(method(scene:willConnectToSession:options:))]
@@ -247,8 +462,9 @@ mod native {
                             let is_ws: Bool = msg_send![scene, isKindOfClass: ws_cls];
                             is_ws.as_bool()
                         });
+                    let already_has_window = self.ivars().window.borrow().is_some();
                     let took_pending = if let Some(MainThreadApp(app)) =
-                        take_for_scene_connect(&PENDING_APP, is_window_scene)
+                        take_for_scene_connect(&PENDING_APP, is_window_scene, already_has_window)
                     {
                         if let Some(window_cls) = AnyClass::get(c"UIWindow") {
                             let window_alloc: *mut AnyObject = msg_send![window_cls, alloc];
@@ -256,8 +472,16 @@ mod native {
                                 msg_send![window_alloc, initWithWindowScene: scene];
                             if let Some(window) = Retained::from_raw(window_raw) {
                                 let bounds: CGRect = msg_send![&*window, bounds];
-                                if attach_root_rune_view(&window, app, bounds) {
-                                    *self.ivars().window.borrow_mut() = Some(window);
+                                if let Some(rune_view) = attach_root_rune_view(&window, app, bounds)
+                                {
+                                    let window_to_show = window.clone();
+                                    let old_view =
+                                        self.ivars().rune_view.borrow_mut().replace(rune_view);
+                                    let old_window =
+                                        self.ivars().window.borrow_mut().replace(window);
+                                    drop(old_view);
+                                    drop(old_window);
+                                    let _: () = msg_send![&*window_to_show, makeKeyAndVisible];
                                 }
                             }
                         }
@@ -284,9 +508,37 @@ mod native {
                     }
 
                     if took_pending {
-                        crate::open_url::incoming::settle();
+                        settle_incoming();
                     }
                 }
+            }
+
+            #[unsafe(method(sceneDidDisconnect:))]
+            fn did_disconnect(&self, _scene: *mut AnyObject) {
+                let old_view = self.ivars().rune_view.borrow_mut().take();
+                let old_window = self.ivars().window.borrow_mut().take();
+                drop(old_view);
+                drop(old_window);
+            }
+
+            #[unsafe(method(sceneDidBecomeActive:))]
+            fn did_become_active(&self, _scene: *mut AnyObject) {
+                step_scene_view(self.ivars(), Event::BecomeActive);
+            }
+
+            #[unsafe(method(sceneWillResignActive:))]
+            fn will_resign_active(&self, _scene: *mut AnyObject) {
+                step_scene_view(self.ivars(), Event::ResignActive);
+            }
+
+            #[unsafe(method(sceneWillEnterForeground:))]
+            fn will_enter_foreground(&self, _scene: *mut AnyObject) {
+                step_scene_view(self.ivars(), Event::Foregrounded);
+            }
+
+            #[unsafe(method(sceneDidEnterBackground:))]
+            fn did_enter_background(&self, _scene: *mut AnyObject) {
+                step_scene_view(self.ivars(), Event::Backgrounded);
             }
 
             #[unsafe(method(scene:openURLContexts:))]
@@ -303,23 +555,23 @@ mod native {
         }
     );
 
+    /// Installs a `UIViewController` hosting a fresh `RuneView` as `window`'s root view
+    /// controller without presenting `window` yet so the caller can store `window` before
+    /// `makeKeyAndVisible`.
     unsafe fn attach_root_rune_view(
         window: &AnyObject,
         app: Box<dyn IosApp>,
         bounds: CGRect,
-    ) -> bool {
-        let Some(vc_cls) = AnyClass::get(c"UIViewController") else {
-            return false;
-        };
+    ) -> Option<Retained<AnyObject>> {
+        let vc_cls = AnyClass::get(c"UIViewController")?;
         // SAFETY: called on UIKit's main thread with a live `UIWindow`.
         unsafe {
             let vc: Retained<AnyObject> = msg_send![vc_cls, new];
             let rune_view = create_rune_view(app, bounds);
             let _: () = msg_send![&*vc, setView: &*rune_view];
             let _: () = msg_send![window, setRootViewController: &*vc];
-            let _: () = msg_send![window, makeKeyAndVisible];
+            Some(rune_view)
         }
-        true
     }
 
     unsafe fn main_screen_bounds() -> CGRect {
@@ -327,6 +579,7 @@ mod native {
             // SAFETY: `UIScreen.mainScreen.bounds` is a standard main-thread UIKit query.
             let screen: *mut AnyObject = unsafe { msg_send![screen_cls, mainScreen] };
             if !screen.is_null() {
+                // SAFETY: `screen` is a non-null `UIScreen *` on the main thread.
                 return unsafe { msg_send![screen, bounds] };
             }
         }
@@ -336,14 +589,35 @@ mod native {
         }
     }
 
+    /// Forces registration of Rune's `UIApplicationDelegate` Objective-C class and returns its
+    /// `Class` pointer so an app can attach extra delegate selectors (for example via
+    /// `class_addMethod`) before calling [`crate::App::run`] / [`crate::run`], without relying on
+    /// the class name or waiting for the first frame.
+    ///
+    /// Selectors already implemented by Rune remain owned by Rune (`class_addMethod` returns `NO`
+    /// for existing selectors without replacing them): `init`, `window`, `setWindow:`,
+    /// `application:didFinishLaunchingWithOptions:`,
+    /// `application:configurationForConnectingSceneSession:options:`,
+    /// `application:openURL:options:`,
+    /// `application:continueUserActivity:restorationHandler:`,
+    /// `application:didRegisterForRemoteNotificationsWithDeviceToken:`,
+    /// `application:didFailToRegisterForRemoteNotificationsWithError:`, and
+    /// `application:didReceiveRemoteNotification:fetchCompletionHandler:`.
+    ///
+    /// `UNUserNotificationCenter.delegate` is untouched and remains free for the app to own.
+    pub fn app_delegate_class() -> *const c_void {
+        (RuneAppDelegate::class() as *const AnyClass).cast::<c_void>()
+    }
+
     /// Starts UIKit's `UIApplicationMain` event loop hosting `app` in a full-screen `RuneView`.
     pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
         if MainThreadMarker::new().is_none() {
             return Err("rune: iOS apps must call rune::run / App::run on the main thread".into());
         }
         crate::open_url::incoming::prepare();
+        crate::app::remote_notification::prepare();
         *crate::sync::lock_unpoisoned(&PENDING_APP) = Some(MainThreadApp(BoxedApp::new(app)));
-        // Force class registration before UIKit looks up delegate classes by name.
+        // Force class + protocol registration before UIKit looks up delegate classes by name.
         let _app_cls = RuneAppDelegate::class();
         let _scene_cls = RuneSceneDelegate::class();
         let delegate_name = NSString::from_str("RuneIosAppDelegate");
@@ -365,5 +639,7 @@ mod native {
     }
 }
 
+#[cfg(target_os = "ios")]
+pub use native::app_delegate_class;
 #[cfg(target_os = "ios")]
 pub(crate) use native::run;

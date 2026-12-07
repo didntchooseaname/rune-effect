@@ -68,20 +68,23 @@ impl AnyHost for Host {
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { self.app.has_dev_state() }
     #[cfg(all(debug_assertions, not(target_os = "android")))]
-    fn save_dev_state(&mut self) -> Option<Vec<u8>> {
-        self.in_turn(|h| h.app.save_dev_state())
-    }
+    fn save_dev_state(&mut self) -> Option<Vec<u8>> { self.in_turn(|h| h.app.save_dev_state()) }
+    fn as_inspect_host(&mut self) -> Option<&mut Host> { Some(self) }
+    fn as_inspect_host_ref(&self) -> Option<&Host> { Some(self) }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
     fn take_pending_overlays(&mut self) -> Vec<Box<dyn crate::overlay::PendingOverlay>> {
-        self.shared
-            .take_overlays()
-            .into_iter()
-            .filter_map(|build| build(&self.overlay_defaults))
-            .collect()
+        self.shared.take_overlays().into_iter().filter_map(|build| build(&self.overlay_defaults)).collect()
     }
     fn has_pending_shared_windows(&self) -> bool { self.app.has_pending_shared_windows() }
-    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
-        self.app.take_pending_shared_windows()
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.app.take_pending_shared_windows() }
+    fn has_pending_focus_window(&self) -> bool { self.app.rt().host.pending_focus_window.is_some() }
+    fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> {
+        self.app.rt_mut().host.pending_focus_window.take()
+    }
+    fn focus(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if !self.started || self.life.finished() || self.shown_win().is_none() { return false; }
+        Host::focus(self, event_loop);
+        true
     }
     fn has_shown(&self) -> bool { self.shown }
     fn take_startup_error(&mut self) -> Option<String> { self.startup_error.take() }
@@ -164,6 +167,9 @@ impl AnyHost for Host {
         self.in_turn(|h| h.quit_request_in_turn(event_loop, reason))
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { self.app.quit_cleanup_timeout() }
+    fn keep_visible_during_quit_cleanup(&self) -> bool { self.app.keep_visible_during_quit_cleanup() }
+    fn quit_cleanup_hook(&mut self, event_loop: &ActiveEventLoop, cleanup: crate::QuitCleanup) { self.in_turn(|h| h.quit_cleanup_hook_in_turn(event_loop, cleanup)) }
     fn vanish(&mut self) {
         self.idle_inhibit.release();
         if let Some(w) = self.shown_win() { w.hide(); }
@@ -306,6 +312,7 @@ impl Host {
     /// window whose paint the system keeps putting off behind another's paints now (`Redraw`).
     fn turn_ends_in_turn(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
         if self.poll_gpu_loss() { return; }
+        self.paint_wayland_recovery_if_due(event_loop, now);
         let Some(w) = &self.win else { return };
         let paints = cfg!(target_os = "windows") && self.life.uncovered() && !w.minimized();
         let (next, effect) = w.redraw.get().step(RedrawEvent::TurnEnds { now, paints });
@@ -317,6 +324,7 @@ impl Host {
                 #[cfg(target_os = "windows")]
                 crate::platform::win32::drop_paint(&w.window);
                 self.paint(event_loop);
+                self.a11y_turn();
             }
         }
         // Guard: never let the event loop rest with user input still queued for a drawable
@@ -405,15 +413,20 @@ impl Host {
     fn terminate_in_turn(&mut self) {
         self.idle_inhibit.release();
         self.reset_frame_hold();
-        self.shared.close_overlays();
-        self.app.close_shared_windows();
+        self.native_handle.mark_closed(None);
+        self.app.close_shared();
         // Once: a window that already closed ran its hook then.
         if !self.closes() { return; }
+        self.recover_wake.disconnect();
         self.life.finish();
-        self.close_hook();
+        if !self.closed_for_quit_cleanup {
+            self.closed_for_quit_cleanup = true;
+            self.close_hook();
+        }
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.cancel_wayland_activation();
@@ -435,6 +448,7 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         self.app.share_cancel();
+        self.app.user_presence_cancel();
     }
 
     fn reopen_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
@@ -481,10 +495,7 @@ impl Host {
         self.meter.turn(matches!(cause, StartCause::ResumeTimeReached { .. } | StartCause::Poll), crate::frame::surface_stats::slept(cause));
         if matches!(cause, StartCause::ResumeTimeReached { .. }) && let Some(w) = &self.win { w.cursor.reassert(); }
         if self.window_script.is_some() { self.replay_window_script(crate::time::now()); }
-        #[cfg(target_os = "windows")]
-        if let Some(w) = &self.win { w.native.cloak.lift_if_due(&w.window, crate::time::now(), self.native_handle.is_concealed()); }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        self.watch_handover(crate::time::now());
+        self.watch_turn_cloaks_and_handover(event_loop, crate::time::now());
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -631,6 +642,7 @@ impl Host {
         if !self.win.as_ref().is_some_and(|w| self.life.shown() || w.first_frame.revealing()) {
             self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
             self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+            self.app.rt_mut().refuse_user_presence();
         }
         self.hidden_input(event_loop);
         self.a11y_turn();
@@ -742,7 +754,12 @@ fn dxgi_present_deadline(win: Option<&Win>, has_pending: bool) -> Option<Instant
 
 impl Host {
     /// Drains any landed presentation timestamps on the active platform without blocking.
-    pub(in crate::window) fn drain_frame_presented(&mut self) {
+    pub(in crate::window) fn drain_frame_presented(&mut self) { self.drain_frame_presented_with(true); }
+
+    /// Drains landed presentation timestamps, optionally suppressing Wayland discard retries
+    /// during close, hide, surface replacement, or GPU device loss.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(unused_variables))]
+    pub(in crate::window) fn drain_frame_presented_with(&mut self, allow_wayland_retry: bool) {
         #[cfg(target_os = "macos")]
         {
             let mut comps = Vec::new();
@@ -757,7 +774,7 @@ impl Host {
         #[cfg(target_os = "windows")]
         self.poll_dxgi_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_present();
+        self.poll_wayland_present_with(allow_wayland_retry);
         self.poll_window_after_presented_next_turn();
     }
 
@@ -765,7 +782,7 @@ impl Host {
     /// surface replacement, hide, release, or device loss.
     pub(in crate::window) fn reset_frame_presented(&mut self) {
         self.frame_reports.clear_input();
-        self.drain_frame_presented();
+        self.drain_frame_presented_with(false);
         self.frame_presented.reset();
         #[cfg(target_os = "windows")]
         if let Some(w) = self.win.as_mut() {
@@ -774,34 +791,6 @@ impl Host {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) {
             wp.reset();
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(in crate::window) fn poll_dxgi_present(&mut self) {
-        if !self.frame_presented.has_pending() && !self.after_presented.has_pending_drawable() {
-            if let Some(w) = self.win.as_mut() { w.native.dxgi_present.clear_waiting(); }
-            return;
-        }
-        let Some(w) = self.win.as_mut() else { return };
-        let Some(surface) = w.surface.as_ref() else { return };
-        let hz = super::draw::display_hz(w);
-        let mut after_comps = Vec::new();
-        let stopped = w.native.dxgi_present.poll_surface(surface, &mut self.frame_presented, &self.after_presented, crate::time::now(), hz, &mut after_comps);
-        let outcomes: Vec<_> = after_comps.into_iter().map(|(seq, at)| (seq, crate::PresentedOutcome::Presented(at))).collect();
-        self.apply_drawable_after_presented(&outcomes);
-        if stopped { self.resolve_dxgi_after_presented_without_clock(); }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    pub(in crate::window) fn poll_wayland_present(&mut self) {
-        let waiting = self.frame_presented.wanted() || self.after_presented.has_in_flight_wayland_presentation();
-        let Some(wp) = self.win.as_mut().filter(|_| self.wayland).and_then(|w| w.native.wayland_present.as_mut()).filter(|wp| waiting || wp.needs_wake_on_read()) else { return };
-        let mut outcomes = Vec::new();
-        wp.poll_outcomes(&mut outcomes);
-        if !outcomes.is_empty() {
-            self.frame_presented.apply_completions(outcomes.iter().map(|&(seq, o)| (seq, o.presented_at())));
-            self.apply_wayland_after_presented(&outcomes);
         }
     }
 }

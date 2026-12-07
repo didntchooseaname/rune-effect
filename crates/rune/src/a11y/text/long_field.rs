@@ -132,6 +132,7 @@ impl RuntimeCore {
         self.paint.drawn[i].map(f32::to_bits).hash(&mut h);
         w.shift.map(f32::to_bits).hash(&mut h);
         w.clip_y.map(f32::to_bits).hash(&mut h);
+        w.hash_clip(&mut h);
         self.env.scale.to_bits().hash(&mut h);
         self.paint.drawn_scale.get(i).map(|v| v.to_bits()).hash(&mut h);
         self.edit.input_scroll.get(&n.path).map(|v| v.to_bits()).hash(&mut h);
@@ -192,11 +193,11 @@ impl RuntimeCore {
             line_node.set_class_name(LINE_CLASS);
             line_node.set_author_id(format!("{a}:{b}"));
             line_node.set_text_direction(if l.rtl { TextDirection::RightToLeft } else { TextDirection::LeftToRight });
-            line_node.set_bounds(AkRect {
+            let bounds = AkRect {
                 x0: round(l.rect[0] + w.shift[0]), y0: round(l.rect[1] + w.shift[1]),
                 x1: round(l.rect[0] + l.rect[2] + w.shift[0]), y1: round(l.rect[1] + l.rect[3] + w.shift[1]),
-            });
-            let (lengths, positions, widths) = match preedit_info {
+            };
+            let (lengths, mut positions, widths) = match preedit_info {
                 Some((sel_a, sel_b, p_len, caret_in_pre))
                     if disp_range.start < sel_a + p_len && disp_range.end > sel_a =>
                 {
@@ -213,6 +214,8 @@ impl RuntimeCore {
                 }
                 _ => (l.lengths, l.positions, l.widths),
             };
+            // The platform adapters address these lines from the left edge.
+            w.set_run_bounds(&mut line_node, bounds, &mut positions, false);
             line_node.set_character_lengths(lengths);
             line_node.set_character_positions(positions);
             line_node.set_character_widths(widths);
@@ -247,7 +250,7 @@ impl RuntimeCore {
             let bot_px = raw_bot.max(top_px);
             for p in layout.pieces_in(top_px, bot_px).filter(|p| p.shaped) {
                 if out.len() >= MAX_DRAWN_LINES { break; }
-                push_piece_lines_in(p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
+                push_piece_lines_in(layout, p, content, px, origin, Some((top_px, bot_px)), MAX_DRAWN_LINES, &mut out);
             }
         }
         if input.edit.focused && out.len() < MAX_DRAWN_LINES {
@@ -270,7 +273,7 @@ impl RuntimeCore {
                     let total = cp.layout.len();
                     if (cp.is_blank() || total == 0) && !cp.is_whole() {
                         let mut single = Vec::new();
-                        push_piece_lines_in(cp, content, px, origin, None, 1, &mut single);
+                        push_piece_lines_in(layout, cp, content, px, origin, None, 1, &mut single);
                         if let Some(cl) = single.pop() {
                             let pos = out.partition_point(|l| l.range.start < cl.range.start);
                             out.insert(pos, cl);

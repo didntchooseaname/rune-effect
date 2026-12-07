@@ -42,6 +42,8 @@ pub(crate) struct PaintState {
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     pub(super) node_animated_icon: bool,
     pub(super) node_image: paint_keep::NodeImage,
+    /// How `El::shape_with_rev` nodes sample their passive revision cell during this paint pass.
+    pub(crate) passive_shape_mode: crate::el::PassiveShapeMode,
     /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
     pub(in crate::runtime) caret_blink_seen: bool,
     /// Last `step_motion` wrote a changed rect to a bound `El::drawn_rect_into` live value.
@@ -156,6 +158,8 @@ pub(crate) struct PaintState {
     /// While `paint_rank` is kept: this frame's icons drawn through their transparent one-texel
     /// apron (`icon_inst` off the pixel grid), by atlas place (`apron_key`), for the gate's raster.
     pub(super) icon_aprons: Vec<[u32; 3]>,
+    /// Retained state for in-place `El::shape_with_rev` splicing and quiet idle-paint skipping.
+    pub(in crate::runtime) fast: super::content::shape_patch::PaintFastState,
     /// Still texts that copied their quads, for tests.
     #[cfg(test)]
     pub(super) quads_copied: u64,
@@ -184,6 +188,7 @@ impl PaintState {
             animated_icons_shown: false,
             node_animated_icon: false,
             node_image: paint_keep::NodeImage::None,
+            passive_shape_mode: crate::el::PassiveShapeMode::Live,
             caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,
@@ -246,6 +251,7 @@ impl PaintState {
             material_fallback_warned: false,
             paint_rank: None,
             icon_aprons: Vec::new(),
+            fast: super::content::shape_patch::PaintFastState::default(),
             #[cfg(test)]
             quads_copied: 0,
         }
@@ -253,82 +259,10 @@ impl PaintState {
 
     #[inline]
     pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize, tree: &types::TreeState) {
-        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_set, shrink_vec};
-        let nf = (live_nodes.saturating_mul(2)).max(64);
-        shrink_vec(&mut self.inh_scratch, nf);
-        shrink_vec(&mut self.inh_cold, 32);
-        shrink_vec(&mut self.drawn, nf);
-        shrink_vec(&mut self.element_shaders, 16);
-        shrink_vec(&mut self.row_dy, nf);
-        shrink_vec(&mut self.row_h, nf);
-        shrink_vec(&mut self.row_mask, nf);
-        self.edge_top.retain(|id, _| tree.node_index.contains_key(id));
-        shrink_map(&mut self.edge_top, 32);
-        shrink_vec(&mut self.drawn_scale, nf);
-        shrink_vec(&mut self.seen, nf);
-        shrink_vec(&mut self.turn_scratch, 16);
-        shrink_vec(&mut self.unturned_drawn, 16);
-        shrink_vec(&mut self.self_origin_delta, 16);
-        shrink_vec(&mut self.offset_snap_now, 16);
-        shrink_vec(&mut self.row_lifts, 16);
-        shrink_vec(&mut self.layer_paint_order, 32);
-        shrink_vec(&mut self.lifted_anchors, 16);
-        shrink_vec(&mut self.dissolve_scratch, 32);
-        shrink_clear(&mut self.glyph_scratch, 64);
-        shrink_clear(&mut self.deco_scratch, 32);
-        shrink_clear(&mut self.pill_icons_scratch, 16);
-        shrink_clear(&mut self.pill_images_scratch, 16);
-        shrink_clear(&mut self.bare_scratch, 16);
-        shrink_clear(&mut self.bare_all_scratch, 16);
-        shrink_clear(&mut self.pages_scratch, 16);
-        shrink_clear(&mut self.quad_inst_scratch, 64);
-        shrink_clear(&mut self.extra_carets_scratch, 8);
-        for v in [&mut self.order_first, &mut self.order_next, &mut self.order_base_rank] { shrink_clear(v, 32); }
-        for v in [&mut self.order_lifted, &mut self.order_above] { shrink_clear(v, 16); }
-        shrink_clear(&mut self.order_ranks, 32);
-        shrink_clear(&mut self.order_lifted_pos, 32);
-        shrink_vec(&mut self.layer_scratch, 32);
-        shrink_vec(&mut self.cache_live_scratch, 32);
-        shrink_vec(&mut self.cache_check_scratch, 32);
-        shrink_vec(&mut self.cache_paint_scratch, 32);
-        shrink_vec(&mut self.cache_inside_scratch, 32);
-        shrink_vec(&mut self.materials, 16);
-        shrink_vec(&mut self.web_images, 16);
-        shrink_vec(&mut self.wayland_material_blurs, 16);
-        #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
-        shrink_vec(&mut self.windows_material_draws, 16);
-        shrink_vec(&mut self.material_fallbacks, 16);
-        if let Some(rank) = self.paint_rank.as_mut() {
-            shrink_vec(rank, nf);
-        }
-        shrink_vec(&mut self.icon_aprons, 16);
-        shrink_map(&mut self.node_caches, 16);
-        shrink_map(&mut self.text_rows, 16);
-        shrink_map(&mut self.static_scales, 16);
-        shrink_map(&mut self.icon_anim_clocks, 16);
-        shrink_map(&mut self.last_anchor_targets, 16);
-        self.unresolved_anchor_warnings.retain(|(path, _)| {
-            tree.path_ids.get(path).is_some_and(|id| tree.node_index.contains_key(id))
-        });
-        while self.unresolved_anchor_warnings.len() > MAX_UNRESOLVED_ANCHOR_WARNINGS {
-            let Some(victim) = self.unresolved_anchor_warnings.iter().next().cloned() else { break };
-            self.unresolved_anchor_warnings.remove(&victim);
-        }
-        shrink_set(&mut self.unresolved_anchor_warnings, 16);
-        self.text_quads.rest(|id| tree.node_index.contains_key(&id));
-        self.gradient_glyphs.rest();
-        self.keep.rest(live_nodes, live_inst);
+        paint_keep::rest_paint_state(self, live_nodes, live_inst, tree);
     }
 
-    pub(in crate::runtime) fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
-        if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
-            return false;
-        }
-        if self.unresolved_anchor_warnings.len() >= MAX_UNRESOLVED_ANCHOR_WARNINGS {
-            return false;
-        }
-        self.unresolved_anchor_warnings.insert((path.to_owned(), key.to_owned()))
-    }
+
 
     #[cfg(test)]
     pub(in crate::runtime) fn reserve_element_shaders_for_test(&mut self, additional: usize) {
@@ -664,19 +598,32 @@ impl PaintState {
                 else { 0 };
             (i32::from(nd.vis.paint_order), place)
         };
+        let prepend = |first: &mut [usize], next: &mut [usize], i: usize| {
+            let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
+            next[i] = first[parent]; first[parent] = i;
+        };
+        let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
             self.order_ranks.clear();
-            self.order_ranks.extend((0..n).map(|i| (rank(i), i)));
-            self.order_ranks.sort_unstable();
-            for &(_, i) in self.order_ranks.iter().rev() {
-                let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
-                self.order_next[i] = self.order_first[parent]; self.order_first[parent] = i;
+            for i in (0..n).rev() { let r = rank(i); if r != (0, 0) { self.order_ranks.push((r, i)); } }
+            if !self.order_ranks.is_empty() {
+                used_ranked = true;
+                // Reuse `order_lifted` (cleared immediately below) for descending non-default indices.
+                self.order_lifted.clear();
+                self.order_lifted.extend(self.order_ranks.iter().map(|&(_, i)| i));
+                self.order_ranks.sort_unstable();
+                let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
+                for &(_, i) in self.order_ranks[split..].iter().rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
+                let mut skip = 0usize;
+                for i in (0..n).rev() {
+                    if self.order_lifted.get(skip) == Some(&i) { skip += 1; } else { prepend(&mut self.order_first, &mut self.order_next, i); }
+                }
+                debug_assert_eq!(skip, self.order_lifted.len());
+                for &(_, i) in self.order_ranks[..split].iter().rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
             }
-        } else {
-            for i in (0..n).rev() {
-                let parent = tree.nodes[i].parent.map_or(0, |p| p + 1);
-                self.order_next[i] = self.order_first[parent]; self.order_first[parent] = i;
-            }
+        }
+        if !used_ranked {
+            for i in (0..n).rev() { prepend(&mut self.order_first, &mut self.order_next, i); }
         }
         self.order_lifted.clear();
         self.order_lifted.extend(flying.iter()
@@ -821,20 +768,7 @@ impl PaintState {
         &self.materials
     }
 
-    #[inline]
-    pub(in crate::runtime) fn clear_web_images(&mut self) {
-        self.web_images.clear();
-    }
 
-    #[inline]
-    pub(crate) fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) {
-        self.web_images.push(draw);
-    }
-
-    #[inline]
-    pub(crate) fn web_images(&self) -> &[crate::web_image::WebImageDraw] {
-        &self.web_images
-    }
 
     #[cfg(any(test, all(target_os = "windows", feature = "windows-system-material")))]
     #[inline]
@@ -908,3 +842,7 @@ impl PaintState {
         self.text_quads.len()
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

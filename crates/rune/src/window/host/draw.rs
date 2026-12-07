@@ -69,7 +69,7 @@ fn apply_missed_core(
     if !stepped { state.app.covered_wake(); }
     state.clipboard.flush_core(state.app.rt_mut());
     crate::haptics::flush_live(state.app.rt_mut(), false);
-    state.reports.skipped();
+    state.reports.skipped(crate::FrameSkip::from_missed(missed));
     effects
 }
 
@@ -85,7 +85,7 @@ enum LostPresent {
 /// and either arms a bounded backoff retry or reports `GiveUp` once `SurfaceRetries` is exhausted.
 #[allow(clippy::too_many_arguments)]
 fn apply_lost_present_core(
-    surface_retries: &SurfaceRetries,
+    surface_retries: &mut SurfaceRetries,
     policy: crate::gpu::fallback::Policy,
     software_available: bool,
     surface_ok: &mut bool,
@@ -95,10 +95,11 @@ fn apply_lost_present_core(
     idle: &mut bool,
     now: Instant,
 ) -> LostPresent {
+    surface_retries.note_lost();
     *surface_ok = false;
     *presented = None;
     *idle = true;
-    reports.skipped();
+    reports.skipped(crate::FrameSkip::Surface);
     match surface_retries.loss_retry(now, policy, software_available) {
         Some(at) => {
             let _ = backoff.step(BackoffEvent::At(at));
@@ -176,7 +177,7 @@ impl Host {
             self.app.covered_wake();
             let _ = self.app.rt_mut().take_hold_frame();
             self.clipboard.flush_core(self.app.rt_mut());
-            self.frame_reports.skipped();
+            self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
     }
@@ -238,6 +239,8 @@ struct FrameState {
     materials_checked: bool,
     #[cfg(target_os = "macos")]
     frame_time: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    transactional: bool,
     only_loops: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
@@ -334,6 +337,22 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     l.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|hz| hz as f64 / 1000.0)
 }
 
+/// Whether macOS native window presentation state currently blocks `only_loops` and
+/// `Gate::QuietTimer` (`PresumeShown` launch priming or unsettled/transactional native materials).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[inline]
+pub(super) fn macos_native_blocking(presumed_shown: bool, materials_require_sync: bool) -> bool {
+    presumed_shown || materials_require_sync
+}
+
 #[cfg(test)]
 #[path = "draw_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "draw/material_gate_tests.rs"]
+mod material_gate_tests;
+
+#[cfg(test)]
+#[path = "draw/skip_tests.rs"]
+mod skip_tests;

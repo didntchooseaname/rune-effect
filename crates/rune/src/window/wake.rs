@@ -15,6 +15,8 @@ pub(crate) enum WakeEvent {
     Live(usize),
     Window(usize, WindowRequest),
     Focus(usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    Flash(usize, bool),
     Position(usize, (i32, i32)),
     LogicalPosition(usize, (f64, f64)),
     OuterFrame(usize, (f64, f64), (f32, f32)),
@@ -27,6 +29,8 @@ pub(crate) enum WakeEvent {
     ColorScheme(usize, crate::ColorScheme),
     #[cfg(not(target_arch = "wasm32"))]
     WindowBackdrop(usize, crate::WindowBackdrop),
+    #[cfg(not(target_arch = "wasm32"))]
+    WindowTransparent(usize, bool),
     ResizeAnchor(usize, crate::ResizeAnchor),
     SizeLimits(usize, crate::window::spec::WindowSizeLimits),
     AspectRatio(usize, Option<(f32, f32)>),
@@ -53,6 +57,9 @@ pub(crate) enum WakeEvent {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     QuitRequest,
+    /// The last outstanding `QuitCleanup` token finished or dropped during interactive quit cleanup.
+    #[cfg(not(target_arch = "wasm32"))]
+    QuitCleanup,
     /// An assistive client asked something of a surface's accessibility tree (`crate::a11y`):
     /// the host answers at the end of the turn this wakes.
     #[cfg_attr(not(feature = "accessibility"), allow(dead_code))]
@@ -99,6 +106,10 @@ pub(crate) enum WakeEvent {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     #[cfg_attr(not(unix), allow(dead_code))]
     SaveDevStateAndExit,
+    /// `--inspect-socket`: one or more JSON-RPC 2.0 requests are queued for the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    InspectSocket,
 }
 
 /// What `Windows` needs of a host, whatever its state type: an app window or an overlay.
@@ -150,6 +161,10 @@ pub(crate) trait AnyHost {
     fn has_dev_state(&self) -> bool { false }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn save_dev_state(&mut self) -> Option<Vec<u8>> { None }
+    /// Direct mutable access to a native window `Host` for `--inspect-socket` (overlays return `None`).
+    fn as_inspect_host(&mut self) -> Option<&mut Host> { None }
+    /// Direct shared access to a native window `Host` for `--inspect-socket` (overlays return `None`).
+    fn as_inspect_host_ref(&self) -> Option<&Host> { None }
     /// Whether overlays were queued through this host's `AppHandle::overlay`.
     fn has_pending_overlays(&self) -> bool { false }
     /// Builds and returns any overlays queued through this host's `AppHandle::overlay`.
@@ -163,6 +178,13 @@ pub(crate) trait AnyHost {
     fn has_pending_shared_windows(&self) -> bool { false }
     /// Promotes this host to shared state if needed and returns queued shared secondary windows.
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
+    /// Whether this host has a pending `Tx::focus_window(key)` request.
+    fn has_pending_focus_window(&self) -> bool { false }
+    /// Takes the latest `Tx::focus_window(key)` request and its monotonic call order.
+    fn take_pending_focus_window(&mut self) -> Option<(std::num::NonZeroU64, String)> { None }
+    /// Activates this host's live shown window (restoring minimized targets). Returns `true` when
+    /// a shown window was targeted; overlays, hidden windows, and finished hosts return `false`.
+    fn focus(&mut self, _event_loop: &ActiveEventLoop) -> bool { false }
     /// Whether this host has ever created a native window.
     fn has_shown(&self) -> bool { false }
     /// The error that finished this host when its first window couldn't be created.
@@ -176,6 +198,12 @@ pub(crate) trait AnyHost {
     fn quit_request_hook(&mut self, _event_loop: &ActiveEventLoop, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
     /// The app starts to quit: runs `App::on_quit` (including in a window whose close ended the app).
     fn quit_hook(&mut self) {}
+    /// Timeout registered via `App::on_quit_cleanup`, or `None` when this host has no cleanup hook.
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { None }
+    /// Whether this window opted to remain visible during an active quit cleanup phase.
+    fn keep_visible_during_quit_cleanup(&self) -> bool { false }
+    /// Runs `App::on_quit_cleanup` with its completion token (including in a window whose close ended the app).
+    fn quit_cleanup_hook(&mut self, _event_loop: &ActiveEventLoop, _cleanup: crate::QuitCleanup) {}
     /// The app quits: off the screen now, before any hook runs.
     fn vanish(&mut self) {}
     /// Runs `App::on_window_released` once for this host's live native window before teardown or

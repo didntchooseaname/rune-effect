@@ -4,6 +4,7 @@ use crate::el::{col, el};
 
 mod amend_text;
 mod app_ime;
+mod child_exit_motion;
 mod click_key;
 mod context_menu_key;
 mod disabled_builder_order;
@@ -86,6 +87,7 @@ mod text_effects;
 mod text_glide;
 mod text_gradient;
 mod hanging_indent;
+mod line_layouts;
 mod text_indent;
 mod text_keys;
 mod text_line_height_mode;

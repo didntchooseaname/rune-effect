@@ -9,8 +9,6 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 #[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
-#[cfg(target_os = "android")]
-use std::sync::Mutex;
 use std::sync::Arc;
 
 use crate::compose::Compositor;
@@ -37,9 +35,6 @@ fn shared_gpu() -> Result<Arc<Gpu>, String> {
         .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
         .clone()
 }
-
-#[cfg(target_os = "android")]
-static ANDROID_SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
 pub(crate) unsafe fn create_android_surface(
@@ -69,25 +64,8 @@ pub(crate) unsafe fn android_gpu_and_surface(
     native_window: *mut c_void,
     transparent: bool,
 ) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
-    let mut slot = ANDROID_SHARED_GPU
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(gpu) = slot.as_ref() {
-        // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-        let surface = unsafe { create_android_surface(&gpu.instance, native_window) }?;
-        return Ok((Arc::clone(gpu), surface));
-    }
-    let instance = Gpu::instance();
-    // SAFETY: caller guarantees `native_window` is a valid `ANativeWindow*`.
-    let surface = unsafe { create_android_surface(&instance, native_window) }?;
-    let gpu = Arc::new(Gpu::try_with_surface(
-        instance,
-        &surface,
-        wgpu::Features::empty(),
-        transparent,
-    )?);
-    *slot = Some(Arc::clone(&gpu));
-    Ok((gpu, surface))
+    // SAFETY: caller upholds `native_window` validity for the returned surface's lifetime.
+    unsafe { crate::platform::android::prewarm::gpu_and_surface(native_window, transparent) }
 }
 
 /// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
@@ -102,6 +80,16 @@ pub fn prewarm() {
             }
         }).ok();
     });
+}
+
+/// Warms the shared Android GPU device (without a surface) and compiles the default `Rgba8Unorm`
+/// renderer on a background thread so the first Android page or embedded `LayerHost` avoids
+/// cold pipeline-compile latency when its `ANativeWindow` arrives.
+///
+/// Safe to call multiple times (only the first call starts background work) and panic-safe.
+#[cfg(target_os = "android")]
+pub fn prewarm() {
+    crate::platform::android::prewarm::start();
 }
 
 /// Outcome of one [`LayerHost::frame`] pass.
@@ -173,7 +161,14 @@ impl LayerHostCore {
         let (config, _) = crate::window::surface_config(&surface, &gpu.adapter, (px_w, px_h), srgb_blend, false)
             .ok_or_else(|| "embedded native surface has no supported wgpu surface configuration".to_owned())?;
         crate::window::configure(&surface, &gpu, &config)?;
-        let mut renderer = Renderer::try_new(&gpu.device, crate::window::blend_target(config.format, srgb_blend))?;
+        let target_format = crate::window::blend_target(config.format, srgb_blend);
+        #[cfg(target_os = "android")]
+        let mut renderer = match crate::platform::android::prewarm::take_renderer(&gpu, target_format) {
+            Some(prewarmed) => prewarmed,
+            None => Renderer::try_new(&gpu.device, target_format)?,
+        };
+        #[cfg(not(target_os = "android"))]
+        let mut renderer = Renderer::try_new(&gpu.device, target_format)?;
         renderer.attach_gpu(&gpu);
         renderer.set_srgb_blend(srgb_blend);
         let size = (px_w as f32 / scale, px_h as f32 / scale);
@@ -388,6 +383,8 @@ impl LayerHostCore {
         crate::render::gpu_events::presented();
         if !self.gpu.is_lost() {
             self.renderer.warm_effects(&self.gpu.device);
+            #[cfg(target_os = "android")]
+            crate::render::flush_pipeline_cache_async(&self.gpu.device);
         }
         crate::time::now()
     }

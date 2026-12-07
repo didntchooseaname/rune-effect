@@ -291,7 +291,7 @@ pub(super) fn prepare_window_render(
     // `Frame::draw_ui` included. A loop-only frame knows what changed.
     let part = {
         let rt = host.app.rt();
-        let copy_dst = l.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
         let whole = if l.alpha.is_some() {
             Some("alpha")
         } else if images_changed {
@@ -518,8 +518,9 @@ pub(super) fn submit_and_present_window(
     if let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
         // SAFETY: only names the rectangles the next present changed.
         && let Some(hal) = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() } {
-        let rects: Vec<_> = rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect();
-        hal.set_present_rects(&rects);
+        let mut buf = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 }; crate::render::MAX_RECTS];
+        if rects.len() <= buf.len() { for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects) { *d = windows::Win32::Foundation::RECT { left, top, right, bottom }; } hal.set_present_rects(&buf[..rects.len()]); }
+        else { hal.set_present_rects(&rects.iter().map(|&[left, top, right, bottom]| windows::Win32::Foundation::RECT { left, top, right, bottom }).collect::<Vec<_>>()); }
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     if host.wayland
@@ -655,8 +656,7 @@ pub(super) fn submit_and_present_window(
     if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
         #[cfg(target_os = "windows")]
         l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
-        crate::window::frame_presented();
-        crate::render::gpu_events::presented();
+        l.note_gpu_frame_presented();
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &l.native.shadow { shadow.presented(); }
         renderer.warm_effects(&gpu.device);
@@ -739,13 +739,14 @@ pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
 }
 
 /// Finalizes post-present status after submission, presentation, and any synchronous GPU wait.
-/// Returns `true` when the device stayed alive; returns `false` when the device was lost.
-/// Following Chromium's `GpuProcessHost::IncrementCrashCount`, a single healthy frame never resets
-/// `surface_retries` — earlier losses decay only through `FORGIVE_LOSS` (1 per 5 minutes).
+/// Clears any owed Wayland recovery present on success (`note_presented`) or marks one owed on
+/// loss (`note_lost`). A single healthy frame never resets `surface_retries` — earlier losses
+/// decay only through `FORGIVE_LOSS` (1 per 5 minutes).
 pub(super) fn finalize_present_retries(
     lost: bool,
-    _surface_retries: &mut crate::window::surface::SurfaceRetries,
+    surface_retries: &mut crate::window::surface::SurfaceRetries,
 ) -> bool {
+    if lost { surface_retries.note_lost(); } else { surface_retries.note_presented(); }
     !lost
 }
 
@@ -790,7 +791,7 @@ pub(in crate::window) fn record_trace_frame(
         // While the window still shows its last frames.
         trace.settle_presents(crate::frame::present_time::SETTLE);
         host.idle_inhibit.release();
-        host.life.finish();
+        host.finish_host();
         return true;
     }
     false

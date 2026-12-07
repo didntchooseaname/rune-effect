@@ -99,8 +99,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         #[cfg(debug_assertions)]
         live_source: _,
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
-        caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
-        text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, double_strikes,
+        caret, caret_style, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
+        text_indent, hanging_indent, line_layouts, align_y, fade_em, middle_truncate, strikes, double_strikes,
         double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied,
         span_styles, font_features, mono_tab_columns, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
@@ -124,6 +124,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.on_link_hover.is_some() == on_link_hover.is_some()
         && a.link_cursor == *link_cursor
         && a.caret == *caret
+        && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection == *selection
         && a.selection_style == *selection_style
         && a.uncopied == *uncopied
@@ -133,6 +134,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.span_radius.to_bits() == span_radius.to_bits()
         && a.text_indent.to_bits() == text_indent.to_bits()
         && a.hanging_indent == *hanging_indent
+        && a.line_layouts.len() == line_layouts.len()
+        && a.line_layouts.iter().zip(line_layouts).all(|(x, y)| x.hash_bits() == y.hash_bits())
         && a.align_y == *align_y
         && a.fade_em.to_bits() == fade_em.to_bits()
         && a.middle_truncate == *middle_truncate
@@ -359,7 +362,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
     }
     let crate::el::Handlers {
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
-        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, on_press, on_double_press,
+        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
         on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
@@ -387,6 +390,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_escape.is_some() == on_escape.is_some()
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
+        && a.menu_bar_key.is_some() == menu_bar_key.is_some()
         && a.on_press.is_some() == on_press.is_some()
         && a.on_double_press.is_some() == on_double_press.is_some()
         && a.on_secondary_press.is_some() == on_secondary_press.is_some()

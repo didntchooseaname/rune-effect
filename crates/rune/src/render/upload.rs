@@ -221,8 +221,10 @@ impl Renderer {
             self.uploads.lost.1 = staging.lost();
             images.invalidate();
         }
-        let mut changed = self.images.len() != images.pages.len();
+        let mut dropped_or_replaced = self.images.len() > images.pages.len()
+            && self.images[images.pages.len()..].iter().any(Option::is_some);
         self.images.resize_with(images.pages.len(), || None);
+        self.layers.resize_image_versions(images.pages.len());
         for index in 0..images.pages.len() {
             let (active, width, height) = {
                 let page = &images.pages[index];
@@ -231,17 +233,20 @@ impl Renderer {
             // A page past the device's largest texture (placed before this renderer said its limit)
             // draws nothing rather than failing validation.
             if !active || width.max(height) > self.max_texture_dim {
-                changed |= self.images[index].is_some();
-                self.images[index] = None;
+                if self.images[index].take().is_some() {
+                    self.layers.clear_image_version(index);
+                    dropped_or_replaced = true;
+                }
                 images.clear_page_uploads(index);
                 continue;
             }
             let recreated = self.images[index].as_ref().is_none_or(|(t, _)| t.width() != width || t.height() != height);
             if recreated {
+                dropped_or_replaced |= self.images[index].is_some();
                 let texture = Self::image_texture(device, width, height);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, None);
                 self.images[index] = Some((texture, bind));
-                changed = true;
+                self.layers.bump_image_version(index);
             }
             let texture = &self.images[index].as_ref().unwrap().0;
             images.drain_page_uploads(index, recreated, |x, y, w, h, bytes| {
@@ -249,7 +254,7 @@ impl Renderer {
             });
         }
         if !retain_cpu { images.release_cpu_pages(); }
-        if changed { self.images_changed(); }
+        if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
         self.refresh_layer_bindings(device);
     }
 
@@ -262,16 +267,15 @@ impl Renderer {
         if self.images.is_empty() && !had { return false; }
         self.images.clear();
         self.layers.clear_images();
-        self.images_changed();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
         had
     }
 
     /// Drops GPU textures for image pages `ImageAtlas::rest` truncated or emptied (or whose
-    /// dimensions no longer match), keeping live pages resident. Drops layer image bind groups
-    /// when anything changes so no layer target retains a reference to a freed texture. Returns
-    /// whether any GPU image texture was dropped.
+    /// dimensions no longer match), keeping live pages resident. Releases layer image bind groups
+    /// only for the dropped slots so unaffected targets stay bound and no freed texture is held.
+    /// Returns whether any GPU image texture was dropped.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         let mut dropped = false;
@@ -279,19 +283,20 @@ impl Renderer {
         if changed {
             dropped = self.images[images.pages.len()..].iter().any(Option::is_some);
             self.images.truncate(images.pages.len());
+            self.layers.resize_image_versions(images.pages.len());
         }
-        for (slot, page) in self.images.iter_mut().zip(&images.pages) {
+        for (index, (slot, page)) in self.images.iter_mut().zip(&images.pages).enumerate() {
             if (!page.is_active()
                 || slot.as_ref().is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height))
                 && slot.take().is_some()
             {
+                self.layers.clear_image_version(index);
                 dropped = true;
                 changed = true;
             }
         }
         if changed {
-            self.layers.clear_images();
-            self.images_changed();
+            self.layers.prune_stale_image_bindings();
             #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
             self.report_pools();
         }
@@ -392,34 +397,37 @@ impl Renderer {
                 || atlas.has_pending_fills()
                 || atlas.page_rows(0) > self.atlas.height()
                 || self.atlas_pages.len() != atlas.pages.len()
+                || self.atlas_pages.iter().enumerate().any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
                 || atlas.outlines.has_records());
         let mut glyph_atlas_stage = if atlas_work {
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::GlyphAtlas)
         } else {
             crate::frame::stage::StageGuard::default()
         };
+        let bindings_before = self.layers.binding_generation();
         // The Windfoil shader, built the first time text draws from outlines (render/variant.rs),
         // fills atlas pages on the GPU, so the pages are made again as ones it can draw into.
         if atlas.outlines.has_records() && self.select(device, variant::Event::OutlinesWanted) {
-            self.atlas = Self::atlas_texture(device, true, self.atlas.height());
-            for page in &mut self.atlas_pages { page.0 = Self::atlas_texture(device, true, ATLAS_SIZE); }
+            let h0 = atlas.page_rows(0).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            self.atlas = Self::atlas_texture(device, true, self.atlas.height().max(h0));
+            for (i, page) in self.atlas_pages.iter_mut().enumerate() {
+                let hi = atlas.page_rows(i + 1).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+                page.0 = Self::atlas_texture(device, true, page.0.height().max(hi));
+            }
+            self.layers.bump_all_glyph_versions(self.atlas_pages.len());
             self.rebind_all(device);
             atlas.invalidate();
         }
-        // The first page's texture grows with what its shelves hold (or explicit dirty rows); a
-        // new one starts empty, so every placed row goes up again and every GPU-filled mask is
-        // filled again (rows_uploaded). Only this page's texture changed: pages 1..N keep theirs
-        // and everything they uploaded.
-        let dirty_rows = atlas.dirty;
-        let rows = atlas.page_rows(0).max(dirty_rows.map_or(0, |(_, y1)| y1));
+        // The first page's texture grows with what its shelves hold and its pending explicit rows;
+        // a new one starts empty, so every placed row goes up again with those rows and every
+        // GPU-filled mask is filled again (rows_uploaded). Only this page's texture changed: pages
+        // 1..N keep theirs and everything they uploaded.
+        let rows = atlas.page_rows(0);
         if rows > self.atlas.height() {
             let height = rows.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             self.atlas = Self::atlas_texture(device, self.uber.outlines().is_some(), height);
             self.rebind_all(device);
             atlas.resend_page(0);
-            if let Some((a, b)) = dirty_rows {
-                atlas.dirty = Some(atlas.dirty.map_or((a, b), |(c, d)| (a.min(c), b.max(d))));
-            }
         }
         atlas.outlines.set_support(self.uber.support());
         self.lcd_frame = self.lcd_ready(device, atlas.lcd_wanted) && atlas.lcd;
@@ -427,22 +435,34 @@ impl Renderer {
             atlas.rows_uploaded(0, (rect.1, rect.3));
             Self::write_rect(&staging, &self.atlas, &atlas.data, rect, &mut self.uploads.atlas_rect);
         }
-        let mut atlas_changed = self.atlas_pages.len() > atlas.pages.len();
+        let mut glyph_dropped_or_replaced = self.atlas_pages.len() > atlas.pages.len();
+        let mut atlas_changed = glyph_dropped_or_replaced;
         self.atlas_pages.truncate(atlas.pages.len());
+        self.layers.truncate_glyph_versions(atlas.pages.len());
         let filled = self.uber.outlines().is_some();
         for index in 0..atlas.pages.len() {
+            let needed = atlas.page_rows(index + 1).next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             if index >= self.atlas_pages.len() {
-                let texture = Self::atlas_texture(device, filled, ATLAS_SIZE);
+                let texture = Self::atlas_texture(device, filled, needed);
                 let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
                 self.atlas_pages.push((texture, bind));
+                self.layers.push_glyph_version();
                 atlas_changed = true;
+            } else if needed > self.atlas_pages[index].0.height() {
+                let texture = Self::atlas_texture(device, filled, needed);
+                let bind = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &texture, &texture, None);
+                self.atlas_pages[index] = (texture, bind);
+                self.layers.bump_glyph_version(index);
+                atlas_changed = true;
+                glyph_dropped_or_replaced = true;
+                atlas.resend_page(index + 1);
             }
             if let Some(rect) = atlas.take_dirty_rect(index + 1) {
                 atlas.rows_uploaded(index + 1, (rect.1, rect.3));
                 Self::write_rect(&staging, &self.atlas_pages[index].0, &atlas.pages[index].data, rect, &mut self.uploads.atlas_rect);
             }
         }
-        if atlas_changed { self.images_changed(); }
+        if glyph_dropped_or_replaced { self.layers.prune_stale_glyph_bindings(); }
         self.upload_outlines(device, &staging, atlas);
         self.fill_atlas(device, queue, &staging, atlas);
         glyph_atlas_stage.end();
@@ -471,7 +491,14 @@ impl Renderer {
         let has_layers = self.uploads.has_layers;
         // A loop-only frame that draws no layer leaves them as the last frame drew them.
         let layers_kept = self.uploads.patched && self.cycle_leaves_layers();
-        if !layers_kept { self.prepare_layers(device, queue, if has_layers { instances } else { &[] }, viewport); }
+        if !layers_kept {
+            self.prepare_layers(device, queue, if has_layers { instances } else { &[] }, viewport);
+        } else {
+            self.layers.tick_retained_age();
+            if atlas_changed || self.layers.binding_generation() != bindings_before {
+                self.refresh_layer_bindings(device);
+            }
+        }
         self.sync_resident_caches(&mut atlas.resident_caches);
         self.backdrop_used = self.effects.iter().any(|(_, i)| i.params[0] != 0.0 || i.kind() == Some(Kind::BackdropBlur));
         if self.backdrop_used {

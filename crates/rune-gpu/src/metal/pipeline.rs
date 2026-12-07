@@ -29,6 +29,7 @@ const MAX_BUFFERS: usize = 31;
 
 #[derive(Debug)]
 pub(crate) struct RenderPipeline {
+    shared: Arc<Shared>,
     pub(super) raw: Arc<PipelineRaw>,
 }
 
@@ -209,7 +210,7 @@ fn depth_stencil_descriptor(state: &wgpu::DepthStencilState) -> Retained<MTLDept
     d
 }
 
-pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
+pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::RenderPipelineDescriptor<'_>) -> RenderPipeline {
     let label = desc.label.unwrap_or("pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
@@ -217,9 +218,10 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         None => {
             let vertex = Use { module: desc.vertex.module, entry: desc.vertex.entry_point, kind: naga::ShaderStage::Vertex };
             let fragment = desc.fragment.as_ref().map(|f| Use { module: f.module, entry: f.entry_point, kind: naga::ShaderStage::Fragment });
-            derive::layout(label, &[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
+            derive::layout(&[Some(vertex), fragment].into_iter().flatten().collect::<Vec<_>>())
         }
     };
+    let layout_err = layout.is_err();
     let (class, primitive) = topology(desc.primitive.topology);
     let points = class == MTLPrimitiveTopologyClass::Point;
     let d = MTLRenderPipelineDescriptor::new();
@@ -232,12 +234,14 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         let vertex = Stage { module: desc.vertex.module, entry: desc.vertex.entry_point, constants: desc.vertex.compilation_options.constants,
             kind: naga::ShaderStage::Vertex };
         let vs = compile(shared, &vertex, &layout.stages[0], points)?;
+        let mut used_builtin = vs.from_builtin;
         d.setVertexFunction(Some(&vs.function));
         let mut sized = [vs.sized, Vec::new()];
         if let Some(fragment) = &desc.fragment {
             let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
                 kind: naga::ShaderStage::Fragment };
             let fs = compile(shared, &stage, &layout.stages[1], points)?;
+            used_builtin |= fs.from_builtin;
             d.setFragmentFunction(Some(&fs.function));
             sized[1] = fs.sized;
             if fragment.targets.len() > 4 { return Err(super::unsupported_message(format_args!("more than four color targets"))) }
@@ -282,18 +286,38 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         unsafe { d.setInputPrimitiveTopology(class) };
         d.setRasterSampleCount(desc.multisample.count.max(1) as usize);
         d.setAlphaToCoverageEnabled(desc.multisample.alpha_to_coverage_enabled);
-        let make = |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None);
-        let state = match PipelineCache::of(desc.cache) {
-            Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
-            None => make(MTLPipelineOption::empty()),
-        }.map_err(|e| e.localizedDescription().to_string())?;
+        let make_state = || {
+            let make = |options| shared.device.newRenderPipelineStateWithDescriptor_options_reflection_error(&d, options, None);
+            match PipelineCache::of(desc.cache) {
+                Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addRenderPipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
+                None => make(MTLPipelineOption::empty()),
+            }.map_err(|e| e.localizedDescription().to_string())
+        };
+        let state = match make_state() {
+            Ok(state) => state,
+            Err(err) if used_builtin => {
+                shared.disable_builtin();
+                let vs = compile(shared, &vertex, &layout.stages[0], points)?;
+                d.setVertexFunction(Some(&vs.function));
+                sized[0] = vs.sized;
+                if let Some(fragment) = &desc.fragment {
+                    let stage = Stage { module: fragment.module, entry: fragment.entry_point, constants: fragment.compilation_options.constants,
+                        kind: naga::ShaderStage::Fragment };
+                    let fs = compile(shared, &stage, &layout.stages[1], points)?;
+                    d.setFragmentFunction(Some(&fs.function));
+                    sized[1] = fs.sized;
+                }
+                make_state().map_err(|retry_err| format!("{retry_err} (after builtin metallib failed: {err})"))?
+            }
+            Err(err) => return Err(err),
+        };
         Ok((state, depth_stencil, sized))
     })().map(|built| (built, layout)));
     let ((state, depth_stencil, sized), layout) = match built {
         Ok(((state, depth_stencil, sized), layout)) => ((Some(state), depth_stencil, sized), layout),
         Err(error) => {
             let msg = format!("{label}: {error}");
-            if too_many_targets || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+            if too_many_targets || layout_err || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             ((None, None, [Vec::new(), Vec::new()]), PipelineLayout::empty())
@@ -326,11 +350,11 @@ pub(super) fn create(shared: &Shared, desc: &wgpu::RenderPipelineDescriptor<'_>)
         sized,
         _live,
     };
-    RenderPipeline { raw: Arc::new(raw) }
+    RenderPipeline { shared: shared.clone(), raw: Arc::new(raw) }
 }
 
 impl RenderPipelineInterface for RenderPipeline {
     fn get_bind_group_layout(&self, index: u32) -> DispatchBindGroupLayout {
-        self.raw.layout.group(index)
+        self.raw.layout.group(&self.shared, index)
     }
 }

@@ -2,8 +2,8 @@
 //! trackpad gesture locks to, Shift with a mouse wheel, momentum, `Tx::scroll_into_view` and
 //! `Tx::scroll_to_x` on x.
 //!
-//! A gesture moves one axis, picked by its first delta, as AppKit's predominant-axis scrolling
-//! does: mostly horizontal goes to the innermost horizontal viewport under the pointer, else to
+//! A gesture moves one axis, picked after opening diagonal motion clears a small slop, as
+//! AppKit's predominant-axis scrolling does: mostly horizontal goes to the innermost horizontal viewport under the pointer, else to
 //! the innermost vertical one, and a diagonal never moves both. The gesture keeps that axis
 //! wherever the pointer ends up, as AppKit latches a gesture to the view it began on: one that
 //! began outside any horizontal viewport stays vertical when the content scrolls one under the
@@ -147,11 +147,10 @@ impl WheelRun {
 }
 
 /// Who has the gesture `WheelLock` runs.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::runtime) enum WheelOwner {
-    /// Nobody yet: its first delta picks.
-    #[default]
-    Unpicked,
+    /// Nobody yet: accumulate opening diagonal motion until its axis is clear.
+    Unpicked { dx: f32, dy: f32 },
     /// The `on_wheel` element that took the gesture's first delta and hears the rest.
     Handler(String),
     /// Scrolling vertically.
@@ -161,13 +160,17 @@ pub(in crate::runtime) enum WheelOwner {
     Horizontal(NodeId),
 }
 
+impl Default for WheelOwner {
+    fn default() -> Self { Self::Unpicked { dx: 0.0, dy: 0.0 } }
+}
+
 impl WheelOwner {
     /// Horizontal (`true`) or vertical, once a delta picked an axis.
     fn horizontal(&self) -> Option<bool> {
         match self {
             WheelOwner::Vertical => Some(false),
             WheelOwner::Horizontal(_) => Some(true),
-            WheelOwner::Unpicked | WheelOwner::Handler(_) => None,
+            WheelOwner::Unpicked { .. } | WheelOwner::Handler(_) => None,
         }
     }
 }
@@ -271,7 +274,7 @@ impl WheelLock {
     pub(in crate::runtime) fn sync_gesture(&mut self, gesture: Attempt) {
         if gesture == self.gesture || self.run.waiting(gesture).is_some() { return; }
         let arriving = std::mem::take(self.run.arriving_mut());
-        self.run = WheelRun::Waiting { gesture, owner: WheelOwner::Unpicked, arriving };
+        self.run = WheelRun::Waiting { gesture, owner: WheelOwner::default(), arriving };
     }
 
     /// The gesture is the momentum of one that ended (`WheelEvent::momentum`).
@@ -287,14 +290,14 @@ impl WheelLock {
         self.phase = WheelPhase::Unphased { at: None };
         self.mods = None;
         self.run = match pending {
-            None => WheelRun::Arriving(WheelOwner::Unpicked),
+            None => WheelRun::Arriving(WheelOwner::default()),
             Some(next) if next == arriving => {
-                WheelRun::Waiting { gesture: next, owner: std::mem::take(run.arriving_mut()), arriving: WheelOwner::Unpicked }
+                WheelRun::Waiting { gesture: next, owner: std::mem::take(run.arriving_mut()), arriving: WheelOwner::default() }
             }
             Some(next) => WheelRun::Waiting {
                 gesture: next,
                 owner: run.waiting_mut(next).map(std::mem::take).unwrap_or_default(),
-                arriving: WheelOwner::Unpicked,
+                arriving: WheelOwner::default(),
             },
         };
     }
@@ -495,7 +498,7 @@ impl requests::ScrollTables {
 
     #[inline]
     pub(super) fn wheel_began_at(&mut self, now: f64, queued: bool, pending: Option<Attempt>) {
-        let active = self.wheel_lock.owner() != &WheelOwner::Unpicked;
+        let active = !matches!(self.wheel_lock.owner(), WheelOwner::Unpicked { .. });
         let os_momentum = !self.trackpad_momentum();
         self.wheel_lock.began(now, active, queued, pending, os_momentum);
     }
@@ -576,17 +579,12 @@ impl RuntimeCore {
             if dx != 0.0 || dy != 0.0 {
                 if self.reduced_motion || self.settled {
                     self.cancel_trackpad_pan_clamped();
-                    self.wheel_scroll_axes(gesture, x, y, dx, dy, ev, phased, start);
+                    self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
                 } else {
                     self.scroll.wheel_lock.sync_gesture(gesture);
-                    let horizontal = match self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
-                        Some(h) => h,
-                        None => {
-                            let scroller = (dx.abs() > dy.abs()).then(|| self.scroll_at_axis_from(x, y, true, start)).flatten();
-                            self.scroll.wheel_lock.repick(gesture, scroller)
-                        }
-                    };
-                    self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, start);
+                    if let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, true, start) {
+                        self.trackpad_pan_delta(gesture, x, y, dx, dy, ev.mods, horizontal, start);
+                    }
                 }
             }
             if ev.phase == crate::GesturePhase::Ended {
@@ -595,21 +593,15 @@ impl RuntimeCore {
             return;
         }
         if dx == 0.0 && dy == 0.0 { return; }
-        self.wheel_scroll_axes(gesture, x, y, dx, dy, ev, phased, start);
+        self.wheel_scroll_axes(gesture, x, y, ev, phased, start);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn wheel_scroll_axes(&mut self, gesture: Attempt, x: f32, y: f32, dx: f32, dy: f32, ev: crate::WheelEvent, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
+    fn wheel_scroll_axes(&mut self, gesture: Attempt, x: f32, y: f32, ev: crate::WheelEvent, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.scroll.wheel_lock.sync_gesture(gesture);
         // Without phases, a delta wholly on the other axis is another wheel turning (Shift let
         // go, a tilt, a second device), so it picks afresh rather than being dropped.
-        let horizontal = match self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
-            Some(h) => h,
-            None => {
-                let scroller = (dx.abs() > dy.abs()).then(|| self.scroll_at_axis_from(x, y, true, start)).flatten();
-                self.scroll.wheel_lock.repick(gesture, scroller)
-            }
-        };
+        let Some((horizontal, dx, dy)) = self.wheel_scroll_pick(gesture, ev, phased, false, start) else { return };
         if horizontal {
             if dx != 0.0 { self.wheel_x(gesture, x, y, dx, ev.notch, ev.momentum, start); }
         } else if dy != 0.0 {
@@ -619,6 +611,41 @@ impl RuntimeCore {
                 self.wheel_from(x, y, dy, ev.mods, phased, ev.momentum, start)
             }
         }
+    }
+
+    /// An undecided precision gesture retains its opening motion, keyed to its own attempt.
+    /// Pure single-axis fractions need no slop. An outward horizontal push at an edge leaves
+    /// it undecided and drops that push, so reversing can scroll without lifting the fingers,
+    /// unless synthesized trackpad rubber-banding can pull past that edge with no vertical
+    /// viewport in the chain to yield to.
+    fn wheel_scroll_pick(&mut self, gesture: Attempt, ev: crate::WheelEvent, phased: bool, rubber_band: bool, start: crate::runtime::gesture_dispatch::WheelStart) -> Option<(bool, f32, f32)> {
+        let (mut dx, mut dy) = shift_scroll_delta(ev);
+        if !phased && let Some((target, mapped_dx)) = self.wheel_x_from_vertical(ev, start) {
+            return Some((self.scroll.wheel_lock.repick(gesture, Some(target)), mapped_dx, 0.0));
+        }
+        if let Some(h) = self.scroll.wheel_lock.keeps_axis(gesture, dx, dy, phased) {
+            return Some((h, dx, dy));
+        }
+        let precise = phased && ev.precise && !ev.notch;
+        if precise && let Some(WheelOwner::Unpicked { dx: x, dy: y }) = self.scroll.wheel_lock.owner_of(gesture) {
+            dx += x;
+            dy += y;
+            if (dx == 0.0 && dy == 0.0) || (dx != 0.0 && dy != 0.0 && dx.abs().max(dy.abs()) < 1.0) {
+                self.scroll.wheel_lock.set_owner(gesture, WheelOwner::Unpicked { dx, dy });
+                return None;
+            }
+        }
+        let across = self.wheel_x_target(ev.x, ev.y, dx, dy, start);
+        if precise && dx.abs() > dy.abs() && across.is_none()
+            && let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start)
+        {
+            if rubber_band && self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none() {
+                return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+            }
+            self.scroll.wheel_lock.set_owner(gesture, WheelOwner::default());
+            return None;
+        }
+        Some((self.scroll.wheel_lock.repick(gesture, across), dx, dy))
     }
 
     /// The platform began a trackpad gesture (winit's `TouchPhase::Started` on a wheel event):
@@ -661,7 +688,7 @@ impl RuntimeCore {
         });
         let Some(id) = latched.or_else(|| self.scroll_at_axis_from(x, y, true, start)) else {
             self.release_hover_hold();
-            self.dismiss_help();
+            self.dismiss_help_on_scroll();
             return;
         };
         self.interrupt_scroll_coast(Some((id, true)));
@@ -670,7 +697,7 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale * self.zoom());
         let Some(st) = self.scroll.scrolls.get_mut(&id) else {
             self.release_hover_hold();
-            self.dismiss_help();
+            self.dismiss_help_on_scroll();
             return;
         };
         let before = st.x.offset;
@@ -689,7 +716,7 @@ impl RuntimeCore {
             }
             // Release hover hold after entering XMotion::Wheel so layout_moving() is true.
             self.release_hover_hold();
-            self.dismiss_help();
+            self.dismiss_help_on_scroll();
             if moved {
                 log_event!(self, "wheel-x-notch {dx:.1}");
                 self.pointer.scroll_cancels_press(&self.tree, id);
@@ -704,7 +731,7 @@ impl RuntimeCore {
             st.note_source(if momentum { crate::ScrollSource::Momentum } else { crate::ScrollSource::Direct });
         }
         self.release_hover_hold();
-        self.dismiss_help();
+        self.dismiss_help_on_scroll();
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
             self.pointer.scroll_cancels_press(&self.tree, id);
@@ -720,7 +747,7 @@ impl RuntimeCore {
             return;
         }
         self.release_hover_hold();
-        self.dismiss_help();
+        self.dismiss_help_on_scroll();
         let Some(id) = self.scroll_at_axis(x, y, true) else { return };
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.x.motion = XMotion::Momentum(st.x.toward(f64::from(vx)) as f32);
@@ -733,11 +760,62 @@ impl RuntimeCore {
     /// left right to left), negative while it fits.
     fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
-        let reach = |c: usize| match self.tree.nodes[i].flow {
-            crate::el::Flow::Ltr => self.tree.nodes[c].target[2] - view[0],
-            crate::el::Flow::Rtl => view[2] - self.tree.nodes[c].target[0],
-        };
-        let content_w = self.scroll_children(i).map(|c| f64::from(reach(c))).reduce(f64::max).unwrap_or(0.0);
+        let flow = self.tree.nodes[i].flow;
+        let s = self.env.scale;
+        let mut content_w = self.scroll_children(i)
+            .map(|c| {
+                let r = self.tree.nodes[c].target;
+                f64::from(match flow {
+                    crate::el::Flow::Ltr => r[2] - view[0],
+                    crate::el::Flow::Rtl => view[2] - r[0],
+                })
+            })
+            .reduce(f64::max)
+            .unwrap_or(0.0);
+        // Per-line `LineLayout { nowrap: true }` can overflow a fixed-width wrapped text leaf.
+        let mut skip_under: Option<usize> = None;
+        for j in i + 1..self.tree.nodes.len() {
+            let n = &self.tree.nodes[j];
+            if n.parent < Some(i) {
+                break;
+            }
+            if let Some(su) = skip_under {
+                if std::iter::successors(n.parent, |&p| self.tree.nodes[p].parent).any(|p| p == su) {
+                    continue;
+                }
+                skip_under = None;
+            }
+            if self.is_exiting(n.id) || !self.scene.contains(n.id) {
+                skip_under = Some(j);
+                continue;
+            }
+            if let (Some(spec), Some(laid)) = (n.text.as_deref(), n.text_layout.as_ref())
+                && spec.cold.has_nowrap_line_layout()
+            {
+                let inner_w = (n.target[2] - n.target[0] - n.inset[0] - n.inset[2]).max(0.0);
+                let full_w = laid.view().full_width() / s;
+                let caret_pad = if n.input.is_some() { 2.0 } else { 0.0 };
+                match flow {
+                    crate::el::Flow::Ltr if full_w > inner_w + 0.5 => {
+                        let right = n.target[0] + n.inset[0] + full_w.ceil() + n.inset[2].max(caret_pad);
+                        content_w = content_w.max(f64::from(right - view[0]));
+                    }
+                    crate::el::Flow::Rtl => {
+                        if let Some((lo, _)) = laid.view().extent() {
+                            let lo_pt = lo / s;
+                            if lo_pt < -0.5 {
+                                let left = n.target[0] + n.inset[0] + lo_pt.floor() - n.inset[0].max(caret_pad);
+                                content_w = content_w.max(f64::from(view[2] - left));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if n.vis.clip.is_some() || (n.scroll.is_some() && n.scroll_axes.x()) {
+                skip_under = Some(j);
+            }
+        }
         content_w - f64::from(view[2] - view[0])
     }
 

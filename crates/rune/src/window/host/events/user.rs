@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// Updates pending frame pacing flags before dispatching a `WakeEvent`.
+///
+/// `DisplayTick` draws the timer's own frame, `FrameSlot` signals swap-chain readiness for an
+/// already-scheduled frame, and `Flash` only updates OS user-attention hints without mutating
+/// app state or requesting a redraw.
+pub(in crate::window) fn note_wake_pacing(
+    event: &WakeEvent,
+    timer_frame: &mut crate::window::surface::TimerFrame,
+    loop_frame: &mut crate::window::surface::LoopFrame,
+) {
+    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::Flash(_, _)) {
+        timer_frame.no_longer_quiet();
+    }
+    // App wakes decide after draining/polling whether they changed anything.
+    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
+        loop_frame.touched();
+    }
+}
+
 impl Host {
     pub(in crate::window) fn handle_user_event(&mut self, event_loop: &ActiveEventLoop, event: WakeEvent) {
         if !self.started {
@@ -24,6 +43,7 @@ impl Host {
                 }
                 crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell => match event {
                     WakeEvent::Focus(_) => self.focus(event_loop),
+                    WakeEvent::Flash(_, on) => self.flash(on),
                     WakeEvent::Position(_, position) => self.set_position(event_loop, position),
                     WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
                     WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -43,9 +63,9 @@ impl Host {
             }
             return;
         }
-        // The display tick a timer's frame waits for draws that frame.
-        if !matches!(event, WakeEvent::DisplayTick(_)) && let Some(w) = &mut self.win { w.timer_frame.no_longer_quiet(); }
-        if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_)) && let Some(w) = &mut self.win { w.loop_frame.touched(); }
+        if let Some(w) = &mut self.win {
+            note_wake_pacing(&event, &mut w.timer_frame, &mut w.loop_frame);
+        }
         match event {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
@@ -80,6 +100,7 @@ impl Host {
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),
+            WakeEvent::Flash(_, on) => self.flash(on),
             WakeEvent::Position(_, position) => self.set_position(event_loop, position),
             WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
             WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -88,7 +109,8 @@ impl Host {
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
-            WakeEvent::WindowBackdrop(_, backdrop) => self.set_window_backdrop(backdrop),
+            WakeEvent::WindowBackdrop(_, backdrop) => self.set_window_backdrop(event_loop, backdrop),
+            WakeEvent::WindowTransparent(_, transparent) => self.set_window_transparent(event_loop, transparent),
             WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
@@ -109,9 +131,21 @@ impl Host {
             WakeEvent::FrameSlot(_) => {
                 // The frame that waited for room in the swap chain draws when signalled, or
                 // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
-                // while still full).
-                if let Some(w) = &mut self.win
-                    && w.native.slot.came_back() != crate::window::win32::slot::CameBack::Stale
+                // while still full). When a wait times out while user input is still queued (such
+                // as Escape closing a modal menu behind a slow WARP or saturated-GPU frame), drain
+                // the input with a zero-draw step so app state, focus, and UI Automation update in
+                // this turn without queueing extra GPU frames.
+                let Some(outcome) = self.win.as_mut().map(|w| w.native.slot.came_back()) else {
+                    return;
+                };
+                if outcome.should_drain_input() && self.run_immediate_dispatch(event_loop) {
+                    // Never park a pending slot liveness re-check behind `Tx::hold_frame`.
+                    self.reset_frame_hold();
+                }
+                if outcome.should_redraw()
+                    && !self.life.finished()
+                    && !event_loop.exiting()
+                    && let Some(w) = &self.win
                 {
                     w.request_redraw();
                 }
@@ -119,7 +153,10 @@ impl Host {
             #[cfg(not(target_os = "windows"))]
             WakeEvent::FrameSlot(_) => {}
             #[cfg(any(target_os = "windows", target_os = "linux"))]
-            WakeEvent::GpuReady(_) => self.gpu_ready(),
+            WakeEvent::GpuReady(_) => {
+                self.gpu_ready();
+                self.flush_pending_backdrop_transparency(event_loop);
+            }
             #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             WakeEvent::GpuReady(_) => {}
             #[cfg(target_os = "windows")]
@@ -130,7 +167,7 @@ impl Host {
             WakeEvent::MaterialPolicyChanged => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
-            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::InspectSocket => {}
         }
     }
 }

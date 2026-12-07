@@ -52,6 +52,12 @@ impl HitState {
         }
     }
 
+    pub(in crate::runtime) fn clear_disabled_cursor_cache(&mut self) {
+        let cache = self.disabled_cursor_cache.get_mut();
+        cache.stamp = None;
+        crate::runtime::rest::shrink_clear(&mut cache.entries, 32);
+    }
+
     #[inline]
     pub(in crate::runtime) fn overlay_hits(&self) -> &[[f32; 4]] { &self.overlay_hits }
 
@@ -284,9 +290,16 @@ impl RuntimeCore {
     }
 
     #[inline]
+    fn slant_contains_node(&self, i: usize, x: f32, y: f32) -> bool {
+        let Some(cold) = self.tree.nodes[i].vis.cold.get() else { return true };
+        cold.slant == 0.0 || slant_contains(self.drawn_edges(i), cold.slant, x, y)
+    }
+
+    #[inline]
     pub(in crate::runtime) fn hit_contains(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
         if self.paint.turn_scratch.is_empty() {
-            return contains(r, x, y);
+            return contains(r, x, y)
+                && self.tree.node_index.get(&id).is_none_or(|&i| self.slant_contains_node(i, x, y));
         }
         self.hit_contains_turned(id, r, x, y)
     }
@@ -296,14 +309,20 @@ impl RuntimeCore {
     fn hit_contains_turned(&self, id: NodeId, r: [f32; 4], x: f32, y: f32) -> bool {
         let Some(&i) = self.tree.node_index.get(&id) else { return contains(r, x, y) };
         let Some(t) = self.turn_of(i) else {
-            return contains(r, x, y);
+            return contains(r, x, y) && self.slant_contains_node(i, x, y);
         };
         let s = self.env.scale;
         if !contains(t.outer_clip.map(|v| v / s), x, y) {
             return false;
         }
         let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
-        contains(r, ux, uy)
+        if !contains(r, ux, uy) {
+            return false;
+        }
+        let slant = self.tree.nodes[i].vis.slant;
+        if slant == 0.0 { return true; }
+        let b = self.paint.unturned_drawn.get(i).map_or_else(|| self.drawn_edges(i), |&(b, _)| b);
+        slant_contains(b, slant, ux, uy)
     }
 
     pub(in crate::runtime) fn hit_screen_rect(&self, id: NodeId, r: [f32; 4]) -> [f32; 4] {
@@ -337,12 +356,14 @@ impl RuntimeCore {
                 .map(|v| v / s);
             let shown = intersect(b, lc);
             let [ux, uy] = t.unturn([x * s, y * s]).map(|v| v / s);
-            return contains(shown, ux, uy);
+            return contains(shown, ux, uy) && slant_contains(b, self.tree.nodes[i].vis.slant, ux, uy);
         }
-        let r = self.drawn_edges(i);
-        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+        let s = self.env.scale;
+        let r = crate::runtime::paint::content::clip::expand_text_line_layout_x(&self.tree.nodes[i], self.drawn_edges(i).map(|v| v * s), k, s).map(|v| v / s);
+        let c = self.tree.nodes[i].parent.and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / s);
         let shown = intersect(r, c);
-        contains(shown, x, y)
+        contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
     }
 
     pub(in crate::runtime) fn screen_clip_of_parent(&self, parent: Option<usize>) -> [f32; 4] {
@@ -449,7 +470,7 @@ impl RuntimeCore {
         }
         (0..self.tree.nodes.len()).any(|j| {
             host_nodes.get(j).copied().unwrap_or(false)
-                && !self.subtree_exiting(j)
+                && !self.subtree_exiting(j) && !self.tree.nodes[j].above.as_ref().is_some_and(|a| a.backdrop)
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -500,7 +521,7 @@ impl RuntimeCore {
             self.allowed(j)
                 && !self.subtree_exiting(j)
                 && !self.subtree_unmounted(j)
-                && self.tree.nodes[j].above.is_some()
+                && self.tree.nodes[j].above.as_ref().is_some_and(|a| !a.backdrop)
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -798,6 +819,8 @@ impl RuntimeCore {
                 [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
                     rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
             } else { rect_pt };
+            let sc = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
+            let rect_pt = crate::runtime::paint::content::clip::expand_text_line_layout_x(n, rect_pt.map(|v| v * s), sc, s).map(|v| v / s);
             let cr = [
                 rect_pt[0].max(c[0] / s),
                 rect_pt[1].max(c[1] / s),
@@ -857,6 +880,19 @@ impl RuntimeCore {
             self.hit.push_drop_hit(self.tree.nodes[i].id, r, hits_before);
         }
     }
+}
+
+/// Whether `(x, y)` lies inside the horizontal parallelogram inscribed in `box_edges`
+/// (`[x0, y0, x1, y1]`) for `slant = tan(radians)` (positive leans top right; narrow boxes clamp
+/// the lean to the box's width, matching `clip.wgsl` `sd_slanted`).
+#[inline]
+fn slant_contains(box_edges: [f32; 4], slant: f32, x: f32, y: f32) -> bool {
+    if slant == 0.0 { return true; }
+    let (hx, hy) = ((box_edges[2] - box_edges[0]) * 0.5, (box_edges[3] - box_edges[1]) * 0.5);
+    if hx <= 0.0 || hy <= 0.0 { return false; }
+    let t = slant.clamp(-(hx / hy), hx / hy);
+    let inner_hx = (hx - t.abs() * hy).max(0.0);
+    ((x - (box_edges[0] + hx)) + t * (y - (box_edges[1] + hy))).abs() <= inner_hx
 }
 
 #[cfg(test)]
