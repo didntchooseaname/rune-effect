@@ -128,7 +128,7 @@ impl CpuCanvas {
     /// `Effect`, `NativeSurface`, `LinearBlend`) paint live via `Scene::degraded(true)` instead
     /// of freezing frames; non-degradable reasons (`SlugText`, `OutlineGlyph`, `UnknownKind`,
     /// `Target`) log once, leave the last frame up, and return `Err(reason)`.
-    pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32)) -> Result<Cost, NeedsGpu> {
+    pub(super) fn paint(&mut self, rt: &mut RuntimeCore, size: (u32, u32), has_compositor: bool, sync_caches: bool) -> Result<Cost, NeedsGpu> {
         debug_assert_eq!(rt.renderer_kind(), crate::RendererKind::Cpu);
         let (w, h) = (size.0.max(1), size.1.max(1));
         if self.size != (w, h) {
@@ -153,6 +153,7 @@ impl CpuCanvas {
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
             .native_surfaces(!rt.surfaces.is_empty())
+            .compositor(has_compositor)
             .font_smoothing(rt.font_smoothing());
         if self.transparent {
             scene = scene.lcd(false);
@@ -205,6 +206,9 @@ impl CpuCanvas {
                 }
             },
         };
+        if sync_caches {
+            self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+        }
         self.last_degraded = degraded;
         let put = crate::time::Instant::now();
         let plan = self.painter.upload_plan(&painted, (w, h));

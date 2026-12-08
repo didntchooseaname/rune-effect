@@ -869,12 +869,11 @@ fn overlay_card_layout_change_bounds_reorder_and_many_to_single_union_rect() {
         other => panic!("expected partial card union, got {other:?}"),
     }
 
-    // > MANY (300 > 256) glyph instances added inside the card still bound to the card union.
+    // > MANY glyph instances added inside the card still bound to the card union.
     let mut many_card = vec![header, card_new];
-    for row in 0..15u32 {
-        for col in 0..20u32 {
-            many_card.push(glyph(30.0 + col as f32 * 24.0, 70.0 + row as f32 * 36.0));
-        }
+    for i in 0..=(MANY as u32) {
+        let (col, row) = (i % 32, (i / 32) % 33);
+        many_card.push(glyph(30.0 + col as f32 * 16.0, 70.0 + row as f32 * 16.0));
     }
     many_card.push(footer);
     let mut s = Scratch::default();
@@ -889,15 +888,15 @@ fn overlay_card_layout_change_bounds_reorder_and_many_to_single_union_rect() {
         assert_eq!(planner.plan_and_commit_with(&many_card, input, false), Some(vec![[21, 58, 571, 670]]));
 
         // > MANY instances spanning > MOST of the surface (e.g. full scroll) fall back to whole.
-        let scrolled: Vec<Instance> = (0..300u32)
-            .map(|i| glyph(10.0 + (i % 2) as f32 * 550.0, 10.0 + i as f32 * 3.5))
+        let scrolled: Vec<Instance> = (0..(MANY as u32 + 40))
+            .map(|i| glyph(10.0 + (i % 2) as f32 * 550.0, 10.0 + (i % 300) as f32 * 3.5))
             .collect();
         assert!(planner.plan_and_commit_with(&scrolled, input, false).is_none());
 
-        // Replacing `scrolled`'s two thin edge columns clusters to 2 tight rects (~8% < MOST); reordering them presents whole.
+        // Removing > MANY spanning instances bails directly to `middle_union` -> whole; reordering them also presents whole.
         let top_left = rect(10.0, 10.0, 20.0, 20.0, [1.0; 4]);
         let bot_right = rect(560.0, 1050.0, 20.0, 20.0, [1.0; 4]);
-        assert_eq!(planner.plan_and_commit_with(&[top_left, bot_right], input, false), Some(vec![[8, 8, 32, 1070], [558, 12, 582, 1074]]));
+        assert!(planner.plan_and_commit_with(&[top_left, bot_right], input, false).is_none());
         assert!(planner.plan_and_commit_with(&[bot_right, top_left], input, false).is_none());
     }
 }
@@ -994,7 +993,7 @@ fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
     assert!((sum as f32) < 0.1 * (1200.0 * 800.0), "clustered area must stay well below MOST: {sum}");
     let (out, _, _) = classify_changed(&old, &new, size, GlyphAtlas::default(), 0, &mut s);
     assert!(matches!(out, Area::Rects(r) if r.len() == 3), "must not collapse to Area::All");
-    let full = |c: f32| (0..180u32).map(|i| mk((i % 15) as f32 * 80.0, (i / 15) as f32 * 66.0, c)).collect::<Vec<_>>();
+    let full = |c: f32| (0..480u32).map(|i| mk((i % 24) as f32 * 50.0, (i / 24) as f32 * 40.0, c)).collect::<Vec<_>>();
     let (all, why, _) = classify_changed(&full(0.2), &full(0.8), size, GlyphAtlas::default(), 0, &mut s);
     assert_eq!((all, why), (Area::All, "most of it changed"));
 }

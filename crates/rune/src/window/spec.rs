@@ -11,7 +11,7 @@ mod transient;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
 pub use erased::{AnyWindowSpec, open_window};
-pub use options::{ConfiguredWindowOptions, MacColorSpace, MacWindowOptions, WindowOptions, WindowsWindowOptions};
+pub use options::{ConfiguredWindowOptions, MacColorSpace, MacTabbingMode, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
@@ -42,8 +42,8 @@ pub(crate) use options::{
     LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
     MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
     MAC_COLLECTION_IGNORES_CYCLE, MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, MAC_COLLECTION_STATIONARY,
-    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, rejoin_spaces_action,
-    sanitize_collection_behavior,
+    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, TabbingEligibility, can_add_tabbed_window,
+    rejoin_spaces_action, sanitize_collection_behavior,
 };
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use options::{represented_file_title, represented_path_is_dir};
@@ -164,6 +164,11 @@ impl<S: 'static> WindowSpec<S> {
         ///     .app_id("io.example.Main.FileChooser");
         /// ```
         app_id(id: impl Into<String>);
+        /// Maximum time on Wayland for programmatic close or app quit to wait for a pending
+        /// [`WindowHandle::flash(true)`](crate::WindowHandle::flash) request to be processed by
+        /// the compositor, like [`App::flash_wait`]. `None` (default) and `Some(Duration::ZERO)`
+        /// disable waiting. Ignored off Wayland, headless, and on web.
+        flash_wait(wait: Option<std::time::Duration>);
         /// Open this window without taking focus from the window that has it, such as a window a
         /// tab is dragged into while the press stays with its strip. A later `open` or `focus`
         /// activates it.
@@ -401,10 +406,23 @@ impl<S: 'static> WindowSpec<S> {
         ///     });
         /// ```
         on_quit_request_with_reason(f: fn(&mut S, crate::QuitReason, &mut crate::Tx) -> crate::QuitResponse);
+        /// Runs once with the failure reason when initial native creation fails and the host
+        /// finishes, immediately before `on_close`, like [`App::on_open_failed`].
+        on_open_failed(f: fn(&mut S, &str, &mut crate::Tx));
         /// Runs whenever this window closes, like `App::on_close`.
         on_close(f: fn(&mut S, &mut crate::Tx));
         /// Runs in this window when the app starts to quit, like `App::on_quit`.
         on_quit(f: fn(&mut S, &mut crate::Tx));
+        /// Registers a bounded background cleanup hook for accepted interactive quits, like
+        /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup).
+        ///
+        /// Multiple windows registering `on_quit_cleanup` share one barrier and one deadline
+        /// (the maximum registered `timeout`).
+        on_quit_cleanup(timeout: std::time::Duration, f: fn(&mut S, crate::QuitCleanup, &mut crate::Tx));
+        /// Controls whether this window stays visible during an active `on_quit_cleanup` phase
+        /// so it can show cleanup progress, like
+        /// [`App::keep_visible_during_quit_cleanup`](crate::App::keep_visible_during_quit_cleanup).
+        keep_visible_during_quit_cleanup(keep: bool);
         /// Runs `enter` before and `leave` after each event-handling turn of this window, like `App::turn_scope`.
         turn_scope(enter: fn(&mut S), leave: fn(&mut S));
         /// Like [`App::turn_scope_with_key`](crate::App::turn_scope_with_key).
@@ -432,6 +450,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Receives CoreSpotlight item identifiers opened from Spotlight on macOS, like
         /// [`App::on_spotlight_open`].
         on_spotlight_open(f: impl Fn(&mut S, String, &mut crate::Tx) + 'static);
+        /// Receives macOS `NSServices` invocations for `message`, like [`App::on_service`].
+        on_service(message: impl Into<String>, handler: impl FnMut(&mut S, &crate::ServiceInput, &mut crate::Tx) + 'static);
         /// Opts this window into catching panics in its `view`, `poll`, handlers, and updates,
         /// like [`App::recover_panics`].
         recover_panics(enabled: bool);
@@ -500,8 +520,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Cap frame pacing (Hz) for motion no recent user input is steering in this window
         /// (`0.0`, default = uncapped display rate), like [`App::ambient_fps`].
         ///
-        /// Enforced on macOS `DisplayLink` windows today; ignored on Windows, Linux, web,
-        /// overlays, and headless runs.
+        /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
+        /// overlays, mobile, and headless runs.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, text};
@@ -519,7 +539,7 @@ impl<S: 'static> WindowSpec<S> {
         ///
         /// Keeps streaming transcripts live on a secondary display without pausing them; live
         /// input over the unfocused window still lifts the cap immediately. Enforced on macOS
-        /// `DisplayLink` windows today.
+        /// (`DisplayLink`), Windows, and Linux/BSD windows.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, text};
@@ -550,8 +570,9 @@ impl<S: 'static> WindowSpec<S> {
         /// .frame_latency(1);
         /// ```
         frame_latency(frames: u32);
-        /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
-        /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`]. Off by default.
+        /// Opt into wide-color extended-range linear sRGB output (`Rgba16Float` with
+        /// `EXTENDED_SRGB_LINEAR` when advertised by the surface), like [`App::wide_color`]. Off
+        /// by default (standard 8-bit sRGB).
         wide_color(enabled: bool);
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.

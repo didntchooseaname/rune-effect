@@ -15,8 +15,7 @@ impl RuntimeCore {
         use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let physical_key = one.physical_key;
         one.by_keys = true;
-        one.focused = self.focused_key().map(String::into_boxed_str);
-        one.text_focused = self.text_focused();
+        self.refresh_tx_focus(one);
         if matches!(ev.key, crate::Key::Modifier { .. }) { return if !repeat && self.route_modifier(app, ev, one) { Handled } else { Ignored }; }
         if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys { return Ignored; }
         // Any other key while Ctrl and Shift are down makes them a shortcut, not a direction.
@@ -30,7 +29,7 @@ impl RuntimeCore {
         // Return and Escape that reach a field mid-composition belong to the input method: they
         // confirm or cancel it, and submit, blur and press nothing.
         let composing = self.composing(app);
-        if matches!(ev.key, crate::Key::Enter | crate::Key::Escape) && composing { return Handled; }
+        if key_releases::is_ime_key(&ev.key) && composing { return Handled; }
         // The window's keymap, before anything that has focus (`App::on_key_capture`).
         if app.has_on_key_capture() && !composing && !app.playground_typing() && Tx::took(app.on_key_capture(ev, one), one) {
             return Handled;
@@ -521,61 +520,6 @@ impl RuntimeCore {
         self.node_index(path).map(|i| &self.tree.nodes[i])
     }
 
-    /// `El::on_key_preview` handlers on the focused element's allowed ancestors and the focused
-    /// element itself, outermost first (DOM capture-phase `keydown` / WPF `PreviewKeyDown`).
-    /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
-    /// an active modal or inert boundary, and never runs on key-up.
-    pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let i = match self.focused_index() {
-            Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
-            None if self.focused_input().is_some() => {
-                let Some(path) = self.kbd.focus.path() else { return false };
-                let Some(anc) = std::iter::successors(path.rsplit_once('/').map(|(head, _)| head), |p| p.rsplit_once('/').map(|(head, _)| head))
-                    .find_map(|p| self.node_index(p))
-                else {
-                    return false;
-                };
-                if !self.reachable(anc) { return false; }
-                anc
-            }
-            _ => return false,
-        };
-        let mut handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
-            .collect();
-        handlers.reverse();
-        for (j, f) in handlers {
-            if Tx::took(f(app.states(), ev, tx), tx) {
-                if self.is_node_local_only(j) { tx.local_only = true; }
-                return true;
-            }
-        }
-        false
-    }
-
-    /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
-    /// focused text field's keys stay its own.
-    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let Some(i) = self.focused_index() else { return false };
-        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let handlers: Vec<_> = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
-            .collect();
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow == crate::el::Flow::Rtl);
-        let mut took = false;
-        for (j, f) in handlers {
-            if Tx::took(f(app.states(), ev, tx), tx) {
-                if self.is_node_local_only(j) { tx.local_only = true; }
-                took = true;
-                break;
-            }
-        }
-        tx.key_rtl = rtl;
-        took
-    }
-
     pub(in crate::runtime) fn focused_input(&self) -> Option<&InputSpec> {
         let path = self.kbd.focus.path()?;
         self.node(path).and_then(|n| n.input.as_deref()).or_else(|| self.commit.virtual_inputs.get(path).map(Box::as_ref))
@@ -744,6 +688,14 @@ impl RuntimeCore {
     pub(crate) fn ime_text(&self) -> Option<crate::edit::ImeText> {
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         self.focused_input().and_then(|i| i.edit.ime_text())
+    }
+
+    /// The focused field's bounded multi-line text window around its selection, keeping
+    /// `prev_start` steady while the selection stays comfortably inside `IME_WINDOW_BYTES`.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn ime_text_window(&self, prev_start: Option<usize>) -> Option<crate::edit::ImeText> {
+        if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
+        self.focused_input().and_then(|i| i.edit.ime_text_window(prev_start, crate::edit::IME_WINDOW_BYTES))
     }
 
     /// The focused field's open composition and its cursor range, for a script's tree.

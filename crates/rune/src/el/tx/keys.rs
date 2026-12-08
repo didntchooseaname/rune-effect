@@ -28,8 +28,9 @@ impl Tx {
     ///   [`KeyFallback::Minimize`](crate::KeyFallback::Minimize): macOS standard
     ///   `Window › Close` (`⌘W`) and `Window › Minimize` (`⌘M`) under
     ///   [`App::standard_menus`](crate::App::standard_menus), including clicks on those menu items
-    ///   and System Settings shortcut remaps. Only set on the initial press (`!repeat`), matching
-    ///   when the window action actually fires.
+    ///   and System Settings shortcut remaps, and Windows `Alt+F4` (`Close`) when the window's
+    ///   close button is enabled. Only set on the initial press (`!repeat`), matching when the
+    ///   window action actually fires.
     /// - [`KeyFallback::Menu`](crate::KeyFallback::Menu): an app menu item marked
     ///   [`MenuItem::keys_first`](crate::MenuItem::keys_first) (macOS and Windows). Set on repeats
     ///   too when the host repeats the menu item (macOS).
@@ -132,6 +133,28 @@ impl Tx {
         self.focused.as_deref()
     }
 
+    /// The full `/`-separated tree path of the element that had focus when the event arrived
+    /// (matching [`ElementInfo::path`](crate::ElementInfo::path) and the path resolved by
+    /// [`Tx::focus_within`]), or `None` when nothing had focus.
+    ///
+    /// Follows the same lifecycle timing as [`Tx::focused`] and [`Tx::focus_within`]: in a key
+    /// handler, when the key arrived; in a press handler, after the press moved focus; inside
+    /// [`El::on_focus_change`](crate::El::on_focus_change) and
+    /// [`El::on_focus_within_change`](crate::El::on_focus_within_change), after the transition;
+    /// and in timers, polls, and updates, the focus as they run.
+    ///
+    /// Unkeyed segments use `#n` (sibling index), and keys containing `/` or colliding with `#n`
+    /// or `#!` use Rune's canonical path encoding (for example `#!row%2F0`). When focus sits on
+    /// an inline [`Link`](crate::Link) inside a text element, this returns the host text element's
+    /// path while [`Tx::focused`] returns the link's id (and [`Tx::focus_within`] matches both).
+    ///
+    /// Use this when composite widgets share the same leaf key (such as `"input"` inside both
+    /// `"editor"` and `"toolbar"`) and a global handler needs to distinguish them without
+    /// maintaining parallel [`Tx::focus_within`] branches.
+    pub fn focused_path(&self) -> Option<&str> {
+        self.focused_path.as_deref()
+    }
+
     /// Whether a text field that takes typing has focus (not a read-only or disabled one), at the
     /// same point in the event lifecycle as [`Tx::focused`]: in a key handler (including
     /// [`App::on_key_capture`](crate::App::on_key_capture), window `on_key`, lone modifiers under
@@ -173,6 +196,14 @@ impl Tx {
             return true;
         }
         super::hover::path_matches_within(path, key)
+    }
+
+    /// Whether the currently executing element key handler (`El::on_key`, `El::on_key_preview`,
+    /// or `El::key_layer`) is attached directly to the focused non-input element itself (not
+    /// bubbled from a descendant, not focused on an inline link, and not a window-level handler).
+    #[doc(hidden)]
+    pub fn key_on_focused(&self) -> bool {
+        self.key_on_focused
     }
 
     /// Synchronous visual-line position `(line, total)` (0-based `line < total`, `total >= 1`) of

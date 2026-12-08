@@ -323,9 +323,13 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) held: crate::runtime::physical_dispatch::Activation,
     /// Modifier keys down, for `Key::Modifier` (off unless the app opts in).
     pub(super) modifier_keys: crate::runtime::modifier_keys::ModifierKeys,
+    /// Menu access-key underline cues, lone-Alt tap tracking, and saved pre-menubar focus.
+    pub(in crate::runtime) access_keys: crate::runtime::focus::access_keys::AccessKeyState,
     /// Key releases an input method takes, and the focus where the held non-IME key(s) went
     /// down, so a release after focus moves still reaches that element first.
     pub(super) key_releases: crate::runtime::key_releases::KeyReleases,
+    /// Whether an app/window `on_key_up_capture` hook is installed on the matching `RuntimeHooks`.
+    pub(super) has_on_key_up_capture: bool,
     /// The open modals and where focus returns as each closes (`modal_focus`).
     pub(super) modal_focus: crate::runtime::modal_focus::ModalFocus,
     /// Focus when the running commit began, before a new view's focus request applied: what a
@@ -381,10 +385,12 @@ impl KeyboardState {
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),
+            access_keys: Default::default(),
             mods_heard: Default::default(),
             held_mods: Default::default(),
             key_modifier_state: Default::default(),
             key_releases: Default::default(),
+            has_on_key_up_capture: false,
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
@@ -454,8 +460,13 @@ impl KeyboardState {
     }
 
     #[inline]
-    pub(super) fn composing_release(&mut self) {
-        self.key_releases.composing_release();
+    pub(super) fn release_unrouted_key(
+        &mut self,
+        composing: bool,
+        physical: Option<crate::PhysicalKeyCode>,
+        logical: Option<&crate::Key>,
+    ) {
+        self.key_releases.release_unrouted(composing, physical, logical);
     }
 
     #[inline]

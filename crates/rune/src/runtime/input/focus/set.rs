@@ -12,15 +12,24 @@ impl RuntimeCore {
             && std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent).any(|j| self.tree.nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()) && self.is_menu_modal(j))
     }
 
+    /// Wrapping counter incremented whenever keyboard focus moves to a different element path.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn focus_gen(&self) -> u64 { self.kbd.focus_gen }
+
     pub(crate) fn set_focus(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> bool {
         let (changed, cb_changed) = self.set_focus_notifying(app, path, keyboard);
         changed || cb_changed
     }
 
     pub(in crate::runtime) fn set_focus_notifying(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool) -> (bool, bool) {
+        self.set_focus_notifying_with_select(app, path, keyboard, keyboard)
+    }
+
+    pub(in crate::runtime) fn set_focus_notifying_with_select(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, select_all: bool) -> (bool, bool) {
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != path.as_deref();
-        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle);
+        let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle, select_all);
         let mut cb_changed = false;
         if moved && let Some((dirty, cb_shared, mut cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
             cb_changed = dirty;
@@ -100,13 +109,14 @@ impl RuntimeCore {
         Some((dirty, shared_dirty, out))
     }
 
-    pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass) -> bool {
+    pub(super) fn set_focus_entry(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, pass: focus_machine::FocusPass, select_all: bool) -> bool {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
+        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app));
         // A field left mid-composition keeps what it showed, as a browser's does (Tab the input
         // method let through, a click on another control, `Tx::focus`).
-        if moved && self.focused_input().is_some() && self.composing(app) {
+        if had_composition && self.focused_input().is_some() {
             let mut tx = self.transaction(app);
             let finished = self.finish_field_composition(app, &mut tx);
             if finished && !tx.stays_local() {
@@ -155,13 +165,15 @@ impl RuntimeCore {
             if !sync_all && !endpoint {
                 return false;
             }
+            let select_now = moved && focused && select_all && input.select_all_on_focus;
             let do_sync = (moved && !sync_all && endpoint)
                 || flags_need_sync
+                || select_now
                 || input_needs_sync(input, focused, focused || input.edit.is_secure());
             if !do_sync {
                 return false;
             }
-            let did = sync_input_focus(input, app.states(), focused);
+            let did = sync_input_focus(input, app.states(), focused, select_now);
             if input.access.is_some() {
                 if let Some((last, seen_gen)) = synced_inputs.get_mut(p) {
                     *last = desired;
@@ -178,7 +190,7 @@ impl RuntimeCore {
         let mut reveal_caret = false;
         let mut saw_revealed = false;
         for n in &mut self.tree.nodes {
-            if let Some(input) = &mut n.input {
+            if n.cold.get().is_some_and(|c| c.input.is_some()) && let Some(input) = n.cold.input.as_deref_mut() {
                 let focused = next == Some(n.path.as_str());
                 if moved && focused && input.reveal_caret_on_focus {
                     reveal_caret = true;
@@ -211,7 +223,18 @@ impl RuntimeCore {
                 focus_machine::FocusEffect::Moved => {
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
                     self.ime_area = None;
-                    self.edit.ime_reset = true;
+                    // Only ask the host to cancel/restart IME when leaving an active composition,
+                    // on Android (InputMethodManager caches the prior field's buffer), or on
+                    // Linux/Unix (Wayland `zwp_text_input_v3` requires disable/enable/commit on
+                    // field-to-field focus moves even when idle).
+                    if had_composition
+                        || cfg!(any(
+                            target_os = "android",
+                            all(unix, not(target_os = "macos"), not(target_os = "ios")),
+                        ))
+                    {
+                        self.edit.ime_reset = true;
+                    }
                     self.edit.caret_blink.activity();
                     self.edit.blur_links();
                 }
@@ -232,7 +255,7 @@ impl RuntimeCore {
         // Focus that stayed where it was, shown as it was (every commit's focus pass, most of
         // the time), moves no group: the frame's own interaction pass sees the rest.
         let regrouped = moved || shown != (self.kbd.focus.keyboard(), self.kbd.focus.shown());
-        if regrouped && self.tree.nodes.iter().any(|n| n.vis_flags.hover_group()) {
+        if regrouped && (self.tree.has_group_motion || self.tree.nodes.iter().any(|n| n.vis_flags.hover_group())) {
             changed |= self.update_interaction(None);
         }
         changed

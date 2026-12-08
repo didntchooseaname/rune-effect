@@ -35,6 +35,8 @@ use super::input::{self, TextInputAction};
 #[cfg(target_os = "android")]
 use super::picker::{self, PickAnswer, PickStep};
 #[cfg(target_os = "android")]
+use super::presence::{self, PresenceStep};
+#[cfg(target_os = "android")]
 use super::selection::ToolbarActions;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
@@ -58,7 +60,16 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn srgb_blend(&self) -> bool;
     fn announce_created(&mut self);
-    fn set_active(&mut self, active: bool, env: StackEnv, wake: &Waker);
+    fn set_active(
+        &mut self,
+        active: bool,
+        host_visible: bool,
+        host_focused: bool,
+        env: StackEnv,
+        wake: &Waker,
+    );
+    fn set_host_visible(&mut self, visible: bool);
+    fn set_host_focused(&mut self, focused: bool);
     fn mark_closed(&mut self);
     fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests;
     fn has_pending_shared_windows(&self) -> bool;
@@ -90,6 +101,11 @@ pub(super) trait AndroidPage {
         bridge: &Arc<Mutex<Option<ViewBridge>>>,
     );
     fn cancel_file_dialogs(&mut self);
+    #[cfg(target_os = "android")]
+    fn take_user_presence(&mut self) -> PresenceStep;
+    #[cfg(target_os = "android")]
+    fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult);
+    fn cancel_user_presence(&mut self);
     #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -200,8 +216,23 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         self.announce_created_inner();
     }
 
-    fn set_active(&mut self, active: bool, env: StackEnv, wake: &Waker) {
-        self.set_active_inner(active, env, wake);
+    fn set_active(
+        &mut self,
+        active: bool,
+        host_visible: bool,
+        host_focused: bool,
+        env: StackEnv,
+        wake: &Waker,
+    ) {
+        self.set_active_inner(active, host_visible, host_focused, env, wake);
+    }
+
+    fn set_host_visible(&mut self, visible: bool) {
+        self.set_host_visible_inner(visible);
+    }
+
+    fn set_host_focused(&mut self, focused: bool) {
+        self.set_host_focused_inner(focused);
     }
 
     fn mark_closed(&mut self) {
@@ -340,6 +371,28 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     #[cfg(target_os = "android")]
+    fn take_user_presence(&mut self) -> PresenceStep {
+        self.rt
+            .as_mut()
+            .map_or(PresenceStep::None, |rt| presence::take_presence(rt.core_mut()))
+    }
+
+    #[cfg(target_os = "android")]
+    fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult) {
+        if let Some(rt) = &mut self.rt {
+            presence::deliver_presence(rt.core_mut(), id, result);
+        }
+    }
+
+    fn cancel_user_presence(&mut self) {
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                core.cancel_user_presence(app);
+            });
+        }
+    }
+
+    #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool {
         self.rt.as_ref().is_some_and(|rt| rt.core().media_keys())
     }
@@ -399,7 +452,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         let core = rt.core_mut();
         let editor = editor::sample_editor(core);
         let ime_allowed = editor.config.is_some();
-        let ime_text = if ime_allowed { core.ime_text() } else { None };
+        let prev_start = if editor.reset { None } else { self.ime_window.origin() };
+        let ime_text = if ime_allowed { core.ime_text_window(prev_start) } else { None };
         let preedit = if ime_allowed {
             core.focused_preedit()
         } else {
@@ -521,17 +575,20 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         if self.renderer.is_none() {
             let renderer = surface.new_renderer(rt.core_mut())?;
             self.renderer = Some(renderer);
+            self.damage.reset();
             self.renderer_generation = generation;
         } else if self.renderer_generation != generation {
             if let Some(renderer) = &mut self.renderer {
                 surface.sync_renderer(renderer, rt.core_mut());
             }
+            self.damage.reset();
             self.renderer_generation = generation;
         }
         let _ = self.clipboard.receive_core(rt.core_mut());
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
+        let damage = &mut self.damage;
         let outcome = rt.with_runtime_mut(|rt| {
-            surface.draw_page(renderer, clock, &mut self.compositor, rt)
+            surface.draw_page(renderer, damage, clock, &mut self.compositor, rt)
         });
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {

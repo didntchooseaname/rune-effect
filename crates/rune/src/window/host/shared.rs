@@ -82,6 +82,7 @@ impl Host {
     ) -> Self {
         let defaults = shared_state.defaults();
         let mut empty_overlays = Vec::new();
+        let dynamic = cx.dynamic;
         let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
             &spec.key,
             Some(handle),
@@ -105,7 +106,7 @@ impl Host {
             on_frame_presented,
             observability,
         } = take_shared_frame_config(&mut spec, &defaults, native_handle.key());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let _ = (ambient_period, unfocused_period);
 
         let rt_size = args.size.unwrap_or(spec.size);
@@ -129,6 +130,7 @@ impl Host {
             size,
             min_size,
             on_close_request,
+            on_open_failed,
             on_close,
             options,
             placement,
@@ -193,13 +195,17 @@ impl Host {
             on_frame_drawn,
             on_close_request,
             on_quit_request: None,
+            on_open_failed,
             on_close,
             on_rest: None,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_services: Default::default(),
             on_geometry: None,
             on_placement,
             turn_scope,
@@ -237,13 +243,14 @@ impl Host {
                 on_frame_encoded,
                 observability,
                 on_frame_presented,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
                 ambient_period,
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
                 unfocused_period,
                 geometry,
                 args,
                 keep_running,
+                dynamic,
                 release_gpu: false,
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 cpu_first: crate::CpuFirst::Auto,
@@ -258,6 +265,7 @@ impl Host {
                 fit_height: fit_content_height,
                 float_on_open: false,
                 app_id: None,
+                flash_wait: None,
                 transient,
                 open_inactive,
                 open_as,

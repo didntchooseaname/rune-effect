@@ -165,6 +165,7 @@ const fn needs_gpu_bit(reason: NeedsGpu) -> u16 {
         NeedsGpu::NativeSurface => 1 << 1,
         NeedsGpu::SlugText => 1 << 2,
         NeedsGpu::LayerBlur => 1 << 3,
+        NeedsGpu::ElementShader => 1 << 10,
         NeedsGpu::TurnedLayer => 1 << 4,
         NeedsGpu::BackdropBlur => 1 << 5,
         NeedsGpu::Effect => 1 << 6,
@@ -332,6 +333,7 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
                 },
             };
             if res.is_ok() {
+                self.painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
                 let captures = rt.take_frame_captures();
                 if !captures.is_empty() {
                     crate::frame::capture::capture_cpu_buffer(

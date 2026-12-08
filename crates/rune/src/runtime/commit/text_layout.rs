@@ -47,19 +47,29 @@ pub(in crate::runtime) fn single_line_scroll(scrolls: &mut HashMap<String, f32>,
 
 /// [`single_line_scroll`] for a focused field, from its previous shift `prev` in points.
 pub(in crate::runtime) fn single_line_offset(prev: f32, inp: &crate::el::InputSpec, content: &str, layout: &Layout<Ink>, s: f32, visible: f32) -> f32 {
-    let caret_w = (1.5 * s).round();
+    let style = inp.caret_style;
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    let caret_w = if style.is_some() { (width_pt * s).round().max(1.0) } else { (1.5 * s).round() };
+    let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
     let caret = Cursor::from_byte_index(layout, caret_index(&inp.edit, content), Affinity::Downstream);
-    let cx = crate::text::cursor_geometry(&caret, layout, 1.5 * s).x0 as f32;
+    let cx = crate::text::cursor_geometry(&caret, layout, width_pt * s).x0 as f32;
     // A right-to-left field runs from its right edge: measure from there and shift rightward.
     let (cx, sign) = match crate::el::Flow::of_layout(layout) {
         crate::el::Flow::Ltr => (cx, 1.0),
         crate::el::Flow::Rtl => (layout.full_width() - cx, -1.0),
     };
+    let left = if half > 0.0 { (cx - half).max(0.0) } else { cx };
+    let right = left + caret_w;
+    let max_right = if half > 0.0 {
+        ((layout.full_width() - half).max(0.0) + caret_w).max(layout.full_width())
+    } else {
+        layout.full_width() + caret_w
+    };
     let mut scroll = prev * s * sign;
-    if cx - scroll > visible - caret_w {
-        scroll = cx - visible + caret_w;
+    if right - scroll > visible {
+        scroll = right - visible;
     }
-    sign * scroll.min(cx).clamp(0.0, (layout.full_width() + caret_w - visible).max(0.0))
+    sign * scroll.min(left).clamp(0.0, (max_right - visible).max(0.0))
 }
 
 /// The display byte index the caret sits at, inside any IME preedit.
@@ -199,7 +209,7 @@ pub(in crate::runtime) fn release_kept_layouts(
         {
             next.text_layout = Some(l);
         }
-        if let (Some((_, shape)), Some(now)) = (was.shape, next.text.as_deref()) && now.shape != was.shape && edited(&was.content, &now.content) {
+        if let (Some((_, shape)), Some(now)) = (was.shape(), next.text.as_deref()) && now.shape() != was.shape() && edited(&was.content, &now.content) {
             text.supersede(shape);
         }
     }
@@ -328,7 +338,7 @@ pub(in crate::runtime) fn compute_layout_with_trailing(
                     break_w,
                     track_w,
                     col_h,
-                    spec.max_lines,
+                    spec.max_lines as usize,
                     parley::Alignment::Start,
                 ))
             } else {
@@ -392,7 +402,7 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
 /// The height (device px) of `l` as `spec` shows it: its first `max_lines` lines when set.
 pub(in crate::runtime) fn clamped_height(l: &Layout<Ink>, spec: &TextSpec, scale: f32) -> f32 {
     let full = crate::text::spec_height_with_mode(l, spec.style, scale, spec.exact_lines, spec.cold.line_height_mode);
-    match spec.max_lines.checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines) {
+    match (spec.max_lines as usize).checked_sub(1).and_then(|last| l.lines().nth(last)).filter(|_| l.len() > spec.max_lines as usize) {
         Some(line) => line.metrics().block_max_coord.ceil().min(full),
         None => full,
     }

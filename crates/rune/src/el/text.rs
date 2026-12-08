@@ -4,6 +4,7 @@
 use super::*;
 
 mod pills;
+pub use pills::InputPress;
 mod selection;
 mod spans;
 mod wrap;
@@ -54,13 +55,13 @@ impl El {
             let content = content.into();
             if redacted {
                 t.replace_content(content);
-                if let Some(mut src) = t.source.take() {
+                if let Some(mut src) = t.take_source() {
                     text_spec::wipe_string(&mut src.text);
                 }
             } else {
                 t.content = content;
-                t.shape = None;
-                t.source = None;
+                t.clear_shape();
+                t.clear_source();
             }
             t.spans.clear();
             if let Some(cold) = t.cold.get_mut_if_some() {
@@ -73,7 +74,7 @@ impl El {
     #[inline]
     pub fn set_font(&mut self, s: TextStyle) -> &mut Self {
         if let Some(t) = &mut self.text {
-            t.style = s;
+            t.set_style(s);
         }
         if self.cold.input.is_some() {
             self.sync_input_rich();
@@ -140,7 +141,7 @@ impl El {
     pub fn set_color(&mut self, c: Color) -> &mut Self {
         if let Some(t) = &mut self.text {
             t.color = c;
-            t.inked = true;
+            t.set_inked(true);
         }
         if let Some(cold) = self.vis.cold.get_mut_if_some() && let Some((_, ic)) = &mut cold.icon {
             *ic = c;
@@ -212,7 +213,7 @@ impl El {
     /// Text fields draw what is typed and ignore it.
     pub fn text_case(mut self, case: crate::TextCase) -> Self {
         if let Some(t) = &mut self.text {
-            t.case = Some(case);
+            t.set_case(Some(case));
         }
         self
     }
@@ -256,7 +257,7 @@ impl El {
             added = true;
         }
         if added {
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -393,6 +394,48 @@ impl El {
         }
         self
     }
+    /// Attaches optional per-source-line horizontal layout overrides to a [`text`](crate::text()),
+    /// [`rich`], or [`text_input`] element.
+    ///
+    /// Entries are indexed by zero-based `\n`-delimited source line; lines beyond `layouts.len()`
+    /// use [`LineLayout::default()`](crate::LineLayout). Non-finite offsets are replaced with
+    /// `0.0`, `-0.0` is canonicalised to `0.0`, and trailing default entries are trimmed so an
+    /// empty or all-default slice allocates no cold state on plain text.
+    ///
+    /// On an editable [`text_input`], active IME preedit spanning or inserting newlines remaps
+    /// committed line layouts onto display paragraphs without shifting geometry onto later
+    /// untouched lines. Passing an empty `Vec` clears existing overrides.
+    #[inline]
+    pub fn line_layouts(mut self, layouts: Vec<crate::text::LineLayout>) -> Self {
+        self.set_line_layouts(layouts);
+        self
+    }
+    /// [`El::line_layouts`] in place.
+    #[inline]
+    pub fn set_line_layouts(&mut self, mut layouts: Vec<crate::text::LineLayout>) -> &mut Self {
+        for ll in &mut layouts {
+            *ll = ll.normalized();
+        }
+        let trimmed_len = crate::text::trim_line_layouts(&layouts).len();
+        layouts.truncate(trimmed_len);
+        if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+            if inp.line_layouts != layouts {
+                inp.line_layouts = layouts;
+                self.sync_input_rich();
+            }
+            return self;
+        }
+        if let Some(t) = &mut self.text {
+            if layouts.is_empty() {
+                if let Some(cold) = t.cold.get_mut_if_some() {
+                    cold.line_layouts.clear();
+                }
+            } else if t.cold.line_layouts != layouts {
+                t.cold.line_layouts = layouts;
+            }
+        }
+        self
+    }
     /// Sets the width of each monospace tab stop in space columns, matching CSS `tab-size`
     /// (default `4`, [`crate::text::DEFAULT_MONO_TAB_COLUMNS`]).
     ///
@@ -420,7 +463,7 @@ impl El {
             } else {
                 t.cold.mono_tab_columns = columns;
             }
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }
@@ -455,7 +498,7 @@ impl El {
             } else {
                 t.cold.line_height_mode = mode;
             }
-            t.shape = None;
+            t.clear_shape();
         }
         self
     }

@@ -34,6 +34,29 @@ impl<S: 'static> ViewDriver for PrepareView<'_, S> {
     fn panic_fallback(&self, _: &panic_recovery::PanicReport, _: cx::CxCore, _: (f32, f32)) -> Option<(El, cx::CxCore)> { None }
 }
 
+struct PrepareErasedView<'a, S: 'static, F> {
+    state: &'a S,
+    view: F,
+}
+
+impl<S: 'static, F: Fn(crate::states::StateRef<'_>, &mut Cx<()>) -> El> ViewDriver
+    for PrepareErasedView<'_, S, F>
+{
+    fn states_ref(&self) -> crate::states::StatesRef<'_> {
+        crate::states::StatesRef::one(handler_state_ref(self.state))
+    }
+
+    fn view(&self, cx: cx::CxCore, _viewport: (f32, f32)) -> (El, cx::CxCore) {
+        let mut cx = Cx { core: cx, _s: PhantomData };
+        let root = (self.view)(crate::states::StateRef::new(self.states_ref()), &mut cx);
+        (root, cx.core)
+    }
+
+    fn has_panic_fallback(&self) -> bool { false }
+
+    fn panic_fallback(&self, _: &panic_recovery::PanicReport, _: cx::CxCore, _: (f32, f32)) -> Option<(El, cx::CxCore)> { None }
+}
+
 impl<S: 'static> Runtime<S> {
     /// Whether an idle turn has a view to prepare for this window.
     pub(crate) fn text_idle_owed(&self) -> bool {
@@ -42,8 +65,12 @@ impl<S: 'static> Runtime<S> {
 
     /// One idle turn's text work: the view asked to be prepared, if any; true while more is owed.
     pub(crate) fn text_idle_turn(&mut self) -> bool {
-        if let Some((view, size)) = Tx::take_prepared::<S>() {
-            self.prepare_text(view, size.unwrap_or(self.viewport));
+        if let Some((req, size)) = Tx::take_prepared::<S>() {
+            let size = size.unwrap_or(self.viewport);
+            match req {
+                crate::el::PreparedRequest::Typed(view) => { self.prepare_text(view, size); }
+                crate::el::PreparedRequest::Erased(view) => { self.prepare_text_erased(view, size); }
+            }
         }
         self.text_idle_owed()
     }
@@ -56,6 +83,19 @@ impl<S: 'static> Runtime<S> {
             core.prepare_text_with(&prepare, size)
         })
     }
+
+    /// Measures an erased `view` at `size` (points) with this window's text system and scratch
+    /// everything else, then drops it. Returns the layouts it added.
+    pub(crate) fn prepare_text_erased(
+        &mut self,
+        view: impl Fn(crate::states::StateRef<'_>, &mut Cx<()>) -> El,
+        size: (f32, f32),
+    ) -> usize {
+        self.with_scoped_driver(|core, app| {
+            let prepare = PrepareErasedView { state: &*app.state, view };
+            core.prepare_text_with(&prepare, size)
+        })
+    }
 }
 
 impl RuntimeCore {
@@ -65,6 +105,7 @@ impl RuntimeCore {
         let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
         let (mut node_index, mut path_ids, mut memo) = (NodeIndex::default(), HashMap::default(), crate::memo::MemoCache::default());
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
+        let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
         let scroll_requests = scroll::requests::Requests::default();
         let mut resize_proportions = measure::ResizeProportions::default();
@@ -75,6 +116,8 @@ impl RuntimeCore {
         panic.set_enabled(self.commit.panic.enabled());
         let m = measurement!(self, {
             app,
+            a11y_active: false,
+            a11y_view: None,
             viewport: size,
             window_size: size,
             content_sizing: crate::ContentSizing::Fixed,
@@ -105,6 +148,7 @@ impl RuntimeCore {
             resize_proportions: &mut resize_proportions,
             touch_scroll: &mut touch_scroll,
             virtuals: &mut virtuals,
+            recent_virtuals: &mut recent_virtuals,
             virtual_items: &mut virtual_items,
             virtual_culled: &mut virtual_culled,
             virtual_inputs: &mut virtual_inputs,

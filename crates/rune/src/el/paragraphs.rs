@@ -42,8 +42,9 @@ impl El {
     /// line-clamped text, or a one-line field, stays one text in its first paragraph's direction.
     pub fn dir_by_paragraph(mut self) -> El {
         let Some(t) = self.text.as_mut() else { return self };
-        t.dir = step_text_dir(t.dir, TextDirEvent::ByParagraph);
-        t.shape = None;
+        let next = step_text_dir(t.dir(), TextDirEvent::ByParagraph);
+        t.set_dir(next);
+        t.clear_shape();
         if self.cold.input.is_some() {
             return self;
         }
@@ -66,6 +67,7 @@ impl El {
             };
             c.concealed.iter().any(|&(s, e)| !inside_one(s, e))
                 || c.replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
+                || c.a11y_replacements.iter().any(|(s, e, _)| !inside_one(*s, *e))
         });
         let whole = t.redacted || t.cold.live.is_some() || t.cold.advance_in.is_some() || !t.cold.inline_boxes.is_empty() || t.cold.trailing_last_line.is_some() || t.truncate || t.truncate_fade || t.max_lines > 0 || projection_crosses_paragraph;
         if whole || dirs.iter().all(|&d| d == dirs[0]) {
@@ -139,6 +141,8 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         cold.concealed = t.cold.concealed.iter().filter_map(|&(s, e)| clip(s, e)).collect();
         cold.replacements = t.cold.replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
         cold.source_uncopied = t.cold.source_uncopied.iter().filter_map(|&(s, e)| clip(s, e)).collect();
+        cold.a11y_replacements = t.cold.a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
+        cold.source_a11y_replacements = t.cold.source_a11y_replacements.iter().filter(|(s, e, _)| a32 <= *s && *e <= b32).map(|(s, e, r)| (s - a32, e - a32, r.clone())).collect();
         cold.span_styles = t.cold.span_styles.iter().filter_map(|s| clip(s.start(), s.end()).map(|(a, b)| s.with_range(a, b))).collect();
         cold.span_boxes = t.cold.span_boxes.iter().filter_map(|b| {
             let (start, end) = clip(b.start, b.end)?;
@@ -162,6 +166,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
         // A chip lies inside one line; one across a newline has no paragraph to sit in.
         cold.pills = t.cold.pills.iter().filter(|c| a32 <= c.start && c.end <= b32).map(|c| crate::text::PillChip { start: c.start - a32, end: c.end - a32, ..c.clone() }).collect();
         cold.blocks = t.cold.blocks.get(k).copied().into_iter().collect();
+        cold.line_layouts = t.cold.line_layouts.get(k).copied().filter(|l| !l.is_default()).into_iter().collect();
         cold.soft_breaks.clear();
         if k > 0 {
             cold.text_indent = 0.0;
@@ -171,7 +176,7 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
     }
     // Fractional line heights, so the stacked paragraphs keep the one text's line pitch.
     p.exact_lines = true;
-    p.shape = None;
+    p.clear_shape();
     let links = !p.cold.links.is_empty();
     e.text = Some(crate::cold::SharedBox::new(p));
     links

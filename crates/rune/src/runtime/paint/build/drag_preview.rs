@@ -93,24 +93,27 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 fn clone_visual_node(old: &Node, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
     let mut cold = old.cold.clone();
     if let Some(c) = cold.get_mut_if_some() {
+        c.input = None;
+        c.focus = Default::default();
+        c.time_scale = 1.0;
         c.live.clear();
         (c.looping, c.above, c.above_boundary, c.span_y_of, c.resolved_anchor) = (None, None, None, None, None);
         (c.scroll, c.sticky, c.growth, c.glide, c.matched, c.matched_motion) = (None, None, None, None, None, None);
     }
+    let mut node_flags = types::NodeFlags::default();
+    node_flags.set(types::NodeFlags::INSTANT_CHANGES, true);
+    node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, true);
+    node_flags.set(types::NodeFlags::DIRECTED, old.directed());
+    node_flags.set_pin(old.pin());
+    node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
     Node {
-        id, path: old.path.clone(), key: old.key.clone(), role: "group", parent, taffy: old.taffy,
-        text: old.text.clone(), text_layout: old.text_layout.clone(), elided: old.elided,
-        input: None, focus: Default::default(), handlers: Default::default(), cold,
-        vis: old.vis.clone(), vis_flags: old.vis_flags, hover_within: None, target, local,
-        inset: old.inset, motion: Spring::NONE, static_scale: old.static_scale, time_scale: 1.0,
-        in_row: RowLayout::Free, width_leads: false, instant_changes: true, animated_changes: false,
-        instant_entrances: true, streaming: false, whole: false, inert: true, selection_off: true,
-        flow: old.flow, directed: old.directed, pin: old.pin, scale_track: false, group_fade: false,
-        virtual_mount: false, virtual_list: false, virtual_items: false, selection_group: false,
-        window_drag: crate::el::WindowDrag::None, ime_cursor: false,
-        ime_option_as_alt: crate::OptionAsAlt::None, ime_purpose: crate::ImePurpose::Normal,
-        in_flow: old.in_flow, collapsing: false, moved_stub: false,
-        text_epoch: old.text_epoch, epoch: old.epoch,
+        id, path: old.path.clone(), key: old.key.clone(), role: "group", parent,
+        text: old.text.clone(), text_layout: old.text_layout.clone(),
+        handlers: Default::default(), cold,
+        vis: old.vis.clone(), hover_within: None, text_epoch: old.text_epoch,
+        target, local, inset: old.inset, motion: Spring::NONE, taffy: old.taffy, epoch: old.epoch,
+        flags: node_flags, vis_flags: old.vis_flags, inert: true, selection_off: true,
+        flow: old.flow,
     }
 }
 
@@ -217,7 +220,7 @@ impl RuntimeCore {
             committing: false, committed: &empty_committed, committed_lists: &empty_lists,
             pending: Vec::new(), reused: Vec::new(), taken_paths: Vec::new(),
             path_ids: &mut path_ids, next_id: &mut next_id,
-            foreground: self.commit.defaults.foreground, missed_virtual_memo: false,
+            foreground: self.commit.defaults.foreground, live_clock: Some((&self.frame.live_clock, self.clock)), lands: false, missed_virtual_memo: false,
         };
         let (root_id, _) = flatten::flatten_with_buf(
             el,
@@ -240,7 +243,7 @@ impl RuntimeCore {
             node_index.insert(nodes[i].id, i);
             let mut l = taffy.box_layout(nodes[i].taffy);
             if i == 0 { l.x = 0.0; l.y = 0.0; }
-            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin == crate::el::Pin::Flowing) {
+            if let Some(p) = nodes[i].parent.filter(|&p| nodes[p].flow == crate::el::Flow::Rtl && nodes[i].pin() == crate::el::Pin::Flowing) {
                 l.x = nodes[p].local.w - l.x - l.w;
             }
             if nodes[i].flow == crate::el::Flow::Rtl { l.inset.swap(0, 2); }
@@ -454,7 +457,14 @@ impl RuntimeCore {
         // statement, so a preview with material content can't leak draws into the live window frame.
         // The preview's layers stay in `instances`, so its element shaders, shader-clock wake, icon
         // aprons and compositor markers stay paired with them.
-        self.carry_paint(true).paint_preview_nodes(origin, s);
+        let off_mode = if self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold {
+            crate::el::PassiveShapeMode::Hold
+        } else {
+            crate::el::PassiveShapeMode::Peek
+        };
+        RuntimeCore::with_passive_shape_mode_in(self, |rt| rt, off_mode, |rt| {
+            rt.carry_paint(true).paint_preview_nodes(origin, s);
+        });
 
         if wrap_layer {
             crate::render::end_layer(&mut self.instances, &mut self.surfaces, &mut self.marks, outer_start, outer_surfaces);
@@ -506,7 +516,7 @@ impl RuntimeCore {
                 && (p.blur > 0.0
                     || (paint_own > 0.001 && paint_own < 1.0
                         && (next.is_some_and(|j| self.tree.nodes[j].parent == Some(i))
-                            || n.vis.resolve_shape(shape_size, s).is_some_and(|sh| sh.overlaps())
+                            || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                             || (n.vis.layer_opacity < 1.0 && own_paints(n) >= 2))));
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
                 (pinh.paint_clip, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
@@ -524,7 +534,7 @@ impl RuntimeCore {
             ];
             let (anchor, anchor_to) = if (own_sc - 1.0).abs() > 1e-5 { (centre, centre_to) } else { (pcold.anchor, pcold.anchor_to) };
             let blur = pcold.blur + p.blur * sc;
-            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::effect_bleed_pt);
+            let text_bleed = n.text.as_deref().map_or(0.0, TextSpec::paint_bleed_pt);
             let shadow_margin = n.vis.shadows.iter().enumerate().fold(0.0f32, |acc, (k, sh)| {
                 if sh.inset { acc } else {
                     let at = self.shadow_at(n.id, k, sh);

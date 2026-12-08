@@ -95,19 +95,21 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         return a.live.is_none();
     }
     let crate::el::TextCold {
+        source,
         live,
         #[cfg(debug_assertions)]
         live_source: _,
         positioned, links, helps, on_link, on_link_secondary, on_link_hover, link_cursor, advance_in,
-        caret, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
-        text_indent, hanging_indent, align_y, fade_em, middle_truncate, strikes, double_strikes,
-        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied,
+        caret, caret_style, selection, selection_style, uncopied, copy_breaks, copy_prefix, rings, span_radius,
+        text_indent, hanging_indent, line_layouts, align_y, fade_em, middle_truncate, strikes, double_strikes,
+        double_underlines, overlines, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements, source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, mono_tab_columns, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
         highlights, line_fills, blocks, soft_breaks, pills, isolates, pill_colors, rich_style,
         text_stroke, text_shadows, code_block_style, text_gradient, secure_revealed,
     } = &**b;
     // LiveText and run-measured cells never preserve epochs across rebuilds.
-    a.live.is_none()
+    opt_box_eq(&a.source, source)
+        && a.live.is_none()
         && live.is_none()
         && a.advance_in.is_none()
         && advance_in.is_none()
@@ -124,6 +126,7 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.on_link_hover.is_some() == on_link_hover.is_some()
         && a.link_cursor == *link_cursor
         && a.caret == *caret
+        && a.caret_style.map(crate::CaretStyle::bits) == caret_style.map(crate::CaretStyle::bits)
         && a.selection == *selection
         && a.selection_style == *selection_style
         && a.uncopied == *uncopied
@@ -133,6 +136,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.span_radius.to_bits() == span_radius.to_bits()
         && a.text_indent.to_bits() == text_indent.to_bits()
         && a.hanging_indent == *hanging_indent
+        && a.line_layouts.len() == line_layouts.len()
+        && a.line_layouts.iter().zip(line_layouts).all(|(x, y)| x.hash_bits() == y.hash_bits())
         && a.align_y == *align_y
         && a.fade_em.to_bits() == fade_em.to_bits()
         && a.middle_truncate == *middle_truncate
@@ -146,6 +151,8 @@ fn same_text_cold(a: &crate::cold::Cold<crate::el::TextCold>, b: &crate::cold::C
         && a.concealed == *concealed
         && a.replacements == *replacements
         && a.source_uncopied == *source_uncopied
+        && a.a11y_replacements == *a11y_replacements
+        && a.source_a11y_replacements == *source_a11y_replacements
         && a.span_styles == *span_styles
         && a.font_features == *font_features
         && a.mono_tab_columns == *mono_tab_columns
@@ -176,33 +183,28 @@ fn same_text_spec(a: &crate::cold::SharedBox<TextSpec>, b: &crate::cold::SharedB
         return a.cold.live.is_none();
     }
     let TextSpec {
-        content, style, color, spans, max_lines, shape, source, cold, reveal, align, inked, wrap,
-        truncate, elide, truncate_fade, justify, case, selectable, redacted, wrap_anywhere, flags,
-        exact_lines, by_line, dir,
+        content, spans, style_ref, cold, shape_key, color, shape_scale, reveal, max_lines, flags,
+        align, wrap, truncate, truncate_fade, justify, selectable, redacted, exact_lines, by_line,
     } = &**b;
-    a.shape == *shape
+    let _ = style_ref;
+    a.flags == *flags
+        && a.shape_scale == *shape_scale
+        && a.shape_key == *shape_key
         && a.color == *color
-        && a.style == *style
+        && (TextSpec::style_ptr_eq(a, b) || a.style == b.style)
         && a.max_lines == *max_lines
         && a.reveal.to_bits() == reveal.to_bits()
         && a.align == *align
-        && a.inked == *inked
         && a.wrap == *wrap
         && a.truncate == *truncate
-        && a.elide == *elide
         && a.truncate_fade == *truncate_fade
         && a.justify == *justify
-        && a.case == *case
         && a.selectable == *selectable
         && a.redacted == *redacted
-        && a.wrap_anywhere == *wrap_anywhere
-        && a.flags == *flags
         && a.exact_lines == *exact_lines
         && a.by_line == *by_line
-        && a.dir == *dir
         && a.content == *content
         && a.spans == *spans
-        && opt_box_eq(&a.source, source)
         && same_text_cold(&a.cold, cold)
 }
 
@@ -215,7 +217,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         directional, selected, reveal_selected, selected_row, preserve_on_press, ring, ring_radius,
         within, ring_off, flat_within, within_keyboard, ring_for, default, press_on_return, highlight,
         fill, border, follows, return_to, below, hover_below, wheel_dismiss, set_value, step,
-        step_limit, key_up, key, key_preview, caret_browsing,
+        step_limit, key_up, key, key_preview, caret_browsing, caret_row_stops,
     } = &**b;
     a.physical.is_some() == physical.is_some()
         && a.focus_lost.is_some() == focus_lost.is_some()
@@ -256,6 +258,7 @@ fn same_focus(a: &crate::cold::Cold<crate::el::FocusSpec>, b: &crate::cold::Cold
         && a.key.is_some() == key.is_some()
         && a.key_preview.is_some() == key_preview.is_some()
         && a.caret_browsing == *caret_browsing
+        && a.caret_row_stops == *caret_row_stops
 }
 
 fn same_modal(a: &Option<crate::el::ModalSpec>, b: &Option<crate::el::ModalSpec>) -> bool {
@@ -359,13 +362,13 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
     }
     let crate::el::Handlers {
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
-        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, on_press, on_double_press,
+        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_press, on_double_press,
         on_secondary_press, on_middle_press, on_any_press, on_hover, on_hover_change, on_focus_change,
-        on_focus_within_change, hover_delay, hover_tracks_bounds, on_pointer_move, pointer_lock,
+        on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom,
         on_growth_settled, on_far_from_bottom, on_visible_rows, on_layout, on_screen_layout,
-        on_drawn_layout, on_visible, on_mount, drawn_rect, on_scroll_offset, selection_copy,
+        on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only,
         #[cfg(debug_assertions)]
         sites: _,
@@ -387,6 +390,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_escape.is_some() == on_escape.is_some()
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
+        && a.menu_bar_key.is_some() == menu_bar_key.is_some()
         && a.on_press.is_some() == on_press.is_some()
         && a.on_double_press.is_some() == on_double_press.is_some()
         && a.on_secondary_press.is_some() == on_secondary_press.is_some()
@@ -398,6 +402,7 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
         && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds
+        && a.wheel_passes_below == *wheel_passes_below
         && a.on_pointer_move.is_some() == on_pointer_move.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()
         && same_gestures(&a.gestures, gestures)
@@ -433,6 +438,11 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
         && a.on_screen_layout.is_some() == on_screen_layout.is_some()
         && a.on_drawn_layout.is_some() == on_drawn_layout.is_some()
         && a.on_visible.is_some() == on_visible.is_some()
+        && match (&a.on_intersection, on_intersection) {
+            (None, None) => true,
+            (Some(ia), Some(ib)) => ia.same_spec(ib),
+            _ => false,
+        }
         && a.on_mount.is_some() == on_mount.is_some()
         && match (&a.drawn_rect, drawn_rect) {
             (None, None) => true,
@@ -454,20 +464,27 @@ fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crate::cold::Co
 
 fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCold>) -> bool {
     if crate::cold::Cold::ptr_eq(a, b) {
-        return a.live.is_empty() && a.live_placeholder.is_none();
+        return a.input.is_none() && a.live.is_empty() && a.live_placeholder.is_none();
     }
     let NodeCold {
+        elided, input, focus, static_scale, time_scale,
         trace_name, trace_namespace, ride_bottom, label, live, run_layout, tabular_layout,
         live_text_seen, live_placeholder, looping, loop_times, frame_motion, opacity_motion, lead,
         transition, transition_motion, enter_in_instant, matched, matched_motion, above,
         above_boundary, span_y_of, resolved_anchor, scroll, scroll_axes, scroll_edges, wheel_scrolls, sticky,
         growth, glide, a11y, pixel_aspect, aspect_fit, material, help, help_icons, help_cut,
-        help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
+        help_cut_target, help_cut_rest, help_side, help_delay, help_anchor, help_open, data, trailing_space_on_double_click,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
     // Live bindings and latched LiveText placeholders never count as the same.
-    a.live.is_empty()
+    a.input.is_none()
+        && input.is_none()
+        && a.elided == *elided
+        && a.static_scale.to_bits() == static_scale.to_bits()
+        && a.time_scale.to_bits() == time_scale.to_bits()
+        && same_focus(&a.focus, focus)
+        && a.live.is_empty()
         && live.is_empty()
         && a.live_placeholder.is_none()
         && live_placeholder.is_none()
@@ -506,6 +523,8 @@ fn same_node_cold(a: &crate::cold::Cold<NodeCold>, b: &crate::cold::Cold<NodeCol
         && a.help == *help
         && a.help_icons == *help_icons
         && a.help_cut == *help_cut
+        && a.help_cut_target == *help_cut_target
+        && a.help_cut_rest == *help_cut_rest
         && a.help_side == *help_side
         && a.help_delay.map(f64::to_bits) == help_delay.map(f64::to_bits)
         && a.help_anchor == *help_anchor
@@ -522,55 +541,28 @@ fn same_node(
     text: &TextSystem,
 ) -> bool {
     let Node {
-        id, path: _, key, role, parent: _, taffy: _, text: new_text, text_layout, elided, input,
-        focus, handlers, cold, vis, vis_flags, hover_within, target: _, local, inset, motion,
-        static_scale, time_scale, in_row, width_leads, instant_changes, animated_changes,
-        instant_entrances, streaming, whole, inert, selection_off, flow, directed, pin, scale_track,
-        group_fade, virtual_mount, virtual_list, virtual_items, selection_group, window_drag,
-        ime_cursor, ime_option_as_alt, ime_purpose, in_flow, collapsing, moved_stub, text_epoch,
-        epoch: _,
+        id, path: _, key, role, parent: _, text: new_text, text_layout,
+        handlers, cold, vis, hover_within, text_epoch, target: _, local, inset, motion,
+        taffy: _, epoch: _, flags, vis_flags, inert, selection_off, flow,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
-    if old.moved_stub || *moved_stub || old.input.is_some() || input.is_some() {
+    if old.is_moved_stub() || new.is_moved_stub() || old.input.is_some() || cold.input.is_some() {
         return false;
     }
 
     // Cheap scalar checks first to reject changed nodes without touching cold allocations.
     if old.id != *id
         || old.role != *role
+        || old.flags != *flags
         || old.vis_flags != *vis_flags
+        || old.inert != *inert
+        || old.selection_off != *selection_off
+        || old.flow != *flow
         || old.local.w.to_bits() != local.w.to_bits()
         || old.local.h.to_bits() != local.h.to_bits()
         || old.inset.map(f32::to_bits) != inset.map(f32::to_bits)
         || old.text_epoch != *text_epoch
-        || old.elided != *elided
-        || old.static_scale.to_bits() != static_scale.to_bits()
-        || old.time_scale.to_bits() != time_scale.to_bits()
-        || old.in_row != *in_row
-        || old.width_leads != *width_leads
-        || old.instant_changes != *instant_changes
-        || old.animated_changes != *animated_changes
-        || old.instant_entrances != *instant_entrances
-        || old.streaming != *streaming
-        || old.whole != *whole
-        || old.inert != *inert
-        || old.selection_off != *selection_off
-        || old.flow != *flow
-        || old.directed != *directed
-        || old.pin != *pin
-        || old.scale_track != *scale_track
-        || old.group_fade != *group_fade
-        || old.virtual_mount != *virtual_mount
-        || old.virtual_list != *virtual_list
-        || old.virtual_items != *virtual_items
-        || old.selection_group != *selection_group
-        || old.window_drag != *window_drag
-        || old.ime_cursor != *ime_cursor
-        || old.ime_option_as_alt != *ime_option_as_alt
-        || old.ime_purpose != *ime_purpose
-        || old.in_flow != *in_flow
-        || old.collapsing != *collapsing
         || old.motion != *motion
         || old.key != *key
     {
@@ -613,7 +605,6 @@ fn same_node(
     }
 
     memo_reuse::same_visual(&old.vis, vis)
-        && same_focus(&old.focus, focus)
         && same_handlers(&old.handlers, handlers)
         && same_node_cold(&old.cold, cold)
 }

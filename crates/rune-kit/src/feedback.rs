@@ -15,19 +15,19 @@ mod radar;
 /// every 1.8 s, leaving a fading trail, with the centre dot steady at 0.64. Unlit dots rest at
 /// 0.2. Every spinner shares the wall clock's phase, so all of them on screen sweep together, and
 /// under reduced motion each dot holds the pose a fifth of the way into its loop, as Desktop's
-/// do. 18 points by default; Desktop's `ActivityRing` is 14 and its session progress indicator 16,
+/// do. 18 points by default, at the kit's text scale; Desktop's `ActivityRing` is 14 and its session progress indicator 16,
 /// both in `icon_muted`.
 pub struct Spinner {
-    size: f32,
+    size: Option<f32>,
     color: Option<Color>,
 }
 
 impl Spinner {
     pub fn new() -> Spinner {
-        Spinner { size: 18.0, color: None }
+        Spinner { size: None, color: None }
     }
     pub fn size(mut self, s: f32) -> Self {
-        self.size = s;
+        self.size = Some(s);
         self
     }
     /// The dots' ink (CSS `currentColor`); `std_text` by default.
@@ -37,12 +37,13 @@ impl Spinner {
     }
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.std_text);
-        let u = self.size / 16.0;
+        let size = self.size.unwrap_or_else(|| k.text_size(18.0));
+        let u = size / 16.0;
         // Every dot draws antialiased at its exact sub-pixel place, the box's included, as
         // Desktop's dots do: each is an SVG on a composited layer, which the browser draws where
         // layout puts it without rounding to the device grid. Snapped, a 1.75 px dot on a
         // 2.625 px pitch (14 points at 1x) rounds to bars and gaps of 1 and 2 px.
-        let mut e = el().role("progressbar").label(rune::labels::label(rune::Label::Loading)).size(self.size, self.size).pixel_snap(false);
+        let mut e = el().role("progressbar").label(rune::labels::label(rune::Label::Loading)).size(size, size).pixel_snap(false);
         for (i, d) in radar::dots().iter().enumerate() {
             let side = d.size * u;
             let dot = el().key(format!("d{i}")).absolute(d.x * u, d.y * u).size(side, side).radius(side * 0.24).fill(ink).a11y_hidden();
@@ -77,9 +78,9 @@ const LOADER_DEFAULT_PERIOD: f64 = 0.9;
 
 /// The v2 loader, for loading that isn't AI activity (`Loader`): a 2-unit ring at 0.2 with a
 /// third of it, round-capped from 12 o'clock, turning once every 900 ms by default; it stops at
-/// 12 o'clock under reduced motion. 16 points by default, in `icon_muted`.
+/// 12 o'clock under reduced motion. 16 points by default, at the kit's text scale, in `icon_muted`.
 pub struct Loader {
-    size: f32,
+    size: Option<f32>,
     color: Option<Color>,
     period: f64,
     fps: f32,
@@ -89,7 +90,7 @@ pub struct Loader {
 impl Loader {
     pub fn new() -> Loader {
         Loader {
-            size: 16.0,
+            size: None,
             color: None,
             period: LOADER_DEFAULT_PERIOD,
             fps: Cycle::DISPLAY_RATE,
@@ -97,7 +98,7 @@ impl Loader {
         }
     }
     pub fn size(mut self, s: f32) -> Self {
-        self.size = s;
+        self.size = Some(s);
         self
     }
     /// The ring's ink (CSS `currentColor`); `icon_muted` by default.
@@ -132,14 +133,15 @@ impl Loader {
     pub fn build(self, k: &Kit) -> El {
         let ink = self.color.unwrap_or(k.c.icon_muted);
         let spec = rune_motion::LoopSpec::rotation(self.period).fps(self.fps);
-        let mut arc = icon(&ARC, self.size).absolute(0.0, 0.0).color(ink).looping(spec);
+        let size = self.size.unwrap_or_else(|| k.text_size(16.0));
+        let mut arc = icon(&ARC, size).absolute(0.0, 0.0).color(ink).looping(spec);
         if self.paused {
             arc = arc.time_scale(0.0);
         }
         el().role("progressbar")
             .label(rune::labels::label(rune::Label::Loading))
-            .size(self.size, self.size)
-            .child(icon(&RING, self.size).absolute(0.0, 0.0).color(ink).opacity(0.2))
+            .size(size, size)
+            .child(icon(&RING, size).absolute(0.0, 0.0).color(ink).opacity(0.2))
             .child(arc)
     }
 }
@@ -150,14 +152,19 @@ impl Default for Loader {
     }
 }
 
-/// A progress indicator's value for assistive technology: the fraction done, read as a percentage.
-fn report(e: El, value: Option<f32>) -> El {
+/// A progress indicator's value for assistive technology: the fraction done, read as a percentage
+/// unless overridden by `value_text`.
+fn report(e: El, value: Option<f32>, value_text: Option<String>) -> El {
     match value {
         Some(v) => {
             let v = v.clamp(0.0, 1.0);
-            e.range_value((f64::from(v) * 1e4).round() / 1e4, 0.0, 1.0).a11y_value(format!("{}%", (v * 100.0).round()))
+            let text = value_text.unwrap_or_else(|| format!("{}%", (v * 100.0).round()));
+            e.range_value((f64::from(v) * 1e4).round() / 1e4, 0.0, 1.0).a11y_value(text)
         }
-        None => e,
+        None => match value_text {
+            Some(text) => e.a11y_value(text),
+            None => e,
+        },
     }
 }
 
@@ -166,12 +173,13 @@ pub struct Progress {
     label: Option<String>,
     value: Option<f32>,
     show_value: bool,
+    value_text: Option<String>,
 }
 
 impl Progress {
     /// `value` in 0..=1; `None` is indeterminate.
     pub fn new(value: Option<f32>) -> Progress {
-        Progress { label: None, value, show_value: false }
+        Progress { label: None, value, show_value: false, value_text: None }
     }
     pub fn label(mut self, l: impl Into<String>) -> Self {
         self.label = Some(l.into());
@@ -179,6 +187,13 @@ impl Progress {
     }
     pub fn show_value(mut self) -> Self {
         self.show_value = true;
+        self
+    }
+    /// Sets the human-readable value text shown by [`Self::show_value`] and exposed to assistive
+    /// technology (`aria-valuetext`), overriding the default `"{}%"` label (for example `"%50"`
+    /// in Turkish or `"3 / 5"`).
+    pub fn value_text(mut self, text: impl Into<String>) -> Self {
+        self.value_text = Some(text.into());
         self
     }
     pub fn build(self, k: &Kit) -> El {
@@ -191,14 +206,21 @@ impl Progress {
                 header = header.child(text(l.clone()).key("label").font(k.ty.text_small).color(c.std_text));
             }
             header = header.child(spacer());
-            if let (true, Some(v)) = (self.show_value, self.value) {
-                header = header.child(
-                    text(format!("{}%", (v * 100.0).round())).key("value").font(k.ty.text_small).color(c.text_weak),
-                );
+            if self.show_value {
+                let shown = match (&self.value_text, self.value) {
+                    (Some(vt), _) => Some(vt.clone()),
+                    (None, Some(v)) => Some(format!("{}%", (v * 100.0).round())),
+                    (None, None) => None,
+                };
+                if let Some(shown) = shown {
+                    header = header.child(
+                        text(shown).key("value").font(k.ty.text_small).color(c.text_weak),
+                    );
+                }
             }
             root = root.child(header.a11y_hidden());
         }
-        root = report(root, self.value);
+        root = report(root, self.value, self.value_text);
         let m = k.progress_metrics();
         let (height, border_width, fill_radius) = (m.height, m.border_width, m.fill_radius);
         let mut track = row()
@@ -231,16 +253,17 @@ impl Progress {
 /// A small ring that fills clockwise (`ProgressCircle`): `value` in 0..=1.
 pub struct ProgressCircle {
     value: f32,
-    size: f32,
+    size: Option<f32>,
     label: Option<String>,
+    value_text: Option<String>,
 }
 
 impl ProgressCircle {
     pub fn new(value: f32) -> ProgressCircle {
-        ProgressCircle { value, size: 16.0, label: None }
+        ProgressCircle { value, size: None, label: None, value_text: None }
     }
     pub fn size(mut self, s: f32) -> Self {
-        self.size = s;
+        self.size = Some(s);
         self
     }
     /// The accessible name: what is progressing ("Upload").
@@ -248,16 +271,23 @@ impl ProgressCircle {
         self.label = Some(l.into());
         self
     }
+    /// Sets the human-readable value text exposed to assistive technology (`aria-valuetext`),
+    /// overriding the default `"{}%"` label (for example `"%50"` in Turkish or `"3 / 5"`).
+    pub fn value_text(mut self, text: impl Into<String>) -> Self {
+        self.value_text = Some(text.into());
+        self
+    }
     pub fn build(self, k: &Kit) -> El {
         let ink = k.c.icon_muted;
-        let e = report(el().role("progressbar"), Some(self.value));
+        let e = report(el().role("progressbar"), Some(self.value), self.value_text);
         let e = match self.label {
             Some(l) => e.label(l),
             None => e,
         };
-        e.size(self.size, self.size)
-            .child(icon(&RING, self.size).absolute(0.0, 0.0).color(ink).opacity(0.2))
-            .child(icon(arc_icon(self.value), self.size).absolute(0.0, 0.0).color(ink))
+        let size = self.size.unwrap_or_else(|| k.text_size(16.0));
+        e.size(size, size)
+            .child(icon(&RING, size).absolute(0.0, 0.0).color(ink).opacity(0.2))
+            .child(icon(arc_icon(self.value), size).absolute(0.0, 0.0).color(ink))
     }
 }
 
@@ -445,5 +475,116 @@ impl Skeleton {
 impl Default for Skeleton {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use rune::{Cx, El, Env, Runtime, col};
+
+    use super::{Progress, ProgressCircle};
+    use crate::Kit;
+
+    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if v["key"] == key {
+            return Some(v);
+        }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+    }
+
+    fn text_at<S: 'static>(rt: &Runtime<S>, suffix: &str) -> Option<String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.ends_with(suffix))
+            .and_then(|e| e.text)
+    }
+
+    #[test]
+    fn progress_and_circle_value_text_override_defaults() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let k = Kit::neutral(true);
+            col()
+                .w(240.0)
+                .gap(8.0)
+                .child(Progress::new(Some(0.5)).label("Upload").show_value().build(&k).key("def"))
+                .child(
+                    Progress::new(Some(0.5))
+                        .label("Yükleme")
+                        .show_value()
+                        .value_text("%50")
+                        .build(&k)
+                        .key("tr"),
+                )
+                .child(
+                    Progress::new(Some(0.5))
+                        .label("Hidden")
+                        .value_text("%50")
+                        .build(&k)
+                        .key("a11y-only"),
+                )
+                .child(
+                    Progress::new(None)
+                        .label("Steps")
+                        .show_value()
+                        .value_text("3 / 5")
+                        .build(&k)
+                        .key("indet-text"),
+                )
+                .child(
+                    Progress::new(None).label("Busy").show_value().build(&k).key("indet-default"),
+                )
+                .child(ProgressCircle::new(0.25).label("Sync").build(&k).key("ring-def"))
+                .child(
+                    ProgressCircle::new(0.5)
+                        .label("Eşitleme")
+                        .value_text("%50")
+                        .build(&k)
+                        .key("ring-tr"),
+                )
+        }
+
+        let mut rt = Runtime::new((), view, (280.0, 240.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let tree = rt.accessibility_json();
+
+        // Default Progress keeps "{}%" in both visible text and a11y value.
+        assert_eq!(text_at(&rt, "def/header/value").as_deref(), Some("50%"));
+        let def = find_a11y(&tree, "def").expect("def node");
+        assert_eq!(def["value"], "50%");
+        assert_eq!(def["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+
+        // Custom value_text overrides both visible show_value text and a11y value.
+        assert_eq!(text_at(&rt, "tr/header/value").as_deref(), Some("%50"));
+        let tr = find_a11y(&tree, "tr").expect("tr node");
+        assert_eq!(tr["value"], "%50");
+        assert_eq!(tr["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+
+        // Without show_value(), value_text updates a11y without inserting a visible value label.
+        assert_eq!(text_at(&rt, "a11y-only/header/value"), None);
+        let a11y_only = find_a11y(&tree, "a11y-only").expect("a11y-only node");
+        assert_eq!(a11y_only["value"], "%50");
+        assert_eq!(a11y_only["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
+
+        // Indeterminate Progress supports custom value_text without emitting numeric range.
+        assert_eq!(text_at(&rt, "indet-text/header/value").as_deref(), Some("3 / 5"));
+        let indet_text = find_a11y(&tree, "indet-text").expect("indet-text node");
+        assert_eq!(indet_text["value"], "3 / 5");
+        assert!(indet_text["range"].is_null());
+
+        // Indeterminate Progress without value_text keeps empty value and range.
+        assert_eq!(text_at(&rt, "indet-default/header/value"), None);
+        let indet_def = find_a11y(&tree, "indet-default").expect("indet-default node");
+        assert!(indet_def["value"].is_null());
+        assert!(indet_def["range"].is_null());
+
+        // ProgressCircle defaults to "{}%" and accepts custom value_text matching Slider.
+        let ring_def = find_a11y(&tree, "ring-def").expect("ring-def node");
+        assert_eq!(ring_def["value"], "25%");
+        assert_eq!(ring_def["range"], serde_json::json!([0.25, 0.0, 1.0, null]));
+
+        let ring_tr = find_a11y(&tree, "ring-tr").expect("ring-tr node");
+        assert_eq!(ring_tr["value"], "%50");
+        assert_eq!(ring_tr["range"], serde_json::json!([0.5, 0.0, 1.0, null]));
     }
 }

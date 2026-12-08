@@ -18,10 +18,15 @@ use crate::error::MermaidError;
 use crate::layout::steady;
 use crate::{DiagramStyle, Hover, try_scene};
 
+static SCENES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.mermaid.scenes");
+
 /// Scenes kept at most.
-pub(crate) const CACHE_LEN: usize = 32;
+pub(crate) const CACHE_LEN: usize = 24;
 /// Estimated bytes of scenes kept, unless one scene alone is larger.
-pub(crate) const CACHE_BYTES: usize = 8 << 20;
+pub(crate) const CACHE_BYTES: usize = 4 << 20;
+/// Commits an unused scene stays cached during sustained drawing before active eviction once
+/// retained scenes exceed half of [`CACHE_BYTES`].
+const STALE_COMMITS: u64 = 2048;
 
 /// What a scene is kept by.
 #[derive(Clone, Copy)]
@@ -110,17 +115,33 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Cache {
     entries: Vec<Entry>,
     bytes: usize,
     clock: u64,
+    gauge: procwatch::Lease,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            clock: 0,
+            gauge: procwatch::Lease::empty(&SCENES_GAUGE),
+        }
+    }
 }
 
 impl Cache {
     fn new() -> Self {
         rune::register_thread_rest_hook(rest_scenes);
         Cache::default()
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.bytes);
     }
 
     /// The scene kept for `k`, marked as just used.
@@ -139,8 +160,13 @@ impl Cache {
 
     /// Keeps `built` for `k`, estimated at `bytes`, making room for it.
     pub(crate) fn insert_sized(&mut self, k: &Lookup<'_>, built: Built, bytes: usize) {
+        let now = rune::commit_generation();
         self.entries.retain(|e| !e.superseded_by(k));
         self.recount();
+        if now > 0 && self.bytes > CACHE_BYTES / 2 {
+            self.entries.retain(|e| e.commit == 0 || now.saturating_sub(e.commit) <= STALE_COMMITS);
+            self.recount();
+        }
         while !self.entries.is_empty() && (self.entries.len() >= CACHE_LEN || self.bytes + bytes > CACHE_BYTES) {
             let oldest = self.entries.iter().enumerate().min_by_key(|(_, e)| e.used).map(|(i, _)| i);
             if let Some(i) = oldest {
@@ -160,8 +186,9 @@ impl Cache {
             built,
             bytes,
             used: self.clock,
-            commit: rune::commit_generation(),
+            commit: now,
         });
+        self.sync_gauge();
     }
 
     #[cfg(test)]
@@ -190,6 +217,7 @@ impl Cache {
 
     fn recount(&mut self) {
         self.bytes = self.entries.iter().map(|e| e.bytes).sum();
+        self.sync_gauge();
     }
 }
 

@@ -1,7 +1,8 @@
 //! Redrawing part of a frame: the renderer keeps the window's last frame in a texture of its own
 //! (`Retained`), redraws only the rectangles that changed into it, and copies it to the
 //! drawable (or blits it with a fullscreen triangle without filtering or blending when the
-//! drawable lacks `COPY_DST`, such as WebGL2). wgpu treats a drawable as holding nothing when
+//! drawable lacks `COPY_DST`, such as WebGL2, or on Metal to avoid the AGX blit-encoder pool).
+//! wgpu treats a drawable as holding nothing when
 //! it's acquired (a `LoadOp::Load` into it loads zeros), so the frame can't be drawn over the
 //! drawable itself; the copy or blit costs the GPU a few hundred microseconds where the whole
 //! frame's raster costs milliseconds.
@@ -14,14 +15,20 @@
 //! (`ActivePass::borrowed_within`), so what lands there is exactly what a whole frame draws there.
 
 mod cull;
-use cull::{Cull, cull_runs, cycle_cull, units};
+mod hazards;
+mod restore;
+use cull::{Cull, CullScratch, Runs, cycle_cull, rect_to_u32, u32_rect_to_i32};
+use hazards::{HazardScratch, RetainedHazards};
+pub(super) use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
 #[cfg(not(target_arch = "wasm32"))]
-use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, patched_bounds};
+pub(crate) use restore::restore_via_copy;
+#[cfg(not(target_arch = "wasm32"))]
+use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, patched_bounds, units};
 
 use super::*;
 
 /// Rectangles a frame redraws at most.
-pub(crate) const MAX_RECTS: usize = 4;
+pub(crate) const MAX_RECTS: usize = 8;
 
 /// Fullscreen exact-texel blit shader used when the presentation drawable lacks `COPY_DST`
 /// (for example WebGL2 canvas targets): copies every texel via `textureLoad` with no filtering
@@ -74,7 +81,7 @@ pub(crate) enum KeptDraw {
 /// What the armed rectangles came to.
 pub(crate) type Drawn = Result<KeptDraw, &'static str>;
 
-/// Cached fullscreen blit pipeline for targets without `COPY_DST`.
+/// Cached fullscreen blit pipeline for targets without `COPY_DST` or preferring render-pass blit.
 struct Blit {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -167,6 +174,7 @@ pub(super) struct Retained {
     view_format: wgpu::TextureFormat,
     blit_bind: Option<wgpu::BindGroup>,
     current: bool,
+    hazards: RetainedHazards,
 }
 
 /// Target metadata shared by partial-frame arming helpers.
@@ -180,7 +188,6 @@ struct DamageTarget {
 
 type PaintKey = (u64, (u32, u32));
 type PaintCache<T> = Option<(PaintKey, T)>;
-
 /// The renderer's side of a partial frame.
 #[derive(Default)]
 pub(super) struct DamageState {
@@ -190,16 +197,22 @@ pub(super) struct DamageState {
     armed: Vec<[u32; 4]>,
     /// For each armed rectangle, the instances whose quads reach it (`arm_cycle`), when only
     /// those are drawn there; `None` or empty: every instance is.
-    runs: Option<std::sync::Arc<Vec<Vec<std::ops::Range<u32>>>>>,
+    runs: Option<std::sync::Arc<Runs>>,
+    /// Reusable unit/run buffers for `arm_damage_culled` and `arm_loop`.
+    scratch: CullScratch,
+    /// Reusable per-frame `BackdropBlur` hazard and prefix-comparison scratch.
+    hazard_scratch: HazardScratch,
     /// The paint and target size `arm_cycle` last found its rectangles and runs for, and them.
     cycle: PaintCache<Result<std::sync::Arc<Cull>, &'static str>>,
     /// The paint and target size `arm_loop` last found the units of, and them.
     #[cfg(not(target_arch = "wasm32"))]
     loop_units: PaintCache<Result<std::sync::Arc<Units>, &'static str>>,
-    /// Whether a run of the armed rectangles holds a layer's scope.
     layers_reached: bool,
+    loop_armed: bool,
+    use_copy: bool,
     clear: [f32; 4],
     drawn: Option<Drawn>,
+    last_restore: restore::RestoreRecord,
     /// The armed rectangles are a loop-only frame's (`arm_loop`), for `RUNE_LOOP_CHECK=2`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) looped: bool,
@@ -222,7 +235,10 @@ impl DamageState {
     fn clear_retained(&mut self) {
         (self.retained, self.runs, self.drawn, self.cycle) = (None, None, None, None);
         self.armed.clear();
-        (self.layers_reached, self.slots) = (false, Slots::Off);
+        self.armed.shrink_to_fit();
+        self.scratch.clear_and_shrink();
+        self.hazard_scratch.clear_and_shrink();
+        (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) = (false, false, Slots::Off, false, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
         { (self.loop_units, self.pixel, self.looped, self.present_baseline) = (None, None, false, PresentBaseline::Stale); }
     }
@@ -233,11 +249,10 @@ impl DamageState {
 fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_, DamageState> {
     damage.lock().unwrap_or_else(|poisoned| {
         let mut d = poisoned.into_inner();
-        if let Some(r) = d.retained.as_mut() { r.current = false; }
-        d.armed.clear();
+        if let Some(r) = d.retained.as_mut() { r.current = false; r.hazards.clear(); }
+        d.armed.clear(); d.hazard_scratch.reset_armed();
         d.runs = None;
-        d.layers_reached = false;
-        d.drawn = None;
+        (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
         { d.present_baseline = PresentBaseline::Stale; }
         damage.clear_poison();
@@ -265,7 +280,7 @@ impl Renderer {
     /// Drops the retained full-window damage texture while unseen (`give_back(true)`, `clear_for_park`).
     /// Keeps blit/clear pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn release_damage_retained(&mut self) {
+    pub(crate) fn release_damage_retained(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         d.clear_retained();
     }
@@ -288,12 +303,12 @@ impl Renderer {
         let DamageTarget { clear, size, format, copy_dst } = target;
         let mut d = lock(&self.damage);
         if !supports_clear(clear) {
-            d.armed.clear();
+            d.armed.clear(); d.loop_armed = false;
             d.drawn = Some(Err("clear"));
             return;
         }
         if size.0 == 0 || size.1 == 0 {
-            d.armed.clear();
+            d.armed.clear(); d.loop_armed = false;
             d.drawn = Some(Err("size"));
             return;
         }
@@ -332,19 +347,18 @@ impl Renderer {
                 ..Default::default()
             });
             let blit_bind = needs_blit.then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
-            d.retained = Some(Retained { texture, view, view_format: self.format, blit_bind, current: false });
+            d.retained = Some(Retained { texture, view, view_format: self.format, blit_bind, current: false, hazards: RetainedHazards::default() });
         }
         if !clear_transparent {
-            let fills: Vec<Instance> = rects.iter().take(MAX_RECTS).map(|&[x, y, w, h]| Instance {
-                rect: [x as f32, y as f32, w as f32, h as f32],
-                radii: [0.0; 4],
-                fill: clear,
-                border: [0.0; 4],
-                params: [0.0; 4],
-                uv: [0.0; 4],
-                clip: [x as f32, y as f32, (x + w) as f32, (y + h) as f32],
-                fade: [0; 4],
-            }).collect();
+            let fill_count = rects.len().min(MAX_RECTS);
+            let mut fills: [Instance; MAX_RECTS] = [bytemuck::Zeroable::zeroed(); MAX_RECTS];
+            for (dst, &[x, y, w, h]) in fills[..fill_count].iter_mut().zip(rects) {
+                *dst = Instance {
+                    rect: [x as f32, y as f32, w as f32, h as f32],
+                    radii: [0.0; 4], fill: clear, border: [0.0; 4], params: [0.0; 4], uv: [0.0; 4],
+                    clip: [x as f32, y as f32, (x + w) as f32, (y + h) as f32], fade: [0; 4],
+                };
+            }
             let quads = self.clear_quad.get_or_init(|| device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("damage clear"),
                 size: (std::mem::size_of::<Instance>() * MAX_RECTS) as u64,
@@ -352,12 +366,13 @@ impl Renderer {
                 mapped_at_creation: false,
             }));
             // Through the renderer's staging, as a layer's quad: `Queue::write_buffer` makes a buffer each call.
-            if !fills.is_empty() { self.uploads.staging(device, queue).write_buffer(quads, 0, bytemuck::cast_slice(&fills)); }
+            if fill_count > 0 { self.uploads.staging(device, queue).write_buffer(quads, 0, bytemuck::cast_slice(&fills[..fill_count])); }
         }
-        d.armed = rects.iter().take(MAX_RECTS).copied().collect();
-        d.runs = None;
-        d.layers_reached = false;
-        d.clear = clear;
+        d.armed.clear(); d.hazard_scratch.reset_armed();
+        d.armed.extend(rects.iter().take(MAX_RECTS).copied());
+        let old_runs = d.runs.take();
+        d.scratch.stash_runs(old_runs);
+        (d.layers_reached, d.loop_armed, d.use_copy, d.clear, d.last_restore) = (false, false, copy_dst, clear, Default::default());
         d.drawn = Some(Err("drawn by the compositor"));
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.begin_frame();
@@ -383,26 +398,22 @@ impl Renderer {
             self.arm_damage_target(device, queue, rects, target);
             return;
         }
-        let i32_rects: Vec<[i32; 4]> = rects
-            .iter()
-            .take(MAX_RECTS)
-            .map(|&[x, y, w, h]| {
-                let x0 = x.min(i32::MAX as u32) as i32;
-                let y0 = y.min(i32::MAX as u32) as i32;
-                let x1 = x.saturating_add(w).min(i32::MAX as u32) as i32;
-                let y1 = y.saturating_add(h).min(i32::MAX as u32) as i32;
-                [x0, y0, x1, y1]
-            })
-            .collect();
-        if let Ok(u) = units(instances, size) {
-            let (draw, runs, layers) = cull_runs(instances, &u, &i32_rects, &[]);
-            self.arm_damage_target(device, queue, &draw, target);
-            let mut d = lock(&self.damage);
-            d.runs = Some(runs);
-            d.layers_reached = layers;
-        } else {
-            self.arm_damage_target(device, queue, rects, target);
+        let rect_count = rects.len().min(MAX_RECTS);
+        let (mut i32_rects, mut draw) = ([[0i32; 4]; MAX_RECTS], [[0u32; 4]; MAX_RECTS]);
+        for (k, &rect) in rects.iter().take(rect_count).enumerate() {
+            let r = u32_rect_to_i32(rect);
+            (i32_rects[k], draw[k]) = (r, rect_to_u32(&r));
         }
+        let culled = {
+            let mut guard = lock(&self.damage);
+            let d = &mut *guard;
+            d.scratch.cull_instances(&mut d.runs, instances, size, &i32_rects[..rect_count])
+        };
+        let armed_rects = if culled.is_some() { &draw[..rect_count] } else { rects };
+        self.arm_damage_target(device, queue, armed_rects, target);
+        let mut d = lock(&self.damage);
+        if let Some((runs, layers)) = culled { (d.runs, d.layers_reached) = (Some(runs), layers); }
+        d.record_armed_prefix(instances);
     }
 
     fn cached_by_paint<T: Clone>(
@@ -431,8 +442,7 @@ impl Renderer {
         let (draw, runs, layers) = cull.borrow();
         self.arm_damage_target(device, queue, draw, target);
         let mut d = lock(&self.damage);
-        d.runs = Some(std::sync::Arc::clone(runs));
-        d.layers_reached = *layers;
+        (d.runs, d.layers_reached, d.loop_armed) = (Some(std::sync::Arc::clone(runs)), *layers, true);
         Ok(out)
     }
 
@@ -446,10 +456,13 @@ impl Renderer {
         self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
             if slots.is_empty() { return Err("no slots"); }
             let compositor = this.armed_for_compositor();
-            this.redraws_in_place(compositor)?;
+            this.check_cycle_slots(compositor, slots, instances)?;
             let cull = this.cached_by_paint((paint, size), |d| &mut d.cycle, || cycle_cull(instances, slots, size).map(std::sync::Arc::new))?;
+            this.check_u32_rects_in_place(compositor, &cull.0, size, hazards::min_slot(slots))?;
             Ok((cull, ()))
-        })
+        })?;
+        lock(&self.damage).record_armed_prefix(instances);
+        Ok(())
     }
 
     /// A window's loop-only frame (`Runtime::loop_step`): only the instances at `patched`
@@ -460,26 +473,40 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn arm_loop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, paint: u64, instances: &[Instance], patched: &[u32], clear: [f32; 4], size: (u32, u32), format: wgpu::TextureFormat, copy_dst: bool) -> Result<Vec<[i32; 4]>, &'static str> {
-        let rects = self.arm_culled(device, queue, DamageTarget { clear, size, format, copy_dst }, |this| {
-            let compositor = this.armed_for_compositor();
-            this.redraws_in_place(compositor)?;
-            let held = this.held_instances(paint, instances.len()).ok_or("buffer")?;
-            // Only what differs from what the buffer holds, which is what the last frame drew (a
-            // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
-            // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
-            let patched: Vec<u32> = patched.iter().copied()
-                .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize]))
-                .collect();
-            let (w, h) = (size.0 as i32, size.1 as i32);
-            let mut rects = gather_bounds(
-                patched.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
-                size,
-            );
-            // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
-            if rects.is_empty() { rects.push([0, 0, 1, 1]); }
-            let units = this.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
-            Ok((cull_runs(instances, &units, &rects, &patched), rects))
-        })?;
+        let target = DamageTarget { clear, size, format, copy_dst };
+        if !supports_clear(clear) { return Err("clear"); }
+        let compositor = self.armed_for_compositor();
+        self.non_spatial_in_place(compositor)?;
+        let held = self.held_instances(paint, instances.len()).ok_or("buffer")?;
+        // Only what differs from what the buffer holds, which is what the last frame drew (a
+        // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
+        // steps, while the shine drives frames, aren't redrawn; a dot a missed frame stepped is.
+        let patched: Vec<u32> = patched.iter().copied()
+            .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize]))
+            .collect();
+        if patched.iter().any(|&i| { let (a, b) = (&held[i as usize], &instances[i as usize]); a.rect != b.rect || a.clip != b.clip }) {
+            lock(&self.damage).loop_units = None;
+        }
+        hazards::check_patched_slots(&patched, instances, Some(held), &self.layers.hazards)?;
+        let (w, h) = (size.0 as i32, size.1 as i32);
+        let mut rects = gather_bounds(
+            patched.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
+            size,
+        );
+        // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
+        if rects.is_empty() { rects.push([0, 0, 1, 1]); }
+        let rect_count = rects.len().min(MAX_RECTS);
+        self.check_i32_rects_in_place(compositor, &rects[..rect_count], size, Some(hazards::min_slot(&patched).unwrap_or(usize::MAX)))?;
+        let units = self.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
+        let mut draw = [[0u32; 4]; MAX_RECTS];
+        for (dst, r) in draw[..rect_count].iter_mut().zip(&rects) { *dst = rect_to_u32(r); }
+        let (runs, layers) = {
+            let mut guard = lock(&self.damage);
+            let d = &mut *guard;
+            d.scratch.cull_into(&mut d.runs, instances, &units, &rects[..rect_count], &patched)
+        };
+        self.arm_damage_target(device, queue, &draw[..rect_count], target);
+        { let mut d = lock(&self.damage); (d.runs, d.layers_reached, d.loop_armed) = (Some(runs), layers, true); d.record_armed_prefix(instances); }
         if super::pixel_check::on() { self.pixel_check_arm(device, size, format); }
         Ok(rects)
     }
@@ -488,14 +515,14 @@ impl Renderer {
     /// what it draws there: `prepare` leaves the layers as the last frame planned and drew them.
     pub(super) fn cycle_leaves_layers(&self) -> bool {
         let d = lock(&self.damage);
-        !d.armed.is_empty() && d.runs.as_ref().is_some_and(|r| !r.is_empty()) && !d.layers_reached && d.retained.as_ref().is_some_and(|r| r.current)
+        d.loop_armed && !d.armed.is_empty() && d.runs.as_ref().is_some_and(|r| !r.is_empty()) && !d.layers_reached && d.retained.as_ref().is_some_and(|r| r.current)
     }
 
     /// After every frame: whether it redrew only the armed rectangles, or why not. A frame that
     /// drew any other way leaves the kept frame behind.
     pub(crate) fn damage_drawn(&self) -> Drawn {
         let mut d = lock(&self.damage);
-        d.armed.clear();
+        d.armed.clear(); d.loop_armed = false; d.hazard_scratch.reset_armed();
         #[cfg(not(target_arch = "wasm32"))]
         let stale = {
             d.looped = false;
@@ -511,10 +538,10 @@ impl Renderer {
         };
         let slots = std::mem::replace(&mut d.slots, Slots::Off);
         let drawn = d.drawn.take().unwrap_or(Err("not armed"));
-        if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; }
+        if drawn.is_err() && let Some(r) = d.retained.as_mut() { r.current = false; r.hazards.clear(); }
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.finish_frame(
-            drawn.is_ok(),
+            drawn.is_ok() && self.in_place_besides_effects().is_ok(),
             drawn == Err("effect") && slots != Slots::Off && self.in_place_besides_effects().is_ok(),
         );
         #[cfg(target_arch = "wasm32")]
@@ -605,7 +632,7 @@ impl Renderer {
         let looped = std::mem::take(&mut d.looped);
         if d.armed.is_empty() { return false; }
         if !supports_clear(d.clear) {
-            d.armed.clear();
+            d.armed.clear(); d.loop_armed = false;
             d.drawn = Some(Err("clear"));
             return false;
         }
@@ -618,17 +645,22 @@ impl Renderer {
         if slots && d.retained.as_ref().is_some_and(|k| (dst.width(), dst.height()) == (k.texture.width(), k.texture.height())) {
             d.present_baseline.mark_hooked();
         }
-        if let Err(why) = self.redraws_in_place(slots && d.slots == Slots::Unchanged) {
+        if let Err(why) = self.check_armed_in_place(d, slots && d.slots == Slots::Unchanged, dst) {
             d.drawn = Some(Err(why));
             return false;
         }
-        let rects = std::mem::take(&mut d.armed);
+        let rect_count = d.armed.len().min(MAX_RECTS);
+        let mut rects_buf = [[0u32; 4]; MAX_RECTS];
+        rects_buf[..rect_count].copy_from_slice(&d.armed[..rect_count]);
+        d.armed.clear(); d.loop_armed = false;
+        let rects = &rects_buf[..rect_count];
         let runs = d.runs.take();
         let layers_reached = d.layers_reached;
         let clear = d.clear;
         let clear_transparent = clear == [0.0; 4];
         let clear_pipeline = if clear_transparent {
             let Some(clear) = d.clear_transparent.as_ref().filter(|c| c.format == self.format) else {
+                d.scratch.stash_runs(runs);
                 d.drawn = Some(Err("clear"));
                 return false;
             };
@@ -636,12 +668,13 @@ impl Renderer {
         } else {
             None
         };
-        let can_copy = dst.usage().contains(wgpu::TextureUsages::COPY_DST)
+        let can_copy = d.use_copy && dst.usage().contains(wgpu::TextureUsages::COPY_DST)
             && d.retained.as_ref().is_some_and(|k| k.texture.usage().contains(wgpu::TextureUsages::COPY_SRC));
         let can_blit = !can_copy
             && d.blit.as_ref().is_some_and(|b| b.format == self.format)
             && d.retained.as_ref().is_some_and(|k| k.blit_bind.is_some());
         if !can_copy && !can_blit {
+            d.scratch.stash_runs(runs);
             d.drawn = Some(Err("no copy or blit"));
             return false;
         }
@@ -649,11 +682,12 @@ impl Renderer {
         let quads = if clear_transparent {
             None
         } else {
-            let Some(quads) = self.clear_quad.get() else { return false };
+            let Some(quads) = self.clear_quad.get() else { d.scratch.stash_runs(runs); return false };
             Some(quads)
         };
-        let Some(kept) = d.retained.as_mut() else { return false };
+        let Some(kept) = d.retained.as_mut() else { d.scratch.stash_runs(runs); return false };
         if (dst.width(), dst.height()) != (kept.texture.width(), kept.texture.height()) {
+            d.scratch.stash_runs(runs);
             d.drawn = Some(Err("size"));
             return false;
         }
@@ -727,7 +761,7 @@ impl Renderer {
         }
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept_texture, clear, &rects, slots.then_some(&mut *hook)); }
+        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept_texture, clear, rects, slots.then_some(&mut *hook)); }
         if can_copy {
             let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
             encoder.copy_texture_to_texture(kept_texture.as_image_copy(), dst.as_image_copy(), whole);
@@ -756,8 +790,10 @@ impl Renderer {
         }
         let mut d = lock(&self.damage);
         if let Some(k) = d.retained.as_mut() { k.current = true; }
+        d.scratch.stash_runs(runs);
         #[cfg(not(target_arch = "wasm32"))]
         if pixel.is_some() { d.pixel = pixel; }
+        d.last_restore.record(can_copy);
         d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
         true
     }

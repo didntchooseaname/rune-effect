@@ -38,6 +38,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
+    /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
+    pub(in crate::window) copy_src: super::MetalCopySrc,
     /// Whether the GPU or the CPU renderer draws this window's frames (`window::macos`).
     pub(in crate::window) mode: crate::window::macos::SurfaceMode,
     /// Forgets the window's traffic-light spot.
@@ -114,6 +116,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
     /// Paces sub-frame `poll` wakes onto the display's refresh grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
+    /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
+    pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
     /// `App::float_on_open`: holds fixed size limits until the first paint after the first
     /// frame's compositor callback (`chrome::float_on_open`).
     pub(in crate::window) float_on_open: crate::window::chrome::float_on_open::State,
@@ -122,6 +126,19 @@ pub(in crate::window) struct Native {
     pub(in crate::window) own_frame: bool,
     /// Last `titlebar::linux::desktop_layout_generation()` synced into this window's caption.
     pub(in crate::window) desktop_layout_gen: std::cell::Cell<u64>,
+    /// X11: keeps a replacement window created for runtime transparency switching unmapped until
+    /// its first frame lands (or `deadline` passes) so no blank frame flashes on screen.
+    #[cfg(x11)]
+    pub(in crate::window) x11_pending_show: std::cell::Cell<Option<X11PendingShow>>,
+}
+
+/// Deferred X11 map state applied once a recreated window's first frame presents.
+#[cfg(x11)]
+#[derive(Clone, Copy)]
+pub(in crate::window) struct X11PendingShow {
+    pub(in crate::window) open_as: crate::windows::OpenAs,
+    pub(in crate::window) focus: bool,
+    pub(in crate::window) deadline: crate::time::Instant,
 }
 
 #[cfg(target_os = "windows")]
@@ -146,6 +163,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) dxgi_present: crate::window::win32::present_time::DxgiPresentTracker,
     /// Paces sub-frame `poll` wakes onto the display's vblank grid (`poll_pace`).
     pub(in crate::window) poll_pace: crate::window::poll_pace::PollPace,
+    /// Enforces opt-in `App::ambient_fps` and `App::unfocused_fps` redraw caps (`frame_cap`).
+    pub(in crate::window) frame_cap: std::cell::Cell<crate::window::frame_cap::FrameCap>,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain. Declared before
     /// `mode` so `DesktopWindowTarget` closes before `Handover` drops.
     #[cfg(feature = "windows-system-material")]

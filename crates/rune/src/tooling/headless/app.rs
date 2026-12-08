@@ -19,9 +19,14 @@ pub(super) trait HeadlessApp {
     fn run_power(&mut self, event: crate::PowerEvent);
     fn run_close_request(&mut self) -> crate::CloseResponse;
     fn run_on_close(&mut self);
+    fn run_on_quit(&mut self);
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration>;
+    fn keep_visible_during_quit_cleanup(&self) -> bool;
+    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup);
     fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse;
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
+    fn run_service(&mut self, message: &str, input: &crate::ServiceInput);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
     fn has_updates(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
@@ -74,6 +79,9 @@ impl dyn HeadlessApp + '_ {
     pub(super) fn cancel_shares(&mut self) {
         self.driver(|rt, app| rt.cancel_shares(app));
     }
+    pub(super) fn cancel_user_presence(&mut self) {
+        self.driver(|rt, app| rt.cancel_user_presence(app));
+    }
 }
 
 pub(super) struct TypedHeadlessApp<S: 'static> {
@@ -86,10 +94,13 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
+    pub(super) on_quit_cleanup: Option<crate::app::QuitCleanupHook<S>>,
+    pub(super) keep_visible_during_quit_cleanup: bool,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(super) on_power: Option<crate::power::OnPower<S>>,
     pub(super) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(super) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
+    pub(super) on_services: crate::app::service::ServiceHandlers<S>,
     #[allow(clippy::type_complexity)]
     pub(super) settle_ready: Option<(std::time::Duration, Box<dyn FnMut(&S) -> bool>)>,
 }
@@ -123,6 +134,24 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn run_on_close(&mut self) {
         if let Some(f) = self.on_close { self.rt.update(f); }
     }
+    fn run_on_quit(&mut self) {
+        if let Some(f) = self.on_quit { self.rt.update(f); }
+    }
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> {
+        self.on_quit_cleanup.map(|h| h.timeout)
+    }
+    fn keep_visible_during_quit_cleanup(&self) -> bool {
+        self.keep_visible_during_quit_cleanup
+    }
+    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) {
+        let Some(hook) = self.on_quit_cleanup.take() else { return; };
+        let mut token = Some(cleanup);
+        self.rt.update(|s, tx| {
+            if let Some(cleanup) = token.take() {
+                (hook.f)(s, cleanup, tx);
+            }
+        });
+    }
     fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse {
         let decision = crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
             match self.on_quit_request {
@@ -147,6 +176,11 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]) {
         if paths.is_empty() { return; }
         if let Some(f) = self.on_open_files { self.rt.update(|s, tx| f(s, paths, tx)); }
+    }
+    fn run_service(&mut self, message: &str, input: &crate::ServiceInput) {
+        if !self.on_services.has(message) { return; }
+        let on_services = &mut self.on_services;
+        self.rt.update(|s, tx| on_services.dispatch(message, s, input, tx));
     }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) {
         for f in self.shared.take_updates() {

@@ -42,6 +42,8 @@ pub(crate) struct Job<'a> {
     /// A subpixel mask (`FontSmoothing::ClearType`): ClearType's three coverages a pixel, each
     /// through Skia's gamma, rather than their average.
     pub lcd: bool,
+    /// When `lcd` is true, swap the outer red and blue subpixel coverages for a BGR panel.
+    pub bgr: bool,
 }
 
 /// Fields drop in order: the faces and sources, whose files the loader serves, before the loader
@@ -124,6 +126,10 @@ impl DirectWrite {
                         self.scratch[i] = ((rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) / 3) as u8;
                     }
                     self.scratch.truncate((w * h) as usize);
+                } else if job.bgr {
+                    // DirectWrite `CLEARTYPE_3x1` emits spatial left-to-right coverages; swap outer
+                    // R/B channels so the shared RGB `lcd_mask` shader drives BGR panels accurately.
+                    crate::raster::subpixel::swap_lcd_bgr(&mut self.scratch);
                 }
                 Ok((bounds, w, h))
             })
@@ -165,6 +171,13 @@ impl DirectWrite {
             unsafe { source.resource.CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &axes).ok()?.cast().ok() }
         });
         Some((face.clone()?, mode, em))
+    }
+
+    pub(crate) fn trim(&mut self) {
+        self.scratch.clear();
+        if self.scratch.capacity() > 4096 {
+            self.scratch.shrink_to(4096);
+        }
     }
 
     fn source(&self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {

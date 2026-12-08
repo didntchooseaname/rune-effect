@@ -97,20 +97,26 @@ impl VirtualList {
             .and_then(|o| self.first_visible(o, |_| true))
             .filter(|(_, top)| offset.is_some_and(|o| *top < o + self.viewport));
         let held = offset.is_none_or(|o| anchor.is_some() || self.any_visible_in_viewport(o, |_| true));
-        let sums_fresh =
-            !self.sums_stale.get() && self.sums.borrow().len() == self.row_heights.len() + 1;
+        let prev_len = self.keys.len();
+        let prev_rows = self.row_heights.len();
         let added = new.len();
+        let partial_grid_row = self.grid_cols > 0 && prev_len % self.grid_cols != 0;
+        let sums_fresh = !partial_grid_row
+            && !self.sums_stale.get()
+            && self.sums.borrow().len() == prev_rows + 1;
         let added_rows = if self.grid_cols > 0 {
-            (self.keys.len() + added).div_ceil(self.grid_cols).saturating_sub(self.row_heights.len())
+            (prev_len + added).div_ceil(self.grid_cols).saturating_sub(prev_rows)
         } else {
             added
         };
         let track_known = !self.known.is_empty();
+        let track_estimates = !self.estimates.is_empty();
         let track_no_anchor = !self.row_no_anchor.is_empty();
         self.places.reserve(added);
         self.keys.reserve(added);
         self.measured.reserve(added_rows);
         if track_known { self.known.reserve(added_rows); }
+        if track_estimates { self.estimates.reserve(added_rows); }
         if track_no_anchor { self.row_no_anchor.reserve(added); }
         self.born.reserve(added);
         self.row_heights.reserve(added_rows);
@@ -132,9 +138,17 @@ impl VirtualList {
             if track_no_anchor { self.row_no_anchor.push(false); }
             self.born.push(commit);
         }
+        if partial_grid_row {
+            let last_row = prev_rows - 1;
+            self.measured[last_row] = None;
+            self.row_heights[last_row] = self.fallback_height(last_row);
+            self.sums_stale.set(true);
+            self.heights_cache.clear_stamp();
+        }
         for _ in 0..added_rows {
             self.measured.push(None);
             if track_known { self.known.push(None); }
+            if track_estimates { self.estimates.push(None); }
             self.row_heights.push(self.estimate);
         }
         self.keys_fresh = true;
@@ -189,5 +203,40 @@ impl VirtualList {
     /// ([`VirtualList::locate`]).
     pub fn passed(&self) -> bool {
         self.passed
+    }
+
+    /// First anchor-eligible visible item's raw key and viewport-relative offset
+    /// (`self.top + row_start - scroll_offset`, negative when partially scrolled off the start
+    /// edge) for a viewport scrolled to `scroll_offset` along this list's axis.
+    ///
+    /// Stops once rows start at or past `scroll_offset + self.viewport` and skips
+    /// `El::no_scroll_anchor` rows, matching [`Self::first_visible`].
+    pub(crate) fn scroll_anchor(&self, scroll_offset: f64) -> Option<(String, f32)> {
+        if self.no_anchor || !scroll_offset.is_finite() || !(self.viewport > 0.0) {
+            return None;
+        }
+        let top = f64::from(self.top);
+        let list_offset = (scroll_offset - top).max(0.0);
+        let limit = scroll_offset + f64::from(self.viewport) - top;
+        if !(limit > list_offset) {
+            return None;
+        }
+        let pad = self.pad_start();
+        let sums = self.sums();
+        let rows = self.row_count();
+        let first_row = sums[1..].partition_point(|&s| f64::from(pad + (s - self.gap)) <= list_offset);
+        let cols = self.grid_cols.max(1);
+        for r in (first_row..rows).take_while(|&r| f64::from(pad + sums[r]) < limit) {
+            let lo = r * cols;
+            let hi = (lo + cols).min(self.keys.len());
+            if let Some(i) = (lo..hi).find(|&i| !self.is_row_no_anchor(i)) {
+                let row_start = pad + sums[r];
+                let rel = (top + f64::from(row_start) - scroll_offset) as f32;
+                if rel < self.viewport {
+                    return Some((self.keys[i].clone(), rel));
+                }
+            }
+        }
+        None
     }
 }

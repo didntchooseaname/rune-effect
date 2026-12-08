@@ -197,6 +197,26 @@ pub(in crate::runtime) struct InhCold {
     /// Vertical device-pixel phase in `[-0.5, 0.5)` (1/64 px grid) absorbed from reflow above
     /// stationary rows inside an ancestor scroll viewport (`scroll_drawn::SnapPhase`).
     pub(in crate::runtime) snap_phase: f32,
+    /// Exact unquantized vertical layout-reflow device-pixel phase paired with `snap_phase` on
+    /// the same integer wrap branch, cancelled before 1/64-px quantization in `paint_exact_rect`.
+    pub(in crate::runtime) snap_phase_exact: f64,
+    /// Whole device pixels wrapped out of `snap_phase_exact` so scaled snap layers ignore
+    /// compensated reflow integer shifts when deciding whether a layer moved.
+    pub(in crate::runtime) snap_shift_int: i64,
+    /// Compensated `f64` residual of `Inh::dy` across nested scroll viewports / spring `row_dy`.
+    pub(in crate::runtime) scroll_dy_err: f64,
+    /// Compensated `f64` residual of `Inh::rigid[1]` across nested scroll viewports / spring `row_dy`.
+    pub(in crate::runtime) scroll_rigid_err: f64,
+    /// Phase-compensated `f64` device-pixel vertical scale anchor for scaled subtrees in scroll.
+    pub(in crate::runtime) exact_anchor_y: f64,
+    /// Phase-compensated `f64` device-pixel mapped vertical scale anchor matching `exact_anchor_y`.
+    pub(in crate::runtime) exact_anchor_to_y: f64,
+    /// True when `exact_anchor_y` / `exact_anchor_to_y` hold a scaled ancestor's pivot in scroll.
+    pub(in crate::runtime) has_exact_anchor: bool,
+    /// True inside an ancestor scroll viewport until reset by a stuck vertical header, anchored
+    /// overlay, or `paint_contained_self`. Keeps unreflowed controls on the same `f64` single-round
+    /// grid as reflowed subtrees.
+    pub(in crate::runtime) in_scroll: bool,
     /// Nearest scaled snap layer above or here, as an index plus one (0: none).
     pub(in crate::runtime) snap_layer: u32,
     /// The parent's edges, for centring.
@@ -233,6 +253,14 @@ impl InhCold {
         snap_contain: [0.0; 2],
         snap_offset: [0.0; 2],
         snap_phase: 0.0,
+        snap_phase_exact: 0.0,
+        snap_shift_int: 0,
+        scroll_dy_err: 0.0,
+        scroll_rigid_err: 0.0,
+        exact_anchor_y: 0.0,
+        exact_anchor_to_y: 0.0,
+        has_exact_anchor: false,
+        in_scroll: false,
         snap_layer: 0,
         snap_parent: None,
         growth_bottom: None,
@@ -250,13 +278,27 @@ impl InhCold {
     /// `El::paint_contained_self` at this element's window-point origin `o`: establishes a fresh
     /// containment root for the element itself and its subtree so a nested `El::paint_contained`
     /// cleanly replaces `o` without double-counting it.
+    /// Clears inherited vertical scroll-reflow snap phase and compensated residuals.
+    #[inline]
+    pub(in crate::runtime) fn clear_scroll_snap(&mut self) {
+        self.snap_phase = 0.0;
+        self.snap_phase_exact = 0.0;
+        self.snap_shift_int = 0;
+        self.scroll_dy_err = 0.0;
+        self.scroll_rigid_err = 0.0;
+        self.exact_anchor_y = 0.0;
+        self.exact_anchor_to_y = 0.0;
+        self.has_exact_anchor = false;
+        self.in_scroll = false;
+    }
+
     #[inline]
     pub(in crate::runtime) fn contain_self(&mut self, rigid: &mut [f32; 2], o: [f32; 2]) {
         *rigid = o;
         self.snap_steady = o;
         self.snap_contain = o;
         self.snap_offset = [0.0; 2];
-        self.snap_phase = 0.0;
+        self.clear_scroll_snap();
         self.snap_parent = None;
     }
 }
@@ -288,7 +330,13 @@ impl ScaleMotion {
             ScaleMotion::Live => 2.0f32.powf((sc.max(1e-4).log2() * 4.0).round() * 0.25),
             ScaleMotion::Moving => rest,
         };
-        if (1.0 / 16.0..=4.0).contains(&k) { k } else { 1.0 }
+        if self == ScaleMotion::Still {
+            if k.is_finite() && k > 0.0 { k.clamp(1.0 / 16.0, 8.0) } else { 1.0 }
+        } else if (1.0 / 16.0..=4.0).contains(&k) {
+            k
+        } else {
+            1.0
+        }
     }
 }
 
@@ -310,8 +358,6 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
     use std::hash::Hasher;
     let mut h = rune_motion::Fx::default();
     hash_f32s(&mut h, &[p.opacity, p.paint_opacity, p.hit_opacity, p.scale, p.group]);
-    hash_f32s(&mut h, &p.clip);
-    hash_f32s(&mut h, &p.paint_clip);
     h.write_u32(p.mark);
     h.write_u32(p.turn);
     h.write_u8(p.scale_motion as u8);
@@ -324,7 +370,12 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         for a in [c.fade, c.fade_origin, c.paint_fade, c.paint_fade_origin] {
             hash_f32s(&mut h, &a);
         }
-        h.write_u8(u8::from(c.group_hidden) | (u8::from(c.scale_lands_at_one) << 1));
+        h.write_u8(
+            u8::from(c.group_hidden)
+                | (u8::from(c.scale_lands_at_one) << 1)
+                | (u8::from(c.in_scroll) << 2)
+                | (u8::from(c.has_exact_anchor) << 3),
+        );
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
         hash_f32s(&mut h, &c.cover);
@@ -333,6 +384,10 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         hash_f32s(&mut h, &c.snap_contain);
         hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
+        for v in [c.snap_phase_exact, c.scroll_dy_err, c.scroll_rigid_err, c.exact_anchor_y, c.exact_anchor_to_y] {
+            h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
+        }
+        h.write_i64(c.snap_shift_int);
         match c.rounded {
             Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
             None => h.write_u8(0),
@@ -358,7 +413,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         }
     }
     let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip);
     (full, base)
 }
 

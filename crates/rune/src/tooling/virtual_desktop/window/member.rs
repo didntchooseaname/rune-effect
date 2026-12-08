@@ -38,6 +38,7 @@ impl Member for Window {
     fn radius(&self) -> f32 { self.radius }
     fn shadow(&self) -> bool { self.shadow }
     fn take_initial_gpu(&mut self) -> Option<Arc<Gpu>> { self.initial_gpu.take() }
+    fn take_frame_sink(&mut self) -> Option<Box<dyn crate::tooling::FrameSink>> { self.frame_sink.take() }
     fn features(&self) -> wgpu::Features { self.app.compositor_features() }
 
     fn start(&mut self, desktop: &VirtualDesktop) {
@@ -96,7 +97,7 @@ impl Member for Window {
                 #[cfg(not(target_arch = "wasm32"))]
                 WakeEvent::Level(_, on) => self.on_top = on,
                 #[cfg(not(target_arch = "wasm32"))]
-                WakeEvent::ColorScheme(_, scheme) => self.app.rt_mut().host.set_color_scheme(scheme),
+                WakeEvent::ColorScheme(_, scheme) => { self.app.rt_mut().set_color_scheme(scheme); }
                 WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
                 WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
                 WakeEvent::AspectRatio(_, ratio) => self.aspect_ratio = ratio,
@@ -129,6 +130,7 @@ impl Member for Window {
                 self.app.cancel_popups();
                 self.app.rt_mut().refuse_file_dialog("cannot open a file dialog while the window is hidden");
                 self.app.rt_mut().refuse_share("cannot open a share sheet while the window is hidden");
+                self.app.rt_mut().refuse_user_presence();
             }
             if self.app.rt().shell_request.is_none() && !self.app.rt().has_user_close_request() { break; }
         }
@@ -247,6 +249,8 @@ impl Member for Window {
     fn file_dialog_open(&self) -> bool { self.app.rt().file_dialog().is_some() }
     fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog(path) }
     fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog_files(paths) }
+    fn user_presence_open(&self) -> bool { self.app.rt().user_presence().is_some() }
+    fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError> { self.app.rt_mut().resolve_user_presence(result) }
 
     fn render(&mut self, gpu: &Gpu, slot: &Slot, px: (u32, u32), dt: f64, update_ms: f64, frame_start: Instant) -> Result<(), String> {
         let mut frame = DesktopFrame {

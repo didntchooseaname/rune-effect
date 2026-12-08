@@ -165,7 +165,30 @@ fn should_panic_on_mismatch(strict_check: bool, is_test: bool, env: Option<&str>
     strict_check || env == Some("1") || (is_test && env != Some("0"))
 }
 
+/// Previous paint frame's swapped hit and geometry slices kept by [`PaintKeep`].
+pub(super) struct PrevHitGeom<'a> {
+    pub(super) hits: &'a [(NodeId, [f32; 4])],
+    #[cfg(any(target_os = "windows", test))]
+    pub(super) help: &'a [(NodeId, [f32; 4], usize, Option<usize>)],
+    pub(super) drawn: &'a [[f32; 4]],
+    pub(super) drawn_scale: &'a [f32],
+    pub(super) inh: &'a [Inh],
+}
+
 impl PaintKeep {
+    /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
+    #[inline]
+    pub(super) fn prev_hit_geom(&self) -> PrevHitGeom<'_> {
+        PrevHitGeom {
+            hits: &self.hits,
+            #[cfg(any(target_os = "windows", test))]
+            help: &self.help,
+            drawn: &self.drawn,
+            drawn_scale: &self.drawn_scale,
+            inh: &self.inh,
+        }
+    }
+
     /// Debug builds: records a self-check mismatch, writes the diagnostic to stderr, and panics
     /// when strict mode is active. Cold path: healthy debug frames never call this, and release
     /// builds compile it out.
@@ -248,7 +271,7 @@ pub(super) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &[[f3
     h.write_u64(inh_base);
     bits(&mut h, &band);
     let base = h.finish();
-    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect);
+    let full = shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], c.group_rect, p.clip, p.paint_clip);
     (full, base)
 }
 
@@ -779,10 +802,18 @@ impl RuntimeCore {
         if now.glyphs[1] - now.glyphs[0] != was.glyphs[1] - was.glyphs[0] { differ.push("glyph count"); }
         if k.pages[range(now.pages)] != k.prev_pages[range(was.pages)] { differ.push("atlas pages"); }
         if k.images[range(now.images)] != k.prev_images[range(was.images)] { differ.push("held images"); }
-        if !differ.is_empty() {
+        if !differ.is_empty() && !self.held_images_raced(was.images, &differ) {
             let path = self.tree.nodes[r].path.as_str();
             self.paint.keep.record_mismatch(false, path, &differ);
         }
+    }
+
+    /// Whether a debug check mismatch is explained by a held image changing after `keep_or_paint`'s `can_hold`.
+    pub(super) fn held_images_raced(&self, was_images: [u32; 2], differ: &[&str]) -> bool {
+        let imgs = was_images[0] as usize..was_images[1] as usize;
+        !imgs.is_empty() && differ.contains(&"held images")
+            && differ.iter().all(|&d| matches!(d, "held images" | "instances" | "marks"))
+            && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h))
     }
 }
 
@@ -790,59 +821,14 @@ impl RuntimeCore {
 pub(super) mod cycle;
 #[path = "keep_scan.rs"]
 mod scan;
+#[path = "reclip.rs"]
+mod reclip;
 #[path = "shift.rs"]
 mod shift;
 #[path = "slide.rs"]
 mod slide;
-pub(in crate::runtime::paint) use scan::NodeImage;
+pub(in crate::runtime::paint) use scan::{NodeImage, rest_paint_state};
 pub(in crate::runtime) use shift::ShiftNode;
-
-impl PaintKeep {
-    /// Releases excess capacity in `PaintKeep`'s stale swap buffers and live record arrays at rest
-    /// while keeping the last paint's `recs`/`shift`/`pages` intact for the next paint.
-    pub(in crate::runtime) fn rest(&mut self, live_nodes: usize, live_inst: usize) {
-        use crate::runtime::rest::{shrink_clear, shrink_map, shrink_vec};
-        let nf = (live_nodes.saturating_mul(2)).max(64);
-        let inf = (live_inst.saturating_mul(2)).max(128);
-        shrink_vec(&mut self.recs, nf);
-        shrink_vec(&mut self.shift, nf);
-        shrink_vec(&mut self.pages, 64);
-        shrink_vec(&mut self.images, 64);
-        shrink_vec(&mut self.moved, 64);
-        shrink_clear(&mut self.prev, nf);
-        shrink_clear(&mut self.prev_shift, nf);
-        shrink_clear(&mut self.prev_pages, 64);
-        shrink_clear(&mut self.prev_images, 64);
-        shrink_clear(&mut self.instances, inf);
-        shrink_clear(&mut self.marks, inf);
-        shrink_clear(&mut self.hits, nf);
-        shrink_clear(&mut self.wheel, nf);
-        shrink_clear(&mut self.overlay, 32);
-        shrink_clear(&mut self.help, 32);
-        shrink_clear(&mut self.drop, 32);
-        shrink_clear(&mut self.drawn, nf);
-        shrink_clear(&mut self.drawn_scale, nf);
-        shrink_clear(&mut self.seen, nf);
-        shrink_clear(&mut self.inh, nf);
-        shrink_clear(&mut self.inh_cold, 32);
-        shrink_clear(&mut self.sticky_frame, 32);
-        shrink_clear(&mut self.moved_at, nf);
-        shrink_clear(&mut self.old, nf);
-        self.fits_stamp = None;
-        self.base_cache = None;
-        shrink_clear(&mut self.end, nf);
-        shrink_clear(&mut self.clean, nf);
-        shrink_clear(&mut self.fits, nf);
-        shrink_clear(&mut self.ranged, nf);
-        shrink_clear(&mut self.own_at, nf);
-        shrink_clear(&mut self.keep_at, nf);
-        shrink_clear(&mut self.open, 64);
-        self.by_id.clear();
-        shrink_map(&mut self.by_id, nf);
-        shrink_clear(&mut self.verify, nf);
-        shrink_clear(&mut self.verify_shift, nf);
-    }
-}
 
 /// `now` with room for as much as `was` holds room for.
 fn twin<T>(now: &mut Vec<T>, was: &Vec<T>) {
