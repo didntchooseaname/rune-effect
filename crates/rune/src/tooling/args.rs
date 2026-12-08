@@ -12,6 +12,8 @@ pub struct Args {
     pub scene: Option<String>,
     pub at: Option<f64>,
     pub size: Option<(f32, f32)>,
+    /// `--stage WxH`: playground stage size in points; sizes the window around its columns.
+    pub(crate) stage: Option<(f32, f32)>,
     pub scale: Option<f32>,
     pub theme: Option<String>,
     pub scroll_bars: Option<crate::ScrollBars>,
@@ -73,9 +75,10 @@ pub struct Args {
     pub(crate) crop_key: Option<String>,
     /// `--whole-window`: snapshots include the playground chrome; keyed crops search the whole window.
     pub(crate) whole_window: bool,
-    /// `--settle`: run up to 3 zero-dt passes at the `--snap`/`--tree` capture frame so layout
-    /// callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`, `on_drawn_layout`,
-    /// `drawn_rect_into`, `on_visible`) deliver and re-commit before capture.
+    /// `--settle`: run up to 3 zero-dt passes (and wait on `App::settle_ready` when installed)
+    /// before each captured `--snap`, `--tree`, `--video`, `--out`, `--strip`, or `--frames`
+    /// frame so layout callbacks (`on_layout`, `on_layout_tx`, `on_screen_layout`,
+    /// `on_drawn_layout`, `drawn_rect_into`, `on_visible`) and async updates settle before capture.
     pub(crate) settle: bool,
     /// `--html OUT.html`: write the scene as a static page (`tooling::html`).
     pub(crate) html: Option<PathBuf>,
@@ -94,6 +97,9 @@ pub struct Args {
     /// system's pointer events while it does (`window::host::window_script`). Tooling, like
     /// `--script`: only a command-line argument turns it on.
     pub(crate) window_script: Option<PathBuf>,
+    /// `--inspect-socket PATH`: experimental newline-delimited JSON-RPC 2.0 live inspector/input
+    /// socket for a real window (`tooling::inspect_socket`, Unix v1).
+    pub(crate) inspect_socket: Option<PathBuf>,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
     pub(crate) cpu_boot: Option<PathBuf>,
@@ -245,6 +251,7 @@ impl Args {
                     a.at = if a.at_mark.is_none() { Some(num_val(&v)?) } else { None };
                 }
                 Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Stage) => a.stage = Some(parse_stage(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Theme) => a.theme = Some(val(&mut i)?),
                 Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
@@ -297,6 +304,7 @@ impl Args {
                 Some(FlagId::Native) => a.native = true,
                 Some(FlagId::Realtime) => a.realtime = true,
                 Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
+                Some(FlagId::InspectSocket) => a.inspect_socket = Some(val(&mut i)?.into()),
                 Some(FlagId::TraceAll) => a.trace_all = true,
                 Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
@@ -337,10 +345,17 @@ impl Args {
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
+        if self.stage.is_some() && self.playground.is_none() { return Err("--stage needs --playground"); }
+        if self.stage.is_some() && self.size.is_some() { return Err("--stage conflicts with --size"); }
+        if self.stage.is_some_and(|(w, h)| !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0) {
+            return Err("--stage must be finite and above zero");
+        }
         let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some();
-        if self.crop_key.is_some() && !pixels { return Err("--crop KEY needs --snap, --video, --out or --strip"); }
-        if self.whole_window && !pixels { return Err("--whole-window needs --snap, --video, --out or --strip"); }
-        if self.stage_only && (self.playground.is_none() || !pixels) { return Err("--stage-only needs --playground and pixel output"); }
+        let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
+        let crop_target = pixels || frame_range;
+        if self.crop_key.is_some() && !crop_target { return Err("--crop KEY needs --snap, --video, --out, --strip or a frame range"); }
+        if self.whole_window && !crop_target { return Err("--whole-window needs --snap, --video, --out, --strip or a frame range"); }
+        if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
         if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
         if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
         if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
@@ -349,10 +364,13 @@ impl Args {
         if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
         if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some()) { return Err("clip capture flags require a headless run"); }
         if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some()) { return Err("keyed crop, idle stop, clip metadata and story listing require a single-window capture; drop --desktop"); }
-        if self.settle && self.snap.is_none() && self.tree.is_none() { return Err("--settle needs --snap or --tree"); }
+        let settle_target = pixels || self.tree.is_some() || self.frames.is_some();
+        if self.settle && !settle_target { return Err("--settle needs --snap, --tree, --video, --out, --strip or --frames"); }
         if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
         if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
         if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
+        if self.inspect_socket.is_some() && self.headless() { return Err("--inspect-socket inspects a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
         Ok(())
     }
 
@@ -386,7 +404,7 @@ impl Args {
 /// restart) takes the real pointer and keys instead of repeating them. Flags that isolate a run
 /// (`--harness-writes`, `--dirs-root`) or trace it stay. A program that restarts the app itself
 /// strips them with [`without_relaunch_drops`] rather than keeping its own list.
-pub const RELAUNCH_DROPS: &[&str] = &["--window-script"];
+pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
 
 /// `args` without each [`RELAUNCH_DROPS`] flag and its value, given as `--flag VALUE` or
 /// `--flag=VALUE`, wherever it stands (a bare `--` ends nothing, as Rune's parser reads it). Every
@@ -471,10 +489,19 @@ pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
     Ok(out)
 }
 
+fn parse_dimensions(flag: &str, v: &str) -> Result<(f32, f32), String> {
+    v.split_once('x').and_then(|(w, h)| Some((positive(w)?, positive(h)?)))
+        .ok_or_else(|| format!("{flag} is WxH, both above 0: {v}"))
+}
+
 /// `--size WxH`, in points.
 pub(crate) fn parse_size(v: &str) -> Result<(f32, f32), String> {
-    v.split_once('x').and_then(|(w, h)| Some((positive(w)?, positive(h)?)))
-        .ok_or_else(|| format!("--size is WxH, both above 0: {v}"))
+    parse_dimensions("--size", v)
+}
+
+/// `--stage WxH`, in points.
+pub(crate) fn parse_stage(v: &str) -> Result<(f32, f32), String> {
+    parse_dimensions("--stage", v)
 }
 
 pub(crate) fn parse_scale(v: &str) -> Result<f32, String> {

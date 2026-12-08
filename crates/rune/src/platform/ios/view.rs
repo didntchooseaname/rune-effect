@@ -24,7 +24,7 @@ use super::driver::{BoxedApp, IosApp};
 use super::edit_actions::EditAction;
 use super::edit_menu::EditMenuState;
 use super::field_touch::FieldTouchState;
-use super::files::{ActivePicker, SecurityScopedGuard};
+use super::files::SecurityScopedGuard;
 use super::haptics::HapticEngine;
 use super::keyboard;
 use super::lifecycle::{EventPump, can_destroy_view_on_current_thread};
@@ -37,6 +37,9 @@ use super::text::session::{ActiveSession, SessionEffect, SessionId, SessionManag
 use super::text::undo::UndoGestureState;
 
 mod lifecycle;
+mod scale;
+#[cfg(test)]
+mod scale_tests;
 mod selection;
 mod share;
 mod step;
@@ -49,6 +52,7 @@ pub(super) use selection::{
     handle_floating_cursor_end, handle_floating_cursor_update, handle_motion_ended,
     handle_shake_choice,
 };
+use step::ActiveModalPicker;
 pub(super) use step::{deliver_file_dialog_answer, step_view_retained};
 
 #[link(name = "UIKit", kind = "framework")]
@@ -65,7 +69,7 @@ pub(super) struct ViewInner {
     haptics: HapticEngine,
     observers: Vec<Retained<AnyObject>>,
     scroll_top: top::ScrollToTopSentinel,
-    active_picker: Option<ActivePicker>,
+    active_picker: Option<ActiveModalPicker>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
     pub(super) text_sessions: SessionManager,
     pub(super) field_touch: FieldTouchState,
@@ -400,6 +404,26 @@ pub(super) unsafe fn dispatch_resume(view: *mut c_void) {
     }
     // SAFETY: main-thread call on a live `RuneView`.
     unsafe { step::step_view(view.cast::<AnyObject>(), Event::Foregrounded) };
+}
+
+/// Forwards foldable display features (in logical points, window coordinates) into
+/// `Cx::display_features()` for `view`, waking a frame when changed. Must be called on the UIKit
+/// main thread. Current iOS devices report an empty list by default; hosts can call this helper
+/// to supply features in tests or once Apple ships foldable hardware APIs.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` returned by [`view`] / [`view_app`] on the main thread.
+pub unsafe fn set_display_features(view: *mut c_void, features: &[crate::DisplayFeature]) {
+    if view.is_null() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: main-thread call on a live `RuneView`.
+    unsafe {
+        step::step_view(
+            view.cast::<AnyObject>(),
+            Event::DisplayFeaturesChanged(features.to_vec()),
+        );
+    }
 }
 
 /// Forwards a bottom software-keyboard overlap inset in points into `Cx::keyboard_inset()`.

@@ -31,7 +31,16 @@ impl RuntimeCore {
     /// [`Self::cancel_drag`] triggered by Escape: marks any queued cancelled `Phase::Up` with
     /// [`Drag::escaped`] as well as [`Drag::cancelled`].
     pub(in crate::runtime) fn escape_drag(&mut self) -> bool {
-        self.cancel_drag_with(true)
+        let was_left = self.pointer.left() || self.pointer.app_drag.preview.pointer_left();
+        let cancelled = self.cancel_drag_with(true);
+        if cancelled {
+            if was_left || self.pointer.pos.is_some_and(|(x, y)| !self.in_viewport(x, y)) {
+                self.leave_after_release(was_left);
+            } else if let Some((x, y)) = self.pointer.pos {
+                self.refresh_hover(x, y);
+            }
+        }
+        cancelled
     }
 
     fn cancel_drag_with(&mut self, escaped: bool) -> bool {
@@ -78,7 +87,7 @@ impl RuntimeCore {
         let screen = self.screen_at(x, y);
         let Some(held) = self.drop_press() else { return false };
         if held.button == crate::PointerButton::Secondary { self.pointer.clear_secondary(); }
-        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, ..held.drag };
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, velocity: [0.0; 2], ..held.drag };
         self.pointer.push_drag_gone(held.path.clone(), handler);
         self.frame.queue.push_press(Action::Drag(held.path, d, held.button), held.activation);
         self.pointer.end_press_repeat();
@@ -108,8 +117,39 @@ impl RuntimeCore {
         (!already_live).then(|| next.path.clone())
     }
 
+    /// Whether `path` belongs to a row that is still present in a live, interactive virtual list
+    /// (`El::virtual_rows` / `El::virtualize`) and only left `self.tree.nodes` because its row
+    /// scrolled outside the mounted window.
+    ///
+    /// Returns `false` if the row was deleted from the list's keys, if the row is mounted (so a
+    /// removed descendant or dropped `on_drag` handler truly ended the drag), or if the virtual
+    /// list container itself left the tree, started exiting, or became inert / modal-blocked.
+    pub(in crate::runtime) fn virtual_drag_alive(&self, path: &str) -> bool {
+        for (vpath, v) in &self.commit.virtuals {
+            let Some(rest) = path.strip_prefix(vpath.as_str()).and_then(|r| r.strip_prefix('/')) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let Some(vi) = self.live_index(vpath) else {
+                continue;
+            };
+            if !self.allowed(vi) {
+                continue;
+            }
+            if let Some(row_idx) = matching_virtual_row_index(v, rest)
+                && !v.is_mounted(row_idx)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// After a commit: a held drag whose element left the tree, started exiting, turned inert
-    /// or stopped dragging ends with a cancelled `Phase::Up`; one that stayed live refreshes
+    /// or stopped dragging ends with a cancelled `Phase::Up` (unless it lives inside an unmounted
+    /// virtual row that is still present in a live virtual list); one that stayed live refreshes
     /// its fallback handler from the new view.
     pub(in crate::runtime) fn sync_held_drag(&mut self) {
         self.sync_held_edge_drag();
@@ -125,6 +165,9 @@ impl RuntimeCore {
             if let Some(held) = self.pointer.press.held_mut() {
                 held.drag_handler = fresh;
             }
+            return;
+        }
+        if self.virtual_drag_alive(&path) {
             return;
         }
         self.cancel_drag();
@@ -176,6 +219,23 @@ impl RuntimeCore {
             self.pointer_leave();
         }
     }
+}
+
+/// Matches the virtual row key prefix of `rest` (the path suffix after `vpath/`), checking the
+/// full suffix first and walking back across `/` boundaries so row keys containing `/` still
+/// resolve without allocating.
+fn matching_virtual_row_index(v: &crate::el::virtual_list::VirtualList, rest: &str) -> Option<usize> {
+    if let Some(i) = v.index_of(rest) {
+        return Some(i);
+    }
+    let mut end = rest.len();
+    while let Some(slash) = rest[..end].rfind('/') {
+        if let Some(i) = v.index_of(&rest[..slash]) {
+            return Some(i);
+        }
+        end = slash;
+    }
+    None
 }
 
 #[cfg(test)]

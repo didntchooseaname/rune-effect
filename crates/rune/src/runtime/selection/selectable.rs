@@ -38,37 +38,10 @@ mod text_selection;
 pub(crate) use copy_join::CopyJoin;
 pub(crate) use selection_toolbar::OnPress;
 pub(crate) use text_selection::LazyVirtualSelection;
+pub(in crate::runtime) use text_selection::{Heard, Snapshot};
 pub use text_selection::{
     SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
 };
-
-/// The commit, the selection's ends and whether a press is making it: what a selection read
-/// from them depends on.
-type Basis = (u64, Option<String>, usize, usize, Option<String>, bool);
-
-/// Cached snapshot for `Tx::text_selection` and `Tx::virtual_document_selection`.
-pub(in crate::runtime) struct Snapshot {
-    from: Basis,
-    selection: Option<Rc<TextSelection>>,
-    virtual_selection: Option<Rc<LazyVirtualSelection>>,
-}
-
-/// What an `El::on_selection_change` watcher last heard: either an eager `TextSelection` (plus
-/// optional virtual endpoints) or a lazy `El::virtual_document_copy` endpoint snapshot compared
-/// purely by logical range.
-#[derive(Clone)]
-pub(super) enum HeardSelection {
-    Full(Rc<TextSelection>, Option<Rc<LazyVirtualSelection>>),
-    Lazy(Rc<LazyVirtualSelection>),
-}
-
-/// What each `El::on_selection_change` element last heard, by path, and what that was checked
-/// against.
-#[derive(Default)]
-pub(in crate::runtime) struct Heard {
-    from: Option<Basis>,
-    by_path: HashMap<String, HeardSelection>,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Unit {
@@ -260,49 +233,6 @@ pub(in crate::runtime) fn same_keyed_path(a: &str, b: &str) -> bool {
         .eq(kb.split('/').filter(|s| !element_path::is_unkeyed_segment(s)))
 }
 
-impl caret::TextInputState {
-    /// With nothing selected the basis reads ends of 0: nothing that compares it can change its
-    /// answer, since any selection made since differs in its path.
-    pub(super) fn same_selection_basis(&self, commits: u64, from: &Basis) -> bool {
-        let phase = &self.selectable.phase;
-        let sel = phase.selection();
-        from.0 == commits
-            && from.1.as_deref() == sel.map(|s| s.path.as_str())
-            && from.2 == sel.map_or(0, |s| s.anchor)
-            && from.3 == sel.map_or(0, |s| s.focus)
-            && from.4.as_deref() == sel.and_then(|s| s.far.as_ref()).map(|f| f.path.as_str())
-            && from.5 == phase.dragging()
-    }
-
-    pub(super) fn selection_basis(&self, commits: u64) -> Basis {
-        let phase = &self.selectable.phase;
-        let sel = phase.selection();
-        (commits, sel.map(|s| s.path.clone()), sel.map_or(0, |s| s.anchor), sel.map_or(0, |s| s.focus),
-            sel.and_then(|s| s.far.as_ref()).map(|f| f.path.clone()), phase.dragging())
-    }
-
-    pub(super) fn cached_selection_snapshot(
-        &self,
-        commits: u64,
-    ) -> Option<(Option<Rc<TextSelection>>, Option<Rc<LazyVirtualSelection>>)> {
-        let cache = self.sel_snapshot.borrow();
-        cache
-            .as_ref()
-            .filter(|s| self.same_selection_basis(commits, &s.from))
-            .map(|s| (s.selection.clone(), s.virtual_selection.clone()))
-    }
-
-    pub(super) fn cache_selection_snapshot(
-        &self,
-        commits: u64,
-        selection: Option<Rc<TextSelection>>,
-        virtual_selection: Option<Rc<LazyVirtualSelection>>,
-    ) {
-        let from = self.selection_basis(commits);
-        *self.sel_snapshot.borrow_mut() = Some(Snapshot { from, selection, virtual_selection });
-    }
-}
-
 impl RuntimeCore {
     pub(in crate::runtime) fn is_selectable(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
@@ -321,7 +251,7 @@ impl RuntimeCore {
 
     /// The selection group node `i` is in: its nearest `El::selection_group` ancestor.
     pub(in crate::runtime) fn group_of(&self, i: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].selection_group)
+        std::iter::successors(self.tree.nodes[i].parent, |&p| self.tree.nodes[p].parent).find(|&p| self.tree.nodes[p].selection_group())
     }
 
     /// Node `j` is a selectable text of group `g` (not of a group inside it).
@@ -362,6 +292,7 @@ impl RuntimeCore {
     /// Every text the selection covers with its selected bytes, in tree order, none empty.
     pub(in crate::runtime) fn selection_ranges(&self) -> Vec<(usize, usize, usize)> {
         use virtual_selection::EndRef;
+        if self.is_host_selection() { return self.host_selection_ranges(); }
         let Some(h) = self.selection_holder_end() else { return Vec::new() };
         let Some(f) = self.focus_holder_end(h) else { return Vec::new() };
         let Some(sel) = self.edit.selectable.phase.selection() else { return Vec::new() };
@@ -430,6 +361,9 @@ impl RuntimeCore {
     /// 4 MiB of UTF-8 text; past either cap, collection stops building further unbuilt rows and
     /// truncates the returned string on a character boundary.
     pub(crate) fn selected_text(&self, app: &dyn ViewDriver) -> Option<String> {
+        if self.is_host_selection() {
+            return self.collect_host_selection(app, None).map(|s| s.text);
+        }
         if self.selection_spans_unmounted() {
             return self.collect_virtual_selection(app, None).map(|s| s.text);
         }
@@ -439,6 +373,14 @@ impl RuntimeCore {
 
     /// The selection as [`Tx::text_selection`] reads it, `None` with nothing selected.
     pub(crate) fn selection(&self, app: &dyn ViewDriver) -> Option<TextSelection> {
+        if self.is_host_selection() {
+            if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
+                && let Some(sel) = lazy.try_provider_selection()
+            {
+                return Some(sel);
+            }
+            return self.collect_host_selection(app, None);
+        }
         if self.selection_spans_unmounted() {
             if let Some(lazy) = self.lazy_virtual_selection().filter(LazyVirtualSelection::has_provider)
                 && let Some(sel) = lazy.try_provider_selection()
@@ -451,117 +393,6 @@ impl RuntimeCore {
         if ranges.is_empty() { return None; }
         let texts = ranges.iter().map(|&(i, a, b)| self.selected_piece(i, a..b, None)).collect();
         Some(TextSelection { texts, text: self.joined(&ranges), backward: self.selection_backward(), truncated: false })
-    }
-
-    /// Cached selection snapshot for a handler's `Tx` and `El::on_selection_change`. When an
-    /// `El::virtual_document_copy` provider covers the selection, leaves `selection` as `None` and
-    /// returns the lazy endpoint wrapper so handlers never build intermediate rows or materialize
-    /// the full string unless they explicitly call `Tx::text_selection` / `SelectionChange::selection`.
-    pub(in crate::runtime) fn selection_state_snapshot(
-        &self,
-        app: &dyn ViewDriver,
-    ) -> (Option<Rc<TextSelection>>, Option<Rc<LazyVirtualSelection>>) {
-        if self.edit.selectable.phase.selection().is_none() {
-            return (None, None);
-        }
-        if let Some(cached) = self.edit.cached_selection_snapshot(self.commit.commits) {
-            return cached;
-        }
-        let virtual_selection = self.lazy_virtual_selection().map(Rc::new);
-        let selection = if virtual_selection.as_ref().is_some_and(|v| v.has_provider()) {
-            None
-        } else {
-            self.selection(app).map(Rc::new)
-        };
-        self.edit.cache_selection_snapshot(
-            self.commit.commits,
-            selection.clone(),
-            virtual_selection.clone(),
-        );
-        (selection, virtual_selection)
-    }
-
-    /// The `El::on_selection_change` calls owed since the last check: each element whose part
-    /// of the selection changed, started or cleared.
-    pub(in crate::runtime) fn selection_changes(&mut self, app: &dyn ViewDriver) -> Vec<Action> {
-        if self.edit.sel_heard.from.as_ref().is_some_and(|f| self.edit.same_selection_basis(self.commit.commits, f)) { return Vec::new(); }
-        // A release is heard by whoever holds the selection, though it didn't change.
-        let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selectable.phase.dragging());
-        self.edit.sel_heard.from = Some(self.edit.selection_basis(self.commit.commits));
-        if self.edit.sel_heard.by_path.is_empty() && !self.tree.nodes.iter().any(|n| n.handlers.get().is_some_and(|h| h.on_selection_change.is_some())) {
-            return Vec::new();
-        }
-        let watchers: Vec<usize> = (0..self.tree.nodes.len())
-            .filter(|&i| self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_selection_change.is_some()) && !self.subtree_exiting(i) && self.selection_allowed(i))
-            .collect();
-        if watchers.is_empty() && self.edit.sel_heard.by_path.is_empty() { return Vec::new(); }
-        let mut selected: Vec<usize> = self.selection_ranges().into_iter().filter(|r| r.1 < r.2).map(|r| r.0).collect();
-        if self.has_nonempty_selection()
-            && let Some(h) = self.selection_holder_end()
-        {
-            for e in [Some(h), self.focus_holder_end(h)].into_iter().flatten() {
-                if let virtual_selection::EndRef::Offscreen(vi, ti) = e
-                    && let Some(ln) = self.selection_live(&self.offscreen_text(vi, ti).list_path)
-                    && !selected.contains(&ln)
-                {
-                    selected.push(ln);
-                }
-            }
-        }
-        let inside = |w: usize, j: usize| std::iter::successors(Some(j), |&p| self.tree.nodes[p].parent).any(|p| p == w);
-        if self.edit.sel_heard.by_path.is_empty() && !watchers.iter().any(|&w| selected.iter().any(|&j| inside(w, j))) {
-            return Vec::new();
-        }
-        let (sel, vsel) = if !selected.is_empty() { self.selection_state_snapshot(app) } else { (None, None) };
-        let (mut out, mut heard) = (Vec::new(), HashMap::default());
-        for w in watchers {
-            let path = self.tree.nodes[w].path.clone();
-            let now = if !selected.iter().any(|&j| inside(w, j)) {
-                None
-            } else if let Some(s) = sel.clone() {
-                Some(HeardSelection::Full(s, vsel.clone()))
-            } else {
-                vsel.clone().map(HeardSelection::Lazy)
-            };
-            let before = self.edit.sel_heard.by_path.remove(&path).or_else(|| {
-                let k = self.edit.sel_heard.by_path.keys().find(|k| same_keyed_path(k, &path))?.clone();
-                self.edit.sel_heard.by_path.remove(&k)
-            });
-            let same = match (&before, &now) {
-                (Some(HeardSelection::Lazy(a)), Some(HeardSelection::Lazy(b))) => {
-                    Rc::ptr_eq(a, b) || a.range == b.range
-                }
-                (Some(HeardSelection::Full(a, _)), Some(HeardSelection::Full(b, _))) => {
-                    Rc::ptr_eq(a, b)
-                        || (a.text == b.text
-                            && a.backward == b.backward
-                            && a.truncated == b.truncated
-                            && a.texts.len() == b.texts.len()
-                            && a.texts.iter().zip(&b.texts).all(|(x, y)| {
-                                x.key == y.key
-                                    && x.range == y.range
-                                    && x.len == y.len
-                                    && x.whole == y.whole
-                                    && x.text == y.text
-                                    && (x.path == y.path || same_keyed_path(&x.path, &y.path))
-                            }))
-                }
-                (None, None) => true,
-                _ => false,
-            };
-            if !same || (released && now.is_some()) {
-                let (selection, lazy) = match &now {
-                    Some(HeardSelection::Full(s, v)) => (Some(s.clone()), v.clone()),
-                    Some(HeardSelection::Lazy(v)) => (None, Some(v.clone())),
-                    None => (None, None),
-                };
-                let change = SelectionChange { selection, lazy, was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
-                out.push(Action::SelectionChange(path.clone(), change));
-            }
-            if let Some(now) = now { heard.insert(path, now); }
-        }
-        self.edit.sel_heard.by_path = heard;
-        out
     }
 
     /// Node `i` as a [`SelectedText`] with `range` selected, its path relative to `base`'s.
@@ -592,6 +423,9 @@ impl RuntimeCore {
     /// the selection when it answers, with its [`El::selection_copy_html`] when it has one (else
     /// the drawn text's HTML, as before), else the text as drawn and its HTML.
     pub(crate) fn copy_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
+        if self.is_host_selection() {
+            return self.copy_host_content(app);
+        }
         if let Some(text) = self.try_virtual_document_copy() {
             return Some((text, None));
         }
@@ -667,7 +501,21 @@ impl RuntimeCore {
         self.edit.selectable.goal_x = None;
         self.edit.selectable.affinity = parley::Affinity::Downstream;
         self.cancel_pending_caret();
+        let before = self.edit.selectable.phase.selection().map(|s| {
+            (s.path.clone(), s.anchor, s.focus, s.far.as_ref().map(|f| f.path.clone()))
+        });
         let effects = phase::step(&mut self.edit.selectable.phase, event);
+        let after = self.edit.selectable.phase.selection().map(|s| {
+            (s.path.as_str(), s.anchor, s.focus, s.far.as_ref().map(|f| f.path.as_str()))
+        });
+        let same = match (&before, &after) {
+            (None, None) => true,
+            (Some((bp, ba, bf, bfar)), Some((ap, aa, af, afar))) => {
+                bp.as_str() == *ap && *ba == *aa && *bf == *af && bfar.as_deref() == *afar
+            }
+            _ => false,
+        };
+        if !same { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
     }
 
@@ -736,7 +584,7 @@ impl RuntimeCore {
     /// none does. Text clipped out of sight can lie under the words that show (a folded part
     /// above them, or the hidden lines of a long folded prompt), and a drag that reached it
     /// selected everything between it and the press.
-    fn shown_box(&self, j: usize) -> Option<[f32; 4]> {
+    pub(in crate::runtime) fn shown_box(&self, j: usize) -> Option<[f32; 4]> {
         if self.is_text_hidden(j) { return None; }
         let r = self.drawn_box(j);
         if !self.tree.built || self.paint.inh_scratch.len() != self.tree.nodes.len() {
@@ -796,6 +644,7 @@ impl RuntimeCore {
             phase::Reach::Far { path: &n.path, content: n.text.as_ref().map_or("", |t| t.content_str()) }
         };
         let effects = phase::step(&mut self.edit.selectable.phase, phase::Event::Drag { anchor, focus, reach });
+        if !effects.is_empty() { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
     }
 

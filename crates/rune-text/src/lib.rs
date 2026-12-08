@@ -170,6 +170,8 @@ pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
 pub use layout::hash::mix_line_height_mode;
 #[doc(hidden)]
+pub use layout::hash::mix_line_layouts;
+#[doc(hidden)]
 pub use layout::hash::mix_line_widgets;
 #[doc(hidden)]
 pub use layout::hash::mix_mono_tab_columns;
@@ -186,6 +188,9 @@ pub use layout::hash::text_hash;
 pub use layout::id::LayoutId;
 #[doc(hidden)]
 pub use layout::indent::HangingIndent;
+pub use layout::indent::LineLayout;
+#[doc(hidden)]
+pub use layout::indent::trim_line_layouts;
 pub use layout::line_metrics::last_line_fill;
 pub use layout::line_metrics::layout_height;
 pub use layout::line_metrics::layout_height_with_mode;
@@ -328,6 +333,9 @@ pub use raster::coretext_match::FontSmoothing;
 #[doc(hidden)]
 pub use raster::effects::GlyphEffect;
 pub use raster::macos::smoothing::ApplePipeline;
+#[doc(hidden)]
+pub use raster::subpixel;
+pub use raster::subpixel::SubpixelOrder;
 pub use raster::support::SmoothingSupport;
 #[doc(hidden)]
 pub use raster::support::note_dual_source;
@@ -451,15 +459,30 @@ pub struct TextSystem {
     family_aliases: fonts::aliases::FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
+    /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
+    installed_lists: rune_core::HashSet<String>,
+    #[cfg(test)]
+    installed_list_parses: u32,
     pub atlas: Atlas,
     color_glyphs: GlyphMap<ColorGlyph>,
     /// The faces the platform draws colour glyphs from (`raster::color_glyph`), a bounded few.
     color_faces: raster::color_glyph::ColorFaces,
     color_pixels: Vec<rune_image::pixels::Pixels>,
+    /// Per-slot drawn-this-frame flags parallel to `color_pixels`, touched in O(1) by `GlyphCache`
+    /// replays without hashing `color_glyphs`.
+    color_used: Vec<bool>,
+    /// Monotonic counter bumped whenever `color_pixels` indices compact or clear, invalidating
+    /// cached colour glyph slots in `GlyphCache`.
+    color_epoch: u64,
     color_bytes: usize,
+    color_gauge: procwatch::Lease,
     /// Colour glyphs placed so far, painted or from the mask cache: with the atlas's count, a
     /// change the cache's next write must carry.
     color_placed: u64,
+    #[cfg(test)]
+    color_lookups: u64,
+    #[cfg(test)]
+    color_replays: u64,
     color_icons: ColorIcons,
     animated_icons: AnimatedIcons,
     /// Layouts shaped, a running count (shaping work counter for perf gates).
@@ -481,6 +504,8 @@ pub struct TextSystem {
     /// Whether `FontSmoothing::On` honours the host macOS `AppleFontSmoothing` user setting
     /// (`true` for live windows; `false` for deterministic headless runs and explicit overrides).
     respect_user_smoothing: bool,
+    /// Active horizontal LCD subpixel order (lazy host detection or explicit override).
+    subpixel: raster::subpixel::SubpixelState,
     /// The `trak` table of the first font of a family slot at a weight, upright or italic.
     primary_traks: FxHashMap<(Family, u32, bool), Option<Rc<Trak>>>,
     /// The hidden-axis coordinates (`hidden_axes`) of the same first font.

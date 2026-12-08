@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rune::{Color, El, Icon, Key, KeyEvent, Tx, col, el};
 
-use super::controls::{BAND, ControlsBind, ControlsConfig, KEY, PAD};
+use super::controls::{ControlsBind, ControlsConfig, KEY, PAD, band};
 use crate::{Button, IconButton, Kit};
 
 type OnAction<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
@@ -79,7 +79,7 @@ impl<S: 'static> ControlsBind for FrameHandlers<S> {
 impl<S: 'static> FrameBind for FrameHandlers<S> {
     fn backdrop(&self, e: El) -> El {
         let backdrop_close = self.close.clone();
-        e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        e.on_background_press_tx(move |s: &mut S, tx: &mut Tx| {
             tx.focus(KEY, false);
             if let Some(c) = &backdrop_close {
                 c(s, tx);
@@ -165,7 +165,7 @@ impl PreviewFrameCore {
         let backdrop = bind.backdrop(el().key("image-preview-backdrop").absolute(0.0, 0.0).w_full().h_full());
         let body = col()
             .key("image-preview-body")
-            .pin(Some(PAD), Some(BAND), Some(PAD), Some(BAND))
+            .pin(Some(PAD), Some(band(k)), Some(PAD), Some(band(k)))
             .center()
             .child(self.content.no_window_drag());
         bind.root(el().key(KEY).absolute(0.0, 0.0).w_full().h_full().focusable(true).no_focus_ring())

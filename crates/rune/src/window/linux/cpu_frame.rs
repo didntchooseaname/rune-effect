@@ -39,7 +39,7 @@ use crate::window::sync_screen_origin_core;
 /// the buffer last held.
 pub(in crate::window) struct Cpu {
     pub(super) frames: Frames,
-    painter: CpuPainter,
+    pub(super) painter: CpuPainter,
     /// The radius the frames' bottom corners were last cleared at (`clear_corners`).
     radius: f32,
 }
@@ -170,12 +170,11 @@ impl Host {
             view_formats: vec![],
             color_space: Default::default(),
         };
-        if self.options.transparent {
-            if !has_alpha {
-                eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
-            }
-            self.app.rt_mut().transparent = has_alpha;
+        let actual_transparent = self.options.transparent && has_alpha;
+        if self.options.transparent && !actual_transparent {
+            eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
         }
+        self.app.rt_mut().set_transparent(actual_transparent);
         let scale = window.scale_factor() as f32;
         {
             let rt = self.app.rt_mut();
@@ -237,7 +236,10 @@ impl Host {
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(rt, &w.window);
-            if w.window.has_focus() { self.app.window_focus(true); }
+            let focused = w.window.has_focus();
+            self.pacing_config.focused = focused;
+            w.set_frame_cap(self.pacing_config.frame_cap());
+            if focused { self.app.window_focus(true); }
         }
         // The first frame comes with the loop's redraw, as a GPU window's does here: winit draws
         // a Wayland client-side frame (its title bar and shadow, on subsurfaces that show with
@@ -384,6 +386,7 @@ impl FrameHost for CpuWindowFrame<'_> {
         };
         match painted {
             Ok(painted) => {
+                painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
                 clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
                 let captures = rt.take_frame_captures();
                 if !captures.is_empty() {
@@ -407,6 +410,7 @@ impl FrameHost for CpuWindowFrame<'_> {
                 if CpuFirst::linux_degraded_when_gpu_failed(gpu_failed, why)
                     && let Ok(painted) = painter.paint(&scene.degraded(true), &mut Target::with_stride(&mut *canvas.bytes, width, height, stride))
                 {
+                    painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
                     clear_corners(canvas.bytes, stride, (width, height), radius, &painted.rects);
                     let captures = rt.take_frame_captures();
                     if !captures.is_empty() {
@@ -464,6 +468,8 @@ impl FrameHost for CpuWindowFrame<'_> {
         if prepared.is_some() && let Some(l) = self.host.win.as_mut() {
             crate::marks::mark_once(&FIRST_CPU, "frame.first.cpu");
             if !l.first_frame.ready() { l.first_frame.gpu_done(); }
+            #[cfg(x11)]
+            l.reveal_x11_pending();
             if self.host.app.rt().has_pending_subtree_captures() {
                 let rt = self.host.app.rt_mut();
                 let requests = rt.take_subtree_captures();
@@ -491,6 +497,7 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
         self.host.meter.presented();
+        self.host.note_desktop_frame_presented(now, submitted);
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.frame_scope.end();
         self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());

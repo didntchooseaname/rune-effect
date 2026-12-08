@@ -74,6 +74,9 @@ pub(crate) struct TextInputState {
     pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// A pointer press landed since the last host IME sync, so XKB/host dead-key tracking clears
+    /// pending accents even when keyboard focus stayed on the same target.
+    pub(crate) dead_key_reset: bool,
     /// A finger tap landed on an editable text field since the host last polled it, so mobile
     /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
     pub(crate) field_tap: bool,
@@ -115,6 +118,11 @@ pub(crate) struct TextInputState {
 }
 
 impl TextInputState {
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
+        self.sel_heard.rest();
+    }
+
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
@@ -139,6 +147,7 @@ impl TextInputState {
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            dead_key_reset: false,
             field_tap: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
@@ -167,7 +176,7 @@ impl TextInputState {
     }
 
     #[inline]
-    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn app_preedit(&self) -> Option<&str> {
         self.app_ime_comp.preedit()
     }
@@ -332,25 +341,30 @@ impl RuntimeCore {
         let n = &nodes[i];
         if let Some(inp) = n.input.as_ref() {
             if !inp.edit.focused { return None; }
+            let style = inp.caret_style;
+            let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+            let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
             if let Some(g) = inp.geometry.as_deref() {
                 let spec = n.text.as_ref()?;
                 let [x, y, h] = crate::el::TextGeometryLine::caret(g, &spec.content, caret_index(&inp.edit, &spec.content))?;
+                let lx = if half > 0.0 { (x - half).max(0.0) } else { x };
                 // From where the field is drawn (an ancestor's offset or live offset included), as
                 // its input method area and screen-reader runs are: the layout box leaves those
                 // out, and put the caret above the drawn line. The layout box before a first paint.
                 if let Some(r) = self.paint.drawn.get(i).copied().filter(|r| r[2] > 0.0 || r[3] > 0.0) {
                     let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
-                    return Some([r[0] + x * z, r[1] + y * z, 1.5, h * z]);
+                    return Some([r[0] + lx * z, r[1] + y * z, width_pt, h * z]);
                 }
                 let t = sticky::anchored_target(nodes, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
-                return Some([t[0] + x, t[1] + self.stack_row_dy(nodes, i) + y, 1.5, h]);
+                return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
             }
             let (spec, laid) = (n.text.as_ref()?, n.text_layout.as_ref()?);
             let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
             let s = self.env.scale;
-            let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, 1.5 * s);
+            let bb = laid.view().caret(caret_index(&inp.edit, &spec.content), inp.edit.affinity, width_pt * s);
             let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 / s } else { spec.style.line_px() };
-            return Some([x + bb.x0 as f32 / s, y + bb.y0 as f32 / s, 1.5, h]);
+            let lx = if half > 0.0 { (bb.x0 as f32 / s - half).max(0.0) } else { bb.x0 as f32 / s };
+            return Some([x + lx, y + bb.y0 as f32 / s, width_pt, h]);
         }
         let (fi, byte, affinity) = self.caret_browse_focus_in(nodes)?;
         if fi != i { return None; }
@@ -393,18 +407,10 @@ impl RuntimeCore {
                 let a = usize::from(!horizontal);
                 let mut start = scroll_offsets(&self.scroll.scrolls, &self.tree.nodes, v).fold(self.tree.nodes[v].target[a], |p, o| p - o[a]);
                 let mut end = start + (self.tree.nodes[v].target[a + 2] - self.tree.nodes[v].target[a]);
-                let visible_y = self.host.visual_viewport_y.or_else(|| {
-                    let kb = self.host.keyboard_inset();
-                    (kb > 0.0).then(|| (0.0, (self.viewport.1 - kb).max(0.0)))
-                });
-                if !horizontal && let Some((vis_top, vis_bottom)) = visible_y {
-                    let zoom = self.host.zoom().max(1e-3);
-                    let clipped_start = start.max(vis_top / zoom);
-                    let clipped_end = end.min(vis_bottom / zoom);
-                    if clipped_end > clipped_start {
-                        start = clipped_start;
-                        end = clipped_end;
-                    }
+                if !horizontal {
+                    let (clipped_start, clipped_end) = self.clip_visible_y(f64::from(start), f64::from(end));
+                    start = clipped_start as f32;
+                    end = clipped_end as f32;
                 }
                 let view = f64::from(end - start);
                 let (at, len) = (f64::from(r[a] - start), f64::from(r[a + 2]));
@@ -437,8 +443,8 @@ impl RuntimeCore {
     }
 
     /// Updates the visible vertical band of the host's visual viewport in window points (or `None`
-    /// when the full layout viewport is visible) so `follow_caret` reveals focused fields above an
-    /// on-screen keyboard without resizing the layout viewport.
+    /// when the full layout viewport is visible) so `follow_caret` and scroll reveals keep targets
+    /// clear of an on-screen keyboard without resizing the layout viewport.
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn set_visual_viewport_y(&mut self, band: Option<(f32, f32)>) {
         self.host.visual_viewport_y = band;

@@ -16,6 +16,7 @@ impl RuntimeCore {
     pub(crate) fn loops_shown(&self) -> bool {
         (!self.reduced_motion && self.paint.animated_icons_shown())
             || self.paint.shader_clocks_active()
+            || self.edit.caret_blink.is_pulsing()
             || self.tree.nodes.iter().enumerate().any(|(i, n)| n.looping.is_some() && self.paint.was_seen(i, false) && self.motion.loop_active(n.id, self.scene.store().node_time(n.id)))
     }
 
@@ -46,7 +47,7 @@ impl RuntimeCore {
 
     /// Wakes for a paced animated SVG icon without marking `cycles.mixed`, so icon-only wakes take
     /// the zero-paint-walk `loop_step` / `arm_loop` fast path.
-    fn wake_for_icon_anim(&mut self, at: f64) {
+    pub(in crate::runtime) fn wake_for_icon_anim(&mut self, at: f64) {
         if !self.frame.live.visible() || self.time_scale <= 0.0 { return; }
         let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
         self.motion.arm_loop_wake(wake, at);
@@ -69,13 +70,32 @@ impl RuntimeCore {
         self.step_scroll_by(step as f32, true);
     }
 
-    pub(in crate::runtime) fn step_motion(&mut self, app: &dyn ViewDriver, dt: f64, instant_scroll: bool) -> bool {
+    fn finish_live_size_in_motion(
+        &mut self,
+        app: &mut dyn AppDriver,
+        res: commit::live_size::LiveSizeResult,
+        animating: &mut bool,
+        sources: &mut u16,
+    ) -> bool {
+        if res.needs_virtual_commit {
+            self.commit_virtual_scroll(app, &Tx::default());
+        }
+        if res.layout_reads_moved {
+            *animating = true;
+            *sources |= AnimSource::LIVE;
+        }
+        res.relaid_out || res.needs_virtual_commit
+    }
+
+    pub(in crate::runtime) fn step_motion(&mut self, app: &mut dyn AppDriver, dt: f64, instant_scroll: bool) -> bool {
         self.motion.loops_stepped();
-        let step = dt * self.time_scale as f64;
+        let manual = app.playground_mut().map_or(0.0, crate::runtime::driver::PlaygroundDriver::take_step);
+        let step = if manual > 0.0 { manual } else { dt * self.time_scale as f64 };
         self.motion.begin_slack_step(step as f32);
         self.frame.set_last_dt(step);
         self.t += step;
         self.scene.set_time(self.t);
+        if manual > 0.0 { self.motion.note_loop_clock_step(self.clock, self.t); }
         if self.scene.tracing() {
             for node in &self.tree.nodes {
                 self.scene.trace_name(node.id, node.trace_name);
@@ -85,8 +105,8 @@ impl RuntimeCore {
         self.motion.step_loops_into_scene(&self.tree.nodes, &self.tree.node_index, &mut self.scene, self.reduced_motion);
         self.end_unseen_exits();
         let out = self.scene.frame();
-        let (mut animating, exited) = (out.animating, !out.exited.is_empty());
-        self.paint.begin_frame();
+        let (out_animating, exited) = (out.animating, !out.exited.is_empty());
+        let mut animating = out_animating;
         // Tracks that only wait for a delayed start (`El::enter_delay`, a delayed `Anim`)
         // draw nothing new until it: sleep, and wake for it after the build.
         let mut waits = if animating { self.scene.store().waiting_until() } else { None };
@@ -94,6 +114,12 @@ impl RuntimeCore {
         let mut sources = if animating { AnimSource::TRACKS } else { 0 };
         if exited {
             self.prune_exited();
+        }
+        if self.frame.live_size_springs {
+            let anim_size = self.apply_animated_live_sizes(app);
+            if self.finish_live_size_in_motion(app, anim_size, &mut animating, &mut sources) {
+                self.scene.present();
+            }
         }
         land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
         let mut gate_flipped = self.motion.release_settled_gates(&self.scene);
@@ -109,11 +135,15 @@ impl RuntimeCore {
                 animating = true;
                 waits = None;
             }
+            let gate_size = self.apply_live_sizes(app);
+            self.finish_live_size_in_motion(app, gate_size, &mut animating, &mut sources);
             self.scene.present();
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
-        animating |= source(self.step_growth(step as f32), AnimSource::GROWTH);
-        animating |= source(self.step_scroll(step as f32), AnimSource::SCROLL);
+        let growth_anim = self.step_growth(step as f32);
+        let scroll_anim = self.step_scroll(step as f32);
+        animating |= source(growth_anim, AnimSource::GROWTH);
+        animating |= source(scroll_anim, AnimSource::SCROLL);
         // A hold draws nothing while it waits: its wake asks for the one frame that ends it.
         let hold_wake = self.step_nudges();
         for stack in self.motion.stacks.values_mut() { stack.grown = 0.0; }
@@ -122,18 +152,37 @@ impl RuntimeCore {
             animating |= source(reveals, AnimSource::REVEAL);
         }
         // Values set from `on_scroll_offset` show in the frame that scrolled.
-        if self.tell_scroll_offsets(instant_scroll) {
+        let told_scroll = self.tell_scroll_offsets(instant_scroll);
+        if told_scroll {
             let took = self.take_live_wake();
             let live = self.latch_live(took);
             if live { sources |= AnimSource::LIVE; }
+            let scroll_size = self.apply_live_sizes(app);
+            if scroll_size.needs_virtual_commit {
+                self.commit_virtual_scroll(app, &Tx::default());
+            }
+            if scroll_size.relaid_out || scroll_size.layout_reads_moved {
+                sources |= AnimSource::LIVE;
+            }
             let running = self.scene.store().running();
             waits = running.then(|| self.scene.store().waiting_until()).flatten();
             if running && waits.is_none() { sources |= AnimSource::TRACKS; } else { sources &= !AnimSource::TRACKS; }
             animating = sources != 0;
             self.scene.present();
         }
-        self.paint.record_moved(self.scene.changed().iter().map(|p| p.node));
-        if self.fill_text() { animating = true; sources |= AnimSource::TEXT_FILL; }
+        self.paint.record_moved(self.scene.paint_changed().iter().copied());
+        let filled_text = self.fill_text();
+        if filled_text { animating = true; sources |= AnimSource::TEXT_FILL; }
+        if self.caret_blink_eligible() {
+            self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
+        }
+        let motion_clean = manual == 0.0 && !out_animating && !exited && !gate_flipped && !pruned
+            && waits.is_none() && !growth_anim && !scroll_anim && hold_wake.is_none()
+            && !reveals && !told_scroll && !filled_text;
+        if self.try_skip_idle_build(motion_clean) {
+            return false;
+        }
+        self.paint.begin_frame();
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         self.begin_exit_mask();
         let mut build_anim = self.build();
@@ -182,6 +231,7 @@ impl RuntimeCore {
         animating |= source(self.paint.videos_active(), AnimSource::VIDEO);
         animating |= source(self.paint.animated_icons(), AnimSource::ICON_ANIM);
         animating |= source(self.paint.shader_clocks_active(), AnimSource::SHADER_CLOCK);
+        animating |= source(self.edit.caret_blink.is_pulsing(), AnimSource::CARET_PULSE);
         let flights_active = self.paint.draw_text_flights(
             self.motion.flights_mut(), &self.tree.nodes, &self.scene, &mut self.text, &mut self.images,
             &mut self.instances, self.env.scale, self.t, self.reduced_motion, self.viewport,
@@ -210,6 +260,7 @@ impl RuntimeCore {
             self.marks.resize(self.instances.len(), 0);
         }
         self.motion.set_anim_sources(sources);
+        self.record_idle_paint_stamp(animating, build_anim);
         animating
     }
 

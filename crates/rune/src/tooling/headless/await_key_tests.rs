@@ -40,10 +40,13 @@ fn make_app<S: 'static>(
         on_quit_request,
         on_close,
         on_quit,
+        on_quit_cleanup: None,
+        keep_visible_during_quit_cleanup: false,
         on_reopen,
         on_power,
         on_open_url,
         on_open_files,
+        on_services: Default::default(),
         settle_ready: None,
     };
     (typed, handle, menus)

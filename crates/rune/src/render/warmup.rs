@@ -2,7 +2,7 @@
 //! device.
 
 use super::{
-    BatchBind, Instance, Kind, Renderer, backdrop_blur, breaker, dxbc, effect_warm, fill, layers, pass::Backdrop,
+    BatchBind, Instance, Renderer, RunKind, backdrop_blur, breaker, dxbc, effect_warm, fill, layers, pass::Backdrop,
     shader_check, upload, variant,
 };
 
@@ -12,7 +12,7 @@ use super::damaged;
 /// renderer, which holds `!Send` platform handles such as macOS's `CVMetalTextureCache`).
 /// Prewarm and warm-up threads construct and transfer a `WarmRenderer` directly so `Send` is
 /// proved by the compiler without `unsafe`, then attach it via [`Renderer::from_warm`].
-pub(super) struct WarmRenderer {
+pub(crate) struct WarmRenderer {
     pub(super) effect_warm: effect_warm::EffectWarm,
     pub(super) first_frame_submitted: std::sync::atomic::AtomicBool,
     pub(super) surfaces_building: Option<crate::native_surface::Building>,
@@ -32,7 +32,7 @@ pub(super) struct WarmRenderer {
     pub(super) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
     pub(super) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
     pub(super) pinned_building: Option<(wgpu::TextureFormat, std::sync::mpsc::Receiver<Vec<Option<wgpu::RenderPipeline>>>)>,
-    pub(super) kinds: Vec<Option<Kind>>,
+    pub(super) kinds: Vec<RunKind>,
     pub(super) lcd_frame: bool,
     pub(super) frame_wake: Option<std::sync::Arc<crate::live::Wake>>,
     pub(super) stand_in: wgpu::Texture,
@@ -71,7 +71,7 @@ const _: fn() = || {
 
 impl Renderer {
     /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
-    pub(super) fn from_warm(warm: WarmRenderer) -> Renderer {
+    pub(crate) fn from_warm(warm: WarmRenderer) -> Renderer {
         let WarmRenderer {
             effect_warm,
             first_frame_submitted,
@@ -348,7 +348,7 @@ pub(crate) fn park_gpu(gpu: super::Gpu, renderer: super::Renderer) {
 /// Starts making, on a thread, the GPU device and Rune's renderer the next window or overlay
 /// surface would make, so a show soon after (a tray app's HUD, on its shortcut's first key)
 /// doesn't wait for them on the UI thread. That surface takes them, waiting for the thread if
-/// it's still working; unclaimed, they go half a minute after the last call. Does nothing while a
+/// it's still working; unclaimed, they go half a minute after the build finishes (or the last call while waiting). Does nothing while a
 /// surface's device lives. `features` are the ones that surface's compositor asks for
 /// (`Compositor::features`); a device without them isn't taken. Windows and Linux; on macOS
 /// use `prewarm_gpu`. On Windows, the first call in a process also makes the DX12-or-Vulkan

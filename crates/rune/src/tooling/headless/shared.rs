@@ -95,10 +95,13 @@ impl HostedWindow {
             on_quit_request: None,
             on_close: spec.on_close,
             on_quit: None,
+            on_quit_cleanup: None,
+            keep_visible_during_quit_cleanup: false,
             on_reopen: None,
             on_power: None,
             on_open_url: None,
             on_open_files: None,
+            on_services: Default::default(),
             settle_ready: None,
         });
         typed.rt_mut().headless_chrome(spec.chrome, spec.titlebar, spec.options.borderless);
@@ -134,6 +137,7 @@ impl HostedWindow {
             keep_running: spec.keep_running,
             on_top,
             initial_gpu: None,
+            frame_sink: None,
             on_ready,
             on_frame_encoded,
             observability,
@@ -148,6 +152,7 @@ impl HostedWindow {
             opened_on_frame: None,
             last_down: (0.0, 0.0),
             drag_target: None,
+            quit_hook_ran: false,
         }
     }
 }

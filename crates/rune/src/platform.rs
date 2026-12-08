@@ -10,6 +10,10 @@ pub(crate) mod desktop_settings;
 pub(crate) mod display_link;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod display_link_machine;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod present_drain;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod promotion;
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(all(test, not(target_os = "android")))]
@@ -35,6 +39,9 @@ pub(crate) mod layer_shell_machine;
 pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/display_link_recovery.rs"]
+pub(crate) mod macos_display_link_recovery;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
@@ -77,5 +84,8 @@ pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/winrt.rs"]
+pub(crate) mod win32_winrt;
 #[cfg(any(test, x11))]
 pub(crate) mod x11;

@@ -35,6 +35,8 @@ pub(in crate::runtime) enum Action {
     DrawnLayout(String, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
     Visible(String, bool),
+    /// `El::on_intersection`: the element crossed a configured ratio threshold.
+    Intersection(String, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>), // true for a touch tap
     DoublePress(String, bool, Option<PointerEvent>), // true for a touch double tap
     /// `El::on_middle_press`.
@@ -101,6 +103,8 @@ pub(in crate::runtime) enum Action {
     FileDialog(u64, crate::file_dialog::DialogOutcome),
     /// A `Tx::share` callback and what the share sheet answered.
     Shared(crate::share::DoneFn, crate::ShareResult),
+    /// A `Tx::request_user_presence` callback's id and outcome.
+    UserPresence(u64, crate::UserPresenceResult),
     /// A `Tx::open_url_then` callback and what came of the open.
     UrlOpened(crate::open_url::OpenedFn, Result<(), crate::open_url::OpenUrlError>),
     /// A `Tx::capture_frame*` callback's id and captured pixels.
@@ -147,10 +151,14 @@ impl RuntimeCore {
         let (name, path, at) = (handler_name(&action), stall_path(&action).map(str::to_owned), self.handler_location(&action));
         let stall = crate::tooling::perf_warn::Stall::start();
         let timed = self.interaction_note(&action).map(|note| (note, crate::time::now()));
+        #[cfg(debug_assertions)]
+        let checks = self.frame.live_checks();
         let res = self.dispatch_action(app, action, press_activation, tx);
         if res.ran && let Some((note, started)) = timed { self.interaction_ran(note, started); }
         #[cfg(debug_assertions)]
-        if res.ran && name.starts_with("on_") { self.commit.watch.meter.handler(name, path.as_deref(), at); }
+        if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {
+            self.commit.watch.meter.handler(name, path.as_deref(), at);
+        }
         #[cfg(debug_assertions)]
         stall.end(|| match path {
             Some(path) => (crate::tooling::perf_warn::handler_site(name, &path), format!("`{name}` on {path:?}")),
@@ -240,8 +248,13 @@ impl RuntimeCore {
         let repeat = matches!(action, Action::DragRepeat(..));
         match action {
             Action::WindowFocus(focused) => {
-                if !focused { self.kbd.clear_held(); }
-                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return false };
+                let mut cues_changed = false;
+                if !focused {
+                    self.kbd.clear_held();
+                    cues_changed = self.kbd.access_keys.clear_transient();
+                    if cues_changed { self.commit.dirty = true; }
+                }
+                let Some(f) = self.tree.nodes.get(self.app_root()).and_then(|n| n.handlers.on_window_focus.clone()) else { return cues_changed };
                 f(app.states(), focused, one);
                 true
             }
@@ -316,7 +329,7 @@ impl RuntimeCore {
             }
             Action::ScreenLayout(path, rect) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_screen_layout.clone()) else { return false };
-                f(app.states(), rect);
+                f(app.states(), rect, one);
                 true
             }
             Action::DrawnLayout(path, rect, _) => {
@@ -327,6 +340,11 @@ impl RuntimeCore {
             Action::Visible(path, on) => {
                 let Some(f) = self.node(&path).and_then(|n| n.handlers.on_visible.clone()) else { return false };
                 f(app.states(), on, one);
+                true
+            }
+            Action::Intersection(path, entry) => {
+                let Some(f) = self.node(&path).and_then(|n| n.handlers.on_intersection.as_ref().map(|o| o.handler.clone())) else { return false };
+                f(app.states(), entry, one);
                 true
             }
             Action::Hover(path) => {
@@ -404,8 +422,17 @@ impl RuntimeCore {
                 self.run_secondary_repost(app, &modal, outer.as_deref(), down, up, one)
             }
             Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
-                let gone = (d.phase == Phase::Up && d.cancelled).then(|| self.pointer.take_drag_gone(&path)).flatten();
-                let Some(f) = gone.or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone())) else { return false };
+                let gone = (d.phase == Phase::Up).then(|| self.pointer.take_drag_gone(&path)).flatten();
+                let Some(f) = gone
+                    .or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone()))
+                    .or_else(|| {
+                        self.pointer
+                            .press_held()
+                            .filter(|h| h.path == path && self.virtual_drag_alive(&path))
+                            .and_then(|h| h.drag_handler.clone())
+                    })
+                    .or_else(|| (d.phase == Phase::Move).then(|| self.pointer.peek_drag_gone(&path)).flatten())
+                else { return false };
                 if d.phase == Phase::Move {
                     one.commit = one.commit.instant();
                 }
@@ -471,7 +498,7 @@ impl RuntimeCore {
                     self.kbd.note_key_consumed(false);
                     return false;
                 }
-                if ! matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, repeat); }
+                if !matches!(ev.key, crate::Key::Modifier { .. }) { self.note_key_down(app, None, Some(&ev.key), repeat); }
                 let outcome = if stage { self.route_stage_key(app, &ev, one) } else { self.route_key(app, &ev, repeat, one) };
                 self.kbd.note_key_consumed(outcome.consumed());
                 outcome.commits()
@@ -540,6 +567,7 @@ impl RuntimeCore {
                 true
             }
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
+            Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
             Action::CopyImageDone(id, result) => {
                 if let Some(f) = self.edit.take_copy_image_callback(id) {
@@ -574,6 +602,9 @@ impl RuntimeCore {
 
     pub(crate) fn queue_a11y(&mut self, path: String, act: crate::a11y::actions::A11yAct) {
         self.frame.queue.push(Action::A11y(path, act));
+    }
+    pub(crate) fn clear_a11y_proxy_actions(&mut self) {
+        self.frame.queue.retain(|a| !matches!(a, Action::A11y(_, crate::a11y::actions::A11yAct::Delegate { proxy: Some(_), .. })));
     }
     pub(crate) fn clear_a11y_steps(&mut self, path: &str) -> bool {
         let before = self.frame.queue.len();

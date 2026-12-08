@@ -51,14 +51,17 @@ impl NodeLists {
                 if h.on_layout.is_some() { put(1, i); }
                 if h.on_screen_layout.is_some() { put(2, i); }
                 if h.on_drawn_layout.is_some() { put(3, i); }
-                if h.on_visible.is_some() { put(4, i); }
+                if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
                 if h.on_visible_rows.is_some() { put(5, i); }
                 if h.on_scroll_offset.is_some() { put(6, i); }
                 if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }
             }
             if n.text.as_ref().is_some_and(|t| t.cold.live.is_some())
                 || n.cold.get().is_some_and(|c| !c.live.is_empty())
-                || n.vis.cold.get().is_some_and(|v| v.shader.as_ref().is_some_and(|s| s.has_live()))
+                || n.vis.cold.get().is_some_and(|v| {
+                    v.shader.as_ref().is_some_and(|s| s.has_live())
+                        || v.shape_builder.as_ref().is_some_and(|sb| sb.is_active())
+                })
             { put(8, i); }
         }
     }

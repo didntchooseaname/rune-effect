@@ -27,13 +27,16 @@ mod scroll;
 mod wake;
 mod window;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use appearance::PreparedRequest;
 pub(crate) use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
 pub(crate) use cold::{SharedWindowRequest, TraceCalls, TxCold};
 pub(crate) use commit::{Commit, MotionSource};
-pub(crate) use focus::{FocusAsk, SelectRequest};
+pub(crate) use focus::{FocusAsk, MenuReturnFocusOp, SelectRequest};
 pub(crate) use hover::{HoverSnapshot, innermost_key as innermost_hover_key};
 pub(crate) use keys::{InputVisualSnapshot, InputVisualSource};
 pub use press::PressActivation;
+pub use scroll::ScrollGlide;
 pub use wake::WakeKey;
 pub(crate) use wake::{KeyedWake, KeyedWakeOp, normalize_wake_deadline};
 pub(crate) use window::FullScreenRequest;
@@ -59,6 +62,10 @@ pub struct Tx {
     pub(crate) key_fallback: Option<crate::KeyFallback>,
     /// `Tx::key_direction`.
     pub(crate) key_rtl: bool,
+    /// `Tx::key_on_focused`: whether the active element key handler sits directly on the focused
+    /// element itself (not an ancestor, not a window-level handler, and not a focused text input
+    /// or inline link).
+    pub(crate) key_on_focused: bool,
     /// `Tx::drag_repeat`.
     pub(crate) drag_repeat: bool,
     /// `Tx::input_time`.
@@ -70,7 +77,7 @@ pub struct Tx {
     pub(crate) focused: Option<Box<str>>,
     /// `Tx::text_focused`.
     pub(crate) text_focused: bool,
-    /// Full tree path of the focused element, for [`Tx::focus_within`].
+    /// Full tree path of the focused element, for [`Tx::focused_path`] and [`Tx::focus_within`].
     pub(crate) focused_path: Option<Box<str>>,
     /// Focused inline link id (when focus sits on a [`Link`](crate::Link)), for [`Tx::focus_within`].
     pub(crate) focused_link: Option<Box<str>>,
@@ -128,6 +135,8 @@ pub struct Tx {
     pub(crate) focus_visible: bool,
     /// `Tx::keyboard_focus_only`.
     pub(crate) keyboard_focus_only: bool,
+    /// `Tx::keyboard_cues_latched`.
+    pub(crate) keyboard_cues_latched: bool,
     /// `Tx::assistive_technology`.
     pub(crate) assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
@@ -155,6 +164,8 @@ pub struct Tx {
     pub(crate) local_only: bool,
     /// `Tx::clock`.
     pub(crate) clock: f64,
+    /// `Tx::t`.
+    pub(crate) t: f64,
     /// `Tx::scale` (0 when unset on `Tx::default()`, which reads as 1.0).
     pub(crate) scale: f32,
     /// Requests few handlers make, boxed the first time one is asked for ([`Tx::cold_mut`]).
@@ -343,6 +354,14 @@ impl Tx {
     /// 0 for a `Tx` no runtime made.
     pub fn clock(&self) -> f64 {
         self.clock
+    }
+
+    /// The window's scaled animation time in seconds (`Runtime::t`) as this handler or `poll`
+    /// runs, slowed or paused by [`Cx::time_scale`](crate::Cx::time_scale) and the playground's
+    /// stage time controls. Use this beside [`Self::clock`] for app-stepped motion so it slows,
+    /// pauses and steps with Rune's tracks and loops. `0.0` for a `Tx` no runtime made.
+    pub fn t(&self) -> f64 {
+        self.t
     }
 
     /// The window's display scale in device pixels per view point (matching

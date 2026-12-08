@@ -146,6 +146,8 @@ impl RuntimeCore {
             app_drag_read: 0,
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
+            a11y_active: self.host.a11y().is_some(),
+            a11y_view: committing.then_some(&mut self.commit.reuse.a11y_view),
             nodes: &mut self.tree.nodes,
             committing,
             spare_nodes: &mut self.tree.spare_nodes,
@@ -159,6 +161,7 @@ impl RuntimeCore {
             resize_proportions: &mut self.commit.resize_proportions,
             touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals,
+            recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items,
             virtual_culled: &mut self.commit.virtual_culled,
             virtual_inputs: &mut self.commit.virtual_inputs,
@@ -206,14 +209,15 @@ impl Measurement<'_> {
     /// The app's view, or with the playground attached, the view it composes (the bar, or the
     /// playground around its stage).
     fn root_view(&self, cx: cx::CxCore) -> (El, cx::CxCore) {
-        let (root, cx) = self.app.view(cx, self.viewport);
+        let cues = self.keyboard_cues;
+        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || self.app.view(cx, self.viewport));
         self.wrap_root_chrome(root, cx)
     }
 
     fn wrap_root_chrome(&self, root: El, cx: cx::CxCore) -> (El, cx::CxCore) {
         // The Windows caption buttons go over everything the view drew, in a frame around it.
         if let Some(caption) = &self.caption {
-            let symbol = cx.caption_color.unwrap_or(if self.env.system_dark { Color::WHITE } else { Color::BLACK });
+            let symbol = cx.caption_color.unwrap_or(if self.caption_dark { Color::WHITE } else { Color::BLACK });
             // At the height this run sets (`Cx::titlebar_height`, a zoom's), in this commit: the
             // window's frame takes it after, and drawing the old one first would spring the buttons
             // to the new one, at launch and on every zoom step.
@@ -369,6 +373,8 @@ impl Measurement<'_> {
         let fresh_cx = |this: &Self| cx::CxCore {
             env: this.env,
             window_key: this.window_key.clone(),
+            a11y_active: this.a11y_active,
+            a11y_read: Default::default(),
             titlebar_inset: this.titlebar_inset,
             chrome: this.chrome,
             maximized: this.maximized,
@@ -405,8 +411,10 @@ impl Measurement<'_> {
             app_drag_read: std::cell::Cell::new(0),
             safe_area: this.safe_area,
             keyboard_inset: this.keyboard_inset,
+            display_features: this.display_features.clone(),
             layout: this.layout_seen.clone(),
             layout_reads: Default::default(),
+            provided: None,
         };
         let mut keep_windows = true;
         loop {
@@ -496,6 +504,11 @@ impl Measurement<'_> {
             let (memo, replayed) = memo.finish();
             drop(view_time);
             *self.memo = memo;
+            if let Some(read) = &mut self.a11y_view
+                && (read.is_some() || cx.a11y_read.get())
+            {
+                **read = Some(cx.a11y_active);
+            }
             self.reduced_motion = cx.reduced_motion;
             self.time_scale = cx.time_scale;
             self.zoom = cx.zoom;
@@ -541,6 +554,8 @@ impl Measurement<'_> {
                     path_ids: &mut *self.path_ids,
                     next_id: &mut *self.next_id,
                     foreground: self.defaults.foreground,
+                    live_clock: Some((self.live_clock, self.clock)),
+                    lands: tx.commit.lands(),
                     missed_virtual_memo: false,
                 };
                 let (root_id, _) = flatten::flatten_with_buf(
@@ -577,7 +592,7 @@ impl Measurement<'_> {
             for (path, quiet) in self.kept_lists.drain(..) {
                 let Some(list) = nodes.iter().position(|n| n.path == path) else { continue };
                 for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent >= Some(list)).filter(|n| n.parent == Some(list)).zip(quiet) {
-                    n.virtual_mount = quiet;
+                    n.set_virtual_mount(quiet);
                 }
             }
             if self.committing { release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts); }

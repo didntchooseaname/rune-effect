@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// Whether `ev` is Windows' `Alt+F4` window-close chord (`Alt+F4` with no Shift, Ctrl, or
+/// Super/Win modifiers).
+pub(in crate::window) fn is_windows_close_chord(ev: &crate::KeyEvent) -> bool {
+    let m = ev.mods;
+    ev.key == crate::Key::Function(4) && m.alt && !m.shift && !m.ctrl && !m.cmd && !m.logo
+}
+
+/// Pure decision for platform window-level keyboard fallbacks (`Alt+F4` close on Windows when the
+/// close button is enabled; `Alt+Space` window menu when the window exposes a system menu).
+pub(in crate::window) fn resolve_window_key_fallback(
+    logical: Option<&crate::KeyEvent>,
+    is_windows: bool,
+    closable: bool,
+    has_window_menu: bool,
+) -> Option<crate::runtime::Unhandled> {
+    let ev = logical?;
+    if is_windows && closable && is_windows_close_chord(ev) {
+        return Some(crate::runtime::Unhandled::Close);
+    }
+    if ev.is_window_menu_chord() && has_window_menu {
+        return Some(crate::runtime::Unhandled::WindowMenu);
+    }
+    None
+}
+
+/// Resolves the platform window-level keyboard fallback for `window` on the current OS.
+pub(in crate::window) fn window_key_fallback(
+    logical: Option<&crate::KeyEvent>,
+    window: &winit::window::Window,
+) -> Option<crate::runtime::Unhandled> {
+    resolve_window_key_fallback(
+        logical,
+        cfg!(target_os = "windows"),
+        window.enabled_buttons().contains(winit::window::WindowButtons::CLOSE),
+        chrome::has_window_menu(window),
+    )
+}
+
 impl Host {
     /// The focus a window gains or loses before the rest of its event: false when the event
     /// must stop here as the launcher's first unnotified frame or a stale panel does.
@@ -28,6 +66,8 @@ impl Host {
                 pacing.set_focused(focused);
             }
         }
+        #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+        self.set_desktop_frame_cap_focused(focused);
         self.observability.report_focus(focused);
         // Deliver independently of drawable availability, including hide/occlusion.
         self.app.window_focus(focused);
@@ -67,6 +107,12 @@ impl Host {
         }
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if focused && self.args.theme.is_none()
+            && let Some(dark) = crate::platform::preferences::reread_dark()
+        {
+            rt.set_system_dark(dark);
+        }
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
@@ -114,8 +160,8 @@ impl Host {
             }
             return;
         }
-        // A menu item handing Rune its key: it acts after, if no handler takes it. So does
-        // the window menu's Alt+Space, posted rather than run inside the key's message.
+        // A menu item handing Rune its key: it acts after, if no handler takes it. So do
+        // Windows' Alt+F4 close shortcut and the window menu's Alt+Space.
         let suppress = self.ime.step_dead_key(&event);
         let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
         #[cfg(target_os = "windows")]
@@ -139,10 +185,7 @@ impl Host {
         let win_menu_accel: Option<crate::runtime::Unhandled> = None;
         let unhandled = win_menu_accel
             .or_else(|| crate::native_menu::take_unhandled(logical.as_ref()))
-            .or_else(|| {
-                logical.as_ref().filter(|ev| ev.is_window_menu_chord() && chrome::has_window_menu(&l.window))
-                    .map(|_| crate::runtime::Unhandled::WindowMenu)
-            });
+            .or_else(|| window_key_fallback(logical.as_ref(), &l.window));
         if app.keyboard(&event, self.mods, unhandled, suppress)
             && !self.dispatch_immediate_keyboard(event_loop)
         {

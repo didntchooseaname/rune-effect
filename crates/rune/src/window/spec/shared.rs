@@ -27,11 +27,14 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_key_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
+    pub(crate) on_key_up_capture: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) options: WindowOptions,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -100,11 +103,13 @@ impl<S: 'static> SharedWindowSpec<S> {
             poll: None,
             on_key: None,
             on_key_capture: None,
+            on_key_up_capture: None,
             on_focus: None,
             on_mods: None,
             on_visibility: None,
             on_ime: None,
             on_close_request: None,
+            on_open_failed: None,
             on_close: None,
             options: WindowOptions::default(),
             placement: Default::default(),
@@ -180,6 +185,13 @@ impl<S: 'static> SharedWindowSpec<S> {
             self.resize_edges = edges;
         }
         self.transient.merge_from(transient);
+        self
+    }
+
+    /// AppKit native window policy, like [`App::macos_window`](crate::App::macos_window).
+    /// Retained across native recreation and ignored on other platforms.
+    pub fn macos_window(mut self, options: MacWindowOptions) -> Self {
+        self.macos_window = options;
         self
     }
 
@@ -295,8 +307,8 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// finite values clamp to `>= 1.0` Hz, and zero, negative, or non-finite values override an
     /// inherited cap back to the uncapped display rate).
     ///
-    /// Enforced on macOS `DisplayLink` windows today; ignored on Windows, Linux, web,
-    /// overlays, and headless runs.
+    /// Enforced on macOS (`DisplayLink`), Windows, and Linux/BSD windows; ignored on web,
+    /// overlays, mobile, and headless runs.
     pub fn ambient_fps(mut self, fps: f32) -> Self {
         self.ambient_period = Some(crate::app::ambient_period_from_fps(fps));
         self
@@ -310,7 +322,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// Keeps streaming updates live on secondary displays without pausing them; live input over
     /// the unfocused window lifts the cap immediately. Composes monotonically with `ambient_fps`,
     /// macOS Low Power Mode, and thermal pressure (lowest rate wins). Enforced on macOS
-    /// `DisplayLink` windows today.
+    /// (`DisplayLink`), Windows, and Linux/BSD windows.
     pub fn unfocused_fps(mut self, fps: f32) -> Self {
         self.unfocused_period = Some(crate::app::ambient_period_from_fps(fps));
         self
@@ -367,6 +379,13 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
+    /// Observes or intercepts key releases in this window before element dispatch, regardless of
+    /// active modal scope.
+    pub fn on_key_up_capture(mut self, f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) -> Self {
+        self.on_key_up_capture = Some(f);
+        self
+    }
+
     /// Runs on focus transitions of this window.
     pub fn on_focus(mut self, f: fn(&mut S, bool, &mut Tx)) -> Self {
         self.on_focus = Some(f);
@@ -397,7 +416,15 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
-    /// Runs when this window closes.
+    /// Runs once with the failure reason when initial native creation fails and the host finishes,
+    /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs.
+    pub fn on_open_failed(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
+        self.on_open_failed = Some(f);
+        self
+    }
+
+    /// Runs when this window closes, and once after [`Self::on_open_failed`] when initial native
+    /// creation fails and the host finishes.
     pub fn on_close(mut self, f: fn(&mut S, &mut Tx)) -> Self {
         self.on_close = Some(f);
         self

@@ -208,6 +208,7 @@ impl AppDragState {
 
     #[inline] pub(in crate::runtime) fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
     #[inline] pub(in crate::runtime) fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
+    #[inline] pub(in crate::runtime) fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path), _ => None } }
     #[inline] pub(in crate::runtime) fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if crate::app_drag::is_global_id(*id)) }
     #[inline] pub(in crate::runtime) fn has_hover(&self) -> bool { self.hovered.is_some() }
 
@@ -280,13 +281,8 @@ impl RuntimeCore {
         started
     }
 
-    fn try_start_app_drag(
-        &mut self,
-        app: &dyn ViewDriver,
-        path: &str,
-        at: (f32, f32),
-    ) -> bool {
-        let Some(i) = self.live_index(path) else {
+    pub(super) fn try_start_app_drag(&mut self, app: &dyn ViewDriver, path: &str, at: (f32, f32)) -> bool {
+        let Some(i) = self.live_index(path).filter(|&i| self.allowed(i) && !self.node_disabled(i)) else {
             let _ = step_app_drag(&mut self.pointer.app_drag.phase, AppDragEvent::Declined);
             return false;
         };
@@ -650,7 +646,7 @@ impl RuntimeCore {
             }
             AppDragAction::HoverLeave => self.clear_app_drag_hover(app, tx),
             AppDragAction::Drop { id, payload, at, outside, screen, source_window, source_path } => {
-                let mut ran = self.clear_app_drag_hover(app, tx);
+                let mut ran = false;
                 let outcome = if outside {
                     log_event!(self, "app-drag-release-outside");
                     PayloadDragOutcome::ReleasedOutside { screen }
@@ -673,6 +669,7 @@ impl RuntimeCore {
                         PayloadDragOutcome::Cancelled
                     }
                 };
+                ran |= self.clear_app_drag_hover(app, tx);
                 if source_window == self.pointer.app_drag.window_id {
                     ran |= self.deliver_app_drag_end(app, &source_path, outcome, tx);
                 } else {

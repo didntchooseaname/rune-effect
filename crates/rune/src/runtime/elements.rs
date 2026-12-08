@@ -128,6 +128,8 @@ pub struct ElementInfo {
     pub expanded: Option<bool>,
     /// A selected item of a list, tree, table or group ([`El::focus_selected`]).
     pub item_selected: bool,
+    /// Whether the element is still changing ([`El::busy`], ARIA `aria-busy`).
+    pub busy: bool,
     /// How far [`El::sticky_top`], [`El::sticky_bottom`] or [`El::sticky_left`] moved it from
     /// where scrolling put it this frame, in points: down for a stuck header, up for a stuck
     /// footer, right for a stuck left element, 0 when it isn't stuck. `rect` already includes it.
@@ -298,7 +300,7 @@ impl RuntimeCore {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
-                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac => 1 | 2,
+                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
                 crate::live::Property::Opacity => 4,
                 _ => 0,
             })
@@ -306,7 +308,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
+            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || paint_pose_springing(store, id)
             || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
         let sel_ranges = self.selection_ranges();
         let mut elements: Vec<_> = self.tree.nodes
@@ -516,7 +518,7 @@ impl RuntimeCore {
                     caret: self.caret_rect(&self.tree.nodes, i),
                     edit_range: n.input.as_ref().filter(|inp| inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                     drag_out: n.handlers.drag_out.is_some(),
-                    help: n.help.as_deref().filter(|_| !n.help_cut || n.text_cut(s)).map(|h| crate::el::help_words(h).into_owned()),
+                    help: self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned()),
                     description: n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned),
                     selected: n.text.as_ref().filter(|t| t.selectable && !secure).and_then(|t| {
                         let (a, b) = selectable::range_in(&sel_ranges, i)?;
@@ -525,6 +527,7 @@ impl RuntimeCore {
                     level: n.a11y.level,
                     expanded: n.a11y.expanded,
                     item_selected: n.focus.selected,
+                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy),
                     stuck: self.scroll.stuck.get(i).copied().unwrap_or(0.0),
                     material_fallback: self.paint.material_fallback(n.id),
                     virtual_extent: self.commit.virtuals.contains_key(&n.path) && n.vis.fill.a == 0.0
@@ -550,7 +553,7 @@ impl RuntimeCore {
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
                 revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
-                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, stuck: 0.0, material_fallback: false,
+                help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, material_fallback: false,
             });
         }
         self.link_elements(&mut elements);
@@ -594,6 +597,9 @@ impl RuntimeCore {
                 }
                 crate::el::PickRead::Presented { key, f } => {
                     if let Some(f) = f.take() { let drawn = this.presented(&key); f(app.states(), drawn, out); this.commit.dirty = true; }
+                }
+                crate::el::PickRead::Anchor { key, f } => {
+                    if let Some(f) = f.take() { let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out); this.commit.dirty = true; }
                 }
             });
             let stayed_local = tx.stays_local();

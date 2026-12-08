@@ -37,7 +37,7 @@ use crate::window::{WakeEvent, sync_screen_origin_core};
 /// knows what the buffer last held.
 pub(in crate::window) struct Cpu {
     buffer: Buffer,
-    painter: CpuPainter,
+    pub(super) painter: CpuPainter,
     /// What the window has of the buffer.
     pub(super) shown: Shown,
     /// Until the first frame is painted: the window shows with it, then, activating when `true`.
@@ -177,6 +177,7 @@ impl Host {
             let rt = self.app.rt_mut();
             rt.set_system_dark(crate::platform::preferences::window_dark(&window, self.args.theme.as_deref()));
             rt.set_viewport((size.0 as f32 / scale, size.1 as f32 / scale), scale);
+            rt.set_transparent(false);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
             // Reopening paints the settled state in the first frame (guarantee 8).
             if self.shown && !built { rt.settle_reveal(); }
@@ -227,6 +228,8 @@ impl Host {
                 rt.set_viewport((w.config.width as f32 / scale, w.config.height as f32 / scale), scale);
             }
             sync_screen_origin_core(rt, &w.window);
+            self.pacing_config.focused = w.window.has_focus();
+            w.set_frame_cap(self.pacing_config.frame_cap());
         }
         // If `on_window` or `on_window_geometry` already asked to close/quit/minimize at creation,
         // skip the synchronous first CPU frame so closing from creation draws zero frames.
@@ -443,6 +446,9 @@ impl FrameHost for CpuWindowFrame<'_> {
         };
         match paint_result {
             Ok(painted) => {
+                if !handing_over {
+                    painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+                }
                 let captures = rt.take_frame_captures();
                 if !captures.is_empty() {
                     crate::frame::capture::capture_cpu_buffer(
@@ -473,6 +479,9 @@ impl FrameHost for CpuWindowFrame<'_> {
                             let stride = dib.stride();
                             match painter.paint(&degraded_scene, &mut Target::with_stride(dib.bytes(), width, height, stride)) {
                                 Ok(painted) => {
+                                    if !handing_over {
+                                        painter.sync_resident_caches(&mut rt.text.atlas.resident_caches);
+                                    }
                                     *last_frame = CpuLastFrame::Degraded;
                                     let captures = rt.take_frame_captures();
                                     if !captures.is_empty() {
@@ -614,6 +623,7 @@ impl FrameHost for CpuWindowFrame<'_> {
     fn settle(&mut self, submitted: Instant, info: &StepInfo) {
         let now = self.now.unwrap_or(submitted);
         self.host.meter.presented();
+        if !self.hidden { self.host.note_desktop_frame_presented(now, submitted); }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.frame_scope.end();
         self.host.frame_reports.set_cache_counts(self.host.app.rt().cache_counts());

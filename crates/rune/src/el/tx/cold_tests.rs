@@ -71,7 +71,7 @@ fn drag_context_stays_inline() {
 #[test]
 fn scroll_flight_growth_appearance_and_drop_requests_box() {
     type Ask = fn(&mut Tx);
-    let frame_work: [(&str, Ask); 18] = [
+    let frame_work: [(&str, Ask); 19] = [
         ("read_highlights_after_layout", |tx| tx.read_highlights_after_layout("list", ["m0"], |_: &mut (), _, _| {})),
         ("scroll_to_bottom", |tx| tx.scroll_to_bottom("list")),
         ("scroll_into_view", |tx| tx.scroll_into_view("row")),
@@ -81,6 +81,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("scroll_center_highlight_unless_visible_in_instant", |tx| tx.scroll_center_highlight_unless_visible_in_instant("list", "row", "mark")),
         ("scroll_to", |tx| tx.scroll_to("list", 0.0, 10.0)),
         ("scroll_to_with_hand", |tx| tx.scroll_to_with_hand("list", 0.0, 10.0, crate::WheelCurve::FAST_START_SPRING)),
+        ("scroll_to_glide", |tx| tx.scroll_to_glide("list", 0.0, 10.0, crate::ScrollGlide::new().pre_jump(false))),
         ("scroll_page", |tx| tx.scroll_page("list", 1)),
         ("stop_scroll", |tx| tx.stop_scroll("list")),
         ("release_stick_bottom", |tx| tx.release_stick_bottom("list")),
@@ -97,7 +98,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         assert!(tx.cold.is_some(), "{name} boxes");
         assert!(tx.frame_work(), "{name} is frame work");
     }
-    let others: [(&str, Ask); 16] = [
+    let others: [(&str, Ask); 17] = [
         ("drag_repeat_after", |tx| tx.drag_repeat_after(std::time::Duration::from_millis(60))),
         ("drag_repeat_next_frame", |tx| tx.drag_repeat_next_frame()),
         ("recheck_held_drag", |tx| tx.recheck_held_drag("track")),
@@ -105,6 +106,7 @@ fn scroll_flight_growth_appearance_and_drop_requests_box() {
         ("grow_visible_tail_from", |tx| tx.grow_visible_tail_from("rows", "row", "panel")),
         ("unclipped_flights", |tx| tx.unclipped_flights()),
         ("set_srgb_blend", |tx| tx.set_srgb_blend(false)),
+        ("set_animated_images_paused", |tx| tx.set_animated_images_paused(true)),
         ("set_font_smoothing", |tx| tx.set_font_smoothing(crate::text::FontSmoothing::default())),
         ("set_wheel_glide", |tx| tx.set_wheel_glide(false)),
         ("set_wheel_curve", |tx| tx.set_wheel_curve(crate::WheelCurve::FastStart)),

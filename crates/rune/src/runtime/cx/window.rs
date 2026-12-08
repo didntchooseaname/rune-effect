@@ -207,8 +207,9 @@ impl<S> Cx<S> {
     ///   `NSWindowDidExitFullScreenNotification`, or a failed transition.
     /// - **Windows and Linux**: updates when the window system confirms the borderless
     ///   full-screen state (on create, resize, scale change, or focus).
-    /// - **Web, overlays, adopted macOS panels, and staged playground subviews**: always
-    ///   `false`.
+    /// - **Web**: updates strictly from the browser's `fullscreenchange` event (never
+    ///   optimistically on request).
+    /// - **Overlays, adopted macOS panels, and staged playground subviews**: always `false`.
     /// - **Headless runs**: `false` unless set with [`Runtime::set_full_screen`].
     ///
     /// The view and any `memo` closures rebuild automatically when this changes, including
@@ -324,10 +325,11 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn renderer_kind(&self) -> crate::RendererKind { self.core.renderer_kind() }
-    /// The colour of the Windows caption buttons' symbols (Electron's `titleBarOverlay`
-    /// `symbolColor`), for a titlebar whose colours follow the app's theme rather than the
-    /// system's light or dark setting: by default black in light mode, white in dark. Their
-    /// hover and press washes are this colour at 10% and 20%; close turns red either way.
+    /// The colour of the own-frame caption buttons' symbols (Electron's `titleBarOverlay`
+    /// `symbolColor`), for a titlebar whose colours differ from the window's resolved
+    /// [`ColorScheme`](crate::ColorScheme): by default black in light mode, white in dark
+    /// (falling back to `env.system_dark` under `ColorScheme::System`). Their hover and press
+    /// washes derive from this colour; Windows close turns red either way.
     #[inline(always)]
     pub fn caption_color(&mut self, color: Color) { self.core.caption_color(color); }
     /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
@@ -352,16 +354,27 @@ impl<S> Cx<S> {
     /// window between native and Rune-drawn frames (`Titlebar::own_frame` is ignored here).
     #[inline(always)]
     pub fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.core.set_titlebar(titlebar); }
-    /// The user's accent colour (System Settings › Appearance on macOS) for this window's
-    /// appearance, [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and
-    /// headless. The view re-runs, memos included, when the user picks another accent.
+    /// The user's accent colour for this window's appearance: System Settings › Appearance on
+    /// macOS, Settings › Personalization › Colors on Windows (`AccentDark1` light, `AccentLight2`
+    /// dark via WinRT `UISettings::GetColorValue`), XDG Settings portal `accent-color` on Linux,
+    /// `android.R.attr.colorAccent` on Android, UIKit `tintColor` on iOS, and
+    /// [`SystemAccent::DEFAULT`](crate::SystemAccent::DEFAULT)'s blue elsewhere and headless. The
+    /// view re-runs, memos included, when the user picks another accent.
     #[inline(always)]
     pub fn accent(&self) -> Color { self.core.accent() }
     /// The keyboard focus ring colour for this window's appearance: AppKit's
-    /// `keyboardFocusIndicatorColor`, the accent at 50% elsewhere. Elements with no ring of
-    /// their own draw their default focus ring in it.
+    /// `keyboardFocusIndicatorColor` on macOS, and the accent at 50% alpha elsewhere (including
+    /// Windows, Linux, Android, iOS and headless runs). Elements with no ring of their own draw
+    /// their default focus ring in it.
     #[inline(always)]
     pub fn focus_color(&self) -> Color { self.core.focus_color() }
+    /// The standard (non-high-contrast) OS text selection highlight colour for this window's
+    /// appearance: AppKit's `NSColor.selectedTextBackgroundColor` on macOS,
+    /// `GetSysColor(COLOR_HIGHLIGHT)` on Windows, `android.R.attr.textColorHighlight` on Android
+    /// when defined by the theme, and the accent at 30% alpha elsewhere (including Linux, iOS, web,
+    /// and headless runs). The view re-runs, memos included, when it changes.
+    #[inline(always)]
+    pub fn selection_color(&self) -> Color { self.core.selection_color() }
 }
 
 #[cfg(test)]

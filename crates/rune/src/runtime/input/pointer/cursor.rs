@@ -45,17 +45,7 @@ impl RuntimeCore {
         self.autoscroll_moved(x, y);
         if self.in_viewport(x, y) { self.pointer.set_left(false); }
         if emit_move && let Some(top) = self.top_hit(x, y) {
-            for &(id, rect) in self.hit.hits() {
-                if self.hit_contains(id, rect, x, y)
-                    && let Some(&i) = self.tree.node_index.get(&id)
-                    && self.allowed(i)
-                    && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_pointer_move.is_some())
-                    && self.node_holds(i, top)
-                {
-                    let point = self.pointer_event(i, x, y);
-                    self.frame.queue.push(Action::PointerMove(self.tree.nodes[i].path.clone(), point));
-                }
-            }
+            self.queue_pointer_move_hits(x, y, top);
         }
         self.refresh_hover(x, y);
         if drag_move {
@@ -83,16 +73,20 @@ impl RuntimeCore {
         if claimed {
             self.refresh_hover(x, y);
         }
+        let runtime_now = self.input_clock();
+        let event_time = self.pointer.touch.event_time;
         let Some(held) = self.pointer.press.held() else { return };
         let (path, d, at, button, is_drag, is_touch, activation) = (held.path.clone(), held.drag, held.at, held.button, held.drag_handler.is_some(), held.touch, held.activation);
-        let past_slop = if is_touch {
-            (x - at.0).hypot(y - at.1) > touch_machine::TOUCH_SLOP
-        } else {
-            !press_run::within_slop(at, (x, y))
-        };
-        if let Some(held) = self.pointer.press.held_mut() {
+        let past_slop = !press_run::within_drag_slop(at, (x, y), is_touch);
+        let velocity = if let Some(held) = self.pointer.press.held_mut() {
             held.moved |= past_slop;
-        }
+            if drag_move {
+                held.vel.record(event_time, runtime_now, x - at.0, y - at.1);
+            }
+            held.vel.velocity(event_time, runtime_now)
+        } else {
+            [0.0; 2]
+        };
         self.selection_drag(x, y);
         self.edge_scroll_moved(x, y);
         if drag_move {
@@ -102,14 +96,29 @@ impl RuntimeCore {
             self.input_drag(x, y, drag_move);
             return;
         }
-        let Some(i) = self.live_index(&path) else { return };
+        let Some(i) = self.live_index(&path) else {
+            if is_drag && self.virtual_drag_alive(&path) {
+                if (moved || was_left || claimed)
+                    && let Some(held) = self.pointer.press.held_mut().filter(|h| h.hit != capture::Hit::Cancelled)
+                {
+                    held.hit = held.hit.step(capture::HitEvent::Moved { inside: false });
+                }
+                if drag_move {
+                    let (dx, dy) = (x - at.0, y - at.1);
+                    let [lx, ly] = [d.start_x + dx, d.start_y + dy];
+                    let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, ..d };
+                    self.frame.queue.push_press(Action::Drag(path, d, button), activation);
+                }
+            }
+            return;
+        };
         let (id, r, has_drag) = (self.tree.nodes[i].id, self.tree.nodes[i].target, is_drag && self.drags_with(i, button));
         // A hit rect is where the element was drawn (after scrolling); `target` is its
         // unscrolled layout rect, kept only for elements that were never drawn. Only the
         // pointer moving decides whether it's still inside: a button that springs out from
         // under a still pointer stays pressed, as AppKit only re-tracks on a drag.
         if (moved || was_left || claimed) && self.pointer.press.held().is_some_and(|h| h.hit != capture::Hit::Cancelled) {
-            let inside = match self.hit.has_node_hit(id, |id, r| self.hit_contains(id, r, x, y)) {
+            let inside = match self.has_node_hit_at(id, x, y) {
                 Some(hit) => hit,
                 None if self.host.native_overlay => false,
                 None => contains(r, x, y),
@@ -121,7 +130,7 @@ impl RuntimeCore {
         if has_drag && drag_move {
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
-            let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), ..d };
+            let d = Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, ..d };
             self.frame.queue.push_press(Action::Drag(path, d, button), activation);
         }
     }
@@ -346,7 +355,7 @@ impl RuntimeCore {
             || h.takes_hit()
             || n.input.is_some()
             || n.role == "textbox"
-            || n.window_drag != crate::el::WindowDrag::None
+            || n.window_drag() != crate::el::WindowDrag::None
             || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some()))
     }

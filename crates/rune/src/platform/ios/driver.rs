@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
+use crate::app::remote_notification::RemoteNotificationHost;
 use crate::app::{App, RuntimeConfig, Shared};
 use crate::compose::Compositor;
 use crate::el::Tx;
@@ -28,7 +29,7 @@ use super::keys::MappedKey;
 use super::lifecycle;
 
 
-use super::picker::{self, IosPickRequest};
+use super::picker::{self, IosModalPick};
 use super::text::session::{self as text_session, SessionSnapshot};
 
 #[inline]
@@ -60,9 +61,12 @@ pub(super) trait IosApp {
     fn set_dark(&mut self, dark: bool);
     fn set_accent(&mut self, accent: SystemAccent);
     fn set_reduced_motion(&mut self, reduced: bool);
+    fn set_increased_contrast(&mut self, increased: bool);
+    fn set_reduced_transparency(&mut self, reduced: bool);
     fn set_text_scale(&mut self, scale: f32);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
+    fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
     /// Releases caches and invokes `on_rest` (and `on_memory_warning` when `memory_warning` is
@@ -88,12 +92,15 @@ pub(super) trait IosApp {
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
+    /// Drains queued remote-notification callbacks without drawing or touching Metal (used when
+    /// UIKit wakes the app in the background for a silent push or APNs token callback).
+    fn drain_background_remote_notifications(&mut self);
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(feature = "accessibility")]
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
-    fn take_file_dialog(&mut self) -> Option<IosPickRequest>;
+    fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
     fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown>;
@@ -112,6 +119,7 @@ pub(super) struct BoxedApp<S: 'static> {
     host: Option<LayerHost<S>>,
     shared: Arc<Shared<S>>,
     color_scheme: ColorScheme,
+    wide_color: bool,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -129,16 +137,22 @@ pub(super) struct BoxedApp<S: 'static> {
     system_dark: bool,
     accent: SystemAccent,
     reduced_motion: bool,
+    increased_contrast: bool,
+    reduced_transparency: bool,
     text_scale: f32,
     safe_area: [f32; 4],
     keyboard_inset: f32,
+    display_features: Vec<crate::DisplayFeature>,
     incoming: Listeners,
+    remote_notifications: RemoteNotificationHost<S>,
 }
 
 impl<S: 'static> BoxedApp<S> {
     pub(super) fn new(mut app: App<S>) -> Box<dyn IosApp> {
         let incoming = crate::open_url::incoming::listen(&app);
+        let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
+        let wide_color = app.wide_color;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -159,6 +173,7 @@ impl<S: 'static> BoxedApp<S> {
             host: None,
             shared,
             color_scheme,
+            wide_color,
             compositor,
             on_window,
             on_window_released,
@@ -176,10 +191,14 @@ impl<S: 'static> BoxedApp<S> {
             system_dark: true,
             accent: SystemAccent::DEFAULT,
             reduced_motion: false,
+            increased_contrast: false,
+            reduced_transparency: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
+            display_features: Vec::new(),
             incoming,
+            remote_notifications,
         })
     }
 
@@ -193,9 +212,12 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_system_dark(dark);
             rt.set_system_accent(self.accent);
             rt.set_system_reduced_motion(self.reduced_motion);
+            rt.set_system_increased_contrast(self.increased_contrast);
+            rt.set_system_reduced_transparency(self.reduced_transparency);
             rt.set_system_text_scale(self.text_scale);
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
+            rt.set_display_features(self.display_features.iter().copied());
         }
     }
 
@@ -258,7 +280,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let eff_dark = effective_dark(self.color_scheme, dark);
         // SAFETY: caller guarantees `layer` is a valid live `CAMetalLayer` pointer.
         let mut host = unsafe {
-            LayerHost::from_core_animation_layer_configured(
+            LayerHost::from_core_animation_layer_configured_with(
                 layer,
                 &pending.spec,
                 pending.state,
@@ -267,6 +289,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 eff_dark,
                 wake,
                 Some(pending.runtime_config),
+                self.wide_color,
             )
         }?
         .with_system_clipboard();
@@ -329,6 +352,20 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
+    fn set_increased_contrast(&mut self, increased: bool) {
+        self.increased_contrast = increased;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_increased_contrast(increased);
+        }
+    }
+
+    fn set_reduced_transparency(&mut self, reduced: bool) {
+        self.reduced_transparency = reduced;
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_system_reduced_transparency(reduced);
+        }
+    }
+
     fn set_text_scale(&mut self, scale: f32) {
         let clean = lifecycle::sanitize_text_scale(scale);
         self.text_scale = clean;
@@ -348,6 +385,13 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.keyboard_inset = points;
         if let Some(host) = &mut self.host {
             host.runtime_mut().set_keyboard_inset(points);
+        }
+    }
+
+    fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
+        self.display_features = features.clone();
+        if let Some(host) = &mut self.host {
+            host.runtime_mut().set_display_features(features);
         }
     }
 
@@ -547,6 +591,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
         let host = self.host.as_mut()?;
         let _ = host.receive_clipboard();
+        let _ = self.remote_notifications.drain(host.runtime_mut());
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
         let out = host.frame_at(at);
         if out.drew && !self.ready_notified {
@@ -557,6 +602,15 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             }
         }
         Some(out)
+    }
+
+    fn drain_background_remote_notifications(&mut self) {
+        if !self.remote_notifications.has_pending() {
+            return;
+        }
+        if let Some(host) = self.host.as_mut() {
+            let _ = self.remote_notifications.drain(host.runtime_mut());
+        }
     }
 
     fn take_haptics(&mut self) -> Vec<Haptic> {
@@ -581,9 +635,9 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         true
     }
 
-    fn take_file_dialog(&mut self) -> Option<IosPickRequest> {
+    fn take_file_dialog(&mut self) -> Option<IosModalPick> {
         let host = self.host.as_mut()?;
-        picker::take_pick(host.runtime_mut().core_mut())
+        picker::take_modal_pick(host.runtime_mut().core_mut())
     }
 
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome) {
@@ -613,6 +667,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn shutdown(&mut self) {
         self.incoming = Listeners::default();
+        self.remote_notifications.shutdown();
         self.cancel_file_dialogs();
         self.cancel_shares();
         self.will_terminate();

@@ -165,6 +165,7 @@ pub(crate) struct Gap {
 /// A diff and everything about how it is shown: the app keeps one in its state and
 /// [`DiffView`](super::DiffView) draws it.
 pub struct DiffState {
+    text_scale: std::cell::Cell<f32>,
     files: Vec<FileDiff>,
     ui: Vec<FileUi>,
     mode: DiffMode,
@@ -202,10 +203,20 @@ pub struct DiffState {
     view_w: std::cell::Cell<f32>,
     /// The height the view draws a code line at (its code font's line height).
     line_h: std::cell::Cell<f32>,
+    /// Explicit file header height override from the last built view, or `None` for `HEADER_H * text_scale`.
+    header_h: std::cell::Cell<Option<f32>>,
+    /// Last built view's root key and virtual rows path prefix, for scoping `DiffState::key`.
+    view_scope: RefCell<ViewScope>,
     visible: usize,
     /// The visible file last reported to the app.
     reported: Option<usize>,
     nav: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ViewScope {
+    pub(super) root: String,
+    pub(super) rows: String,
 }
 
 impl std::fmt::Debug for DiffState {
@@ -249,6 +260,9 @@ impl DiffState {
             visible_rows: 0..0,
             view_w: std::cell::Cell::new(0.0),
             line_h: std::cell::Cell::new(LINE_H),
+            header_h: std::cell::Cell::new(None),
+            text_scale: std::cell::Cell::new(1.0),
+            view_scope: RefCell::new(ViewScope::default()),
             visible: 0,
             reported: None,
             nav: None,
@@ -307,6 +321,12 @@ impl DiffState {
     /// The index of the file at `path` (its new path, or old for a deleted file).
     pub fn file_index(&self, path: &str) -> Option<usize> {
         self.files.iter().position(|f| f.path() == path || f.old_path.as_deref() == Some(path))
+    }
+
+    /// The raw (unexpanded) text of `file`'s line `at` (`1`-based), from its stored whole text,
+    /// its hunks, or an unchanged range.
+    pub fn line_text(&self, file: usize, at: LineRef) -> Option<&str> {
+        self.side_line(file, at.side, at.line)
     }
 
     pub fn mode(&self) -> DiffMode {
@@ -518,5 +538,7 @@ impl DiffState {
     }
 }
 
+#[cfg(test)]
+mod key_tests;
 #[cfg(test)]
 mod tests;

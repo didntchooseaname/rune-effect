@@ -162,14 +162,12 @@ pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> s
     }
 }
 
-/// [`spawn`] after `delay`: a task thread that sleeps first, or a timer on the web.
+/// [`spawn`] after `delay`: scheduled on one shared lazy timer thread natively (so pending
+/// timers do not park pool worker threads), or a timer on the web.
 pub fn spawn_after(name: impl Into<String>, delay: Duration, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        spawn(name, move || {
-            std::thread::sleep(delay);
-            work();
-        })
+        pool::run_after(name.into(), delay, Box::new(work))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -247,7 +245,9 @@ pub fn sleep(wait: Duration) {
 
 /// Starts the web's task fibers: from here on, task work runs where [`wait`] can suspend it.
 /// Call it from a `#[wasm_bindgen(jspi)]` export (an app's entry), before the app runs; outside
-/// one, nothing changes and the work runs as before, unable to wait.
+/// one — or when the `jspi` feature is disabled or `target_feature = "atomics"` is set — this is
+/// a no-op and task work stays on 8 ms timer slices with [`can_wait`] returning `false` and
+/// [`wait`] returning `None`.
 #[cfg(target_arch = "wasm32")]
 pub fn start_runners() {
     web::start_runners();

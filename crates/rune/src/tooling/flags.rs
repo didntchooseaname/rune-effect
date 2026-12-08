@@ -193,6 +193,12 @@ define_flags! {
         experimental: true,
         description: "list story metadata as JSON without a window (default stdout)",
     },
+    InspectSocket => {
+        name: "--inspect-socket",
+        value: FlagValue::Required("PATH"),
+        experimental: true,
+        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a real window (Unix)",
+    },
     ListScenes => {
         name: "--list-scenes",
         value: FlagValue::None,
@@ -216,7 +222,7 @@ define_flags! {
     Settle => {
         name: "--settle",
         value: FlagValue::None,
-        description: "settle layout callbacks (and App::settle_ready) before --snap/--tree capture",
+        description: "settle layout callbacks (and App::settle_ready) before each captured frame",
     },
     At => {
         name: "--at",
@@ -227,6 +233,11 @@ define_flags! {
         name: "--size",
         value: FlagValue::Required("WxH"),
         description: "viewport size in points",
+    },
+    Stage => {
+        name: "--stage",
+        value: FlagValue::Required("WxH"),
+        description: "playground stage size in points (sizes the window around it)",
     },
     Scale => {
         name: "--scale",

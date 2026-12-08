@@ -21,8 +21,8 @@ impl TextSystem {
     /// [`measure::with_text`]'s thread-local measurer.
     pub(crate) fn new_local(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        // Windows' own word dictionaries for the scripts that need one (loaded when first asked).
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        // Platform word/line dictionaries for complex scripts (Windows `icu.dll`, macOS `libicucore`).
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
         #[cfg(not(test))]
         if fonts.is_empty() {
@@ -39,7 +39,7 @@ impl TextSystem {
         families: (&str, &str),
     ) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        #[cfg(all(any(target_os = "windows", target_os = "macos"), not(feature = "segmenter-dictionaries")))]
         crate::segmenter::install();
         Self::finish_new_shared(shared, families)
     }
@@ -188,12 +188,22 @@ impl TextSystem {
             system_faces: Default::default(),
             family_aliases: Default::default(),
             installed: Default::default(),
+            installed_lists: Default::default(),
+            #[cfg(test)]
+            installed_list_parses: 0,
             atlas: Atlas::empty(),
             color_glyphs: GlyphMap::default(),
             color_faces: Default::default(),
             color_pixels: Vec::new(),
+            color_used: Vec::new(),
+            color_epoch: 0,
             color_bytes: 0,
+            color_gauge: procwatch::Lease::empty(&atlas::ATLAS_GAUGE),
             color_placed: 0,
+            #[cfg(test)]
+            color_lookups: 0,
+            #[cfg(test)]
+            color_replays: 0,
             color_icons: ColorIcons::default(),
             animated_icons: AnimatedIcons::default(),
             shaped: 0,
@@ -205,6 +215,7 @@ impl TextSystem {
             smoothing: FontSmoothing::default(),
             requested: FontSmoothing::default(),
             respect_user_smoothing: true,
+            subpixel: raster::subpixel::SubpixelState::Auto,
             primary_traks: Default::default(),
             primary_axes: Default::default(),
             apple: Default::default(),

@@ -125,6 +125,7 @@ impl Running {
     fn apply_frame_requests(&mut self, window: &Window) {
         let rt = self.app.rt_mut();
         super::file_dialog::flush(rt, &self.input.handle);
+        rt.refuse_user_presence();
         if rt.share_requested() {
             let shared = self.shared.clone();
             if let Some(shown) = rt.take_share(std::sync::Arc::new(move || shared.wake_app())) {
@@ -139,6 +140,7 @@ impl Running {
         if let Some(keep_awake) = rt.host.window_keep_awake.take() {
             super::input::sync_keep_awake(&self.input.handle, keep_awake);
         }
+        super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
         if !self.embedded
@@ -270,9 +272,8 @@ impl FrameHost for WebFrameHost<'_> {
         true
     }
 
-    fn step_quiet(&mut self) -> StepInfo {
-        self.step_runtime()
-    }
+    fn step_quiet(&mut self) -> StepInfo { crate::runtime::RuntimeCore::with_passive_shape_mode_in(self, |h| h.r.app.rt_mut(), crate::el::PassiveShapeMode::Hold, Self::step_runtime) }
+    fn on_quiet_will_draw(&mut self) { if self.r.app.rt_mut().repaint_dirty_versioned_shapes() { self.tick = false; } }
 
     fn is_unchanged(&mut self, info: &StepInfo) -> bool {
         let Draw::Gpu(side) = &self.r.draw else { return false };
@@ -476,13 +477,13 @@ impl FrameHost for WebFrameHost<'_> {
 
     fn render(&mut self, prepared: &mut PreparedWeb, info: &StepInfo) -> bool {
         let _encode = StageGuard::enter(FrameStage::Encode);
-        let size = self.r.size;
+        let (size, has_comp) = (self.r.size, self.r.app.has_compositor());
         match (&mut self.r.draw, prepared) {
             // Degradable GPU-only features paint live via `Scene::degraded(true)` inside
             // `CpuCanvas::paint`; non-degradable `NeedsGpu` leaves the last frame up and escalates
             // GPU startup so frame 1 cannot deadlock blank.
             (Draw::Cpu { cpu, .. }, PreparedWeb::Cpu) => {
-                match cpu.paint(self.r.app.rt_mut(), size) {
+                match cpu.paint(self.r.app.rt_mut(), size, has_comp, true) {
                     Ok(_) => {
                         self.drawn = true;
                         self.r.cpu_blocked_on_gpu = false;
@@ -513,19 +514,18 @@ impl FrameHost for WebFrameHost<'_> {
                 // WaitingDone so animations never freeze. On a clean ReadyToFlip frame, skip the
                 // redundant CPU paint unless GPU acquisition missed or encoding triggers a new check.
                 if !*flipping || gpu.is_none() {
-                    self.drawn = cpu.paint(self.r.app.rt_mut(), size).is_ok();
+                    self.drawn = cpu.paint(self.r.app.rt_mut(), size, has_comp, false).is_ok();
                     if self.drawn {
                         self.r.cpu_blocked_on_gpu = false;
                     }
                 }
-                let comp = match gpu.as_mut() {
-                    Some(prepared_gpu) => {
-                        gpu::encode_gpu_frame(side, &mut *self.r.app, prepared_gpu, &self.r.frame_capture, info.dt, info.update_ms)
-                    }
-                    None => false,
-                };
+                let comp = gpu.as_mut().is_some_and(|pg| {
+                    let c = gpu::encode_gpu_frame(side, &mut *self.r.app, pg, &self.r.frame_capture, info.dt, info.update_ms);
+                    if !*flipping || side.renderer.checking_gpu() { self.r.app.rt_mut().text.atlas.resident_caches.clear(); }
+                    c
+                });
                 if *flipping && gpu.is_some() && side.renderer.checking_gpu() {
-                    self.drawn = cpu.paint(self.r.app.rt_mut(), size).is_ok();
+                    self.drawn = cpu.paint(self.r.app.rt_mut(), size, has_comp, false).is_ok();
                     if self.drawn {
                         self.r.cpu_blocked_on_gpu = false;
                     }

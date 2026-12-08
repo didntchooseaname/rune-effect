@@ -240,11 +240,13 @@ impl timer_wake::FrameState {
         let mut visit = |node: &Node| {
             let tc = node.text.as_ref().and_then(|t| t.cold.get());
             let text = tc.and_then(|c| c.live.as_ref()).map(|t| &t.source);
-            let pixels = node.vis.cold.get().and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
-            let has_shader_live = node.vis.cold.get().and_then(|v| v.shader.as_ref()).is_some_and(|s| s.has_live());
+            let vc = node.vis.cold.get();
+            let pixels = vc.and_then(|v| v.pixels.as_ref()).map(|p| &p.source);
+            let shape_live = vc.and_then(|v| v.shape_builder.as_ref()).and_then(|sb| sb.live_source());
+            let has_shader_live = vc.and_then(|v| v.shader.as_ref()).is_some_and(|s| s.has_live());
             let has_live = node.cold.get().is_some_and(|c| !c.live.is_empty());
             let has_pill_pixels = tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image));
-            if !has_live && !has_shader_live && text.is_none() && pixels.is_none() && !has_pill_pixels {
+            if !has_live && !has_shader_live && text.is_none() && pixels.is_none() && shape_live.is_none() && !has_pill_pixels {
                 return;
             }
             // An element removed outright leaves the scene now but `nodes` only at the next
@@ -256,14 +258,11 @@ impl timer_wake::FrameState {
                 .into_iter()
                 .flat_map(|c| c.pills.iter())
                 .filter_map(|p| p.image.as_ref().or_else(|| p.bare.as_deref().and_then(|b| b.image.as_ref())).map(|px| &px.source));
-            let shader_live = node
-                .vis
-                .cold
-                .get()
+            let shader_live = vc
                 .and_then(|v| v.shader.as_ref())
                 .into_iter()
                 .flat_map(|s| s.live_sources());
-            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(pill_pixels).chain(shader_live) {
+            for source in node.live.iter().map(|b| &b.source).chain(text).chain(pixels).chain(shape_live).chain(pill_pixels).chain(shader_live) {
                 self.live_subscriptions
                     .entry(SourceKey(source.id()))
                     .and_modify(|sub| sub.active.store(true, Ordering::Release))
@@ -310,7 +309,7 @@ impl timer_wake::FrameState {
                     let seen = &mut cold.live_text_seen;
                     if let Some(live_text) = live.read(seen) && spec.source_text() != &*live_text {
                         if cold.live_placeholder.is_none() {
-                            let single_line_size = (!spec.wrap && node.elided.is_none())
+                            let single_line_size = (!spec.wrap && cold.elided.is_none())
                                 .then(|| {
                                     let TextLayout::Single(l) = node.text_layout.as_ref()? else { return None };
                                     Some((
@@ -323,7 +322,7 @@ impl timer_wake::FrameState {
                                 .flatten();
                             cold.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
                                 content: spec.content.clone(),
-                                shape: spec.shape,
+                                shape: spec.shape(),
                                 inline_boxes: spec.cold.inline_boxes.clone(),
                                 single_line_size,
                             }));
@@ -334,8 +333,8 @@ impl timer_wake::FrameState {
                         node_text_changed = true;
                         has_inline_boxes = !spec.cold.inline_boxes.is_empty();
                         if !spec.wrap && !spec.truncate && spec.max_lines == 0 && !has_inline_boxes && spec.cold.font_features.is_empty() && spec.cold.mono_tab_columns == crate::text::DEFAULT_MONO_TAB_COLUMNS && spec.cold.line_height_mode == crate::text::LineHeightMode::Relative {
-                            let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none()
-                                && spec.dir != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
+                            let tabular_ok = spec.cold.text_indent == 0.0 && spec.cold.hanging_indent.is_none() && spec.cold.line_layouts.is_empty()
+                                && spec.dir() != crate::text::TextDir::Fixed(crate::el::Flow::Rtl);
                             if tabular_ok {
                                 let layout = text.layout_live_tabular_into(&spec.content, spec.style, scale, &mut cold.tabular_layout);
                                 node.text_layout = Some(TextLayout::Single(layout));
@@ -498,6 +497,36 @@ impl timer_wake::FrameState {
                         {
                             r.value = v;
                             text_changed |= scene.contains(node.id);
+                        }
+                    }
+                    Property::Width | Property::Height => {
+                        let is_height = bound.property == Property::Height;
+                        let sanitize = super::super::commit::live_size::sanitize_live_size;
+                        if enter.is_none() {
+                            let bits = match op {
+                                LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
+                            };
+                            if let Some(v) = sanitize(f32::decode(bits)) {
+                                self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { id: node.id, is_height, value: v });
+                            }
+                        } else {
+                            let prop = if is_height { P_LIVE_H } else { P_LIVE_W };
+                            let fallback = scene.get(node.id, prop).unwrap_or(if is_height { node.local.h } else { node.local.w });
+                            let valid = match op {
+                                LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } => sanitize(f32::decode(b)).is_some(),
+                                LatchOp::Pulse { active: a, rest: r, .. } => sanitize(f32::decode(a)).is_some() && sanitize(f32::decode(r)).is_some(),
+                            };
+                            if valid {
+                                apply(
+                                    scene, node.id, prop, enter, leave,
+                                    |b| sanitize(f32::decode(b)).unwrap_or(fallback), op,
+                                    |cur, to| cur.is_some_and(|c| to < c),
+                                );
+                                self.live_size_springs = true;
+                                if let Some(v) = scene.get(node.id, prop).and_then(sanitize) {
+                                    self.live_size_patches.push(super::super::commit::live_size::LiveSizePatch { id: node.id, is_height, value: v });
+                                }
+                            }
                         }
                     }
                     Property::Rect => {
