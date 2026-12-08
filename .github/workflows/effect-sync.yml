@@ -54,10 +54,18 @@ jobs:
         if: steps.update.outputs.changed == 'true'
         run: |
           branch="${{ steps.update.outputs.branch }}"
-          git push --force origin "$branch"
           # A fork's gh commands default to the parent repository.
-          if [ -z "$(gh pr list --repo "${{ github.repository }}" --head "$branch" --state open --json number --jq '.[].number')" ]; then
-            gh pr create --repo "${{ github.repository }}" --base main --head "$branch" \
+          repo="${{ github.repository }}"
+          git push --force origin "$branch"
+          if [ -z "$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --repo "$repo" --base main --head "$branch" \
               --title "Sync ${{ matrix.upstream }} ($(date -u +%F))" \
               --body-file "effect/target/sync/${{ matrix.upstream }}-changes.md"
           fi
+          # Every run starts from main, so older sync pull requests for this upstream are superseded.
+          current=$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq '.[0].number')
+          gh pr list --repo "$repo" --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"sync/${{ matrix.upstream }}-\")) | select(.headRefName != \"$branch\") | .number" |
+            while read -r n; do
+              gh pr close "$n" --repo "$repo" --delete-branch --comment "Superseded by #$current."
+            done
