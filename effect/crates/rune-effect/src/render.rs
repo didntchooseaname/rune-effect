@@ -1,7 +1,7 @@
 use rune::{El, Tx, col, row, spacer};
 
 use rune_effect_js::Data;
-use crate::keys::key_payload;
+use crate::keys::key_payload_tx;
 use crate::protocol::{Event, Prop, Tag, answer};
 use crate::rich::Rich;
 use crate::style::{self, Env};
@@ -15,6 +15,9 @@ pub fn key_of(n: &Node, id: NodeId) -> String {
         _ => format!("ru{id}"),
     }
 }
+
+/// The key of what one window draws, around its body and layers.
+pub(crate) const LAYERS: &str = "rune-effect-layers";
 
 pub(crate) fn root<S: HostState>(ui: &EffectUi, env: &Env, state: Option<&S>) -> El {
     surface::<S>(ui, env, ROOT, state)
@@ -44,7 +47,7 @@ pub(crate) fn surface<S: HostState>(ui: &EffectUi, env: &Env, top: NodeId, state
         let placed = tree.get(id).is_some_and(|n| n.prop(Prop::Anchor).is_some() || n.prop(Prop::At).is_some());
         stack = stack.child(if placed { layer } else { layer.absolute(0.0, 0.0) });
     }
-    stack.key("rune-effect-layers")
+    stack.key(LAYERS)
 }
 
 pub(crate) fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &Env, state: Option<&S>) -> El {
@@ -110,6 +113,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     let (mut e, events) = crate::gesture::attach::<S>(e, tree, id, n);
     e = handlers::<S>(e, id, n, events, tag);
     e = observers::<S>(e, ui, id, n, tag);
+    e = crate::watch::attach::<S>(e, id, n, events, tag);
     e = crate::system::clipboard::drag_out::<S>(e, id, n);
     let key = key_of(n, id);
     // Reading the placement makes the memo rebuild when a flip changes it.
@@ -188,6 +192,17 @@ fn num(n: f32) -> Data {
     Data::Num(n.into())
 }
 
+/// `press`: whether the press brought the window forward, when Rune can tell.
+fn press_payload(tx: &Tx) -> Data {
+    let activation = match tx.press_activation() {
+        Some(rune::PressActivation::Ordinary) => "ordinary",
+        Some(rune::PressActivation::Activating) => "activating",
+        Some(rune::PressActivation::Unknown) => "unknown",
+        None => return Data::Map(Vec::new()),
+    };
+    Data::map([("activation", Data::str(activation))])
+}
+
 /// Events that report where things are: context menus, scrolling, layout, pointer moves,
 /// visibility, selections and dropped files.
 fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, n: &Node, tag: Tag) -> El {
@@ -208,12 +223,18 @@ fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, n: &Node, tag: 
     if has(Event::FarFromBottom) {
         let scrolls = ui.scrolls.clone();
         let v = n.prop(Prop::FarFromBottom);
-        let min = v.and_then(|v| v.as_f32().or_else(|| v.get("min")?.as_f32())).filter(|m| m.is_finite()).unwrap_or(0.0);
-        let frame = v.and_then(|v| v.get("frame")?.as_str());
-        e = e.on_far_from_bottom_if(min, frame, move |_: &mut S, far: bool| {
+        let report = move |_: &mut S, far: bool| {
             scrolls.borrow_mut().edge(id, Event::FarFromBottom, far);
             false
-        });
+        };
+        // `{ gap }`: a fixed distance from the end, whatever the view's height.
+        if let Some(gap) = v.and_then(|v| v.get("gap")?.as_f32()) {
+            e = e.on_scroll_tail_gap_if(gap, report);
+        } else {
+            let min = v.and_then(|v| v.as_f32().or_else(|| v.get("min")?.as_f32())).filter(|m| m.is_finite()).unwrap_or(0.0);
+            let frame = v.and_then(|v| v.get("frame")?.as_str());
+            e = e.on_far_from_bottom_if(min, frame, report);
+        }
     }
     if has(Event::ContextMenu) {
         e = e.on_secondary_press(move |s: &mut S, p: rune::PointerPress, tx: &mut Tx| {
@@ -362,7 +383,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
     }
     if has(Event::Press) {
         e = e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, id, Event::Press, Data::Nil, tx);
+            dispatch(s, id, Event::Press, press_payload(tx), tx);
         });
     }
     if has(Event::DoublePress) {
@@ -404,7 +425,7 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
     // Editors and previews send `keydown` themselves (`own_events`).
     if has(Event::KeyDown) {
         let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-            let payload = key_payload(ev, tx.key_repeat(), editable);
+            let payload = key_payload_tx(ev, tx, editable);
             dispatch(s, id, Event::KeyDown, payload, tx) & answer::PREVENTED != 0
         };
         // A text field's editor takes keys before `on_key`; `keydown` sees them first, as in the

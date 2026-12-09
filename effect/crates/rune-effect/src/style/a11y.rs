@@ -1,7 +1,7 @@
 use rune::{AutoComplete, El, HelpKey, LiveRegion};
 
 use rune_effect_js::Data;
-use super::values::field;
+use super::values::{field, nums};
 use super::{Cx, Step, bad, flag, label, one_of, opt, string};
 use crate::protocol::Prop;
 
@@ -81,7 +81,16 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::A11yHidden
         | Prop::Unselectable
         | Prop::HelpOpen
-        | Prop::HelpWhenTruncated => flag(prop, v),
+        | Prop::HelpWhenTruncated
+        | Prop::A11yClip
+        | Prop::A11ySelected
+        | Prop::A11yFocused
+        | Prop::A11yModal
+        | Prop::A11yOmitBounds => flag(prop, v),
+        Prop::A11yScrollY => match nums::<3>(v) {
+            Some([_, min, max]) if min <= max => Ok(()),
+            _ => bad(prop, v, "[offset, min, max] in points"),
+        },
         _ => return None,
     })
 }
@@ -247,6 +256,12 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::Multiselectable => e.multiselectable(flag),
         Prop::A11yHidden if flag => e.a11y_hidden(),
         Prop::Unselectable if flag => e.unselectable(),
+        Prop::A11yClip if flag => e.a11y_clip(),
+        Prop::A11yScrollY => opt(e, nums::<3>(v), |e, [at, min, max]| e.a11y_scroll_y(at.into(), min.into(), max.into())),
+        Prop::A11ySelected => e.a11y_selected(flag),
+        Prop::A11yFocused if flag => e.a11y_focused(),
+        Prop::A11yModal if flag => e.a11y_modal(),
+        Prop::A11yOmitBounds if flag => e.a11y_omit_bounds(),
         Prop::Sorted => match v.as_str() {
             Some("ascending") => e.sorted(Some(true)),
             Some("descending") => e.sorted(Some(false)),

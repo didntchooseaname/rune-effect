@@ -14,9 +14,14 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             v if is_cursor_image(v) => Ok(()),
             _ => bad(prop, v, "a CSS cursor name or { png, hot }"),
         },
-        Prop::HoverFill | Prop::PressFill | Prop::HoverBorder | Prop::PressBorder | Prop::PressColor | Prop::HoverGroupColor => {
-            super::paint::color(prop, v)
-        }
+        Prop::HoverFill
+        | Prop::PressFill
+        | Prop::HoverBorder
+        | Prop::PressBorder
+        | Prop::PressColor
+        | Prop::HoverGroupColor
+        | Prop::HoverGroupFill
+        | Prop::HoverGroupBorder => super::paint::color(prop, v),
         Prop::HoverBrightness | Prop::PressBrightness => match v.as_f32() {
             Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
             _ => bad(prop, v, "a non-negative factor"),
@@ -71,6 +76,8 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
             _ => e,
         },
         Prop::HoverGroupColor => opt(e, color(), |e, c| e.group_color(c)),
+        Prop::HoverGroupFill => opt(e, color(), |e, c| e.group_fill(c)),
+        Prop::HoverGroupBorder => opt(e, color(), |e, c| e.group_border(c)),
         Prop::RevealOnHover if flag => e.group_opacity(0.0, 1.0),
         Prop::GroupOpacity => opt(e, values::nums::<2>(v), |e, [rest, hovered]| e.group_opacity(rest, hovered)),
         Prop::HoverAlone if flag => e.hover_alone(),

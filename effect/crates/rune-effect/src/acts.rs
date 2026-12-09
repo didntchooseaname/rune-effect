@@ -21,11 +21,16 @@ pub(crate) enum Act {
     SelectAll,
     SelectText(Range<usize>),
     ClearSelection,
+    /// A `stickBottom` view stops following its end, where it stands, until it is scrolled back.
+    ReleaseStickBottom,
+    /// Centers the element in the views at or inside the element `within` (all of the window's
+    /// when left out), unless it already shows whole there.
+    ScrollCenterUnlessVisible { within: Option<String>, smooth: bool },
 }
 
 /// The act named `action`, with `arg` as its options: `[start, end]` UTF-16 code units of the
-/// element's text for `selectText`, pages for `scrollPage`, `smooth` for `scrollToBottom` and
-/// `ring` for `focus`.
+/// element's text for `selectText`, pages for `scrollPage`, `smooth` for `scrollToBottom`,
+/// `ring` for `focus` and `{ within, smooth }` for `scrollCenterUnlessVisible`.
 pub(crate) fn parse(tree: &Tree, id: NodeId, action: &str, arg: &Data) -> Result<Act, String> {
     let flag = |key: &str| values::field(arg, key).and_then(Data::as_bool).unwrap_or(false);
     Ok(match action {
@@ -48,6 +53,11 @@ pub(crate) fn parse(tree: &Tree, id: NodeId, action: &str, arg: &Data) -> Result
             _ => return Err("selectText takes [start, end] in UTF-16 code units".into()),
         },
         "clearSelection" => Act::ClearSelection,
+        "releaseStickBottom" => Act::ReleaseStickBottom,
+        "scrollCenterUnlessVisible" => Act::ScrollCenterUnlessVisible {
+            within: values::field(arg, "within").and_then(Data::as_str).map(str::to_owned),
+            smooth: flag("smooth"),
+        },
         other => return Err(format!("no element act `{other}`")),
     })
 }
@@ -65,6 +75,11 @@ pub(crate) fn run(act: Act, key: String, tx: &mut Tx) {
         Act::SelectAll => tx.select_all_text(key),
         Act::SelectText(range) => tx.select_text(key, range),
         Act::ClearSelection => tx.clear_text_selection(),
+        Act::ReleaseStickBottom => tx.release_stick_bottom(key),
+        Act::ScrollCenterUnlessVisible { within, smooth } => {
+            let scope = within.unwrap_or_else(|| crate::render::LAYERS.to_owned());
+            if smooth { tx.scroll_center_unless_visible_in(scope, key) } else { tx.scroll_center_unless_visible_in_instant(scope, key) }
+        }
     }
 }
 
