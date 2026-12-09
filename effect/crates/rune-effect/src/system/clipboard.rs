@@ -78,6 +78,8 @@ fn outcome(o: DragOutcome) -> &'static str {
         DragOutcome::Copied => "copied",
         DragOutcome::Moved => "moved",
         DragOutcome::Linked => "linked",
+        DragOutcome::NotAccepted => "notaccepted",
+        DragOutcome::Escaped => "escaped",
         _ => "cancelled",
     }
 }

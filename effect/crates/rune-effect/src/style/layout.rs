@@ -25,6 +25,7 @@ pub(super) struct Pending {
     anchor_gap: Option<f32>,
     anchor_fit: bool,
     anchor_boundary: Option<String>,
+    anchor_margin: Option<f32>,
 }
 
 pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
@@ -93,7 +94,8 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         Prop::FarFromBottom => match v {
             Data::Num(n) if n.is_finite() && *n >= 0.0 => Ok(()),
             Data::Map(_) if field_num(v, "min").is_some_and(|n| n >= 0.0) && field(v, "frame").is_none_or(|f| matches!(f, Data::Str(_))) => Ok(()),
-            _ => bad(prop, v, "a distance in points, or { min, frame }"),
+            Data::Map(_) if field_num(v, "gap").is_some_and(|n| n >= 0.0) => Ok(()),
+            _ => bad(prop, v, "a distance in points, { min, frame } or { gap }"),
         },
         Prop::AnchorFit
         | Prop::Center
@@ -108,7 +110,13 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::TextByteOrder
         | Prop::Unmirrored
         | Prop::ArrivesWhole
-        | Prop::WholeRows => flag(prop, v),
+        | Prop::WholeRows
+        | Prop::ScrollXWheel
+        | Prop::ScrollResizeProportion => flag(prop, v),
+        Prop::AnchorMargin => match v.as_f32() {
+            Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
+            _ => bad(prop, v, "a non-negative number of points"),
+        },
         _ => return None,
     })
 }
@@ -351,6 +359,12 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
             p.anchor_gap = num;
             e
         }
+        Prop::AnchorMargin => {
+            p.anchor_margin = num.filter(|n| *n >= 0.0);
+            e
+        }
+        Prop::ScrollXWheel => e.scroll_x_wheel(flag),
+        Prop::ScrollResizeProportion => e.scroll_resize_proportion(flag),
         Prop::AnchorFit => {
             p.anchor_fit = flag;
             e
@@ -406,6 +420,9 @@ pub(super) fn finish_place(mut e: El, p: Pending) -> El {
     if let Some(key) = p.anchor {
         let (side, align, gap) = (p.side.unwrap_or(rune::Side::Bottom), p.anchor_align.unwrap_or(Align::Start), p.anchor_gap.unwrap_or(4.0));
         e = if p.anchor_fit { e.anchored_fit(key, side, align, gap) } else { e.anchored(key, side, align, gap) };
+        if let Some(margin) = p.anchor_margin {
+            e = e.anchored_margin(margin);
+        }
         if let Some(boundary) = p.anchor_boundary {
             e = e.anchored_in(boundary);
         }

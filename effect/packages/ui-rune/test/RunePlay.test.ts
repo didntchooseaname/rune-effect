@@ -184,11 +184,12 @@ layer(TestHost.layer(), { buildPerTest: true })("RunePlay with a modal", (it) =>
     Effect.gen(function*() {
       const play = yield* RunePlay.make(Settings, {})
       yield* play.click("Open")
-      yield* play.expect(RuneLocator.id("open")).toBeFocused()
-      yield* play.expect(RuneLocator.role("dialog", { name: "Settings" })).toExist()
+      // With nothing focusable inside, the modal takes focus itself.
+      yield* play.expect(RuneLocator.role("dialog", { name: "Settings" })).toBeFocused()
       // A press behind a modal reaches the modal as an outside press, not the element.
       yield* play.click(volume)
       yield* play.expect(log).toHaveText("dismissed:outside")
+      yield* play.expect(RuneLocator.id("open")).toBeFocused()
       yield* play.pressKey(" ")
       yield* play.expect(RuneLocator.role("dialog")).toExist()
       const behind = yield* Effect.exit(play.type(RuneLocator.label("Name"), "Ada"))
@@ -209,5 +210,71 @@ layer(TestHost.layer(), { buildPerTest: true })("RunePlay with a modal", (it) =>
       yield* play.blur()
       yield* play.expect(log).toHaveText("help:true focus blur")
       yield* play.expect(RuneLocator.label("Name")).toBeFocused(false)
+    }))
+})
+
+const SheetMessage = UiSchema.TaggedEnum({
+  Opened: { focus: Schema.Literals(["first", "autofocus", "field"]) },
+  Closed: {},
+  ClosedToName: {}
+})
+
+const Sheet = Rune.component({
+  name: "Sheet",
+  model: Schema.Struct({ open: Schema.NullOr(Schema.Literals(["first", "autofocus", "field"])), toName: Schema.Boolean }),
+  message: SheetMessage
+}).make({
+  init: () => ({ open: null, toName: false }),
+  update: {
+    Opened: ($, { focus }) => $.evolve({ open: () => focus, toName: () => false }),
+    Closed: ($) => $.evolve({ open: () => null }),
+    ClosedToName: ($) => $.evolve({ open: () => null, toName: () => true })
+  },
+  view: (h, model) => {
+    const name = h.input.style({ id: "name", label: "Name" })
+    const title = h.input.style({ id: "title", label: "Title" })
+    return h.col.children(
+      h.row.style({ id: "first", focusable: true }).on("press", SheetMessage.Opened({ focus: "first" })),
+      h.row.style({ id: "autofocus", focusable: true }).on("press", SheetMessage.Opened({ focus: "autofocus" })),
+      h.row.style({ id: "field", focusable: true }).on("press", SheetMessage.Opened({ focus: "field" })),
+      model.toName ? name.focused(true) : name,
+      model.open !== null &&
+        h.col.style({ id: "sheet", role: "dialog", label: "Sheet", modal: true, layer: true })
+          .on("dismiss", SheetMessage.Closed())
+          .children(
+            h.text("Inside"),
+            h.row.style({ id: "close", focusable: true }).on("press", SheetMessage.Closed()),
+            h.row.style({ id: "cancel", focusable: true, autofocus: model.open === "autofocus" }).on("press", SheetMessage.ClosedToName()),
+            model.open === "field" ? title.focused(true) : title
+          )
+    )
+  }
+})
+
+const sheet = RuneLocator.role("dialog", { name: "Sheet" })
+
+layer(TestHost.layer(), { buildPerTest: true })("RunePlay with a modal that takes focus", (it) => {
+  it.effect("focuses its first control, or its autofocus one, and gives focus back when it closes", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Sheet, {})
+      yield* play.click(RuneLocator.id("first"))
+      yield* play.expect(RuneLocator.id("close")).toBeFocused()
+      yield* play.pressKey(" ")
+      yield* play.expect(sheet).toBeAbsent()
+      yield* play.expect(RuneLocator.id("first")).toBeFocused()
+      yield* play.click(RuneLocator.id("autofocus"))
+      yield* play.expect(RuneLocator.id("cancel")).toBeFocused()
+      yield* play.pressKey("Escape")
+      yield* play.expect(RuneLocator.id("autofocus")).toBeFocused()
+    }))
+
+  it.effect("keeps focus a control inside took as it opened, and focus the closing change moved outside", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Sheet, {})
+      yield* play.click(RuneLocator.id("field"))
+      yield* play.expect(RuneLocator.label("Title")).toBeFocused()
+      yield* play.click(RuneLocator.id("cancel"))
+      yield* play.expect(sheet).toBeAbsent()
+      yield* play.expect(RuneLocator.label("Name")).toBeFocused()
     }))
 })

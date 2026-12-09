@@ -22,6 +22,9 @@ export const targets = ["view", "row", "col", "scroll", "text"] as const
 export type LayoutTag = typeof layout[number]
 export type HeadingTag = typeof heading[number]
 
+/** A key held with Alt, Ctrl or Meta: the kit leaves it to the app's and the system's shortcuts. */
+export const chorded = (k: Pick<Rune.KeyPayload, "alt" | "ctrl" | "meta">): boolean => k.alt || k.ctrl || k.meta
+
 export const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n))
 
 export const snap = (value: number, min: number, max: number, step: number) =>

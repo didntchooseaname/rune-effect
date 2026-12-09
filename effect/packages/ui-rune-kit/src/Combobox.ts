@@ -79,6 +79,7 @@ const ComboboxMessage = UiSchema.TaggedEnum({
   PressedTrigger: {},
   PressedItem: { value: Schema.String },
   HoveredItem: { value: Schema.String },
+  MovedPointer: { value: Schema.String },
   Dismissed: { reason: Schema.Literals(["escape", "outside"]) },
   Blurred: {},
   PressedClear: {},
@@ -112,24 +113,26 @@ export const makeComboboxFilter = (locale?: string | undefined): ComboboxFilter 
 
 /**
  * An input that filters a list of items to pick from. The consumer owns `open`, `inputValue`
- * and `value`. Focus stays in the input: arrow keys highlight an item, Enter picks it.
+ * and `value`. Focus stays in the input: arrow keys highlight an item, Enter picks it. The
+ * pointer highlights items once it moves over the list.
  */
 export const Combobox = Rune.component({
   name: "Combobox",
   props: ComboboxProps,
-  model: Schema.Struct({ highlighted: Schema.NullOr(Schema.String), dismissed: Schema.Boolean }),
+  // `pointer`: the pointer has moved over the list since it opened or the keyboard last moved the highlight.
+  model: Schema.Struct({ highlighted: Schema.NullOr(Schema.String), dismissed: Schema.Boolean, pointer: Schema.Boolean }),
   message: ComboboxMessage,
   events: ComboboxEvents
 }).make({
-  init: () => ({ highlighted: null, dismissed: false }),
+  init: () => ({ highlighted: null, dismissed: false, pointer: false }),
   update: ($, message) => {
     const props = $.props
     if (props.disabled === true) return $.model
     const shown = shownItems(props)
     const values = valuesOf(props.value)
     const multiple = props.multiple === true
-    const highlight = (value: string | null, reason: ComboboxHighlightReason) => {
-      const next = $.set({ highlighted: value, dismissed: false })
+    const highlight = (value: string | null, reason: ComboboxHighlightReason, pointer = reason === "pointer" && $.model.pointer) => {
+      const next = $.set({ highlighted: value, dismissed: false, pointer })
       return value === $.model.highlighted
         ? next
         : next.emit(ComboboxEvents.Highlighted({ value, index: shown.findIndex((i) => i.value === value), reason }))
@@ -142,7 +145,7 @@ export const Combobox = Rune.component({
         return $.emit(ComboboxEvents.Picked({ value: next, reason: "item-press" }))
           .emit(ComboboxEvents.RequestedInputValue({ inputValue: "", reason: "item-press" }))
       }
-      return $.set({ highlighted: null, dismissed: false })
+      return $.set({ highlighted: null, dismissed: false, pointer: false })
         .emit(ComboboxEvents.Picked({ value, reason: "item-press" }))
         .emit(ComboboxEvents.RequestedInputValue({ inputValue: item.label, reason: "item-press" }))
         .emit(ComboboxEvents.RequestedClose({ reason: "item-press" }))
@@ -169,19 +172,21 @@ export const Combobox = Rune.component({
       },
       PressedTrigger: () => {
         // The press that dismissed the open list lands here too.
-        if ($.model.dismissed) return $.set({ highlighted: $.model.highlighted, dismissed: false })
+        if ($.model.dismissed) return $.evolve({ dismissed: () => false })
+        const reset = $.evolve({ pointer: () => false })
         return props.open
-          ? $.emit(ComboboxEvents.RequestedClose({ reason: "trigger-press" }))
-          : $.emit(ComboboxEvents.RequestedOpen({ reason: "trigger-press" }))
+          ? reset.emit(ComboboxEvents.RequestedClose({ reason: "trigger-press" }))
+          : reset.emit(ComboboxEvents.RequestedOpen({ reason: "trigger-press" }))
       },
       PressedItem: ({ value }) => pick(value),
-      HoveredItem: ({ value }) => (props.highlightItemOnHover === false ? $.model : highlight(value, "pointer")),
+      HoveredItem: ({ value }) => (props.highlightItemOnHover === false || !$.model.pointer ? $.model : highlight(value, "pointer")),
+      MovedPointer: ({ value }) => (props.highlightItemOnHover === false || $.model.pointer ? $.model : highlight(value, "pointer", true)),
       Dismissed: ({ reason }) =>
         props.open
-          ? $.set({ highlighted: null, dismissed: reason === "outside" })
+          ? $.set({ highlighted: null, dismissed: reason === "outside", pointer: false })
             .emit(ComboboxEvents.RequestedClose({ reason: reason === "escape" ? "escape-key" : "outside-press" }))
           : $.model,
-      Blurred: () => ($.model.dismissed ? $.set({ highlighted: $.model.highlighted, dismissed: false }) : $.model),
+      Blurred: () => ($.model.dismissed ? $.evolve({ dismissed: () => false }) : $.model),
       PressedClear: () =>
         $.emit(ComboboxEvents.Picked({ value: multiple ? [] : null, reason: "clear-press" }))
           .emit(ComboboxEvents.RequestedInputValue({ inputValue: "", reason: "clear-press" })),
@@ -205,7 +210,12 @@ export const Combobox = Rune.component({
       const it = props.items.find((i) => i.value === value)
       const off = disabled || it?.disabled === true
       const el = b.style({ id: itemId(value), role: "option", selected: isSelected(value), checked: isSelected(value), disabled: off, ...(it === undefined ? {} : { label: it.label }) })
-      return off ? el : el.on("press", ComboboxMessage.PressedItem({ value })).on("hover", (h) => (h.inside ? ComboboxMessage.HoveredItem({ value }) : undefined))
+      if (off) return el
+      const pressable = el.on("press", ComboboxMessage.PressedItem({ value }))
+      if (props.highlightItemOnHover === false) return pressable
+      const hovered = pressable.on("hover", (h) => (h.inside ? ComboboxMessage.HoveredItem({ value }) : undefined))
+      // Hover highlights only after the pointer moves, not when the list opens or scrolls under it.
+      return model.pointer ? hovered : hovered.on("pointermove", ComboboxMessage.MovedPointer({ value }))
     })
     const indicator = p.part(heading, (b) => b)
     const group = p.part(layout, (b, name: string) => b.style({ role: "group", labelledBy: `${listId}-group-${slug(name)}` }))

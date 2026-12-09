@@ -112,3 +112,31 @@ fn scroll_fades_ride_and_direction_props_build_and_are_checked() {
     bad(Prop::FarFromBottom, Data::map([("frame", Data::str("pane"))]));
     bad(Prop::Unmirrored, Data::str("yes"));
 }
+
+#[test]
+fn wheel_routing_slant_and_anchor_margin_build_and_are_checked() {
+    use rune_effect_js::Data;
+
+    use crate::protocol::Prop;
+    use crate::style::check;
+
+    let rt = crate::tests::runtime(
+        r#"el(1, "scroll", 0, { id: "strip", w: 200, h: 60, scrollX: true, scrollXWheel: true, scrollResizeProportion: true }, []);
+        el(2, "row", 1, { w: 600, h: 60 }, []);
+        el(3, "view", 0, { id: "chip", w: 80, h: 30, slant: 12, wheelPassesBelow: true, hoverGroupFill: "accent", hoverGroupBorder: "separator" }, []);
+        el(4, "view", 0, { id: "tip", w: 60, h: 20, layer: true, anchor: "chip", anchorMargin: 12 }, []);"#,
+    );
+    assert_eq!(info(&rt, "chip").rect[2], 80.0);
+    assert_eq!(info(&rt, "strip").rect[2], 200.0);
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    bad(Prop::Slant, Data::Num(90.0));
+    bad(Prop::AnchorMargin, Data::Num(-1.0));
+    bad(Prop::ScrollXWheel, Data::Num(1.0));
+    bad(Prop::WheelPassesBelow, Data::Num(1.0));
+    bad(Prop::HoverGroupFill, Data::Num(1.0));
+    bad(Prop::Intersection, Data::map([("thresholds", Data::Num(2.0))]));
+    bad(Prop::Intersection, Data::map([("margin", Data::List(vec![Data::Num(1.0)]))]));
+    bad(Prop::Intersection, Data::Num(0.5));
+    assert_eq!(check(Prop::Intersection, &Data::map([("root", Data::str("strip")), ("thresholds", Data::List(vec![Data::Num(0.0), Data::Num(1.0)]))])), Ok(()));
+    bad(Prop::DropText, Data::str("yes"));
+}

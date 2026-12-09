@@ -24,6 +24,10 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
     let result = match op.as_str() {
         "format" => node(id).and_then(|id| super::rich_text::run_format(ui, id, &args, tx)),
         "carets" => node(id).and_then(|id| super::editor::carets(ui, id, &args)),
+        "readAnchor" => match node(id) {
+            Ok(id) => return read_anchor(ui, id, done, tx),
+            Err(e) => Err(e),
+        },
         #[cfg(feature = "markdown")]
         "findMarkdown" => super::markdown::find(&args),
         #[cfg(feature = "mermaid")]
@@ -49,6 +53,17 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
         other => Err(format!("`{other}` isn't available in this build of rune-effect")),
     };
     done.settle(result);
+}
+
+/// Where a virtual list stands, read once Rune has laid it out: `{ key, offset }`, the key of
+/// the row that anchors it and that row's top in points below the viewport's, or nothing.
+fn read_anchor(ui: &EffectUi, id: NodeId, done: Completer, tx: &mut Tx) {
+    let key = ui.bridge.tree.borrow().get(id).map(|n| crate::render::key_of(n, id));
+    let Some(key) = key else { return done.settle(Err("the element isn't drawn".into())) };
+    tx.read_anchor_erased(key, move |_, anchor, _| {
+        let at = anchor.map_or(Data::Nil, |(key, offset)| Data::map([("key", Data::str(&key)), ("offset", Data::Num(offset.into()))]));
+        done.settle(Ok(at));
+    });
 }
 
 /// Runs `job` off the UI thread natively (it may read files); on the web there is no thread to

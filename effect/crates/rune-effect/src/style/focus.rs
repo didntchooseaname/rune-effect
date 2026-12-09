@@ -51,7 +51,12 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::ModalClickOutside
         | Prop::ModalWheelOutside
         | Prop::ModalSecondaryRepost
-        | Prop::WheelDismissBelow => flag(prop, v),
+        | Prop::WheelDismissBelow
+        | Prop::WheelPassesBelow
+        | Prop::TabAlways
+        | Prop::FocusOnPress
+        | Prop::ControlClickPresses
+        | Prop::NoDisabledCursor => flag(prop, v),
         _ => return None,
     })
 }
@@ -91,6 +96,11 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::RevealSelected => e.reveal_selected(flag),
         Prop::PressFocusesBelow if flag => e.press_focuses_below(),
         Prop::HoverPassesBelow if flag => e.hover_passes_below(),
+        Prop::WheelPassesBelow if flag => e.wheel_passes_below(),
+        Prop::TabAlways => e.tab_always(flag),
+        Prop::FocusOnPress if flag => e.focus_on_press(),
+        Prop::ControlClickPresses if flag => e.control_click_presses(),
+        Prop::NoDisabledCursor if flag => e.no_disabled_cursor(),
         Prop::PressOnDown if flag => e.press_on_down(),
         Prop::WheelDismissBelow => e.wheel_dismiss_below(flag),
         Prop::DragThreshold => opt(e, v.as_f32(), |e, n| e.drag_threshold(n)),

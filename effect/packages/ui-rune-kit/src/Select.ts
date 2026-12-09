@@ -2,7 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading, toggled } from "./internal/parts.ts"
+import { chorded, formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading, toggled } from "./internal/parts.ts"
 import { type ListItem, moveHighlight, PopupAlign, PopupSide, slug, valuesOf } from "./internal/listbox.ts"
 
 const itemSchema = <S extends Schema.Codec<string, string>>(value: S) =>
@@ -163,7 +163,7 @@ export const makeSelect = <V extends string>(options: { readonly value: Schema.C
             ...formField(props.name, props.form, props.multiple === true ? values : values[0] ?? ""),
             })
             return disabled ? el : el.on("press", Message.PressedTrigger()).on("keydown", (k) =>
-              k.key === "ArrowDown" || k.key === "ArrowUp" ? Message.KeyedTrigger({ key: k.key }) : undefined, { preventDefault: true })
+              !chorded(k) && (k.key === "ArrowDown" || k.key === "ArrowUp") ? Message.KeyedTrigger({ key: k.key }) : undefined, { preventDefault: true })
           }),
           (b) => (triggerId = ownId(b) ?? triggerId)
         ),

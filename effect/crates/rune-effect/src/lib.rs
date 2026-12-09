@@ -21,6 +21,7 @@ pub mod style;
 mod system;
 pub mod tree;
 mod virtuals;
+mod watch;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -319,7 +320,7 @@ impl EffectUi {
     /// its default.
     pub fn global_key(&mut self, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         let editable = tx.focused().is_some_and(|key| self.bridge.tree.borrow().is_input(key));
-        let mut payload = keys::key_payload(ev, tx.key_repeat(), editable);
+        let mut payload = keys::key_payload_tx(ev, tx, editable);
         if let (Some(key), Data::Map(fields)) = (tx.window_key().filter(|k| self.system.windows.node_of(k).is_some()), &mut payload) {
             fields.push(("window".into(), Data::str(key)));
         }
@@ -478,7 +479,14 @@ impl EffectUi {
         let tag = self.tag_of(id);
         let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
         if let (Some(Data::Str(want)), Some(edit)) = (want, self.edits.get_mut(&id)) {
-            content::set_value(tag, edit, &want);
+            // A field the model refused or reshaped keeps its undo history and carets.
+            if matches!(tag, Some(Tag::Input | Tag::Textarea)) {
+                if edit.text != *want {
+                    edit.amend_text(want.to_string());
+                }
+            } else {
+                content::set_value(tag, edit, &want);
+            }
         }
     }
 

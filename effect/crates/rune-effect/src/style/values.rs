@@ -1,4 +1,4 @@
-use rune::{Anim, Color, Curve, Easing, Shadow, Spring};
+use rune::{Anim, AnimExt, Color, Curve, Easing, Shadow, Spring};
 
 use rune_effect_js::Data;
 use super::Env;
@@ -125,14 +125,12 @@ pub(crate) fn shadows(env: &Env, v: &Data) -> Vec<Shadow> {
 
 /// How a change animates: `"instant"`, seconds of a CSS `ease` tween, `"<easing>:<secs>"`
 /// (`linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`) or `"spring:<secs>[:<bounce>]"`.
+/// A tween may end in `:proportional` (a reversal takes the share of its duration left to
+/// travel, as a CSS transition does) and any curve in `:reduced` (keeps its easing under
+/// reduced motion, for an opacity fade).
 pub(crate) fn anim(v: &Data) -> Result<Anim, String> {
-    let tween = |secs: f32, easing| match secs {
-        0.0 => Ok(Anim::INSTANT),
-        s if s.is_finite() && s > 0.0 && s <= MAX_SECONDS => Ok(Curve::tween(s, easing).into()),
-        s => Err(format!("a duration must be between 0 and {MAX_SECONDS} seconds, got {s}")),
-    };
     if let Some(n) = v.as_f32() {
-        return tween(n, Easing::EASE);
+        return tween(n, Easing::EASE, false);
     }
     let Some(s) = v.as_str() else { return Err(format!("a transition must be a string or seconds, got {}", v.kind())) };
     if s == "instant" {
@@ -140,9 +138,33 @@ pub(crate) fn anim(v: &Data) -> Result<Anim, String> {
     }
     let mut parts = s.split(':');
     let kind = parts.next().unwrap_or_default();
-    let args: Vec<&str> = parts.collect();
+    let mut args: Vec<&str> = parts.collect();
+    let (mut proportional, mut reduced) = (false, false);
+    while let Some(&flag) = args.last() {
+        match flag {
+            "proportional" => proportional = true,
+            "reduced" => reduced = true,
+            _ => break,
+        }
+        args.pop();
+    }
+    let a = curve(s, kind, &args, proportional)?;
+    Ok(if reduced { a.preserve_reduced_easing() } else { a })
+}
+
+fn tween(secs: f32, easing: Easing, proportional: bool) -> Result<Anim, String> {
+    match secs {
+        0.0 => Ok(Anim::INSTANT),
+        s if s.is_finite() && s > 0.0 && s <= MAX_SECONDS && proportional => Ok(Curve::tween_proportional(s, easing)),
+        s if s.is_finite() && s > 0.0 && s <= MAX_SECONDS => Ok(Curve::tween(s, easing).into()),
+        s => Err(format!("a duration must be between 0 and {MAX_SECONDS} seconds, got {s}")),
+    }
+}
+
+fn curve(s: &str, kind: &str, args: &[&str], proportional: bool) -> Result<Anim, String> {
     let num = |a: &str| a.parse::<f32>().ok().filter(|n| n.is_finite());
     let easing = match kind {
+        "spring" if proportional => return Err(format!("{s:?}: only a tween can be proportional")),
         "spring" => return spring(&args.join(":")).map(Anim::from),
         "linear" => Easing::LINEAR,
         "ease" => Easing::EASE,
@@ -151,8 +173,8 @@ pub(crate) fn anim(v: &Data) -> Result<Anim, String> {
         "ease-in-out" => Easing::EASE_IN_OUT,
         _ => return Err(format!("unknown transition {s:?} (instant, seconds, <easing>:<secs> or spring:<secs>[:<bounce>])")),
     };
-    match args.as_slice() {
-        [d] => tween(num(d).unwrap_or(f32::NAN), easing),
+    match args {
+        [d] => tween(num(d).unwrap_or(f32::NAN), easing, proportional),
         _ => Err(format!("{s:?} must be {kind}:<secs>")),
     }
 }

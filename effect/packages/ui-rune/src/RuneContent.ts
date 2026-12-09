@@ -274,6 +274,29 @@ export const carets = <Msg>(
   f: (carets: Option.Option<ReadonlyArray<Range>>) => Msg
 ) => Command.map(Carets.make({ ref, action }), f)
 
+/** Where a virtual list stands: the key of the row that anchors it, and that row's top in points below the viewport's. */
+export interface Anchor {
+  readonly key: string
+  readonly offset: number
+}
+
+export const ReadAnchor: Command.Factory<{ readonly ref: Renderer.Ref<any> }, Option.Option<Anchor>> = Command.make(
+  "RuneContent.readAnchor",
+  { args: { ref: Renderer.Ref } },
+  ({ ref }) =>
+    Effect.map(
+      call<Anchor | undefined>("readAnchor", ref, {}),
+      (o) => o._tag === "Done" && o.value !== undefined ? Option.some(o.value) : Option.none()
+    )
+)
+
+/**
+ * Reads where the `virtual` list `ref` names stands once Rune has laid it out, to put it back
+ * there later (with `scrollToItem` and the offset); none when it shows no rows.
+ */
+export const readAnchor = <Msg>(ref: Renderer.Ref<any>, f: (anchor: Option.Option<Anchor>) => Msg) =>
+  Command.map(ReadAnchor.make({ ref }), f)
+
 export const InsertPill: Command.Factory<
   { readonly ref: Renderer.Ref<any>; readonly id: string; readonly label: string | undefined; readonly range: Range | undefined },
   Option.Option<RichSelectionPayload>

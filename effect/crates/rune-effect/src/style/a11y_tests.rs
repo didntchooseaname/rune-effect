@@ -97,3 +97,22 @@ fn help_rows_stack_under_the_first_with_their_own_keys() {
     bad(Data::str("Send"));
     bad(Data::List(vec![Data::map([("keys", Data::List(Vec::new()))])]));
 }
+
+#[test]
+fn accessibility_overrides_build_and_are_checked() {
+    use rune_effect_js::Data;
+
+    use crate::protocol::Prop;
+    use crate::style::check;
+
+    let rt = runtime(
+        r#"el(1, "col", 0, { id: "pane", w: 200, h: 100, role: "region", label: "Pane", a11yClip: true, a11yScrollY: [40, 0, 400], a11yOmitBounds: true }, []);
+        el(2, "view", 1, { id: "tab", w: 40, h: 20, role: "tab", label: "First", a11ySelected: true, a11yFocused: true }, []);
+        el(3, "col", 0, { id: "sheet", w: 100, h: 40, role: "dialog", label: "Sheet", a11yModal: true }, []);"#,
+    );
+    assert!(rt.accessibility_json().to_string().contains("Sheet"));
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    bad(Prop::A11yScrollY, Data::List(vec![Data::Num(0.0), Data::Num(10.0), Data::Num(5.0)]));
+    bad(Prop::A11yScrollY, Data::Num(1.0));
+    bad(Prop::A11ySelected, Data::str("yes"));
+}
