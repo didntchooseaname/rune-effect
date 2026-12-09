@@ -67,6 +67,14 @@ fn known(v: &Data, i: usize) -> Option<f32> {
     }
 }
 
+/// `estimates`: a guess at an item's size that only stands until Rune measures it.
+fn estimate(v: &Data, i: usize) -> Option<f32> {
+    match v.get("estimates") {
+        Some(Data::List(l)) => l.get(i).and_then(Data::as_f32).filter(|n| *n > 0.0),
+        _ => None,
+    }
+}
+
 pub(super) fn known_size(v: &Data, i: usize) -> f32 {
     known(v, i).unwrap_or_else(|| size_of(v))
 }
@@ -162,6 +170,14 @@ pub(crate) fn list<S: HostState>(e: El, tree: &Tree, ui: &EffectUi, id: NodeId, 
             let tree = s.effect_ui().bridge.tree.borrow();
             tree.get(id).and_then(|n| n.prop(Prop::Virtual)).and_then(|v| known(v, i))
         });
+    }
+    if v.get("estimates").is_some() {
+        e = e
+            .virtual_row_estimates(move |s: &S, i: usize| {
+                let tree = s.effect_ui().bridge.tree.borrow();
+                tree.get(id).and_then(|n| n.prop(Prop::Virtual)).and_then(|v| estimate(v, i))
+            })
+            .virtual_row_estimates_version(tree.revision(id, Prop::Virtual));
     }
     // Keys change only with the `virtual` prop, so Rune reads them again only then.
     e.virtual_rows_version((count, tree.revision(id, Prop::Virtual)))

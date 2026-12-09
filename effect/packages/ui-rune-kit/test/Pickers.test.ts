@@ -6,6 +6,7 @@ import { UiSchema } from "effect/ui"
 import { Autocomplete } from "../src/Autocomplete.ts"
 import { Combobox } from "../src/Combobox.ts"
 import { Select } from "../src/Select.ts"
+import { listens } from "./listens.ts"
 
 const fruits = [
   { value: "apple", label: "Apple" },
@@ -15,6 +16,8 @@ const fruits = [
 ]
 
 const key = (k: string) => ({ key: k, shift: false, alt: false, ctrl: false, meta: false, mod: false })
+
+const moved = { x: 4, y: 4, width: 80, height: 20, windowX: 4, windowY: 4, pressing: false }
 
 const Msg = UiSchema.TaggedEnum({
   SelectOpen: { open: Schema.Boolean },
@@ -153,6 +156,17 @@ describe("Select", () => {
       yield* t.press("fruit-list-apple")
       expect(state(t)[0]).toEqual(["date"])
     }).pipe(Effect.scoped))
+
+  it.effect("leaves arrows held with Alt, Ctrl or Meta on the trigger to the app", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, { multiple: false })
+      for (const chord of [{ alt: true }, { ctrl: true }, { meta: true }]) {
+        expect(yield* t.emitTo(t.find("fruit")!, "keydown", { ...key("ArrowDown"), ...chord })).toBe(0)
+      }
+      expect(t.find("fruit-positioner")).toBeUndefined()
+      yield* t.emitTo(t.find("fruit")!, "keydown", key("ArrowDown"))
+      expect(t.find("fruit-positioner")).toBeDefined()
+    }).pipe(Effect.scoped))
 })
 
 describe("Combobox", () => {
@@ -192,6 +206,28 @@ describe("Combobox", () => {
       yield* t.press("combo-list-date")
       expect(state(t)[1]).toEqual(["apple", "date"])
     }).pipe(Effect.scoped))
+
+  it.effect("highlights on hover only once the pointer has moved over the list", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, { multiple: false })
+      yield* t.emitTo(t.find("combo")!, "keydown", key("ArrowDown"))
+      expect(state(t)[3]).toBe("apple")
+      // The list opened under a resting pointer: hover alone keeps the keyboard's highlight.
+      yield* t.emitTo(t.find("combo-list-date")!, "hover", { inside: true })
+      expect(state(t)[3]).toBe("apple")
+      expect(listens(t, "combo-list-date", "pointermove")).toBe(true)
+      yield* t.emitTo(t.find("combo-list-date")!, "pointermove", moved)
+      expect(state(t)[3]).toBe("date")
+      expect(listens(t, "combo-list-date", "pointermove")).toBe(false)
+      yield* t.emitTo(t.find("combo-list-banana")!, "hover", { inside: true })
+      expect(state(t)[3]).toBe("banana")
+      // The keyboard takes the highlight back until the pointer moves again.
+      yield* t.emitTo(t.find("combo")!, "keydown", key("ArrowDown"))
+      expect(state(t)[3]).toBe("date")
+      yield* t.emitTo(t.find("combo-list-apple")!, "hover", { inside: true })
+      expect(state(t)[3]).toBe("date")
+      expect(listens(t, "combo-list-apple", "pointermove")).toBe(true)
+    }).pipe(Effect.scoped))
 })
 
 describe("Autocomplete", () => {
@@ -205,5 +241,17 @@ describe("Autocomplete", () => {
       expect(state(t)[4]).toBe("Date")
       expect(t.prop("auto", "value")).toBe("Date")
       expect(t.find("auto-list")).toBeUndefined()
+    }).pipe(Effect.scoped))
+
+  it.effect("highlights on hover only once the pointer has moved over the list", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, { multiple: false })
+      yield* t.input("auto", "a")
+      yield* t.emitTo(t.find("auto-list-Apple")!, "hover", { inside: true })
+      expect(t.prop("auto", "activeDescendant")).toBeUndefined()
+      yield* t.emitTo(t.find("auto-list-Banana")!, "pointermove", moved)
+      expect(t.prop("auto", "activeDescendant")).toBe("auto-list-Banana")
+      yield* t.emitTo(t.find("auto-list-Apple")!, "hover", { inside: true })
+      expect(t.prop("auto", "activeDescendant")).toBe("auto-list-Apple")
     }).pipe(Effect.scoped))
 })

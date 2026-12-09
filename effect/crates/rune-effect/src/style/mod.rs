@@ -145,7 +145,8 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "a string or a list of strings"),
         },
         Prop::Id | Prop::Placeholder | Prop::Value | Prop::Name | Prop::Form => string(prop, v),
-        Prop::Layer | Prop::Secure | Prop::Focused | Prop::Hidden => flag(prop, v),
+        Prop::Layer | Prop::Secure | Prop::Focused | Prop::Hidden | Prop::DropText => flag(prop, v),
+        Prop::Intersection => crate::watch::check(v),
         Prop::Window => crate::system::windows::check(v),
         // A live value (`lives`) moved by the host or a gesture.
         Prop::Translate => match values::nums::<2>(v) {

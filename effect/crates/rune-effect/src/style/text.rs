@@ -1,5 +1,7 @@
 use rune::tok::Family;
-use rune::{Align, Color, El, TextCase, TextShadow, TextStyle};
+use std::num::NonZeroU8;
+
+use rune::{Align, Color, El, LineHeightMode, MiddleTruncate, TextCase, TextShadow, TextStyle};
 
 use rune_effect_js::Data;
 use super::values::{self, field, field_num};
@@ -22,6 +24,38 @@ fn is_text_shadow(v: &Data) -> bool {
 
 fn is_line(v: &Data) -> bool {
     matches!(v, Data::Bool(_)) || values::is_color(v)
+}
+
+/// `truncate: { tail, ellipsis }`: cut in the middle, keeping `tail` characters at its end.
+fn middle(v: &Data) -> Option<MiddleTruncate> {
+    let Data::Map(fields) = v else { return None };
+    let mut m = MiddleTruncate::new();
+    for (k, x) in fields {
+        m = match (&**k, x) {
+            (_, Data::Nil) => m,
+            ("tail", Data::Num(n)) if n.is_finite() && *n >= 0.0 => m.tail_graphemes(*n as usize),
+            ("ellipsis", Data::Str(s)) if s.len() <= 16 => m.ellipsis(s.to_string()),
+            _ => return None,
+        };
+    }
+    Some(m)
+}
+
+/// `textColumns`: a count, or `{ count, gap }` (gap in points, 16 when left out).
+fn columns(v: &Data) -> Option<(usize, f32)> {
+    let count = v.as_f32().or_else(|| field_num(v, "count")).filter(|n| (1.0..=16.0).contains(n))?;
+    let gap = field_num(v, "gap").unwrap_or(16.0);
+    (gap.is_finite() && gap >= 0.0).then_some((count as usize, gap))
+}
+
+fn line_height_mode(s: &str) -> Option<LineHeightMode> {
+    Some(match s {
+        "relative" => LineHeightMode::Relative,
+        "absolute" => LineHeightMode::Absolute,
+        "font-metrics" => LineHeightMode::FontMetrics,
+        "top-aligned" => LineHeightMode::TopAligned,
+        _ => return None,
+    })
 }
 
 /// `"chromium"`, or `{ highlight, ink, inactive, inactiveInk }`.
@@ -76,7 +110,22 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         },
         Prop::Truncate => match v {
             Data::Bool(_) => Ok(()),
+            Data::Map(_) if middle(v).is_some() => Ok(()),
+            Data::Map(_) => bad(prop, v, "{ tail, ellipsis } for a cut in the middle"),
             _ => one_of(prop, v, &["end", "middle", "start"]),
+        },
+        Prop::TextColumns => match columns(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "a number of columns (1 to 16), or { count, gap }"),
+        },
+        Prop::LineHeightMode => one_of(prop, v, &["relative", "absolute", "font-metrics", "top-aligned"]),
+        Prop::BaselineOffset => match v.as_f32() {
+            Some(n) if n.is_finite() => Ok(()),
+            _ => bad(prop, v, "points to raise the span by"),
+        },
+        Prop::A11yText | Prop::ReplaceWith => match v {
+            Data::Str(_) => Ok(()),
+            _ => bad(prop, v, "a string"),
         },
         Prop::TruncateFade => match v {
             Data::Bool(_) => Ok(()),
@@ -92,7 +141,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             v if is_text_shadow(v) => Ok(()),
             _ => bad(prop, v, "{ x, y, blur, color } or a list of up to 8"),
         },
-        Prop::Underline | Prop::Strike | Prop::Overline => match is_line(v) {
+        Prop::Underline | Prop::Strike | Prop::Overline | Prop::DoubleUnderline | Prop::DoubleStrike => match is_line(v) {
             true => Ok(()),
             false => bad(prop, v, "a boolean or a colour"),
         },
@@ -127,7 +176,10 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::SelectionEnabled
         | Prop::RoundedLines
         | Prop::CaretBrowsing
-        | Prop::LinkMenu => flag(prop, v),
+        | Prop::LinkMenu
+        | Prop::CaretRowStops
+        | Prop::TrailingSpaceOnDoubleClick
+        | Prop::Conceal => flag(prop, v),
         Prop::HangingIndentChars => match v.as_f32() {
             Some(n) if n.is_finite() && (0.0..=256.0).contains(&n) => Ok(()),
             _ => bad(prop, v, "a number of characters"),
@@ -210,6 +262,8 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::CaretColor => return Step::Done(opt(e, color(), |e, c| e.caret_color(c))),
         Prop::CaretBlink => return Step::Done(e.caret_blink(flag)),
         Prop::CaretBrowsing => return Step::Done(e.caret_browsing(flag)),
+        Prop::CaretRowStops => return Step::Done(e.caret_row_stops(flag)),
+        Prop::TrailingSpaceOnDoubleClick => return Step::Done(e.trailing_space_on_double_click(flag)),
         _ => {}
     }
     if !cx.text {
@@ -228,8 +282,11 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
             Data::Str(s) if &**s == "end" => e.truncate(),
             Data::Str(s) if &**s == "middle" => e.truncate_middle(),
             Data::Str(s) if &**s == "start" => e.truncate_head(),
-            _ => e,
+            v => opt(e, middle(v), |e, m| e.truncate_middle_with(m)),
         },
+        Prop::TextColumns => opt(e, columns(v), |e, (count, gap)| e.text_columns(count, gap)),
+        Prop::LineHeightMode => opt(e, v.as_str().and_then(line_height_mode), |e, m| e.line_height_mode(m)),
+        Prop::TabSize => opt(e, num.filter(|n| *n >= 1.0).and_then(|n| NonZeroU8::new(n.min(255.0) as u8)), |e, c| e.mono_tab_columns(c)),
         Prop::TruncateFade => match v {
             Data::Bool(true) => e.truncate_fade(),
             Data::Num(em) => e.truncate_fade_width(*em as f32),
@@ -277,7 +334,14 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::ByLine if flag => e.by_line(),
         Prop::RoundedLines if flag => e.rounded_lines(),
         // The text reads these when it is built (`rich`), or once it holds its spans.
-        Prop::TextGradient | Prop::Highlights | Prop::HighlightText | Prop::Underline | Prop::Strike | Prop::Overline => e,
+        Prop::TextGradient
+        | Prop::Highlights
+        | Prop::HighlightText
+        | Prop::Underline
+        | Prop::Strike
+        | Prop::Overline
+        | Prop::DoubleUnderline
+        | Prop::DoubleStrike => e,
         _ => return Step::Pass(e),
     })
 }

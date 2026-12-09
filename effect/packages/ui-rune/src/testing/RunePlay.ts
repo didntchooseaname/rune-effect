@@ -4,7 +4,10 @@
  *
  * Focus follows `focused` props at commit, `RuneCommand.focus` and `blur`, and clicks: a click
  * focuses the nearest input or `focusable` element around its target. Moving focus sends `blur`
- * to the element that had it, then `focus`.
+ * to the element that had it, then `focus`. A `modal` element that opens takes focus at commit,
+ * as Rune gives it: its `autofocus` control, else its first focusable element, else itself,
+ * unless the same commit put focus inside it. When it closes, focus goes back where it was
+ * unless the closing change moved it outside.
  *
  * A key goes to the focused element's `keydown`, or its nearest ancestor's, then to the window's
  * listeners (`RuneSubscription`) unless a handler prevented it, as Rune routes keys. With nothing
@@ -136,6 +139,31 @@ const isFocusable = (element: TestHost.TestElement): boolean => {
 
 const handles = (element: TestHost.TestElement, event: string) => Object.hasOwn(element.handlers, event)
 
+const contains = (outer: TestHost.TestElement, node: TestHost.TestElement | undefined) =>
+  node !== undefined && ancestors(node).includes(outer)
+
+/** A `modal` element that is drawn: attached, and inside nothing `hidden`. */
+const showsModal = (element: TestHost.TestElement): boolean =>
+  element.props.modal === true && isAttached(element) && !ancestors(element).some((e) => e.props.hidden === true)
+
+/** What an opening modal focuses: its `autofocus` control, else its first Tab stop, else itself. */
+const initialFocus = (modal: TestHost.TestElement): TestHost.TestElement => {
+  let first: TestHost.TestElement | undefined
+  const walk = (node: TestHost.TestElement): TestHost.TestElement | undefined => {
+    for (const child of node.children) {
+      if (child._tag !== "Element" || child.props.hidden === true) continue
+      if (isFocusable(child)) {
+        if (child.props.autofocus === true) return child
+        if (child.props.tabStop !== false) first ??= child
+      }
+      const found = walk(child)
+      if (found !== undefined) return found
+    }
+    return undefined
+  }
+  return walk(modal) ?? first ?? modal
+}
+
 const describe = (element: TestHost.TestElement): string => {
   const id = RuneLocator.idOf(element)
   return id === undefined ? `<${element.tag}>` : `<${element.tag} #${id}>`
@@ -150,15 +178,19 @@ const direct: Send = (element, event, payload = {}) => {
 class Focus {
   private current: TestHost.TestElement | undefined
   readonly pending = new Map<TestHost.TestElement, boolean>()
+  /** Elements whose `modal` prop is `true`. */
+  readonly modals = new Set<TestHost.TestElement>()
+  /** The open modals, each with the element focus goes back to when it closes. */
+  private readonly open = new Map<TestHost.TestElement, TestHost.TestElement | undefined>()
 
   get(): TestHost.TestElement | undefined {
     if (this.current !== undefined && !isAttached(this.current)) this.current = undefined
     return this.current
   }
-  /** Moves focus to `element` if it can take it. Returns whether it moved. */
-  focus(element: TestHost.TestElement, send: Send = direct): boolean {
+  /** Moves focus to `element` if it can take it, or with `force` anyway. Returns whether it moved. */
+  focus(element: TestHost.TestElement, send: Send = direct, force = false): boolean {
     const previous = this.get()
-    if (previous === element || !isFocusable(element) || !isAttached(element)) return false
+    if (previous === element || (!force && !isFocusable(element)) || !isAttached(element)) return false
     this.current = element
     if (previous !== undefined) send(previous, "blur")
     send(element, "focus")
@@ -171,8 +203,9 @@ class Focus {
     send(previous, "blur")
     return true
   }
-  /** Applies the `focused` props the flush set, blurs first, as `RuneHost` does. */
+  /** Applies the `focused` props the flush set, blurs first, as `RuneHost` does, then moves focus for modals. */
   commit(): void {
+    const before = this.get()
     for (const [element, focused] of this.pending) {
       if (!focused && this.get() === element) this.blur()
     }
@@ -180,6 +213,24 @@ class Focus {
       if (focused) this.focus(element)
     }
     this.pending.clear()
+    this.modalFocus(before)
+  }
+  private modalFocus(before: TestHost.TestElement | undefined): void {
+    for (const [modal, restore] of Array.from(this.open).reverse()) {
+      if (showsModal(modal)) continue
+      this.open.delete(modal)
+      const now = this.get()
+      if (now !== undefined && !contains(modal, now)) continue
+      if (restore !== undefined && isAttached(restore) && isFocusable(restore)) this.focus(restore)
+      else this.blur()
+    }
+    for (const modal of this.modals) {
+      if (this.open.has(modal) || !showsModal(modal)) continue
+      const now = this.get()
+      const inside = contains(modal, now)
+      this.open.set(modal, inside ? before : now)
+      if (!inside) this.focus(initialFocus(modal), direct, true)
+    }
   }
 }
 
@@ -233,6 +284,10 @@ const runeHost = (base: Renderer.Host<TestHost.TestNode>, focus: Focus): Rendere
   controlled: new Set([...base.controlled, "focused"]),
   setProp(node, name, value) {
     if (name === "focused") focus.pending.set(node as TestHost.TestElement, Boolean(value))
+    if (name === "modal") {
+      if (value === true) focus.modals.add(node as TestHost.TestElement)
+      else focus.modals.delete(node as TestHost.TestElement)
+    }
     base.setProp(node, name, value)
   },
   commit() {
@@ -304,9 +359,9 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
   }
 }
 
-/** The topmost open modal, when one is open: the last attached one in the tree. */
+/** The topmost open modal, when one is open: the last drawn one in the tree. */
 const topModal = (root: TestHost.TestElement): TestHost.TestElement | undefined =>
-  (Locator.elements(root) as ReadonlyArray<TestHost.TestElement>).filter((e) => e.props.modal === true).at(-1)
+  (Locator.elements(root) as ReadonlyArray<TestHost.TestElement>).filter(showsModal).at(-1)
 
 const steps = (driver: Play.Driver, run: Run) => {
   const { focus, recorder, window } = run

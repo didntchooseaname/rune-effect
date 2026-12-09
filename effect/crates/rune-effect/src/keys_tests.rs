@@ -29,6 +29,18 @@ fn window_keys_say_whether_they_repeat_and_whether_a_field_has_focus() {
 }
 
 #[test]
+fn element_keys_name_their_physical_key_and_hear_releases() {
+    let mut rt = runtime(r#"el(1, "view", 0, { id: "box", w: 50, h: 50, focusable: true }, ["keydown", "keyup"]); r.focus(1);"#);
+    f5(&mut rt, false);
+    assert_eq!(js(&rt, &last("keydown", "code")), "F5");
+    assert_eq!(js(&rt, &last("keydown", "fallback")), "undefined");
+    rt.key_up(KeyEvent { key: Key::Function(5), mods: Mods::default() });
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("keyup", "key")), "F5");
+    assert_eq!(js(&rt, &last("keyup", "repeat")), "false");
+}
+
+#[test]
 fn element_keys_say_whether_they_repeat() {
     let mut rt = runtime(r#"el(1, "view", 0, { id: "box", w: 50, h: 50, focusable: true }, ["keydown"]); r.focus(1);"#);
     f5(&mut rt, true);

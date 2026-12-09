@@ -187,7 +187,12 @@ const ActSchema = Schema.Union([
   Schema.TaggedStruct("focusWhenShown", {}),
   Schema.TaggedStruct("selectAll", {}),
   Schema.TaggedStruct("selectText", { start: Schema.Number, end: Schema.Number }),
-  Schema.TaggedStruct("clearSelection", {})
+  Schema.TaggedStruct("clearSelection", {}),
+  Schema.TaggedStruct("releaseStickBottom", {}),
+  Schema.TaggedStruct("scrollCenterUnlessVisible", {
+    within: Schema.optional(Schema.String),
+    smooth: Schema.optional(Schema.Boolean)
+  })
 ])
 
 export const Act: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly act: Rune.Act }, Found> = Command.make(
@@ -197,9 +202,10 @@ export const Act: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly ac
 )
 
 /**
- * Asks the element `ref` names to scroll (`scrollCenter`, `scrollToBottom`, `scrollPage`,
- * `stopScroll`, `keepOnScreen`), take focus (`focus` with its ring, `focusWhenShown`) or select
- * its text (`selectAll`, `selectText`, `clearSelection`).
+ * Asks the element `ref` names to scroll (`scrollCenter`, `scrollCenterUnlessVisible`,
+ * `scrollToBottom`, `scrollPage`, `stopScroll`, `keepOnScreen`, `releaseStickBottom`), take focus
+ * (`focus` with its ring, `focusWhenShown`) or select its text (`selectAll`, `selectText`,
+ * `clearSelection`).
  */
 export const act = <Msg>(ref: Renderer.Ref<any>, act: Rune.Act, f: (result: Found) => Msg) =>
   Command.map(Act.make({ ref, act }), f)

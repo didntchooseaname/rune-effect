@@ -25,3 +25,42 @@ fn text_looks_build_and_are_checked() {
     bad(Prop::HangingIndentChars, Data::Num(-2.0));
     bad(Prop::LineHomeEnd, Data::Num(1.0));
 }
+
+#[test]
+fn columns_middle_cuts_spoken_spans_and_budgets_build_and_are_checked() {
+    let rt = runtime(
+        r##"el(1, "col", 0, { id: "doc", w: 300, selectionGroup: true, caretBrowsing: true, caretRowStops: true, trailingSpaceOnDoubleClick: false }, []);
+        el(2, "text", 1, { id: "path", w: 120, truncate: { tail: 8, ellipsis: "..." }, lineHeightMode: "font-metrics", doubleUnderline: true, doubleStrike: "accent", tabSize: 4, mono: true }, []);
+        r.createText(3, "src/components/editor/toolbar/main.ts"); r.insert(2, 3, -1);
+        el(4, "text", 1, { id: "cols", w: 300, textColumns: { count: 2, gap: 12 } }, []);
+        r.createText(5, "One two three four five six seven eight nine ten"); r.insert(4, 5, -1);
+        el(6, "text", 1, { id: "line", w: 300 }, []);
+        r.createText(7, "Signed in as "); r.insert(6, 7, -1);
+        el(8, "span", 6, { conceal: true, a11yText: "a hidden name", baselineOffset: -2, help: "Your account" }, []);
+        r.createText(9, "someone"); r.insert(8, 9, -1);
+        el(10, "span", 6, { replaceWith: "[more]", textCase: "upper" }, []);
+        r.createText(11, " here"); r.insert(10, 11, -1);
+        el(12, "input", 1, { id: "field", w: 200, maxLength: { max: 4, unit: "utf16", userOnly: true }, fieldMenu: false }, []);"##,
+    );
+    let drawn = rt.elements().into_iter().filter_map(|e| e.key).collect::<Vec<_>>();
+    for key in ["path", "cols", "line", "field"] {
+        assert!(drawn.iter().any(|k| k == key), "{key} in {drawn:?}");
+    }
+    let good = |p: Prop, v: Data| assert_eq!(check(p, &v), Ok(()), "{}", p.name());
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    good(Prop::Truncate, Data::map([("tail", Data::Num(6.0))]));
+    bad(Prop::Truncate, Data::map([("tail", Data::Num(6.0)), ("ellipsis", Data::str("and much more after this"))]));
+    bad(Prop::Truncate, Data::map([("head", Data::Num(6.0))]));
+    good(Prop::TextColumns, Data::Num(3.0));
+    bad(Prop::TextColumns, Data::Num(17.0));
+    bad(Prop::TextColumns, Data::map([("count", Data::Num(2.0)), ("gap", Data::Num(-1.0))]));
+    bad(Prop::LineHeightMode, Data::str("tall"));
+    bad(Prop::BaselineOffset, Data::str("up"));
+    bad(Prop::DoubleUnderline, Data::Num(1.0));
+    bad(Prop::Conceal, Data::Num(1.0));
+    bad(Prop::A11yText, Data::Num(1.0));
+    bad(Prop::CaretRowStops, Data::Num(1.0));
+    good(Prop::MaxLength, Data::Num(4.0));
+    bad(Prop::MaxLength, Data::map([("max", Data::Num(4.0)), ("unit", Data::str("bytes"))]));
+    bad(Prop::FieldMenu, Data::Num(0.0));
+}

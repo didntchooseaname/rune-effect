@@ -2,7 +2,7 @@ import { assert, describe, expect, it, layer } from "@effect/vitest"
 import { Effect, Option, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { TestHost } from "effect/ui/testing"
-import { Rune, RuneContent } from "../src/index.ts"
+import { Rune, RuneCommand, RuneContent } from "../src/index.ts"
 import { events, props, tags } from "../src/internal/protocol.ts"
 import { RuneLocator, RunePlay, RuneTest } from "../src/testing/index.ts"
 import { RuneWeb } from "../src/web/index.ts"
@@ -359,4 +359,130 @@ layer(TestHost.layer(), { buildPerTest: true })("the rest of Rune's surface in R
       yield* play.expect(RuneLocator.role("dialog", { name: "Sheet" })).toExist()
       yield* play.expect(RuneLocator.id("log")).toHaveText("")
     }))
+})
+
+const Watch = UiSchema.TaggedEnum({
+  Crossed: { ratio: Schema.Number },
+  Wheeled: { dy: Schema.Number },
+  Released: { key: Schema.String },
+  Dropped: { text: Schema.String },
+  Pressed: { activation: Schema.String },
+  PressedRelease: {},
+  PressedCenter: {},
+  PressedAnchor: {},
+  Answered: { value: Schema.String }
+})
+
+const feed = Rune.ref("feed")
+const card = Rune.ref("card")
+
+const Watches = Rune.component({ name: "Watches", model: Schema.Array(Schema.String), message: Watch }).make({
+  init: () => [],
+  update: {
+    Crossed: ($, m) => [...$.model, `crossed:${m.ratio}`],
+    Wheeled: ($, m) => [...$.model, `wheel:${m.dy}`],
+    Released: ($, m) => [...$.model, `up:${m.key}`],
+    Dropped: ($, m) => [...$.model, `drop:${m.text}`],
+    Pressed: ($, m) => [...$.model, `press:${m.activation}`],
+    PressedRelease: ($) =>
+      $.run(RuneCommand.act(feed, { _tag: "releaseStickBottom" }, (r) => Watch.Answered({ value: `release:${r.found}` }))),
+    PressedCenter: ($) =>
+      $.run(
+        RuneCommand.act(
+          card,
+          { _tag: "scrollCenterUnlessVisible", within: "feed", smooth: true },
+          (r) => Watch.Answered({ value: `center:${r.found}` })
+        )
+      ),
+    PressedAnchor: ($) =>
+      $.run(
+        RuneContent.readAnchor(
+          feed,
+          (a) => Watch.Answered({ value: Option.match(a, { onNone: () => "none", onSome: (x) => `${x.key}@${x.offset}` }) })
+        )
+      ),
+    Answered: ($, m) => [...$.model, m.value]
+  },
+  view: (h, log) =>
+    h.col.children(
+      h.scroll.style({ id: "feed", h: 100, stickBottom: true, scrollResizeProportion: true, farFromBottom: { gap: 120 } }).ref(feed)
+        .children(
+          h.view.style({
+            id: "card",
+            h: 40,
+            intersection: { root: "feed", margin: [0, 0, 40, 0], thresholds: [0, 0.5, 1] },
+            slant: 8,
+            hoverGroupFill: "accent",
+            childExitMotion: "ease-out:0.2:proportional",
+            a11yScrollY: [0, 0, 400],
+            tabAlways: true,
+            dropText: true
+          }).ref(card)
+            .on("intersection", (p) => Watch.Crossed({ ratio: p.ratio }))
+            .on("wheel", (p) => Watch.Wheeled({ dy: p.dy }))
+            .on("keyup", (p) => Watch.Released({ key: p.key }))
+            .on("drop", (p) => Watch.Dropped({ text: p.text ?? "" }))
+            .on("press", (p) => Watch.Pressed({ activation: p.activation ?? "none" }))
+        ),
+      h.text.style({ id: "clip", truncate: { tail: 8, ellipsis: "..." }, textColumns: { count: 2, gap: 12 }, doubleUnderline: true }).children(
+        "Signed in as ",
+        h.span.style({ id: "secret", conceal: true, a11yText: "hidden", baselineOffset: -2 }).children("hunter2")
+      ),
+      h.input.style({ id: "field", maxLength: { max: 4, unit: "utf16", userOnly: true }, fieldMenu: false }),
+      h.image.style({ id: "gif", src: "spin.gif", playing: false, rate: 2, loop: false }),
+      h.shape.style({ id: "bars", paths: [{ rect: [0, 0, 4, 4], fill: "accent", crisp: true }] }),
+      h.row.style({ id: "release" }).on("press", Watch.PressedRelease()),
+      h.row.style({ id: "center" }).on("press", Watch.PressedCenter()),
+      h.row.style({ id: "anchor" }).on("press", Watch.PressedAnchor()),
+      h.text.style({ id: "log" }).children(log.join(" "))
+    )
+})
+
+describe("element observers, finer input and their acts", () => {
+  it.effect("sends the new props", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Watches, {})
+      expect(t.prop("card", "intersection")).toEqual({ root: "feed", margin: [0, 0, 40, 0], thresholds: [0, 0.5, 1] })
+      expect(t.prop("card", "childExitMotion")).toBe("ease-out:0.2:proportional")
+      expect(t.prop("card", "a11yScrollY")).toEqual([0, 0, 400])
+      expect(t.prop("card", "dropText")).toBe(true)
+      expect(t.prop("feed", "farFromBottom")).toEqual({ gap: 120 })
+      expect(t.prop("clip", "truncate")).toEqual({ tail: 8, ellipsis: "..." })
+      expect(t.prop("secret", "conceal")).toBe(true)
+      expect(t.prop("field", "maxLength")).toEqual({ max: 4, unit: "utf16", userOnly: true })
+      expect(t.prop("gif", "playing")).toBe(false)
+      expect(t.prop("bars", "paths")).toEqual([{ rect: [0, 0, 4, 4], fill: "accent", crisp: true }])
+      expect(Object.keys(events)).toEqual(expect.arrayContaining(["intersection", "wheel", "keyup"]))
+      expect(Object.keys(events).length).toBeLessThanOrEqual(53)
+      expect(props.dropText).toBeGreaterThan(props.intersection)
+    }).pipe(Effect.scoped))
+
+  it.effect("routes intersection, wheel, keyup, dropped text and press activation", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Watches, {})
+      const card = t.find("card")!
+      const rect = { x: 0, y: 0, width: 10, height: 10 }
+      yield* t.emitTo(card, "intersection", { intersecting: true, ratio: 0.5, rect, target: rect, root: rect })
+      yield* t.emitTo(card, "wheel", { dx: 0, dy: -12, x: 4, y: 4, phase: "moved" })
+      yield* t.emitTo(card, "keyup", { key: "Escape", shift: false, ctrl: false, alt: false, meta: false, mod: false })
+      yield* t.emitTo(card, "drop", { paths: [], text: "hello" })
+      yield* t.emitTo(card, "press", { activation: "activating" })
+      expect(t.text("log")).toBe("crossed:0.5 wheel:-12 up:Escape drop:hello press:activating")
+    }).pipe(Effect.scoped))
+
+  it.effect("asks for the new acts and reads a list's anchor", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Watches, {})
+      t.answerContent((op) => op === "readAnchor" ? { key: "row-4", offset: -12 } : undefined)
+      for (const id of ["release", "center", "anchor"]) yield* t.press(id)
+      expect(t.text("log")).toBe("release:true center:true row-4@-12")
+      expect(t.ops.filter((op) => op[0] === "act")).toEqual([
+        ["act", t.find("feed"), "releaseStickBottom", { _tag: "releaseStickBottom" }],
+        ["act", t.find("card"), "scrollCenterUnlessVisible", { _tag: "scrollCenterUnlessVisible", within: "feed", smooth: true }]
+      ])
+      expect(t.ops.filter(([op]) => op === "content").map(([, name, node]) => [name, node])).toEqual([["readAnchor", t.find("feed")]])
+      t.answerContent(() => undefined)
+      yield* t.press("anchor")
+      expect(t.text("log")).toBe("release:true center:true row-4@-12 none")
+    }).pipe(Effect.scoped))
 })

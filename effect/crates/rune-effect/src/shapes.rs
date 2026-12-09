@@ -10,7 +10,7 @@ use crate::tree::Node;
 const MAX_PIECES: usize = 256;
 const MAX_PATH: usize = 64 * 1024;
 
-/// Checks one piece of a `paths` list: `{ d | points | rect, fill | stroke, width, cap, rule, radius }`.
+/// Checks one piece of a `paths` list: `{ d | points | rect, fill | stroke, width, cap, rule, radius, crisp }`.
 pub(crate) fn check_piece(v: &Data) -> Result<(), String> {
     let Data::Map(fields) = v else { return Err(format!("a piece must be an object, got {}", v.kind())) };
     let mut geometry = 0;
@@ -35,6 +35,7 @@ pub(crate) fn check_piece(v: &Data) -> Result<(), String> {
             "width" | "radius" => x.as_f32().is_some_and(|n| n.is_finite() && n >= 0.0),
             "cap" => matches!(x.as_str(), Some("round" | "butt")),
             "rule" => matches!(x.as_str(), Some("nonzero" | "evenodd")),
+            "crisp" => matches!(x, Data::Bool(_)),
             other => return Err(format!("a piece has no field `{other}`")),
         };
         if !ok {
@@ -67,10 +68,12 @@ fn piece(shape: Shape, v: &Data, env: &Env) -> Shape {
         _ => FillRule::NonZero,
     };
     let (fill, stroke) = (color("fill"), color("stroke"));
+    // A crisp fill has hard pixel edges, as pixel art or a chart's bars want.
+    let crisp = values::field(v, "crisp") == Some(&Data::Bool(true));
     let mut shape = shape;
     if let Some(d) = values::field(v, "d").and_then(Data::as_str) {
         if let Some(c) = fill {
-            shape = shape.fill_svg_with(d, rule, c);
+            shape = if crisp { shape.fill_svg_crisp_with(d, rule, c) } else { shape.fill_svg_with(d, rule, c) };
         }
         if let Some(c) = stroke {
             shape = shape.stroke_svg(d, width, cap, c);
@@ -78,7 +81,7 @@ fn piece(shape: Shape, v: &Data, env: &Env) -> Shape {
     } else if let Some(Data::List(points)) = values::field(v, "points") {
         let points: Vec<[f32; 2]> = points.iter().filter_map(values::nums::<2>).collect();
         if let Some(c) = fill {
-            shape = shape.fill(points.clone(), c);
+            shape = if crisp { shape.fill_crisp(points.clone(), c) } else { shape.fill(points.clone(), c) };
         }
         if let Some(c) = stroke {
             shape = shape.stroke_with(points, false, width, cap, c);
