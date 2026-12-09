@@ -28,7 +28,7 @@ export interface Exports {
   readonly effect_blur: () => void
   readonly effect_scroll_into_view: (id: number) => void
   readonly effect_scroll_to: (id: number, x: number, y: number, smooth: boolean) => void
-  readonly effect_scroll_to_item: (id: number, index: number, align: string, smooth: boolean) => void
+  readonly effect_scroll_to_item: (id: number, index: number, align: string, smooth: boolean, offset?: number) => void
   readonly effect_measure: (id: number) => Promise<unknown>
   readonly effect_copy: (text: string) => void
   readonly effect_paste: () => Promise<unknown>
@@ -68,7 +68,7 @@ export const transport = (wasm: Exports): Transport => ({
   blur: () => wasm.effect_blur(),
   scrollIntoView: (id) => wasm.effect_scroll_into_view(id),
   scrollTo: (id, x, y, smooth) => wasm.effect_scroll_to(id, x, y, smooth),
-  scrollToItem: (id, index, align, smooth) => wasm.effect_scroll_to_item(id, index, align, smooth),
+  scrollToItem: (id, index, align, smooth, offset) => wasm.effect_scroll_to_item(id, index, align, smooth, offset),
   measure: (id) => wasm.effect_measure(id) as Promise<Rect | undefined>,
   copy: (text) => wasm.effect_copy(text),
   paste: () => wasm.effect_paste() as Promise<string>,

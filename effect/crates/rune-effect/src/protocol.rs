@@ -491,6 +491,10 @@ vocabulary! {
         FirstLine = "firstLine",
         ActiveLine = "activeLine",
         Lines = "lines",
+        SelectAllOnFocus = "selectAllOnFocus",
+        ReturnInsertsNewline = "returnInsertsNewline",
+        CaretStyle = "caretStyle",
+        LineLayouts = "lineLayouts",
     }
 }
 
@@ -549,6 +553,7 @@ vocabulary! {
         Intersection = "intersection",
         Wheel = "wheel",
         KeyUp = "keyup",
+        InputPress = "inputpress",
     }
 }
 

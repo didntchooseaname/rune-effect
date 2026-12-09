@@ -4,7 +4,7 @@ use rune_effect_js::Data;
 
 use super::motion::{self, Effect, Event, Motion};
 use super::window::{Axis, ask};
-use super::{Shape, Virtuals};
+use super::{Shape, Virtuals, with_anchor};
 
 #[test]
 fn asks_for_a_viewport_either_side_and_again_only_past_half_of_one() {
@@ -94,4 +94,28 @@ fn a_grid_finds_its_columns_from_the_offset() {
     let (out, _) = v.take(0.0);
     let columns = out[0].1.get("columns").expect("columns");
     assert_eq!((field(columns, "first"), field(columns, "last"), field(columns, "start"), field(columns, "end")), (10.0, 12.0, 7.0, 16.0));
+    assert_eq!(field(columns, "firstOffset"), 0.0);
+    p.offset = [830.0, 600.0];
+    v.scrolled(3, &p);
+    let (out, _) = v.take(0.1);
+    let columns = out[0].1.get("columns").expect("columns");
+    assert_eq!((field(columns, "first"), field(columns, "firstOffset")), (10.0, 30.0), "30 points into column 10");
+}
+
+#[test]
+fn listed_sizes_place_each_item() {
+    let listed = Axis { count: 4, size: 10.0, sizes: Some(vec![10.0, 30.0, 10.0, 50.0]) };
+    assert_eq!((listed.start(0), listed.start(2), listed.start(9)), (0.0, 40.0, 100.0));
+    assert_eq!(Axis { count: 50, size: 80.0, sizes: None }.start(3), 240.0);
+}
+
+#[test]
+fn the_anchor_on_the_first_row_says_how_far_the_viewport_is_into_it() {
+    let payload = || Data::map([("first", Data::Num(2.0)), ("firstOffset", Data::Num(0.0))]);
+    let into = |p: Data| field(&p, "firstOffset");
+    assert_eq!(into(with_anchor(payload(), "2", Some(("2".into(), -15.0)))), 15.0);
+    assert_eq!(into(with_anchor(payload(), "2", Some(("3".into(), 5.0)))), 0.0, "another row's anchor");
+    assert_eq!(into(with_anchor(payload(), "2", None)), 0.0);
+    let bare = with_anchor(Data::map([("first", Data::Num(0.0))]), "0", Some(("0".into(), 8.0)));
+    assert_eq!(into(bare), -8.0, "a list below the viewport's start");
 }

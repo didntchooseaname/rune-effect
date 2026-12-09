@@ -100,6 +100,37 @@ fn a_virtual_list_scrolls_to_a_row_it_has_not_drawn() {
     assert!((rect(&rt, "row-500")[1] - top).abs() < 1.0, "row 500 sits at the top");
 }
 
+fn first_offset(rt: &rune::Runtime<crate::EffectUi>) -> f64 {
+    js(rt, &crate::tests::last("rows", "firstOffset")).parse().expect("firstOffset")
+}
+
+#[test]
+fn a_virtual_list_says_how_far_into_its_first_row_it_starts() {
+    let mut rt = settled(LIST);
+    assert_eq!(first_offset(&rt), 0.0);
+    rt.state.engine().enter(|ctx| ctx.eval::<(), _>("globalThis.__rune.scrollTo(1, 0, 55, false)")).expect("scrolls");
+    for _ in 0..4 {
+        settle(&mut rt);
+    }
+    assert_eq!(js(&rt, &crate::tests::last("rows", "first")), "2");
+    assert!((first_offset(&rt) - 15.0).abs() < 0.5, "15 points into row 2: {}", first_offset(&rt));
+}
+
+#[test]
+fn a_virtual_list_scrolls_to_a_place_inside_a_row() {
+    let mut rt = settled(&LIST.replace(r#"scrollToItem(2, 500, "start", false)"#, r#"scrollToItem(2, 500, "start", false, 7)"#));
+    let (x, y) = rt.find("jump").expect("jump");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..4 {
+        settle(&mut rt);
+    }
+    let top = rect(&rt, "viewport")[1];
+    assert!((rect(&rt, "row-500")[1] - (top - 7.0)).abs() < 1.0, "row 500 starts 7 points above the viewport");
+    assert_eq!(js(&rt, &crate::tests::last("rows", "first")), "500");
+    assert!((first_offset(&rt) - 7.0).abs() < 0.5, "{}", first_offset(&rt));
+}
+
 #[test]
 fn a_slider_gesture_reports_steps_not_moves() {
     let mut rt = runtime(r#"el(1, "row", 0, { id: "control", w: 100, h: 20, gesture: { axis: "x", steps: 10 } }, ["drag"]);"#);

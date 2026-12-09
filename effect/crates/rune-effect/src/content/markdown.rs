@@ -1,7 +1,7 @@
 //! `markdown` (rune-kit's Markdown: streaming, links, tasks, code, math, diagrams and images),
 //! `math` (display LaTeX) and `note` (Markdown with facts, steps and callouts).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -33,7 +33,7 @@ pub(crate) struct Shared {
     cache: Option<Rc<ImageCache>>,
     images: RefCell<HashMap<NodeId, Rc<RefCell<NodeImages>>>>,
     drawn: RefCell<HashSet<NodeId>>,
-    styles: OnceCell<Box<[MarkdownStyle; 4]>>,
+    styles: super::ByKit<MarkdownStyle>,
     #[cfg(feature = "math")]
     math: rune_kit::math::Client,
 }
@@ -50,12 +50,9 @@ impl Shared {
         self.drawn.get_mut().remove(&id);
     }
 
-    pub(crate) fn style(&self, dark: bool, contrast: bool) -> &MarkdownStyle {
-        let styles = self.styles.get_or_init(|| {
-            let more = |dark| MarkdownStyle::from_kit(&rune_kit::Kit::neutral(dark).increased_contrast());
-            Box::new([MarkdownStyle::neutral(false), MarkdownStyle::neutral(true), more(false), more(true)])
-        });
-        &styles[usize::from(dark) + 2 * usize::from(contrast)]
+    /// Markdown's look in the kit content draws with (`Content::kit`).
+    pub(crate) fn style(&self, dark: bool, contrast: bool, scale: f32) -> Rc<MarkdownStyle> {
+        self.styles.get((dark, contrast, scale.to_bits()), || MarkdownStyle::from_kit(&super::neutral_kit(dark, contrast, scale)))
     }
 
     /// Markdown nodes to draw again: an image settled, or math finished rendering.
@@ -137,7 +134,7 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     if !marks.is_empty() {
         md = md.highlights(marks);
     }
-    md.render(shared.style(b.env.dark, b.env.increased_contrast))
+    md.render(&shared.style(b.env.dark, b.env.increased_contrast, b.env.text_scale))
 }
 
 fn case(s: Option<&str>) -> Case {

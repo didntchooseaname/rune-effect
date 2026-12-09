@@ -19,7 +19,7 @@ pub(crate) enum Request {
     Quit,
     ScrollTo(NodeId, f32, f32, bool),
     Act(NodeId, Act),
-    ScrollToItem { list: NodeId, index: Option<usize>, align: crate::virtuals::Align, smooth: bool },
+    ScrollToItem { list: NodeId, to: crate::virtuals::ToItem },
     /// Run by `content::run_call`, with the host's state.
     Content(crate::content::Call),
 }
@@ -41,6 +41,9 @@ impl Request {
 pub(crate) struct Attach {
     measure: fn(&mut Tx, String, Completer),
     paste: fn(&mut Tx, Completer),
+    /// Sends list `id`'s `rows` payload once Rune has read its anchor (`virtuals::read_anchors`):
+    /// the list's key, its id, the key of its first row that shows, and the payload.
+    pub(crate) rows: fn(&mut Tx, String, NodeId, String, Data),
 }
 
 pub(crate) fn attach<S: HostState>() -> &'static Attach {
@@ -60,6 +63,15 @@ pub(crate) fn attach<S: HostState>() -> &'static Attach {
         },
         // Rune hands a read that failed over as empty content, so it resolves as an empty clipboard.
         paste: |tx, done| tx.read_clipboard(move |_: &mut S, content, _| done.resolve(Data::str(content.text()))),
+        rows: |tx, list, id, first, payload| {
+            tx.read_anchor(list, move |s: &mut S, anchor, tx| {
+                let payload = crate::virtuals::with_anchor(payload, &first, anchor);
+                let ui = s.effect_ui_mut();
+                if ui.wants(id, crate::protocol::Event::Rows) {
+                    ui.dispatch_handler(id, crate::protocol::Event::Rows, payload, tx);
+                }
+            })
+        },
     }
 }
 
@@ -112,9 +124,7 @@ pub(crate) fn run(
                 (Some(k), false, true) => tx.scroll_to_y(k, y),
                 _ => {}
             },
-            Request::ScrollToItem { list, index, align, smooth } => {
-                crate::virtuals::scroll_to_item(tree, virtuals, list, index, align, smooth, tx);
-            }
+            Request::ScrollToItem { list, to } => crate::virtuals::scroll_to_item(tree, virtuals, list, to, tx),
             Request::Act(id, act) => {
                 if let Some(k) = key(id) {
                     acts::run(act, k, tx);

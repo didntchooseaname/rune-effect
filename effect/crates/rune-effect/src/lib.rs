@@ -240,6 +240,7 @@ impl EffectUi {
             increased_contrast: cx.system_increased_contrast(),
             palette: self.options.palette.clone(),
             text: self.options.text,
+            text_scale: style::text_scale(&self.options.text),
         }
     }
 
@@ -367,6 +368,7 @@ impl EffectUi {
         if let Some(at) = wake {
             tx.wake_at(at);
         }
+        let rows = virtuals::read_anchors(self, rows, tx);
         // A zoomed image lays out from its decoded size.
         for (id, _) in &loads {
             if self.tag_of(*id).is_some_and(content::is_content) {

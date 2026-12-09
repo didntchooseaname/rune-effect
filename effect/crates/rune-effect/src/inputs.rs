@@ -22,11 +22,18 @@ pub(crate) fn element<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &E
         }
     }
     if n.tag() == Some(Tag::Textarea) {
-        // Return breaks the line; a `keydown` handler can still take it (to send, say).
-        e = e.on_submit(move |s: &mut S, tx: &mut Tx| {
-            s.effect_ui_mut().edit_mut(id).insert("\n");
-            s.effect_ui_mut().input_changed(id, tx);
-        });
+        match n.prop(Prop::ReturnInsertsNewline).and_then(Data::as_bool) {
+            // Rune's own keys: Return breaks the line and primary+Return submits, or (false)
+            // Return submits and Shift+Return breaks it. `submit` is attached with the handlers.
+            Some(on) => e = e.return_inserts_newline(on),
+            // Return breaks the line; a `keydown` handler can still take it (to send, say).
+            None => {
+                e = e.on_submit(move |s: &mut S, tx: &mut Tx| {
+                    s.effect_ui_mut().edit_mut(id).insert("\n");
+                    s.effect_ui_mut().input_changed(id, tx);
+                });
+            }
+        }
         if let Some(rows) = n.prop(Prop::MinRows).and_then(Data::as_f32).filter(|r| *r >= 1.0) {
             e = e.min_h(rows.floor() * style.line_px());
         }

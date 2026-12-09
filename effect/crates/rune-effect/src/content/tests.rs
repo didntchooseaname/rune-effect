@@ -168,3 +168,24 @@ fn a_table_follows_rows_the_app_reorders() {
     settle(&mut rt);
     assert!(y(&rt, "Alan") < y(&rt, "Ada"), "rows follow the new order");
 }
+
+#[cfg(feature = "kit")]
+#[test]
+fn content_kits_take_the_text_scale_and_only_the_last_few_are_kept() {
+    use std::rc::Rc;
+
+    use super::{ByKit, neutral_kit};
+    assert_eq!(crate::style::text_scale(&rune::TextStyle::new(26.0, 400.0)), 2.0);
+    assert_eq!(crate::style::text_scale(&rune::TextStyle::new(0.0, 400.0)), 1.0);
+    assert_eq!(neutral_kit(true, false, 1.5).ty.ui.size, 19.5);
+    assert_eq!(neutral_kit(false, true, 1.0).text_scale(), 1.0);
+    let kits = ByKit::default();
+    let key = |dark: bool, scale: f32| (dark, false, scale.to_bits());
+    let first = kits.get(key(false, 1.0), || neutral_kit(false, false, 1.0));
+    assert!(Rc::ptr_eq(&first, &kits.get(key(false, 1.0), || unreachable!("kept"))));
+    for i in 0..8 {
+        kits.get(key(true, 1.0 + i as f32 / 8.0), || neutral_kit(true, false, 1.0));
+    }
+    let again = kits.get(key(false, 1.0), || neutral_kit(false, false, 1.0));
+    assert!(!Rc::ptr_eq(&first, &again), "the oldest was dropped");
+}

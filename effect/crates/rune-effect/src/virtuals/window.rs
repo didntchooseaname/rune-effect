@@ -29,6 +29,14 @@ impl Axis {
         self.sizes.as_ref().and_then(|s| s.get(i).copied()).unwrap_or(self.size).max(0.0)
     }
 
+    /// Where item `i` starts along the axis.
+    pub(crate) fn start(&self, i: usize) -> f32 {
+        match &self.sizes {
+            None => i as f32 * self.size.max(0.0),
+            Some(_) => (0..i.min(self.count)).map(|j| self.size_of(j)).sum(),
+        }
+    }
+
     fn index_at(&self, offset: f32) -> usize {
         if self.sizes.is_none() {
             return (offset.max(0.0) / self.size.max(1.0)) as usize;

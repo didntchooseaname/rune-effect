@@ -374,8 +374,8 @@ pub fn effect_act(id: f64, action: String, arg: JsValue) {
 }
 
 #[wasm_bindgen]
-pub fn effect_scroll_to_item(id: f64, index: f64, align: String, smooth: bool) {
-    with(|b| b.scroll_to_item(id, index, &align, smooth));
+pub fn effect_scroll_to_item(id: f64, index: f64, align: String, smooth: bool, offset: Option<f64>) {
+    with(|b| b.scroll_to_item(id, index, &align, smooth, offset));
     wake();
 }
 

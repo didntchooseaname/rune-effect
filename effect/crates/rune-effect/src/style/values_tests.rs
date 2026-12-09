@@ -4,7 +4,8 @@ use rune_effect_js::Data;
 use super::*;
 
 fn env() -> Env {
-    Env { dark: false, reduced_motion: false, increased_contrast: false, palette: crate::style::default_palette(), text: rune::tok::type_::BODY }
+    let text = rune::tok::type_::BODY;
+    Env { dark: false, reduced_motion: false, increased_contrast: false, palette: crate::style::default_palette(), text, text_scale: 1.0 }
 }
 
 #[test]
