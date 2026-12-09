@@ -114,6 +114,8 @@ fn images_decode_from_bytes_and_report_load() {
     assert_eq!(js(&rt, &last("load", "status")), "loaded");
     assert_eq!(js(&rt, &last("load", "width")), "2");
     assert_eq!(js(&rt, &last("load", "height")), "3");
+    assert_eq!(js(&rt, &last("load", "frames")), "1");
+    assert_eq!(js(&rt, &last("load", "duration")), "undefined", "a still picture has no loop");
     settle(&mut rt);
     assert_eq!(js(&rt, "log.filter((e) => e.event === 'load').length"), "1", "reported once");
     assert_eq!(rect(&rt, "pic")[2..], [20.0, 30.0]);

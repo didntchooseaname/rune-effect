@@ -1,3 +1,5 @@
+use rune::WheelEvent;
+
 use crate::tests::{js, last, rect, runtime, settle};
 
 fn count(rt: &rune::Runtime<crate::EffectUi>, event: &str) -> String {
@@ -70,4 +72,67 @@ fn link_spans_hear_the_pointer_and_secondary_presses() {
     rt.pointer_move(x, y + 120.0);
     settle(&mut rt);
     assert_eq!(js(&rt, &last("hover", "inside")), "false");
+}
+
+#[test]
+fn intersection_reports_crossing_its_thresholds_inside_a_root() {
+    let mut rt = runtime(
+        r#"el(1, "scroll", 0, { id: "list", w: 100, h: 100 }, []);
+        el(2, "view", 1, { id: "filler", w: 100, h: 300 }, []);
+        el(3, "view", 1, { id: "end", w: 100, h: 40, intersection: { root: "list", margin: 0, thresholds: [0, 1] } }, ["intersection"]);"#,
+    );
+    assert_eq!(js(&rt, &last("intersection", "intersecting")), "undefined", "off screen at first, and silent");
+    let (x, y) = rt.find("list").expect("list");
+    for _ in 0..30 {
+        rt.wheel(x, y, -100.0);
+        rt.frame(1.0 / 60.0);
+    }
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("intersection", "intersecting")), "true");
+    assert_eq!(js(&rt, &format!("{} > 0.99", last("intersection", "ratio"))), "true");
+    assert_eq!(js(&rt, &last("intersection", "target.height")), "40");
+}
+
+#[test]
+fn a_wheel_handler_hears_deltas_and_preventing_one_keeps_the_view_still() {
+    let mut rt = runtime(
+        r#"el(1, "scroll", 0, { id: "list", w: 100, h: 100 }, ["scroll"]);
+        el(2, "view", 1, { id: "pad", w: 100, h: 400 }, ["wheel"]);
+        globalThis.hold = false;
+        r.register((id, event, payload) => { log.push({ id, event, payload }); return event === "wheel" && hold ? 3 : 1 });"#,
+    );
+    let (x, y) = rt.find("list").expect("list");
+    let wheel = |rt: &mut rune::Runtime<crate::EffectUi>| {
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(x, y));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        settle(rt);
+    };
+    wheel(&mut rt);
+    assert_eq!(js(&rt, &last("wheel", "dy")), "-40");
+    assert_eq!(js(&rt, &last("wheel", "phase")), "moved");
+    let scrolled = js(&rt, &last("scroll", "y"));
+    assert!(scrolled.parse::<f32>().is_ok_and(|y| y > 0.0), "a wheel left alone scrolls the view: {scrolled}");
+    js(&rt, "globalThis.hold = true");
+    wheel(&mut rt);
+    assert_eq!(count(&rt, "wheel"), "2");
+    assert_eq!(js(&rt, &last("scroll", "y")), scrolled, "the handler took the wheel");
+}
+
+#[test]
+fn dropped_text_reaches_an_element_that_asks_for_it() {
+    let mut rt = runtime(
+        r#"el(1, "view", 0, { id: "words", w: 200, h: 100, dropText: true }, ["drop"]);
+        el(2, "view", 0, { id: "files", w: 200, h: 100 }, ["drop"]);"#,
+    );
+    let at = rt.find("words");
+    rt.drop_text("hello", at);
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("drop", "text")), "hello");
+    assert_eq!(js(&rt, &last("drop", "paths.length")), "0");
+    let at = rt.find("files");
+    rt.drop_text("ignored", at);
+    settle(&mut rt);
+    assert_eq!(count(&rt, "drop"), "1", "an element without dropText takes files only");
 }

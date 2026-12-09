@@ -50,3 +50,16 @@ fn shape_pieces_are_checked() {
     assert!(check(Prop::ViewBox, &Data::Num(0.0)).is_err());
     assert!(check(Prop::Trim, &Data::str("half")).is_err());
 }
+
+#[test]
+fn crisp_pieces_fill_without_antialiasing() {
+    let rt = runtime(
+        r##"el(1, "shape", 0, { id: "bars", w: 40, h: 40, paths: [
+          { rect: [0, 0, 10, 40], fill: "accent", crisp: true },
+          { d: "M20 0h10v40h-10z", fill: "#ff0000", crisp: true },
+          { points: [[32, 0], [40, 0], [40, 40]], fill: "#00ff00", crisp: false }
+        ] }, []);"##,
+    );
+    assert_eq!(info(&rt, "bars").rect[2..], [40.0, 40.0]);
+    assert!(check(Prop::Paths, &Data::List(vec![Data::map([("rect", Data::List(vec![Data::Num(0.0); 4])), ("crisp", Data::str("yes"))])])).is_err());
+}

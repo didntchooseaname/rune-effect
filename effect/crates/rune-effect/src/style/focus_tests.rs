@@ -116,3 +116,17 @@ fn modal_options_are_checked() {
     good(Prop::WheelDismissBelow, Data::Bool(true));
     bad(Prop::ModalClickOutside, Data::str("no"));
 }
+
+#[test]
+fn tab_and_press_focus_options_build() {
+    let mut rt = runtime(
+        r#"el(1, "view", 0, { id: "refresh", w: 40, h: 20, focusable: true, tabAlways: true, focusOnPress: true, controlClickPresses: true }, ["press"]);
+        el(2, "view", 0, { id: "off", w: 40, h: 20, role: "checkbox", disabled: true, noDisabledCursor: true }, []);"#,
+    );
+    let (x, y) = rt.find("refresh").expect("refresh");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(count(&rt, "press"), "1");
+    assert_eq!(focused(&rt), ["refresh"], "a press focuses it");
+}
