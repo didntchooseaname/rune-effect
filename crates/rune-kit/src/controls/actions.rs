@@ -1,6 +1,6 @@
 //! Button and IconButton (`@opencode/ui` actions/button, actions/icon-button).
 
-use rune::{Color, El, Icon, TextStyle, Tx, icon, row, text};
+use rune::{Color, El, Icon, IntoPressHandler, TextStyle, icon, row, text};
 
 use crate::{Acts, ControlSize, Kit, RollingText, State, headless};
 
@@ -368,16 +368,8 @@ impl Button {
         self.show_shortcut = true;
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
-        self
-    }
-    pub(crate) fn on_press_handler(mut self, handler: rune::TxHandler) -> Self {
-        self.acts.press_handler(handler);
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 
@@ -487,6 +479,10 @@ pub enum IconButtonVariant {
     Contrast,
     Submit,
     Ghost,
+    /// Transparent at rest with a `c.icon_muted` glyph; brightens to `c.icon_base` on hover
+    /// (when the theme defines a non-transparent `c.hover` overlay), press, and active
+    /// (`expanded(true)` / `pressed(true)`) states. Fixed [`IconButton::from_el`] elements keep
+    /// their own colours.
     GhostMuted,
 }
 
@@ -619,16 +615,8 @@ impl IconButton {
         self.shortcut = Some(s.into());
         self
     }
-    pub fn on_press<S: 'static>(mut self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.acts.press(f);
-        self
-    }
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.acts.press_tx(f);
-        self
-    }
-    pub(crate) fn on_press_handler(mut self, handler: rune::TxHandler) -> Self {
-        self.acts.press_handler(handler);
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.acts.press_handler(handler.into_tx_handler());
         self
     }
 
@@ -669,7 +657,10 @@ impl IconButton {
                 s
             }
         };
-        if self.state == State::Pressed && self.variant == IconButtonVariant::GhostMuted {
+        let has_hover_fill = s.hover.a > 0.0;
+        if self.variant == IconButtonVariant::GhostMuted
+            && (self.state == State::Pressed || (self.state == State::Hover && has_hover_fill))
+        {
             s.icon = k.c.icon_base;
         }
         if matches!(self.state, State::Hover | State::Pressed) && self.variant == IconButtonVariant::GhostDanger {
@@ -699,22 +690,28 @@ impl IconButton {
         if let Some(t) = tip {
             e = e.help(t);
         }
-        let danger_live =
-            self.variant == IconButtonVariant::GhostDanger && self.state == State::Rest && !active;
-        let danger_icon_live = danger_live && matches!(self.glyph, IconGlyph::Icon(_));
+        let live_inactive = self.state == State::Rest && !active;
+        let danger_live = self.variant == IconButtonVariant::GhostDanger && live_inactive;
+        let muted_live =
+            self.variant == IconButtonVariant::GhostMuted && live_inactive && has_hover_fill;
+        let icon_hover_ink = match self.glyph {
+            IconGlyph::Icon(_) if danger_live => Some(k.c.danger.fg),
+            IconGlyph::Icon(_) if muted_live && ink != k.c.icon_base => Some(k.c.icon_base),
+            _ => None,
+        };
         let danger_custom_live =
             danger_live && ink != k.c.danger.fg && matches!(self.glyph, IconGlyph::ElWith(_));
         e = paint(k, e, s, self.state, true);
-        if danger_icon_live {
-            e = e.hover_group_pointer().press_color(k.c.danger.fg);
+        if let Some(hi) = icon_hover_ink {
+            e = e.hover_group_pointer().press_color(hi);
         } else if danger_custom_live {
             e = e.hover_group_pointer();
         }
         e = match self.glyph {
             IconGlyph::Icon(i) => {
                 let mut ic = icon(i, glyph).key("icon").color(ink).a11y_hidden();
-                if danger_icon_live {
-                    ic = ic.group_color(k.c.danger.fg);
+                if let Some(hi) = icon_hover_ink {
+                    ic = ic.group_color(hi);
                 }
                 e.child(ic)
             }
@@ -759,3 +756,7 @@ mod tests;
 #[cfg(test)]
 #[path = "actions_parity_tests.rs"]
 mod parity_tests;
+
+#[cfg(test)]
+#[path = "actions_ghost_hover_tests.rs"]
+mod ghost_hover_tests;

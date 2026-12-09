@@ -44,7 +44,7 @@ pub(super) struct PreRow {
 #[derive(Clone)]
 pub(super) struct PreTable {
     pub(super) head: PreRow,
-    pub(super) rows: Box<[PreRow]>,
+    pub(super) rows: Vec<PreRow>,
 }
 
 #[derive(Clone)]
@@ -103,7 +103,7 @@ impl PreBlock {
             }
             for c in &pb.inner { stack.push((c, true)); }
             if let Some(t) = &pb.table {
-                total += size_of::<PreTable>() + t.head.heap_bytes() + t.rows.len() * size_of::<PreRow>()
+                total += size_of::<PreTable>() + t.head.heap_bytes() + t.rows.capacity() * size_of::<PreRow>()
                     + t.rows.iter().map(PreRow::heap_bytes).sum::<usize>();
             }
         }
@@ -149,7 +149,7 @@ pub(super) fn task_count(root: &Block) -> usize {
     n
 }
 
-fn scan_inline(inl: &Inline, images: &[(usize, usize)], h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
+fn scan_inline(inl: &Inline, images: &[(u32, u32)], h: &mut PairHasher, flags: &mut u8, links: &mut Vec<Rc<str>>) {
     (0u8, inl).hash(h);
     if !images.is_empty() { (1u8, images).hash(h); }
     if inl.spans.iter().any(|s| matches!(s.2, Style::Code)) { *flags |= HAS_INLINE_CODE; }
@@ -168,7 +168,38 @@ pub(super) fn precompute_row(cells: &[Inline], maps: &[SpanMap]) -> PreRow {
     PreRow { digest: h.finish128(), flags, links: links.into_boxed_slice() }
 }
 
-pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Box<[PreRow]>) -> Rc<PreBlock> {
+/// Rebuilds a trailing table's [`PreBlock`] in place when uniquely owned, reusing `head` and
+/// `settled_rows` [`PreRow`] digests and shrinking spare capacity once `shrink` is set.
+pub(super) fn extend_table_meta(
+    prev: Rc<PreBlock>,
+    t: &Table,
+    row_maps: &[Vec<SpanMap>],
+    settled_rows: usize,
+    shrink: bool,
+) -> Option<Rc<PreBlock>> {
+    let (head, mut rows) = match Rc::try_unwrap(prev) {
+        Ok(pb) => {
+            let mut pt = *pb.table?;
+            if settled_rows > pt.rows.len() { return None; }
+            pt.rows.truncate(settled_rows);
+            (pt.head, pt.rows)
+        }
+        Err(shared) => {
+            let pt = shared.table.as_deref()?;
+            if settled_rows > pt.rows.len() { return None; }
+            let mut rows = Vec::with_capacity(t.rows.len());
+            rows.extend_from_slice(&pt.rows[..settled_rows]);
+            (pt.head.clone(), rows)
+        }
+    };
+    for i in settled_rows..t.rows.len() {
+        rows.push(precompute_row(&t.rows[i], row_maps.get(i).map_or(&[][..], Vec::as_slice)));
+    }
+    if shrink { rows.shrink_to_fit(); }
+    Some(rebuild_table_meta(t, head, rows))
+}
+
+pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Vec<PreRow>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     let mut flags = if t.open { HAS_OPEN_TABLE } else { 0u8 };
     let mut links = Vec::new();
@@ -278,7 +309,7 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                             _ => (&[][..], &[][..]),
                         };
                         let head = precompute_row(&t.head, head_maps);
-                        let rows: Box<[PreRow]> = t
+                        let rows: Vec<PreRow> = t
                             .rows
                             .iter()
                             .enumerate()
@@ -321,7 +352,12 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
 }
 
 thread_local! {
+    // Scoped synchronous build cursor restored on `Drop` by `with_renderer`; never persists past a render.
     static BASE: Cell<Option<(usize, (u64, u64))>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     static BLOCK_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -329,8 +365,17 @@ thread_local! {
 pub(super) fn reset_block_builds() { BLOCK_BUILDS.set(0); }
 #[cfg(test)]
 pub(super) fn block_builds() -> usize { BLOCK_BUILDS.get() }
-pub(super) fn note_block_build() { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1); }
-pub(super) fn note_block_builds(n: usize) { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + n); }
+#[inline]
+pub(super) fn note_block_build() {
+    #[cfg(test)]
+    BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1);
+}
+#[inline]
+#[cfg_attr(not(test), allow(unused_variables))]
+pub(super) fn note_block_builds(n: usize) {
+    #[cfg(test)]
+    BLOCK_BUILDS.set(BLOCK_BUILDS.get() + n);
+}
 
 pub(super) fn with_renderer<R>(r: &Renderer<'_>, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<(usize, (u64, u64))>);
@@ -347,8 +392,8 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         current_block_key: _, code_frame: _, trailing_last_line: _, flow: _,
     } = r;
     let Markdown {
-        src: _, style: _, block_keys: _, highlights, dialect, reveal, streaming,
-        on_link, on_link_secondary, on_link_hover, link_menu, link_look: _, link_help: _,
+        src: _, style: _, block_keys: _, highlights, dialect, input_transform: _, reveal, reveal_unit, reveal_caret: _, streaming,
+        on_link: _, on_link_secondary: _, on_link_hover: _, link_keys: _, link_menu, link_look: _, link_help: _,
         on_task: _, tasks_read_only, link_ring: _, link_targets: _, code_link: _, text_links: _, selectable, copy_source: _,
         scroll_wide, wrap_code: _, wrap_anywhere, tentative: _, highlighter: _,
         #[cfg(feature = "mermaid")]
@@ -360,8 +405,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         trailing_last_line: _, justify, reveal_lines,
     } = *cfg;
     let mut h = PairHasher::new();
-    (s, highlights, reveal.to_bits(), *dialect, [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image,
-        on_link.as_ref().map(|w| w.1), on_link_secondary.as_ref().map(|w| w.1), on_link_hover.as_ref().map(|w| w.1)).hash(&mut h);
+    (s, highlights, reveal.to_bits(), *reveal_unit, *dialect, [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *link_menu, *justify], reveal_lines.map(f32::to_bits), *missing_image).hash(&mut h);
     h.finish128()
 }
 
@@ -441,13 +485,6 @@ fn hash_block_map(root: &BlockMap, h: &mut impl Hasher) {
 }
 
 impl Renderer<'_> {
-    pub(super) fn can_memo_links(&self, has_links: bool) -> bool {
-        !has_links
-            || (!self.on_link.as_ref().is_some_and(|w| w.1.is_none())
-                && !self.on_link_secondary.as_ref().is_some_and(|w| w.1.is_none())
-                && !self.on_link_hover.as_ref().is_some_and(|w| w.1.is_none()))
-    }
-
     pub(super) fn can_memo_flags(&self, flags: u8) -> bool {
         if flags & HAS_MATH != 0 { return false; }
         if flags & HAS_CODE != 0
@@ -480,11 +517,12 @@ impl Renderer<'_> {
             }
         }
         if let Some(ring) = &self.link_ring { ring(url).map(|(c, w)| (c, w.to_bits())).hash(h); }
-        if let Some(help) = &self.link_help { help(url).hash(h); }
-        if self.s.link_icon.is_some()
+        if self.link_keys.link_help.is_none() && let Some((help, _)) = &self.link_help { help(url).hash(h); }
+        if self.link_keys.link_favicon.is_none()
+            && self.s.link_icon.is_some()
             && let Some(host) = super::link_icon::link_host(url)
             && host != "github.com"
-            && let Some(fav) = &self.link_favicon
+            && let Some((fav, _)) = &self.link_favicon
         {
             match fav(url) {
                 None => 0u8.hash(h),
@@ -493,16 +531,29 @@ impl Renderer<'_> {
         }
     }
 
+    fn hash_pre_links(&self, links: &[Rc<str>], h: &mut PairHasher) {
+        if links.is_empty() { return; }
+        self.hash_link_keys(h);
+        if self.has_unkeyed_link_url_callbacks() {
+            for url in links { self.hash_link_url(url, h); }
+        }
+    }
+
     pub(super) fn hash_inline_direct(&self, inl: &Inline, h: &mut PairHasher) -> bool {
         if inl.spans.iter().any(|s| matches!(s.2, Style::Math)) { return false; }
         let resolved = self.resolve_links(inl);
-        if !self.can_memo_links(!resolved.links.is_empty()) { return false; }
+        let has_links = !resolved.links.is_empty();
+        if !self.can_memo_links(has_links) { return false; }
         (1u8, &*resolved).hash(h);
         self.hash_emoji(inl, h);
-        let code_ranges = self.code_link_ranges(&resolved);
-        for (a, b, url) in &resolved.links {
-            self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
-            self.hash_link_url(url, h);
+        if has_links {
+            self.hash_link_keys(h);
+            let code_ranges = self.code_link_ranges(&resolved);
+            let per_url = self.has_unkeyed_link_url_callbacks();
+            for (a, b, url) in &resolved.links {
+                self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
+                if per_url { self.hash_link_url(url, h); }
+            }
         }
         true
     }
@@ -580,7 +631,7 @@ impl Renderer<'_> {
                         }
                         #[cfg(feature = "mermaid")]
                         if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
-                        for url in &p.links { self.hash_link_url(url, h); }
+                        self.hash_pre_links(&p.links, h);
                     }
                     None => if !self.hash_block_direct(b, Some(map), h) { return false; },
                 }
@@ -609,7 +660,7 @@ impl Renderer<'_> {
                         }
                         #[cfg(feature = "mermaid")]
                         if p.flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
-                        for url in &p.links { self.hash_link_url(url, h); }
+                        self.hash_pre_links(&p.links, h);
                     }
                     None => {
                         item.len().hash(h);
@@ -705,7 +756,7 @@ impl Renderer<'_> {
             Some(p) => {
                 if !self.can_memo_flags(p.flags) || !self.can_memo_links(!p.links.is_empty()) { return None; }
                 p.digest.hash(&mut h);
-                for url in &p.links { self.hash_link_url(url, &mut h); }
+                self.hash_pre_links(&p.links, &mut h);
             }
             None => {
                 cells.len().hash(&mut h);
@@ -729,7 +780,7 @@ impl Renderer<'_> {
 
     pub(super) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, n: usize,
-        fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32), epoch: u64,
+        fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (n, fkey, inline_code_key, epoch, cells.len().min(n)).hash(&mut h);

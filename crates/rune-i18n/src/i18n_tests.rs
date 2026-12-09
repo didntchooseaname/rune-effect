@@ -363,10 +363,10 @@ fn reactive_derived_cache_set_locale_before_subscribe_and_drop() {
     assert!(i18n.set_locale(1));
     assert_eq!(i18n.locale_revision(), 1);
 
-    let cache = rune_core::Derived::new();
+    let cache = rune_core::Selector::new();
     let first = cache.get(|| i18n.format(greeting, &[("name", &"Ada")]));
     assert_eq!(&*first, "Bonjour Ada");
-    let cached = cache.get(|| panic!("Derived cache must hit while locale is unchanged"));
+    let cached = cache.get(|| panic!("Selector cache must hit while locale is unchanged"));
     assert!(std::rc::Rc::ptr_eq(&first, &cached));
 
     assert!(i18n.set_locale(0));
@@ -413,8 +413,8 @@ fn invalidate_refreshes_lazy_loaded_locale_and_cross_thread_switch() {
     assert_eq!(after_load, "Bonjour");
     assert!(!reads2.changed());
 
-    // A locale switch performed on another thread bumps the atomic revision; calling
-    // `invalidate` on the UI thread propagates that change to this thread's reactive scopes.
+    // A locale switch performed on another thread bumps the atomic revision and immediately
+    // invalidates reactive scopes on this thread without needing a follow-up `invalidate`.
     let rev_before_thread = SHARED.locale_revision();
     std::thread::spawn(|| {
         assert!(SHARED.set_locale(0));
@@ -423,7 +423,6 @@ fn invalidate_refreshes_lazy_loaded_locale_and_cross_thread_switch() {
     .expect("worker thread join");
     assert_eq!(SHARED.locale_untracked(), 0);
     assert_eq!(SHARED.locale_revision(), rev_before_thread + 1);
-    SHARED.invalidate();
     assert!(reads2.changed());
     assert_eq!(SHARED.text(greeting), "Hello");
 }

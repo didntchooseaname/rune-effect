@@ -131,6 +131,11 @@ fn straight_srgb_cow(rgba: &[u8], gamut: ColorGamut) -> std::borrow::Cow<'_, [u8
             crate::mips::convert_straight_p3_to_srgb(&mut out);
             std::borrow::Cow::Owned(out)
         }
+        ColorGamut::Bt2020 => {
+            let mut out = rgba.to_vec();
+            crate::mips::convert_straight_bt2020_to_srgb(&mut out);
+            std::borrow::Cow::Owned(out)
+        }
     }
 }
 
@@ -620,7 +625,7 @@ impl Pixels {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn store_mips_if_current(&self, ticket: u64, mips: Arc<crate::Decoded>) -> bool {
         store_mips_if_current_inner(&self.inner, &self.source, ticket, mips)
     }

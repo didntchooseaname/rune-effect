@@ -15,6 +15,18 @@ pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_lin
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
 
+/// What streaming text reveal ([`El::reveal`](crate::El::reveal)) schedules fade starts for.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RevealUnit {
+    /// One fade start per whitespace-delimited word (default).
+    #[default]
+    Word = 0,
+    /// One fade start per non-whitespace Unicode extended grapheme cluster (UAX #29), keeping
+    /// combining marks and joined emoji intact and accelerating through long bursts.
+    Grapheme = 1,
+}
+
 /// A text element's record. Hot fields stay inline (112 bytes on 64-bit, so `Rc<TextSpec>` fits
 /// in two 64-byte cache lines); the 88-byte `TextStyle` is shared through an interned `StyleRef`
 /// (accessible as `spec.style` via `Deref`), and rarely set extras (links, rings, pills, copy
@@ -56,6 +68,8 @@ pub struct TextSpec {
     pub(crate) exact_lines: bool,
     /// See [`El::by_line`](crate::El::by_line): one shaped [`Layout`](crate::text::Layout) per line.
     pub(crate) by_line: bool,
+    /// What streaming reveal schedules fade starts for (default: [`RevealUnit::Word`]).
+    pub(crate) reveal_unit: RevealUnit,
 }
 
 impl std::ops::Deref for TextSpec {
@@ -90,6 +104,10 @@ impl TextFlags {
     pub(crate) const INKED: u16 = 1 << 6;
     /// See [`El::wrap_anywhere`](crate::El::wrap_anywhere).
     pub(crate) const WRAP_ANYWHERE: u16 = 1 << 7;
+    /// Drawn text lives directly in the sibling [`InputSpec::edit`](crate::el::InputSpec::edit)'s
+    /// `text` field rather than a duplicate `TextSpec::content` `String` (plain, non-secure,
+    /// un-transformed, non-composing `text_input` only).
+    pub(crate) const INPUT_PLAIN_CONTENT: u16 = 1 << 15;
 
     const ELIDE_SHIFT: u32 = 8;
     const ELIDE_MASK: u16 = 0b11 << Self::ELIDE_SHIFT;
@@ -215,131 +233,100 @@ pub(crate) struct TrailingLastLine {
     pub(crate) child: u32,
 }
 
-/// What few texts set: written through `TextSpec::cold`, which allocates it on the first write.
+/// Common cold scalars kept inline (<= 96 B) so texts that only set `selection_color`,
+/// `copy_breaks`, `copy_prefix`, or `span_radius` avoid allocating the ~1.2 KiB [`TextRare`] tables.
+/// Rare fields auto-deref through `rare: Cold<TextRare>` with zero allocation on reads.
 #[derive(Clone)]
 pub(crate) struct TextCold {
-    /// The authored string once `case`, `conceal`, or `replace_range` replaced `content`.
-    pub(crate) source: Option<Box<crate::text::CaseSource>>,
-    /// Plain live run. Layout is measured from the authored placeholder before latching it.
-    pub(crate) live: Option<crate::LiveText>,
-    /// Caller site of `El::live_text`, used by debug warnings when an incompatible binding is dropped.
-    #[cfg(debug_assertions)]
-    pub(crate) live_source: Option<&'static std::panic::Location<'static>>,
-    /// App-positioned glyph-less text layer (`rune::positioned_text`), shared via `Arc`.
-    pub(crate) positioned: Option<crate::text::PositionedText>,
-    pub(crate) links: Vec<Link>,
-    /// Range-scoped hover tooltips over `content` (`El::text_help`, `El::text_helps`).
-    pub(crate) helps: Vec<crate::el::TextHelp>,
-    pub(crate) on_link: Option<LinkFn>,
-    pub(crate) on_link_secondary: Option<LinkSecondaryFn>,
-    pub(crate) on_link_hover: Option<LinkHoverFn>,
-    /// See [`El::link_cursor`](crate::El::link_cursor).
-    pub(crate) link_cursor: Option<crate::el::Cursor>,
-    /// Measured as its slice at this byte of the run (see [`El::advance_in`](crate::El::advance_in)).
-    pub(crate) advance_in: Option<(crate::text::Run, usize)>,
-    /// See [`El::caret`](crate::El::caret): caret colour for [`El::caret_browsing`](crate::El::caret_browsing) selectable text.
-    pub(crate) caret: Option<Color>,
-    pub(crate) caret_style: Option<crate::CaretStyle>,
+    pub(crate) rare: Cold<TextRare>,
     /// See [`El::selection_color`](crate::El::selection_color).
     pub(crate) selection: Color,
-    /// See [`El::selection_style`](crate::El::selection_style): it takes over `selection`.
-    pub(crate) selection_style: Option<crate::SelectionStyle>,
-    /// See [`El::uncopied`](crate::El::uncopied): byte ranges of `content`, sorted.
-    pub(crate) uncopied: Vec<(u32, u32)>,
-    /// See [`El::copy_breaks`](crate::El::copy_breaks): newlines before and after it.
-    pub(crate) copy_breaks: [u8; 2],
     /// See [`El::copy_prefix`](crate::El::copy_prefix).
     pub(crate) copy_prefix: Option<std::rc::Rc<str>>,
-    /// Inset border rings `(start, end, color, width)` on rounded span backgrounds.
-    pub(crate) rings: Vec<(u32, u32, Color, f32)>,
     /// See [`El::span_radius`](crate::El::span_radius), in points.
     pub(crate) span_radius: f32,
     /// First-line indentation in points (negative for hanging indent); see [`El::text_indent`](crate::El::text_indent).
     pub(crate) text_indent: f32,
-    /// Continuation-line hanging indent for wrapped paragraphs; see [`El::hanging_indent`](crate::El::hanging_indent).
-    pub(crate) hanging_indent: crate::text::HangingIndent,
-    /// Per-source-line horizontal layout overrides (normalized, trailing defaults trimmed); see [`El::line_layouts`](crate::El::line_layouts).
-    pub(crate) line_layouts: Vec<crate::text::LineLayout>,
-    /// Vertical alignment of laid-out text inside a taller content box; see [`El::align_y`](crate::El::align_y).
-    pub(crate) align_y: Align,
     /// The `truncate_fade` edge's width in ems (see [`El::truncate_fade_width`](crate::El::truncate_fade_width)).
     pub(crate) fade_em: f32,
-    /// Optional middle-truncation settings (see [`El::truncate_middle_with`](crate::El::truncate_middle_with)); `None` uses the default even split with "…".
-    pub(crate) middle_truncate: Option<crate::text::MiddleTruncate>,
-    /// Strikethrough byte ranges `(start, end, color)` of `content`.
-    pub(crate) strikes: Vec<(u32, u32, Option<Color>)>,
-    /// Double-strikethrough byte ranges `(start, end, color)` of `content`.
-    pub(crate) double_strikes: Vec<(u32, u32, Option<Color>)>,
-    /// Double-underline byte ranges `(start, end, color)` of `content`.
-    pub(crate) double_underlines: Vec<(u32, u32, Option<Color>)>,
-    /// Overline byte ranges `(start, end, color)` of `content`.
-    pub(crate) overlines: Vec<(u32, u32, Option<Color>)>,
-    /// Padded inline boxes over `content` (`El::span_box`), sorted and non-overlapping.
-    pub(crate) span_boxes: Vec<crate::text::SpanBoxRun>,
-    /// Unbreakable byte ranges over `content` (`El::no_wrap_range`), sorted and non-overlapping.
-    pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
-    /// Per-range letter-casing overrides over `content` (`El::text_case_range`); kept in call
-    /// order so later overlapping entries win, and remapped onto shown bytes when applied.
-    pub(crate) case_ranges: Vec<(u32, u32, crate::TextCase)>,
-    /// Authored byte ranges hidden from static-text layout (`El::conceal`), sorted and disjoint;
-    /// drained into `TextSpec::source` when `apply_case` runs.
-    pub(crate) concealed: Vec<(u32, u32)>,
-    /// Authored byte ranges replaced with literal display strings on static text
-    /// (`El::replace_range` / `El::replace_ranges`), sorted and non-overlapping; drained into
-    /// `TextSpec::source` when `apply_case` runs.
-    pub(crate) replacements: Vec<(u32, u32, String)>,
-    /// Pre-projection `uncopied` ranges in `source.text` coordinates when `apply_case` collapses
-    /// at least one concealed range beside uncopied bytes (e.g. bidi isolate marks).
-    pub(crate) source_uncopied: Vec<(u32, u32)>,
-    /// Authored byte ranges replaced (or excluded when label is empty) for assistive technology
-    /// only (`El::a11y_replace` / `El::a11y_exclude`), sorted and non-overlapping.
-    pub(crate) a11y_replacements: Vec<(u32, u32, String)>,
-    /// Pre-projection `a11y_replacements` in `source.text` coordinates when `apply_case` collapses
-    /// at least one concealed range beside an accessibility replacement or exclusion.
-    pub(crate) source_a11y_replacements: Vec<(u32, u32, String)>,
-    /// Per-range font family and OpenType feature overrides (`El::span_family`, `El::span_features`).
-    pub(crate) span_styles: Vec<crate::text::SpanStyle>,
-    /// Whole-element dynamic OpenType features (`El::font_features`) layered on top of `TextStyle::features`.
-    pub(crate) font_features: Vec<([u8; 4], u16)>,
+    /// See [`El::copy_breaks`](crate::El::copy_breaks): newlines before and after it.
+    pub(crate) copy_breaks: [u8; 2],
+    /// Vertical alignment of laid-out text inside a taller content box; see [`El::align_y`](crate::El::align_y).
+    pub(crate) align_y: Align,
     /// Width of each monospace tab stop in space columns (`El::mono_tab_columns`); defaults to 4.
     pub(crate) mono_tab_columns: std::num::NonZeroU8,
-    /// Paragraph line-height resolution and vertical run alignment (`El::line_height_mode`).
+    /// See [`El::link_cursor`](crate::El::link_cursor).
+    pub(crate) link_cursor: Option<crate::el::Cursor>,
+    pub(crate) secure_revealed: bool,
+}
+
+impl std::ops::Deref for TextCold {
+    type Target = TextRare;
+    #[inline(always)]
+    fn deref(&self) -> &TextRare { &self.rare }
+}
+
+impl std::ops::DerefMut for TextCold {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut TextRare { &mut self.rare }
+}
+
+/// Rarely set vectors, closures, and rich-editor palettes stored behind `TextCold::rare`.
+#[derive(Clone)]
+pub(crate) struct TextRare {
+    pub(crate) source: Option<Box<crate::text::CaseSource>>,
+    pub(crate) live: Option<crate::LiveText>,
+    pub(crate) live_reflow: bool,
+    #[cfg(debug_assertions)]
+    pub(crate) live_source: Option<&'static std::panic::Location<'static>>,
+    pub(crate) positioned: Option<crate::text::PositionedText>,
+    pub(crate) links: Vec<Link>,
+    pub(crate) helps: Vec<crate::el::TextHelp>,
+    pub(crate) on_link: Option<LinkFn>,
+    pub(crate) on_link_secondary: Option<LinkSecondaryFn>,
+    pub(crate) on_link_hover: Option<LinkHoverFn>,
+    pub(crate) advance_in: Option<(crate::text::Run, usize)>,
+    pub(crate) caret: Option<Color>,
+    pub(crate) caret_style: Option<crate::CaretStyle>,
+    pub(crate) selection_style: Option<crate::SelectionStyle>,
+    pub(crate) uncopied: Vec<(u32, u32)>,
+    pub(crate) rings: Vec<(u32, u32, Color, f32)>,
+    pub(crate) hanging_indent: crate::text::HangingIndent,
+    pub(crate) line_layouts: Vec<crate::text::LineLayout>,
+    pub(crate) middle_truncate: Option<crate::text::MiddleTruncate>,
+    pub(crate) strikes: Vec<(u32, u32, Option<Color>)>,
+    pub(crate) double_strikes: Vec<(u32, u32, Option<Color>)>,
+    pub(crate) double_underlines: Vec<(u32, u32, Option<Color>)>,
+    pub(crate) overlines: Vec<(u32, u32, Option<Color>)>,
+    pub(crate) text_decorations: Vec<crate::text::TextDecoration>,
+    pub(crate) span_boxes: Vec<crate::text::SpanBoxRun>,
+    pub(crate) no_wrap_ranges: Vec<(u32, u32)>,
+    pub(crate) case_ranges: Vec<(u32, u32, crate::TextCase)>,
+    pub(crate) concealed: Vec<(u32, u32)>,
+    pub(crate) replacements: Vec<(u32, u32, String)>,
+    pub(crate) source_uncopied: Vec<(u32, u32)>,
+    pub(crate) a11y_replacements: Vec<(u32, u32, String)>,
+    pub(crate) source_a11y_replacements: Vec<(u32, u32, String)>,
+    pub(crate) span_styles: Vec<crate::text::SpanStyle>,
+    pub(crate) font_features: Vec<([u8; 4], u16)>,
     pub(crate) line_height_mode: crate::text::LineHeightMode,
-    /// Multi-column flow configuration (`El::text_columns` / `El::text_columns_with`).
     pub(crate) text_columns: crate::text::TextColumns,
-    /// In-flow inline element slots over `content` (`El::inline`), keeping room for child elements.
     pub(crate) inline_boxes: Vec<crate::text::InlineBoxRun>,
-    /// Authored byte anchors for `inline_boxes`, kept in lockstep so `El::live_text` updates
-    /// remap offsets cleanly across length, UTF-8, and `El::text_case` changes.
     pub(crate) inline_anchors: Vec<InlineAnchor>,
-    /// Trailing element placed on the last line when it fits, or on a new line below (`El::trailing_on_last_line`).
     pub(crate) trailing_last_line: Option<TrailingLastLine>,
-    /// Full-width block widgets reserved below visual lines of a text field (`El::line_widget`).
     pub(crate) line_widgets: Vec<crate::text::LineWidgetRun>,
-    /// Paint-only highlight byte ranges of `content`.
     pub(crate) highlights: Vec<crate::text::TextHighlight>,
-    /// Display-only full-width line fills and left bars over `content` (see [`El::line_fills`](crate::El::line_fills)).
     pub(crate) line_fills: Vec<LineFill>,
-    /// Per-paragraph [`Block`](crate::Block) attributes for `content`.
     pub(crate) blocks: Vec<crate::edit::Block>,
-    /// Line indices (`> 0`) created by `Shift+Return` (`<br>`).
     pub(crate) soft_breaks: Vec<u32>,
-    /// [`Mark::Pill`](crate::Mark::Pill) chips in `content`, sorted.
     pub(crate) pills: Vec<crate::text::PillChip>,
-    /// See [`El::isolate`](crate::El::isolate): byte ranges of `content` still to mark, sorted.
     pub(crate) isolates: Vec<(u32, u32, crate::Direction)>,
-    /// See [`El::pill_colors`](crate::El::pill_colors).
     pub(crate) pill_colors: Option<(Color, Option<Color>)>,
-    /// Visual palette for rich block and inline decorations; the default's when unset.
     pub(crate) rich_style: Option<crate::edit::RichStyle>,
-    /// Glyph outline stroke drawn behind fills (`El::text_stroke`).
     pub(crate) text_stroke: Option<TextStroke>,
-    /// Glyph drop shadows drawn behind stroke and fills (`El::text_shadow`).
     pub(crate) text_shadows: Vec<TextShadow>,
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
-    /// Linear gradient clipped to this element's glyphs (`El::text_gradient`).
     pub(crate) text_gradient: Option<Box<crate::Gradient>>,
-    pub(crate) secure_revealed: bool,
 }
 
 impl TextCold {
@@ -358,67 +345,44 @@ impl TextCold {
 
 impl Empty for TextCold {
     const EMPTY: &'static Self = &TextCold {
-        source: None,
-        live: None,
-        #[cfg(debug_assertions)]
-        live_source: None,
-        positioned: None,
-        links: Vec::new(),
-        helps: Vec::new(),
-        on_link: None,
-        on_link_secondary: None,
-        on_link_hover: None,
-        link_cursor: None,
-        advance_in: None,
-        caret: None,
-        caret_style: None,
+        rare: Cold::NONE,
         selection: crate::el::DEFAULT_SELECTION,
-        selection_style: None,
-        uncopied: Vec::new(),
-        copy_breaks: [1, 1],
         copy_prefix: None,
-        rings: Vec::new(),
         span_radius: crate::text::SPAN_RADIUS,
         text_indent: 0.0,
-        hanging_indent: crate::text::HangingIndent::None,
-        line_layouts: Vec::new(),
-        align_y: Align::Start,
         fade_em: crate::el::TRUNCATE_FADE_EM,
-        middle_truncate: None,
-        strikes: Vec::new(),
-        double_strikes: Vec::new(),
-        double_underlines: Vec::new(),
-        overlines: Vec::new(),
-        span_boxes: Vec::new(),
-        no_wrap_ranges: Vec::new(),
-        case_ranges: Vec::new(),
-        concealed: Vec::new(),
-        replacements: Vec::new(),
-        source_uncopied: Vec::new(),
-        a11y_replacements: Vec::new(),
-        source_a11y_replacements: Vec::new(),
-        span_styles: Vec::new(),
-        font_features: Vec::new(),
+        copy_breaks: [1, 1],
+        align_y: Align::Start,
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
+        link_cursor: None,
+        secure_revealed: false,
+    };
+}
+
+impl Empty for TextRare {
+    const EMPTY: &'static Self = &TextRare {
+        source: None, live: None, live_reflow: false,
+        #[cfg(debug_assertions)]
+        live_source: None,
+        positioned: None, links: Vec::new(), helps: Vec::new(),
+        on_link: None, on_link_secondary: None, on_link_hover: None,
+        advance_in: None, caret: None, caret_style: None, selection_style: None,
+        uncopied: Vec::new(), rings: Vec::new(),
+        hanging_indent: crate::text::HangingIndent::None, line_layouts: Vec::new(),
+        middle_truncate: None, strikes: Vec::new(), double_strikes: Vec::new(),
+        double_underlines: Vec::new(), overlines: Vec::new(), text_decorations: Vec::new(), span_boxes: Vec::new(),
+        no_wrap_ranges: Vec::new(), case_ranges: Vec::new(), concealed: Vec::new(),
+        replacements: Vec::new(), source_uncopied: Vec::new(),
+        a11y_replacements: Vec::new(), source_a11y_replacements: Vec::new(),
+        span_styles: Vec::new(), font_features: Vec::new(),
         line_height_mode: crate::text::LineHeightMode::Relative,
         text_columns: crate::text::TextColumns::SINGLE,
-        inline_boxes: Vec::new(),
-        inline_anchors: Vec::new(),
-        trailing_last_line: None,
-        line_widgets: Vec::new(),
-        highlights: Vec::new(),
-        line_fills: Vec::new(),
-        blocks: Vec::new(),
-        soft_breaks: Vec::new(),
-        pills: Vec::new(),
-        isolates: Vec::new(),
-        pill_colors: None,
-        rich_style: None,
-        text_stroke: None,
-        text_shadows: Vec::new(),
-        code_block_style: crate::edit::CodeBlockStyle::DEFAULT,
-        text_gradient: None,
-        secure_revealed: false,
+        inline_boxes: Vec::new(), inline_anchors: Vec::new(),
+        trailing_last_line: None, line_widgets: Vec::new(), highlights: Vec::new(),
+        line_fills: Vec::new(), blocks: Vec::new(), soft_breaks: Vec::new(),
+        pills: Vec::new(), isolates: Vec::new(), pill_colors: None,
+        rich_style: None, text_stroke: None, text_shadows: Vec::new(),
+        code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
     };
 }
 
@@ -426,6 +390,8 @@ impl Empty for TextCold {
 // 112 bytes on 64-bit so `Rc<TextSpec>` (+16-byte header) fits cleanly in two 64-byte cache lines.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<TextSpec>() == 112);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<TextCold>() <= 96);
 
 impl TextSpec {
     /// A plain text showing `content`, in the body style.
@@ -450,6 +416,7 @@ impl TextSpec {
             redacted: false,
             exact_lines: true,
             by_line: false,
+            reveal_unit: RevealUnit::Word,
         }
     }
 
@@ -552,11 +519,45 @@ impl TextSpec {
         self.cold.positioned.as_ref()
     }
 
+    /// Whether this text's drawn bytes live directly in the sibling [`crate::el::InputSpec::edit`].
+    #[inline(always)]
+    pub(crate) const fn is_input_plain_content(&self) -> bool { self.flags.has(TextFlags::INPUT_PLAIN_CONTENT) }
+
+    #[inline(always)]
+    pub(crate) fn set_input_plain_content(&mut self, on: bool) { self.flags.set(TextFlags::INPUT_PLAIN_CONTENT, on); }
+
     /// The text's content bytes: `positioned.text()` when backed by `PositionedText`, else
-    /// `self.content`.
+    /// `self.content`. Callers that may see a plain `text_input` must use [`Self::display_str`].
     #[inline(always)]
     pub(crate) fn content_str(&self) -> &str {
+        debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
         self.cold.positioned.as_ref().map_or(self.content.as_str(), crate::text::PositionedText::text)
+    }
+
+    /// Drawn text slice: borrows `input.edit.text` directly when `INPUT_PLAIN_CONTENT` is set
+    /// (plain, non-secure, un-transformed, non-composing `text_input`), else [`Self::content_str`].
+    #[inline(always)]
+    pub(crate) fn display_str<'a>(&'a self, input: Option<&'a crate::el::InputSpec>) -> &'a str {
+        if self.is_input_plain_content() && let Some(inp) = input {
+            return inp.edit.text.as_str();
+        }
+        self.content_str()
+    }
+
+    /// Syncs a text field's display storage from `edit`: drops `self.content` and borrows
+    /// `edit.text` directly when `edit.is_direct_display()`, else stores owned `edit.display().0`
+    /// (always used for secure/revealed, transformed, and IME-composing fields).
+    pub(crate) fn sync_input_content(&mut self, edit: &crate::edit::TextEdit) {
+        if edit.is_direct_display() {
+            if !self.content.is_empty() || self.content.capacity() > 0 {
+                if self.redacted { wipe_string(&mut self.content); }
+                self.content = String::new();
+            }
+            self.set_input_plain_content(true);
+            self.clear_shape();
+        } else {
+            self.replace_content(edit.display().0);
+        }
     }
 
     #[inline(always)]
@@ -574,8 +575,18 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs for `rune-text`.
     pub(crate) fn as_text_input(&self, scale: f32, input: bool) -> crate::text::TextInput<'_> {
+        self.as_text_input_for(self.content_str(), scale, input)
+    }
+
+    /// Borrowed read-only layout inputs resolving plain input content against `input`.
+    pub(crate) fn as_text_input_with<'a>(&'a self, input: Option<&'a crate::el::InputSpec>, scale: f32) -> crate::text::TextInput<'a> {
+        self.as_text_input_for(self.display_str(input), scale, input.is_some())
+    }
+
+    /// Borrowed read-only layout inputs over an already-resolved `content` slice.
+    pub(crate) fn as_text_input_for<'a>(&'a self, content: &'a str, scale: f32, input: bool) -> crate::text::TextInput<'a> {
         crate::text::TextInput {
-            content: &self.content,
+            content,
             spans: &self.spans,
             blocks: &self.cold.blocks,
             code_block: self.cold.code_block_style.layout(),
@@ -592,13 +603,13 @@ impl TextSpec {
             hanging_indent: self.cold.hanging_indent,
             line_layouts: &self.cold.line_layouts,
             style: self.style,
-            shape_key: self.shape_key(scale),
+            shape_key: self.shape_key_for(content, scale),
             wrap_anywhere: self.wrap_anywhere(),
             pretty: self.pretty(),
             total_fit: self.total_fit(),
             redacted: self.redacted,
             by_line: self.by_line,
-            by_paragraph: self.by_paragraph(input),
+            by_paragraph: self.by_paragraph_for(content, input),
             dir: self.dir(),
         }
     }
@@ -611,14 +622,25 @@ impl TextSpec {
     /// Hashes what shaping depends on once, so measuring and laying the text out at each width
     /// this commit reuses it. Secure text keeps no content-derived key.
     pub(crate) fn key_shape(&mut self, scale: f32) {
-        let next = (!self.redacted).then(|| (scale.to_bits(), self.fresh_shape_key(scale)));
+        self.key_shape_with(None, scale);
+    }
+
+    /// Like [`Self::key_shape`], resolving plain input content against `input`.
+    pub(crate) fn key_shape_with(&mut self, input: Option<&crate::el::InputSpec>, scale: f32) {
+        let next = (!self.redacted).then(|| (scale.to_bits(), self.fresh_shape_key_for(self.display_str(input), scale)));
         self.set_shape(next);
     }
 
     /// The key [`Self::key_shape`] kept at `scale`.
+    #[cfg(test)]
     pub(crate) fn shape_key(&self, scale: f32) -> Option<u64> {
+        self.shape_key_for(self.content_str(), scale)
+    }
+
+    /// The key [`Self::key_shape_with`] kept at `scale`, checked against `content` in debug builds.
+    pub(crate) fn shape_key_for(&self, content: &str, scale: f32) -> Option<u64> {
         let (_, key) = self.shape().filter(|s| s.0 == scale.to_bits())?;
-        debug_assert_eq!(key, self.fresh_shape_key(scale), "a text changed after its shape key was taken");
+        debug_assert_eq!(key, self.fresh_shape_key_for(content, scale), "a text changed after its shape key was taken");
         Some(key)
     }
 
@@ -632,9 +654,9 @@ impl TextSpec {
         self.justify && self.wrap && self.flags.has(TextFlags::TOTAL_FIT)
     }
 
-    /// [`crate::text::shape_key`] of this text in its direction.
-    pub(crate) fn fresh_shape_key(&self, scale: f32) -> u64 {
-        let key = crate::text::shape_key(&self.content, &self.spans, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
+    /// [`crate::text::shape_key`] of `content` with this text's style and attributes.
+    pub(crate) fn fresh_shape_key_for(&self, content: &str, scale: f32) -> u64 {
+        let key = crate::text::shape_key(content, &self.spans, self.style, scale, self.wrap_anywhere(), &self.cold.pills);
         let key = crate::text::mix_span_boxes(key, &self.cold.span_boxes);
         let key = crate::text::mix_inline_boxes(key, &self.cold.inline_boxes);
         let key = crate::text::mix_line_widgets(key, &self.cold.line_widgets);
@@ -644,17 +666,17 @@ impl TextSpec {
         let key = crate::text::mix_mono_tab_columns(key, self.cold.mono_tab_columns);
         let key = crate::text::mix_line_height_mode(key, self.cold.line_height_mode);
         let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
-        crate::text::byte_ordered(crate::text::directed(key, self.base()), self.dir() == TextDir::ByteOrder)
+        crate::text::byte_ordered(crate::text::directed(key, self.base_for(content)), self.dir() == TextDir::ByteOrder)
     }
 
-    /// The paragraph direction it lays out in as one layout.
-    pub(crate) fn base(&self) -> parley::BaseDirection {
+    /// The paragraph direction `content` lays out in as one layout.
+    pub(crate) fn base_for(&self, content: &str) -> parley::BaseDirection {
         match self.dir() {
             TextDir::Fixed(flow) => flow.base(),
             TextDir::ByteOrder => parley::BaseDirection::Ltr,
             TextDir::Auto => parley::BaseDirection::Auto,
             // A paragraph with no strong character reads the way the element does.
-            TextDir::Plaintext(flow) => match crate::Direction::of(&self.content) {
+            TextDir::Plaintext(flow) => match crate::Direction::of(content) {
                 Some(crate::Direction::Rtl) => parley::BaseDirection::Rtl,
                 Some(_) => parley::BaseDirection::Ltr,
                 None => flow.unwrap_or_default().base(),
@@ -662,30 +684,34 @@ impl TextSpec {
         }
     }
 
-    /// Whether it lays out one paragraph at a time ([`crate::text::ParagraphLayout`]), so an
-    /// edit shapes only the paragraphs it changed: a wrapped, uncut field's text of more than
-    /// one paragraph, or of any when each paragraph takes its own direction. Others stay one
-    /// layout (a static text splits into one text per paragraph instead).
+    /// Whether it lays out one paragraph at a time ([`crate::text::ParagraphLayout`]).
     pub(crate) fn by_paragraph(&self, input: bool) -> bool {
+        self.by_paragraph_for(self.content_str(), input)
+    }
+
+    /// Like [`Self::by_paragraph`], inspecting an already-resolved `content` slice.
+    pub(crate) fn by_paragraph_for(&self, content: &str, input: bool) -> bool {
         (input || self.by_line) && self.wrap && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
-            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || self.content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
+            && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 }
 
 impl std::fmt::Debug for TextSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = if self.redacted { "[redacted]" } else if self.is_input_plain_content() { "[input]" } else { self.content_str() };
         f.debug_struct("TextSpec")
-            .field("content", &if self.redacted { "[redacted]" } else { self.content_str() })
+            .field("content", &shown)
             .field("style", &self.style)
             .field("color", &self.color)
             .field("align", &self.align)
             .field("spans", &self.spans)
             .field("wrap", &self.wrap)
             .field("reveal", &self.reveal)
+            .field("reveal_unit", &self.reveal_unit)
             .field("truncate", &self.truncate)
             .field("max_lines", &self.max_lines)
             .field("truncate_fade", &self.truncate_fade)

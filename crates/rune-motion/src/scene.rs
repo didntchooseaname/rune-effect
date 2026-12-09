@@ -21,7 +21,7 @@ mod trailing;
 mod travel;
 
 use layout::D;
-use phase::{Act, Event as PhaseEvent, Presence, sample_fx};
+use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
 
 const NONE: u32 = u32::MAX;
 const B: usize = prop::BUILTIN_COUNT;
@@ -381,8 +381,16 @@ pub struct Scene {
     handovers: Vec<Handover>,
     /// Per-node enter/exit curves overriding `Transition::springs` (`set_transition_motion`).
     transition_motion: FxMap<u64, (Anim, Anim)>,
+    /// Per-node enter/exit curves for non-spatial transition effects (`opacity` and `blur`),
+    /// overriding `Transition::springs` / `transition_motion` (`set_transition_opacity_motion`).
+    transition_opacity_motion: FxMap<u64, (Anim, Anim)>,
+    /// Sparse track cache for `prop::PRESENCE_OPACITY` so `Node::tracks` keeps `BUILTIN_COUNT`.
+    presence_opacity_tracks: FxMap<u64, TrackId>,
     /// `keep_flights`: landings leave motion already on its way to the same value.
     keep: bool,
+    /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
+    /// `reenter`, finished exit removal) so callers can detect external mutations.
+    mutation_gen: u64,
 }
 
 impl Default for Scene {
@@ -419,7 +427,10 @@ impl Scene {
             intents: Vec::new(),
             handovers: Vec::new(),
             transition_motion: FxMap::default(),
+            transition_opacity_motion: FxMap::default(),
+            presence_opacity_tracks: FxMap::default(),
             keep: false,
+            mutation_gen: 0,
         }
     }
 
@@ -615,6 +626,17 @@ impl Scene {
         self.index.is_empty()
     }
 
+    /// Monotonic counter bumped whenever a node is inserted, removed, unmounted, or re-entered.
+    #[inline]
+    pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+
+    #[inline]
+    pub(super) fn bump_mutation_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+    }
+
     fn slot(&self, id: NodeId) -> Option<usize> {
         self.index.get(&id.0).map(|&i| i as usize)
     }
@@ -628,6 +650,7 @@ impl Scene {
 
     /// Unmounts a node and its subtree now (no exit), reporting them in `exited`.
     fn remove_now(&mut self, i: usize) {
+        self.bump_mutation_gen();
         // Children first.
         let mut c = self.nodes[i].first_child;
         while c != NONE {
@@ -665,6 +688,12 @@ impl Scene {
         self.store.remove_node(id);
         if !self.transition_motion.is_empty() {
             self.transition_motion.remove(&id.0);
+        }
+        if !self.transition_opacity_motion.is_empty() {
+            self.transition_opacity_motion.remove(&id.0);
+        }
+        if !self.presence_opacity_tracks.is_empty() {
+            self.presence_opacity_tracks.remove(&id.0);
         }
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];

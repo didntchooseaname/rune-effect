@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Weak, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use portable_atomic::AtomicU128;
-use rune_motion::{Anim, Spring};
+use rune_motion::{Anim, AnimExt, Spring};
 use crate::shape::Shape;
 use crate::sync::lock_unpoisoned;
 use crate::{Color, Waker};
@@ -26,7 +26,7 @@ impl<T: LiveValue> Tween<T> {
     }
 }
 impl<T: LiveValue> From<&Tween<T>> for Binding<T> {
-    fn from(tween: &Tween<T>) -> Self { Self { live: tween.live.clone(), enter: None, leave: None } }
+    fn from(tween: &Tween<T>) -> Self { Self { live: tween.live.clone(), enter: None, leave: None, rest_within: None } }
 }
 
 struct Linear {
@@ -66,8 +66,9 @@ impl Linear {
 
 mod sealed { pub trait Sealed {} }
 
-/// Latest-wins text for a fixed layout box. Equal strings do not wake subscribers.
-/// Unlike numeric Live publication, text publication takes a short mutex and may allocate.
+/// Latest-wins text for a fixed (`El::live_text`) or reflowing (`El::live_text_reflow`) box.
+/// Equal strings do not wake subscribers. Unlike numeric `Live` publication, text publication
+/// takes a short mutex and may allocate.
 #[derive(Clone)]
 pub struct LiveText { text: Arc<Mutex<Arc<str>>>, #[doc(hidden)] pub source: Arc<Source> }
 impl std::fmt::Debug for LiveText {
@@ -77,15 +78,29 @@ impl std::fmt::Debug for LiveText {
 }
 impl LiveText {
     pub fn new(text: impl Into<Arc<str>>) -> Self {
-        Self { text: Arc::new(Mutex::new(text.into())), source: Source::new(0) }
+        let source = Source::new(0);
+        source.seq.store(KIND_SNAP, Ordering::Relaxed);
+        Self { text: Arc::new(Mutex::new(text.into())), source }
     }
     pub fn get(&self) -> Arc<str> { lock_unpoisoned(&self.text).clone() }
     pub fn set(&self, text: impl Into<Arc<str>>) -> bool {
-        let text = text.into();
+        self.write(text.into(), false)
+    }
+    /// Replaces the text without motion: an `El::live_text_reflow` binding lands its new layout
+    /// in the next frame instead of running its layout spring (and snaps an in-flight spring if
+    /// the previous write used [`Self::set`]). Plain fixed-box `El::live_text` bindings treat
+    /// this identically to [`Self::set`]. Equal strings do not wake subscribers once instant.
+    pub fn set_instant(&self, text: impl Into<Arc<str>>) -> bool {
+        self.write(text.into(), true)
+    }
+    fn write(&self, text: Arc<str>, instant: bool) -> bool {
+        let kind = if instant { KIND_SNAP } else { KIND_SET };
         {
             let mut current = lock_unpoisoned(&self.text);
-            if *current == text { return false; }
+            let same_kind = (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == kind;
+            if *current == text && (!instant || same_kind) { return false; }
             *current = text;
+            self.source.bump_seq(kind);
             self.source.value.fetch_add(1, Ordering::Release);
         }
         self.source.notify();
@@ -96,10 +111,19 @@ impl LiveText {
     pub fn is_dirty(&self, seen: Option<u128>) -> bool { seen != Some(self.source.value.load(Ordering::Acquire)) }
     #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
+        self.read_mode(seen).map(|(text, _)| text)
+    }
+    /// Reads the latest text when dirty alongside whether a reflowing binding should land
+    /// immediately (`true` on initial attach or after [`Self::set_instant`]).
+    #[doc(hidden)]
+    pub fn read_mode(&self, seen: &mut Option<u128>) -> Option<(Arc<str>, bool)> {
         if *seen == Some(self.source.value.load(Ordering::Acquire)) { return None; }
+        let initial = seen.is_none();
         let text = lock_unpoisoned(&self.text);
-        *seen = Some(self.source.value.load(Ordering::Acquire));
-        Some(text.clone())
+        let rev = self.source.value.load(Ordering::Acquire);
+        let instant = initial || (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == KIND_SNAP;
+        *seen = Some(rev);
+        Some((text.clone(), instant))
     }
 }
 
@@ -391,7 +415,7 @@ impl<T: LiveValue> Live<T> {
     /// [`Self::smooth`] with any rune-motion animation, such as a CSS transition's
     /// `Curve::tween(0.2, Easing::EASE)`.
     pub fn smooth_with(&self, anim: impl Into<Anim>) -> Binding<T> {
-        Binding { live: self.clone(), enter: Some(anim.into()), leave: None }
+        Binding { live: self.clone(), enter: Some(anim.into()), leave: None, rest_within: None }
     }
 }
 
@@ -399,6 +423,7 @@ pub struct Binding<T: LiveValue> {
     live: Live<T>,
     enter: Option<Anim>,
     leave: Option<Anim>,
+    rest_within: Option<f32>,
 }
 impl<T: LiveValue> Binding<T> {
     /// Use `leave` when returning to a [`Live::pulse`]'s resting value or moving downward.
@@ -407,12 +432,24 @@ impl<T: LiveValue> Binding<T> {
     }
     /// [`Self::rest`] with any rune-motion animation.
     pub fn rest_with(mut self, leave: impl Into<Anim>) -> Self {
-        self.leave = Some(leave.into());
+        let mut anim = leave.into();
+        if anim.rest_within.is_none() { anim.rest_within = self.rest_within; }
+        self.leave = Some(anim);
+        self
+    }
+    /// Set the settle position threshold in property units (velocity threshold `pos * 10.0`).
+    /// Applies to `enter` and `leave` regardless of order relative to [`Self::rest`]; non-finite,
+    /// zero, or negative values restore the property class default. No-op when unsmoothed.
+    pub fn rest_within(mut self, pos: f32) -> Self {
+        let threshold = Anim::INSTANT.rest_within(pos).rest_within;
+        self.rest_within = threshold;
+        if let Some(a) = &mut self.enter { a.rest_within = threshold; }
+        if let Some(a) = &mut self.leave { a.rest_within = threshold; }
         self
     }
 }
 impl<T: LiveValue> From<&Live<T>> for Binding<T> {
-    fn from(live: &Live<T>) -> Self { Self { live: live.clone(), enter: None, leave: None } }
+    fn from(live: &Live<T>) -> Self { Self { live: live.clone(), enter: None, leave: None, rest_within: None } }
 }
 
 const KIND_MASK: u64 = 0b11;
@@ -433,7 +470,7 @@ pub enum LatchOp {
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress, WidthFrac, HeightFrac, Width, Height }
+pub enum Property { Opacity, Offset, Scale, Rotation, RotateY, Fill, Rect, Blur, MotionBlur, MotionBlurAffine, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress, WidthFrac, HeightFrac, Width, Height }
 impl Property {
     /// A colour: it moves paint only, never geometry.
     pub fn is_color(self) -> bool {
@@ -687,6 +724,9 @@ impl Drop for Source {
     }
 }
 
+#[cfg(test)]
+#[path = "live/rest_within_tests.rs"]
+mod rest_within_tests;
 #[cfg(test)]
 #[path = "live/wake_tests.rs"]
 mod wake_tests;

@@ -17,6 +17,11 @@ use crate::*;
 const MAX_BYTES: usize = 4 << 20;
 /// Entries kept at most.
 const MAX_ENTRIES: usize = 2048;
+/// Live entry bytes (`GlyphCache::bytes`) retained at most across `TextSystem::rest()` once cold
+/// entries not painted on the latest frame go; `rune.text.caches` also reflects map table capacity.
+const IDLE_BYTES: usize = 1 << 20;
+/// Entries retained at most across `TextSystem::rest()`.
+const IDLE_ENTRIES: usize = 512;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
 const ENTRY_BYTES: usize = 1 << 20;
 /// A line not flattened yet.
@@ -29,15 +34,25 @@ const COLOR: u8 = 3;
 const NO_MASK: AtlasGlyph = AtlasGlyph { page: 0, x: 0, y: 0, w: 0, h: 0, left: 0, top: 0, lcd: false };
 
 /// Packs a `ColorGlyph` into `Glyph::mask` without growing `size_of::<Glyph>()`.
+/// Returns `None` when dimensions or offsets exceed packed `u16`/`i16` bounds.
 #[inline]
-fn color_as_mask(c: ColorGlyph) -> AtlasGlyph {
-    AtlasGlyph { page: 0, x: c.index, y: 0, w: c.w, h: c.h, left: c.left, top: c.top, lcd: false }
+fn color_as_mask(c: ColorGlyph) -> Option<AtlasGlyph> {
+    let (w, h) = (u16::try_from(c.w).ok()?, u16::try_from(c.h).ok()?);
+    let (left, top) = (i16::try_from(c.left).ok()?, i16::try_from(c.top).ok()?);
+    Some(AtlasGlyph { x: c.index as u16, y: (c.index >> 16) as u16, w, h, left, top, page: 0, lcd: false })
 }
 
 /// Unpacks a `ColorGlyph` stored when `Glyph::state == COLOR`.
 #[inline]
 fn mask_as_color(m: AtlasGlyph) -> ColorGlyph {
-    ColorGlyph { index: m.x, used: true, left: m.left, top: m.top, w: m.w, h: m.h }
+    ColorGlyph {
+        index: u32::from(m.x) | (u32::from(m.y) << 16),
+        used: true,
+        left: i32::from(m.left),
+        top: i32::from(m.top),
+        w: u32::from(m.w),
+        h: u32::from(m.h),
+    }
 }
 
 #[derive(Default)]
@@ -45,6 +60,7 @@ fn mask_as_color(m: AtlasGlyph) -> ColorGlyph {
 pub struct GlyphCache {
     entries: HashMap<Key, Entry, std::hash::BuildHasherDefault<rune_motion::Fx>>,
     bytes: usize,
+    gauge: crate::layout::cache::CacheLease,
     frame: u64,
     /// The buffers of an entry whose layout went this frame, for the next new entry to grow
     /// into. A streamed text's new layout replaces its last each commit, and its lines come
@@ -89,13 +105,16 @@ struct Glyph {
     y: f32,
     /// Start byte of the cluster this glyph belongs to (its first byte for a ligature).
     byte: u32,
-    face: u32,
+    mask: AtlasGlyph,
+    face: u16,
     /// The x and y phases, and the ink's raster bucket, its mask was looked up at.
     sub: [u8; 2],
     bucket: u8,
     state: u8,
-    mask: AtlasGlyph,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Glyph>() <= 40);
 
 impl Entry {
     fn size(&self) -> usize {
@@ -114,10 +133,22 @@ impl Entry {
         self.coords.clear();
     }
 
+    fn shrink_to_fit(&mut self) {
+        self.inks.shrink_to_fit();
+        self.lines.shrink_to_fit();
+        self.glyphs.shrink_to_fit();
+        self.faces.shrink_to_fit();
+        self.coords.shrink_to_fit();
+    }
+
     /// Records line `i`'s glyphs, as [`TextSystem::glyphs_in_band`] walks them.
-    fn flatten(&mut self, layout: &Layout<Ink>, i: usize, table: &mut Vec<u32>, coords: &mut Vec<i16>) {
-        let Some(line) = layout.get(i) else { return };
+    /// Returns `false` if the entry's run table would exceed `u16::MAX` faces (caller falls back
+    /// to direct emission for the remaining lines).
+    fn flatten(&mut self, layout: &Layout<Ink>, i: usize, table: &mut Vec<u32>, coords: &mut Vec<i16>) -> bool {
+        let Some(line) = layout.get(i) else { return true };
         let start = self.glyphs.len() as u32;
+        let faces_start = self.faces.len();
+        let coords_start = self.coords.len();
         super::glyph_emit::line_glyph_bytes(&line, table);
         let mut gi = 0usize;
         for item in line.items() {
@@ -126,25 +157,47 @@ impl Entry {
                 gi += glyph_run.glyphs().count();
                 continue;
             }
+            let Ok(face_idx) = u16::try_from(self.faces.len()) else {
+                self.glyphs.truncate(start as usize);
+                self.faces.truncate(faces_start);
+                self.coords.truncate(coords_start);
+                return false;
+            };
             let face = Face::of(&glyph_run, coords);
             let at = self.coords.len() as u32;
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
-            let face = (self.faces.len() - 1) as u32;
             let mut rel = glyph_run.offset();
             for g in glyph_run.glyphs() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
-                self.glyphs.push(Glyph { id: g.id, rel, x: g.x, y: g.y, byte, face, sub: [0; 2], bucket: 0, state: UNKNOWN, mask: NO_MASK });
+                self.glyphs.push(Glyph { id: g.id, rel, x: g.x, y: g.y, byte, mask: NO_MASK, face: face_idx, sub: [0; 2], bucket: 0, state: UNKNOWN });
                 rel += g.advance;
             }
         }
         debug_assert_eq!(gi, table.len());
         self.lines[i] = (start, self.glyphs.len() as u32);
+        true
     }
 }
 
 impl GlyphCache {
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        let slack = self.entries.capacity().saturating_sub(self.entries.len())
+            * size_of::<(Key, Entry)>();
+        let spare = self.spare.as_ref().map_or(0, Entry::size);
+        self.bytes.saturating_add(slack).saturating_add(spare)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.retained_bytes());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
+
     /// Drops `layout`'s entries, so a layout re-broken in place stays at its address
     /// (`Rc::make_mut` moves a value that weak references still point to).
     pub(crate) fn forget(&mut self, layout: &Rc<Layout<Ink>>) {
@@ -156,6 +209,7 @@ impl GlyphCache {
             retire(&mut self.spare, e);
         }
         self.bytes = self.entries.values().map(Entry::size).sum();
+        self.sync_gauge();
     }
 
     /// Drops every entry, for layouts shaped in fonts that no longer apply.
@@ -163,6 +217,7 @@ impl GlyphCache {
         self.entries.clear();
         self.spare = None;
         self.bytes = 0;
+        self.sync_gauge();
     }
 
     /// Drops every entry and frees the cache table and spare buffers (`TextSystem::release_masks`).
@@ -170,17 +225,59 @@ impl GlyphCache {
         self.entries = Default::default();
         self.spare = None;
         self.bytes = 0;
+        self.sync_gauge();
     }
 
-    /// Drops the entries whose layout is gone, and the spare one (`TextSystem::rest`).
-    pub(crate) fn drop_orphans(&mut self) {
-        self.entries.retain(|_, e| e.layout.strong_count() > 0);
+    /// Drops orphaned entries and the spare buffer during soft trims (`idle_rest == false`), and
+    /// at idle rest (`idle_rest == true`) additionally evicts cold entries not painted on the
+    /// latest frame, shrinks per-entry buffers, and enforces `IDLE_BYTES` / `IDLE_ENTRIES`.
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
         self.spare = None;
-        self.bytes = self.entries.values().map(Entry::size).sum();
-        let cap = (self.entries.len().saturating_mul(2)).max(64);
-        if self.entries.capacity() > cap {
-            self.entries.shrink_to(cap);
+        let frame = self.frame;
+        self.entries.retain(|_, e| e.layout.strong_count() > 0 && (!idle_rest || e.used == frame));
+        if !idle_rest {
+            self.bytes = self.entries.values().map(Entry::size).sum();
+            let cap = (self.entries.len().saturating_mul(2)).max(64);
+            if self.entries.capacity() > cap {
+                self.entries.shrink_to(cap);
+            }
+            self.sync_gauge();
+            return;
         }
+        let mut bytes = 0usize;
+        for e in self.entries.values_mut() {
+            e.shrink_to_fit();
+            bytes += e.size();
+        }
+        self.bytes = bytes;
+        if self.bytes > IDLE_BYTES || self.entries.len() > IDLE_ENTRIES {
+            let mut order: Vec<(u64, usize, Key)> =
+                self.entries.iter().map(|(&k, e)| (e.used, e.size(), k)).collect();
+            order.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.layout.cmp(&b.2.layout))
+                    .then_with(|| a.2.inks.cmp(&b.2.inks))
+                    .then_with(|| a.2.apple.cmp(&b.2.apple))
+            });
+            for (_, _, key) in order {
+                if self.bytes <= IDLE_BYTES && self.entries.len() <= IDLE_ENTRIES {
+                    break;
+                }
+                if let Some(e) = self.entries.remove(&key) {
+                    self.bytes = self.bytes.saturating_sub(e.size());
+                }
+            }
+        }
+        if self.entries.is_empty() {
+            self.entries = Default::default();
+        } else {
+            let cap = self.entries.len().max(16);
+            if self.entries.capacity() > cap.saturating_mul(2) {
+                self.entries.shrink_to(cap);
+            }
+        }
+        self.sync_gauge();
     }
 
     /// Drops entries whose layout is gone, then the least recently painted while over budget.
@@ -194,23 +291,96 @@ impl GlyphCache {
         if self.entries.len() != before {
             self.bytes = self.entries.values().map(Entry::size).sum();
         }
-        if self.bytes <= MAX_BYTES && self.entries.len() <= MAX_ENTRIES {
+        if self.bytes > MAX_BYTES || self.entries.len() > MAX_ENTRIES {
+            let mut order: Vec<(u64, Key)> = self.entries.iter().map(|(k, e)| (e.used, *k)).collect();
+            order.sort_unstable_by_key(|e| e.0);
+            for (_, key) in order {
+                if self.bytes <= MAX_BYTES * 3 / 4 && self.entries.len() <= MAX_ENTRIES * 3 / 4 {
+                    break;
+                }
+                if let Some(e) = self.entries.remove(&key) {
+                    self.bytes -= e.size();
+                }
+            }
+        }
+        self.sync_gauge();
+    }
+
+    /// Marks cached entries belonging to any visible `TextLayout` in `layouts` as used on the
+    /// current frame so an upcoming `TextSystem::rest()` preserves visible layouts even when the
+    /// latest frame served them from `PaintKeep` or `TextQuads` without querying `GlyphCache`.
+    /// For multi-paragraph `TextLayout::Paragraphs`, only paragraphs matching that layout's newest
+    /// cached frame are touched so scrolled-off paragraphs still evict.
+    pub(crate) fn touch_text_layouts<'a>(&mut self, layouts: impl Iterator<Item = &'a TextLayout>) {
+        if self.entries.is_empty() {
             return;
         }
-        let mut order: Vec<(u64, Key)> = self.entries.iter().map(|(k, e)| (e.used, *k)).collect();
-        order.sort_unstable_by_key(|e| e.0);
-        for (_, key) in order {
-            if self.bytes <= MAX_BYTES * 3 / 4 && self.entries.len() <= MAX_ENTRIES * 3 / 4 {
-                break;
+        type FxSet = std::collections::HashSet<usize, std::hash::BuildHasherDefault<rune_motion::Fx>>;
+        type FxMap = HashMap<usize, u32, std::hash::BuildHasherDefault<rune_motion::Fx>>;
+        let mut single = FxSet::default();
+        let mut para_groups = FxMap::default();
+        let mut group_count = 0u32;
+        for tl in layouts {
+            match tl {
+                TextLayout::Single(l) => {
+                    if Rc::weak_count(l) > 0 {
+                        single.insert(Rc::as_ptr(l) as usize);
+                    }
+                }
+                TextLayout::Columns(c) => {
+                    if Rc::weak_count(&c.layout) > 0 {
+                        single.insert(Rc::as_ptr(&c.layout) as usize);
+                    }
+                }
+                TextLayout::Paragraphs(p) => {
+                    let g = group_count;
+                    let mut any = false;
+                    for q in &p.paragraphs {
+                        if Rc::weak_count(&q.layout) > 0 {
+                            para_groups.insert(Rc::as_ptr(&q.layout) as usize, g);
+                            any = true;
+                        }
+                    }
+                    if any {
+                        group_count += 1;
+                    }
+                }
+                TextLayout::Custom(_) => {}
             }
-            if let Some(e) = self.entries.remove(&key) {
-                self.bytes -= e.size();
+        }
+        if single.is_empty() && para_groups.is_empty() {
+            return;
+        }
+        let frame = self.frame;
+        if para_groups.is_empty() {
+            for (k, e) in &mut self.entries {
+                if single.contains(&k.layout) {
+                    e.used = frame;
+                }
+            }
+            return;
+        }
+        let mut newest = vec![0u64; group_count as usize];
+        for (k, e) in &self.entries {
+            if let Some(&g) = para_groups.get(&k.layout) {
+                let slot = &mut newest[g as usize];
+                *slot = (*slot).max(e.used);
+            }
+        }
+        for (k, e) in &mut self.entries {
+            if single.contains(&k.layout)
+                || para_groups.get(&k.layout).is_some_and(|&g| e.used == newest[g as usize])
+            {
+                e.used = frame;
             }
         }
     }
 
     #[doc(hidden)]
     pub fn len(&self) -> usize { self.entries.len() }
+
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
     #[doc(hidden)]
     pub fn bytes(&self) -> usize { self.bytes }
@@ -304,9 +474,13 @@ impl TextSystem {
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
         let mut cursor = 0usize;
+        let mut overflow_at = None;
         for i in start..end {
             if entry.lines[i].0 == UNFLAT {
-                entry.flatten(layout, i, &mut table, &mut coords);
+                if !entry.flatten(layout, i, &mut table, &mut coords) {
+                    overflow_at = Some(i);
+                    break;
+                }
                 cache.flattened += 1;
             }
             self.replay(entry, i, origin, k, bytes, &mut cursor, out);
@@ -314,7 +488,11 @@ impl TextSystem {
         self.cluster_scratch = table;
         self.coords_scratch = coords;
         cache.bytes = (cache.bytes + entry.size()).saturating_sub(before);
+        cache.sync_gauge();
         self.glyph_cache = cache;
+        if let Some(from) = overflow_at {
+            self.glyphs_in_lines(layout, from..end, origin, k, bytes, out);
+        }
     }
 
     /// Line `i`'s quads from `entry`, positioned as [`Self::glyphs_in_band`] positions them.
@@ -362,7 +540,7 @@ impl TextSystem {
             let ([fx, fy], sub) = place(at, size, self.glide, quarters);
             let bucket = entry.inks.get(ink as usize).or(entry.inks.first()).copied().unwrap_or(0);
             if g.sub == sub && g.bucket == bucket && g.state == PLACED {
-                self.atlas.touch(g.mask.page, g.mask.w * g.mask.h);
+                self.atlas.touch(u16::from(g.mask.page), g.mask.texels());
                 out.push(atlas_quad(g.mask, fx, fy, ink, out_byte));
                 continue;
             }
@@ -374,7 +552,10 @@ impl TextSystem {
             (g.state, g.sub, g.bucket, g.mask) = match placed {
                 Placed::Atlas(mask, sub) => (PLACED, sub, bucket, mask),
                 Placed::Empty(sub) => (EMPTY, sub, bucket, NO_MASK),
-                Placed::Color(c) => (COLOR, [0; 2], 0, color_as_mask(c)),
+                Placed::Color(c) => match color_as_mask(c) {
+                    Some(mask) => (COLOR, [0; 2], 0, mask),
+                    None => (UNKNOWN, [0; 2], 0, NO_MASK),
+                },
                 Placed::Other => (UNKNOWN, [0; 2], 0, NO_MASK),
             };
         }

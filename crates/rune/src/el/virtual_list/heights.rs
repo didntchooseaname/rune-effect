@@ -5,6 +5,7 @@
 use std::num::NonZeroU64;
 
 use super::VirtualList;
+use super::anchor::DirtyExtents;
 
 /// Normalizes an `f32` into canonical comparison bits (`-0.0` -> `0.0`, non-finite -> `u32::MAX`).
 #[inline]
@@ -19,7 +20,7 @@ pub(crate) fn norm_f32_bits(v: f32) -> u32 {
 }
 
 #[inline]
-fn normalize_known_height(h: Option<f32>, whole_rows: bool) -> Option<f32> {
+pub(super) fn normalize_known_height(h: Option<f32>, whole_rows: bool) -> Option<f32> {
     let h = h.filter(|v| v.is_finite())?.max(0.0);
     Some(if whole_rows { (h + 0.5).floor() } else { h })
 }
@@ -152,6 +153,11 @@ pub(super) struct StampSlot {
 }
 
 impl StampSlot {
+    #[inline]
+    pub(super) fn has_stamp(&self) -> bool {
+        self.stamp.is_some()
+    }
+
     #[inline]
     pub(super) fn clear_stamp(&mut self) {
         self.stamp = None;
@@ -327,8 +333,14 @@ impl StampSlot {
 /// restored after a tab switch (including across multi-pass retries and `discard_measured`).
 #[derive(Debug, Default)]
 pub(crate) struct HeightsCache {
-    known: StampSlot,
+    pub(super) known: StampSlot,
     pub(super) estimates: StampSlot,
+    pub(super) reconcile: super::reconcile::ReconcileState,
+    #[cfg(test)]
+    pub(super) last_stats: super::reconcile::ReconcileStats,
+    pub(super) measured_count: usize,
+    pub(super) known_count: usize,
+    pub(super) estimates_count: usize,
     /// Environment under which all current `measured` row heights were recorded (`None` before
     /// first committed layout or after invalidation).
     measured_env: Option<VirtualParkEnv>,
@@ -345,9 +357,29 @@ pub(crate) struct HeightsCache {
 
 impl HeightsCache {
     #[inline]
+    pub(super) fn is_pending(&self) -> bool {
+        matches!(self.reconcile, super::reconcile::ReconcileState::Pending(_))
+    }
+
+    #[inline]
     pub(crate) fn clear_stamp(&mut self) {
         self.known.clear_stamp();
         self.estimates.clear_stamp();
+        if let super::reconcile::ReconcileState::Pending(p) = &mut self.reconcile {
+            p.invalidate_keys();
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_reconcile(&mut self) {
+        self.reconcile = super::reconcile::ReconcileState::Clean;
+    }
+
+    #[inline]
+    pub(super) fn drop_reconcile_callbacks(&mut self) {
+        if let super::reconcile::ReconcileState::Pending(p) = &mut self.reconcile {
+            p.drop_callbacks();
+        }
     }
 
     #[inline]
@@ -366,15 +398,6 @@ impl VirtualList {
     #[inline]
     pub(crate) fn row_estimate(&self, row: usize) -> Option<f32> {
         self.estimates.get(row).copied().flatten()
-    }
-
-    /// Effective fallback extent for an unmeasured row: authoritative `known` height, then
-    /// per-row `estimates`, then uniform `self.estimate`.
-    #[inline]
-    pub(super) fn fallback_height(&self, row: usize) -> f32 {
-        self.known_height(row)
-            .or_else(|| self.row_estimate(row))
-            .unwrap_or(self.estimate)
     }
 
     /// Whether at least one row currently has an app-supplied known height
@@ -413,6 +436,9 @@ impl VirtualList {
         shared_scroll_cross_bound: Option<f32>,
         state_unchanged: bool,
     ) -> bool {
+        if self.heights_cache.is_pending() || self.extents.has_stale() {
+            return false;
+        }
         let cross_bits = committed_cross
             .filter(|&c| c > 0.0 && c.is_finite())
             .map(norm_f32_bits);
@@ -488,12 +514,25 @@ impl VirtualList {
     }
 
     fn has_offscreen_measured(&self) -> bool {
+        if self.heights_cache.measured_count == 0 {
+            return false;
+        }
+        let len = self.measured.len();
         let mounted_rows = self.mounted_row_range();
         let pinned_row = self.pinned_header.map(|h| self.row_of_item(h));
-        self.measured
-            .iter()
-            .enumerate()
-            .any(|(r, m)| m.is_some() && !mounted_rows.contains(&r) && pinned_row != Some(r))
+        let mut mounted_measured = 0usize;
+        for r in mounted_rows.start.min(len)..mounted_rows.end.min(len) {
+            if self.measured[r].is_some() {
+                mounted_measured += 1;
+            }
+        }
+        if let Some(p) = pinned_row
+            && !mounted_rows.contains(&p)
+            && self.measured.get(p).copied().flatten().is_some()
+        {
+            mounted_measured += 1;
+        }
+        mounted_measured < self.heights_cache.measured_count
     }
 
     /// Records the laid-out cross-axis extent (`local.w` for vertical, `local.h` for horizontal)
@@ -515,6 +554,9 @@ impl VirtualList {
         let prev_measured = self.heights_cache.measured_cross_bits;
         self.heights_cache.known.note_cross(prev_measured, bits);
         self.heights_cache.estimates.note_cross(prev_measured, bits);
+        if let super::reconcile::ReconcileState::Pending(p) = &mut self.heights_cache.reconcile {
+            p.note_cross(prev_measured, bits);
+        }
         self.heights_cache.measured_cross_bits = Some(bits);
     }
 
@@ -552,22 +594,30 @@ impl VirtualList {
         self.heights_cache.measured_cross_bits = None;
         self.heights_cache.restored_check_cross = None;
         if clear_known {
+            self.heights_cache.clear_reconcile();
             self.known.clear();
             self.estimates = Vec::new();
+            self.measured.fill(None);
+            self.heights_cache.measured_count = 0;
+            self.heights_cache.known_count = 0;
+            self.heights_cache.estimates_count = 0;
+            self.extents.reset_all_to_default();
+            return;
         }
-        let mut changed = false;
-        for r in 0..self.row_heights.len() {
-            if self.measured[r].take().is_some() || clear_known {
-                let fallback = self.fallback_height(r);
-                if self.row_heights[r] != fallback {
-                    self.row_heights[r] = fallback;
-                    changed = true;
-                }
+        if self.heights_cache.measured_count == 0 {
+            return;
+        }
+        if self.grid_cols == 0 && self.measured.len() > super::reconcile::LAZY_RECONCILE_THRESHOLD {
+            self.invalidate_measured_lazy(false);
+            return;
+        }
+        let mut dirty = DirtyExtents::new(self.measured.len());
+        for r in 0..self.measured.len() {
+            if self.set_measured_slot(r, None).is_some() {
+                dirty.push(r);
             }
         }
-        if changed {
-            self.sums_stale.set(true);
-        }
+        dirty.flush(self);
     }
 
     /// Clears `measured` heights for rows NOT currently mounted, keeping the fresh measurements
@@ -575,24 +625,25 @@ impl VirtualList {
     fn invalidate_offscreen_measured(&mut self) {
         self.heights_cache.clear_stamp();
         self.heights_cache.measured_env_mixed = false;
+        if !self.has_offscreen_measured() {
+            return;
+        }
+        if self.grid_cols == 0 && self.measured.len() > super::reconcile::LAZY_RECONCILE_THRESHOLD {
+            self.invalidate_measured_lazy(true);
+            return;
+        }
         let mounted_rows = self.mounted_row_range();
         let pinned_row = self.pinned_header.map(|h| self.row_of_item(h));
-        let mut changed = false;
-        for r in 0..self.row_heights.len() {
+        let mut dirty = DirtyExtents::new(self.measured.len());
+        for r in 0..self.measured.len() {
             if mounted_rows.contains(&r) || pinned_row == Some(r) {
                 continue;
             }
-            if self.measured[r].take().is_some() {
-                let fallback = self.fallback_height(r);
-                if self.row_heights[r] != fallback {
-                    self.row_heights[r] = fallback;
-                    changed = true;
-                }
+            if self.set_measured_slot(r, None).is_some() {
+                dirty.push(r);
             }
         }
-        if changed {
-            self.sums_stale.set(true);
-        }
+        dirty.flush(self);
     }
 
     /// Applies known per-item heights from `height_at` (`0..self.keys.len()`).
@@ -612,6 +663,7 @@ impl VirtualList {
         let len = self.keys.len();
         let mut changed = false;
         let mut any_known = false;
+        let mut dirty = DirtyExtents::new(rows);
         if !self.known.is_empty() && self.known.len() != rows {
             self.known.resize(rows, None);
         }
@@ -637,38 +689,27 @@ impl VirtualList {
                 continue;
             }
             changed = true;
-            if self.known.is_empty() && new_h.is_some() {
-                self.known.resize(rows, None);
-            }
-            if !self.known.is_empty() {
-                self.known[r] = new_h;
-            }
+            self.set_known_slot(r, new_h, rows);
             match new_h {
-                Some(h) => {
-                    self.measured[r] = None;
-                    if self.row_heights[r] != h {
-                        self.row_heights[r] = h;
-                        self.sums_stale.set(true);
-                    }
+                Some(_) => {
+                    self.set_measured_slot(r, None);
+                    dirty.push(r);
                 }
                 None => {
                     if self.measured[r].is_none() {
-                        let est = self.row_estimate(r);
-                        if est.is_none() {
+                        if self.row_estimate(r).is_none() {
                             self.heights_cache.estimates.clear_stamp();
                         }
-                        let fallback = est.unwrap_or(self.estimate);
-                        if self.row_heights[r] != fallback {
-                            self.row_heights[r] = fallback;
-                            self.sums_stale.set(true);
-                        }
+                        dirty.push(r);
                     }
                 }
             }
         }
         if !any_known {
             self.known.clear();
+            self.heights_cache.known_count = 0;
         }
+        dirty.flush(self);
         changed
     }
 
@@ -676,28 +717,29 @@ impl VirtualList {
     /// (or `self.estimate`) while preserving measured layout heights.
     pub(crate) fn clear_known_heights(&mut self) -> bool {
         self.heights_cache.known.clear_all();
+        self.heights_cache.known_count = 0;
+        if let super::reconcile::ReconcileState::Pending(p) = &mut self.heights_cache.reconcile {
+            p.clear_known_layer();
+        }
         if self.known.is_empty() {
+            self.finish_reconcile_if_clean();
             return false;
         }
         let mut changed = false;
-        for (r, old) in self.known.drain(..).enumerate() {
+        let mut dirty = DirtyExtents::new(self.measured.len());
+        for (r, old) in std::mem::take(&mut self.known).into_iter().enumerate() {
             if old.is_some() {
                 changed = true;
                 if self.measured.get(r).copied().flatten().is_none() {
-                    let est = self.estimates.get(r).copied().flatten();
-                    if est.is_none() {
+                    if self.estimates.get(r).copied().flatten().is_none() {
                         self.heights_cache.estimates.clear_stamp();
                     }
-                    let fallback = est.unwrap_or(self.estimate);
-                    if let Some(h) = self.row_heights.get_mut(r)
-                        && *h != fallback
-                    {
-                        *h = fallback;
-                        self.sums_stale.set(true);
-                    }
+                    dirty.push(r);
                 }
             }
         }
+        dirty.flush(self);
+        self.finish_reconcile_if_clean();
         changed
     }
 
@@ -714,21 +756,17 @@ impl VirtualList {
             self.known.resize(rows, None);
         }
         let mut changed = false;
+        let mut dirty = DirtyExtents::new(rows);
         for r in start..rows {
             let Some(h) = normalize_known_height(height_at(r), whole_rows) else {
                 continue;
             };
             changed = true;
-            if self.known.is_empty() {
-                self.known.resize(rows, None);
-            }
-            self.known[r] = Some(h);
-            self.measured[r] = None;
-            if self.row_heights[r] != h {
-                self.row_heights[r] = h;
-                self.sums_stale.set(true);
-            }
+            self.set_known_slot(r, Some(h), rows);
+            self.set_measured_slot(r, None);
+            dirty.push(r);
         }
+        dirty.flush(self);
         changed
     }
 

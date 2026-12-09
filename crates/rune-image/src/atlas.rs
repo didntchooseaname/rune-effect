@@ -12,6 +12,7 @@ use crate::slots::{Slot, Slots};
 mod upload;
 
 pub use crate::shelf::ImagePage;
+pub use upload::{DirtyAtlasRect, DirtyImages};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
@@ -71,7 +72,7 @@ pub enum Backing {
 /// Animation playback clock anchor and optional handle to trim a streamed decoder when evicted.
 struct AnimTrack {
     start: f64,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     stream: Option<(u64, std::sync::Weak<crate::animated::StreamMotion>)>,
 }
 
@@ -79,13 +80,13 @@ impl AnimTrack {
     fn new(start: f64, _motion: &crate::animated::Motion) -> Self {
         Self {
             start,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             stream: _motion.stream_id().zip(_motion.stream_weak()),
         }
     }
 
     fn trim(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if let Some((_, stream)) = &self.stream
             && let Some(stream) = stream.upgrade()
         {
@@ -365,54 +366,39 @@ impl ImageAtlas {
             { self.copies += 1; }
             let partial = dirty_rects.filter(|_| level == 0 && shown == 0 && prev_gen != 0);
             let page = &mut self.pages[slot.page];
+            let slot_rect = [slot.x, slot.y, slot.w, slot.h];
             if !page.data.is_empty() {
                 if let Some(rects) = partial {
-                    for r in rects {
-                        page.copy_subrect_cpu(slot.x, slot.y, w, r, bytes, &mut on_copy_row);
-                    }
+                    for r in rects { page.copy_subrect_cpu(slot_rect, r, bytes, &mut on_copy_row); }
                 } else {
-                    page.copy_subrect_cpu(slot.x, slot.y, w, [0, 0, w, h], bytes, &mut on_copy_row);
+                    page.copy_subrect_cpu(slot_rect, [0, 0, w, h], bytes, &mut on_copy_row);
                 }
             } else if let Some(rects) = partial {
                 for r in rects {
                     let [rx, ry, rw, rh] = r;
                     let patch = crate::pixels::extract_subrect(bytes, w, r);
                     page.queue_pending(crate::shelf::PendingWrite {
-                        x: slot.x + rx,
-                        y: slot.y + ry,
-                        w: rw,
-                        h: rh,
-                        slot_x: slot.x,
-                        slot_y: slot.y,
-                        slot_w: slot.w,
-                        level: 0,
-                        frame: 0,
-                        data: crate::shelf::PendingData::Patch(patch),
+                        x: slot.x + rx, y: slot.y + ry, w: rw, h: rh,
+                        slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
+                        level: 0, frame: 0, data: crate::shelf::PendingData::Patch(patch),
                     });
                     page.mark_dirty_rows(slot.y + ry, slot.y + ry + rh);
                 }
             } else {
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                 let pending_data = match stream_frame {
                     Some(mips) => crate::shelf::PendingData::StreamFrame(mips),
                     None => crate::shelf::PendingData::Frame(data),
                 };
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
                 let pending_data = {
                     let _ = stream_frame;
                     crate::shelf::PendingData::Frame(data)
                 };
                 page.queue_pending(crate::shelf::PendingWrite {
-                    x: slot.x,
-                    y: slot.y,
-                    w,
-                    h,
-                    slot_x: slot.x,
-                    slot_y: slot.y,
-                    slot_w: slot.w,
-                    level,
-                    frame: shown,
-                    data: pending_data,
+                    x: slot.x, y: slot.y, w, h,
+                    slot_x: slot.x, slot_y: slot.y, slot_w: slot.w, slot_h: slot.h,
+                    level, frame: shown, data: pending_data,
                 });
                 page.mark_dirty_rows(slot.y, slot.y + h);
             }
@@ -633,16 +619,16 @@ impl ImageAtlas {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
         let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let live_streams: HashSet<u64> = self.starts.iter()
             .filter(|(id, _)| held.contains(id))
             .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
             .collect();
         self.starts.retain(|id, track| {
             let keep = held.contains(id);
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             let shared = track.stream.as_ref().is_some_and(|(sid, _)| live_streams.contains(sid));
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             let shared = false;
             if !keep && !shared { track.trim(); }
             keep

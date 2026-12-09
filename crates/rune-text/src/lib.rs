@@ -30,6 +30,7 @@ pub mod fonts;
 pub mod icon;
 mod layout;
 mod measure;
+mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
@@ -40,9 +41,14 @@ mod raster;
 #[doc(hidden)]
 pub mod segmenter;
 mod system;
+mod whitespace;
 
 pub use atlas::ATLAS_SIZE;
 pub use atlas::Atlas;
+#[doc(hidden)]
+pub use atlas::AtlasBacking;
+pub use atlas::AtlasCpuResidency;
+pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
 #[doc(hidden)]
@@ -77,6 +83,8 @@ pub use fonts::collate::compare_names;
 pub use fonts::face_weights;
 pub use fonts::face_weights::FaceWeights;
 pub use fonts::face_weights::set_face_weights;
+#[doc(hidden)]
+pub use fonts::fallback::is_keyboard_symbol;
 pub use fonts::fallback::is_pictographic;
 #[doc(hidden)]
 pub use fonts::families::choose_emoji_family;
@@ -104,13 +112,28 @@ pub use fonts::script_fonts::clear_script_fonts;
 pub use fonts::script_fonts::parse_script_families;
 pub use fonts::script_fonts::set_script_fonts;
 pub use fonts::system_fonts::InstalledFamily;
+pub use fonts::system_fonts::family_coverage;
+pub use fonts::system_fonts::family_maps;
 pub use fonts::system_fonts::installed_families;
 pub use fonts::system_fonts::prewarm_system_fonts;
 pub use fonts::system_fonts::set_system_fonts;
 pub use fonts::system_fonts::system_fonts_enabled;
+pub use icon::DynamicIconCache;
+pub use icon::DynamicIconError;
+pub use icon::DynamicIconId;
+pub use icon::DynamicIconLimits;
 #[doc(hidden)]
 pub use icon::Facing;
 pub use icon::Icon;
+#[doc(hidden)]
+pub use icon::IconCacheKey;
+pub use icon::IconSource;
+pub use icon::OwnedIcon;
+pub use icon::SanitizedSvg;
+pub use icon::SvgDiagnostic;
+pub use icon::SvgDiagnosticKind;
+pub use icon::SvgLimits;
+pub use icon::admit_icon_svg;
 #[doc(hidden)]
 pub use icon::anim::AnimState;
 #[doc(hidden)]
@@ -122,6 +145,8 @@ pub use icon::color::IconKind;
 pub use icon::icon_coverage;
 pub use icon::icon_coverage_placed;
 pub use icon::icon_coverage_scaled;
+pub use icon::icon_coverage_source;
+pub use icon::sanitize_svg;
 pub use icon::set_icon_swap;
 pub use icon::set_icon_swap_size;
 #[doc(hidden)]
@@ -154,6 +179,8 @@ pub use layout::cursor::space_ahead;
 #[doc(hidden)]
 pub use layout::cursor::visual_step;
 pub use layout::decorations::Deco;
+#[doc(hidden)]
+pub use layout::decorations::DecoPattern;
 #[doc(hidden)]
 pub use layout::decorations::PaintedDeco;
 pub use layout::decorations::SPAN_RADIUS;
@@ -248,6 +275,9 @@ pub use layout::span::SpanBox;
 pub use layout::span::SpanBoxRun;
 pub use layout::span::SpanFamily;
 pub use layout::span::SpanStyle;
+pub use layout::span::DecorationLine;
+pub use layout::span::DecorationStyle;
+pub use layout::span::TextDecoration;
 pub use layout::span::TextHighlight;
 #[doc(hidden)]
 pub use layout::span::flatten_spans;
@@ -283,7 +313,7 @@ pub use measure::font_epoch;
 pub use measure::ink;
 #[doc(hidden)]
 pub use measure::lend;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[doc(hidden)]
 pub use measure::line_starts;
 pub use measure::measure;
@@ -299,6 +329,19 @@ pub use measure::measure_with;
 pub use measure::primary_extents;
 pub use measure::with_families;
 pub use measure::with_fonts;
+pub use measurer::CaretSide;
+pub use measurer::CaretStop;
+#[doc(hidden)]
+pub use measurer::CustomTextLayout;
+pub use measurer::LineEnd;
+pub use measurer::MeasuredLine;
+pub use measurer::MeasuredText;
+pub use measurer::PlainAlign;
+pub use measurer::PlainWrap;
+pub use measurer::TextMeasureRequest;
+pub use measurer::TextMeasurer;
+pub use measurer::TextWidth;
+pub use measurer::VisualCluster;
 pub use outline::Outline;
 #[doc(hidden)]
 pub use paragraphs::AsciiLine;
@@ -344,17 +387,20 @@ pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;
 pub use rune_motion::PlaybackClock;
 pub use rune_motion::PlaybackSample;
+pub use system::FontConfig;
+pub use whitespace::collapse_whitespace;
+pub use whitespace::collapse_whitespace_owned;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
 use atlas::{MAX_OVERFLOW_PAGES, MAX_STEADY_PAGES};
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
-#[cfg(all(target_arch = "wasm32", feature = "embedded-fonts"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
 use fonts::default_fonts;
 use fonts::default_fonts::DEFAULT_FONTS;
 use fonts::hidden_axes::hidden_axes;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use fonts::platform_face;
 #[cfg(test)]
 use fonts::fallback::Route;
@@ -457,6 +503,7 @@ pub struct TextSystem {
     system_faces: system_weight::Faces,
     /// Localized and alternate family-name aliases mapping into `font_cx.collection`.
     family_aliases: fonts::aliases::FamilyAliases,
+    family_stacks: layout::shape_styles::FamilyStackCache,
     /// Installed families looked up by name (`load_installed`), lowercase.
     installed: std::collections::HashSet<String>,
     /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
@@ -476,6 +523,7 @@ pub struct TextSystem {
     color_epoch: u64,
     color_bytes: usize,
     color_gauge: procwatch::Lease,
+    fonts_gauge: procwatch::Lease,
     /// Colour glyphs placed so far, painted or from the mask cache: with the atlas's count, a
     /// change the cache's next write must carry.
     color_placed: u64,
@@ -485,6 +533,7 @@ pub struct TextSystem {
     color_replays: u64,
     color_icons: ColorIcons,
     animated_icons: AnimatedIcons,
+    dynamic_icons: DynamicIconCache,
     /// Layouts shaped, a running count (shaping work counter for perf gates).
     pub shaped: u32,
     /// Layouts re-broken at a new width from an earlier shaping, a running count.
@@ -526,8 +575,20 @@ pub struct TextSystem {
     paths: outline::Paths,
     /// What each face (font, index) is, for drawing it from outlines.
     face_kinds: FxHashMap<(u64, u32), windfoil::FaceKind>,
+    /// Variation coordinates (`(font_id, face_index, coords_key) -> coords`) recorded for outlined
+    /// glyphs so rare CPU readers can re-extract a single glyph on demand after `OutlineBacking::Gpu`
+    /// drops CPU texels without cross-face hash aliasing.
+    outline_coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
     /// Masks kept across launches (`mask_cache`).
     masks: mask_cache::Masks,
+    /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
+    pub(crate) instance_id: u64,
+    /// When `true` (`TextSystem::with_config`), never reads or mutates global font/measurement state.
+    isolated: bool,
+    /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
+    system_fonts: Option<bool>,
+    /// Optional pluggable host text measurer (`None` on the default Parley path).
+    measurer: Option<Rc<dyn TextMeasurer>>,
 }
 
 

@@ -108,7 +108,7 @@ fn stale_cache_retains_over_three_mib_across_commits_and_trims_on_rest() {
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(440);
     // 120 entries * (451 * 64 + 2048) = 3,709,440 B (~3.54 MiB): exceeds the former 3 MiB cap
-    // while fitting comfortably inside the 4 MiB STALE_BYTES budget.
+    // while fitting comfortably inside the 8 MiB STALE_BYTES budget.
     let entries: Vec<String> = (0..120).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
@@ -292,11 +292,11 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 4 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 1 << 20);
-    assert_eq!(STALE_ELISION_BYTES, 512 << 10);
-    assert_eq!(STALE_RUN_BYTES, 512 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 6 << 20);
+    assert_eq!(STALE_BYTES, 8 << 20);
+    assert_eq!(STALE_PARAGRAPH_BYTES, 2 << 20);
+    assert_eq!(STALE_ELISION_BYTES, 1 << 20);
+    assert_eq!(STALE_RUN_BYTES, 1 << 20);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 12 << 20);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -404,4 +404,219 @@ fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
     if procwatch::gauges_enabled() {
         assert!(super::LAYOUTS_GAUGE.get() >= after_rest as i64);
     }
+}
+
+#[test]
+fn family_stack_cache_reuses_across_misses_and_invalidates_on_change() {
+    use rune_core::tok::Family;
+
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    let _ = text.layout_rich("cold sans one", &[], style, 1.0, None);
+    let after_first = text.family_stacks.builds;
+    assert_eq!(after_first, 1);
+
+    // Distinct texts with the same family reuse the cached stack without rebuilding.
+    let _ = text.layout_rich("cold sans two", &[], style, 1.0, None);
+    let _ = text.layout_rich("cold sans three", &[], style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, after_first);
+
+    // First mono miss builds the mono stack once; subsequent mono misses reuse it.
+    let mono_style = style.family(Family::Mono);
+    let _ = text.layout_rich("cold mono one", &[], mono_style, 1.0, None);
+    let after_mono = text.family_stacks.builds;
+    assert_eq!(after_mono, after_first + 1);
+    let _ = text.layout_rich("cold mono two", &[], mono_style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, after_mono);
+
+    // Mutating symbol_families invalidates and rebuilds on the next miss.
+    text.symbol_families.push("TestSymbolFallback");
+    let _ = text.layout_rich("cold sans four", &[], style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, after_mono + 1);
+
+    // rest() drops cached stacks so idle rest holds zero extra bytes.
+    let before_rest = text.family_stacks.builds;
+    text.rest();
+    let _ = text.layout_rich("cold sans five", &[], style, 1.0, None);
+    assert_eq!(text.family_stacks.builds, before_rest + 1);
+}
+
+#[test]
+fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_slots() {
+    static ANIM_ICON: crate::Icon = crate::Icon {
+        name: "test-spin",
+        view: 24.0,
+        body: r#"<rect x="4" y="4" width="16" height="16"><animate attributeName="opacity" values="0.2;1;0.2" dur="1s" repeatCount="indefinite"/></rect>"#,
+    };
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+    assert_eq!(text.glyph_cache.gauge_bytes(), 0);
+    assert_eq!(text.tabular.gauge_bytes(), 0);
+    assert_eq!(text.color_icons.gauge_bytes(), 0);
+    assert_eq!(text.animated_icons.gauge_bytes(), 0);
+
+    let layout = text.layout_rich("cached glyph replay", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band_cached(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(text.glyph_cache.gauge_bytes() > 0);
+    if procwatch::gauges_enabled() {
+        assert!(super::CACHES_GAUGE.get() >= text.glyph_cache.gauge_bytes() as i64);
+    }
+
+    // Place an animated icon slot and verify rest() trims it once unused on the next frame.
+    let _ = text.icon_kind(&ANIM_ICON);
+    let _ = text.animated_icon_quad(&ANIM_ICON, (24, 24.0), [0.0, 0.0], crate::Facing::Upright, 0.0, 0.0, 1);
+    assert_eq!(text.animated_icons.slot_count(), 1);
+    let anim_before = text.animated_icons.gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(anim_before > 0);
+    }
+
+    // Active (used) slot survives soft trim_unused() (trim(true)).
+    text.trim_unused();
+    assert_eq!(text.animated_icons.slot_count(), 1, "trim(true) retains active used slot");
+
+    text.begin_frame();
+    text.rest();
+    assert_eq!(text.animated_icons.slot_count(), 0, "rest() drops unused animated icon slots");
+    if procwatch::gauges_enabled() {
+        assert!(text.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
+    }
+    assert!(text.has_animated_icons(), "compiled plan stays cached for IconKind classification");
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::FontSmoothing::DirectWrite);
+    text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
+    let style = TextStyle::new(16.0, 400.0);
+    let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
+    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref drops on rest.
+    let font_blob = layout
+        .lines()
+        .flat_map(|line| line.items())
+        .find_map(|item| match item {
+            parley::PositionedLayoutItem::GlyphRun(run) => Some(run.run().font().data.clone()),
+            _ => None,
+        })
+        .expect("layout has a glyph run");
+    let baseline_refs = font_blob.strong_count();
+
+    let mut quads = Vec::new();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+
+    let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
+    let initial_files = text.windows.direct_write_loader_file_count();
+    assert!(initial_faces > 0 && initial_sources > 0 && initial_files > 0);
+    assert!(
+        font_blob.strong_count() > baseline_refs,
+        "DirectWrite loader holds an Owner reference to the font blob while active",
+    );
+
+    // Soft trim_unused() keeps active COM handles and loader warm during sustained drawing.
+    text.trim_unused();
+    assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+    assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+
+    // Across 3 rest -> redraw cycles, retiring the loader drops GetFileCount() to 0 and releases
+    // DirectWrite's Owner blob references without leaking across cycles.
+    for cycle in 0..3 {
+        text.rest();
+        assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
+        assert_eq!(text.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
+        assert_eq!(
+            font_blob.strong_count(),
+            baseline_refs,
+            "cycle {cycle}: DirectWrite Owner blob reference must drop on rest",
+        );
+
+        text.release_masks();
+        quads.clear();
+        text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+        assert!(!quads.is_empty());
+        assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+        assert_eq!(
+            text.windows.direct_write_loader_file_count(),
+            initial_files,
+            "cycle {cycle}: GetFileCount() must not grow across rest -> redraw cycles",
+        );
+        assert!(font_blob.strong_count() > baseline_refs);
+    }
+
+    text.rest();
+    assert_eq!(text.windows.direct_write_loader_file_count(), 0);
+    assert_eq!(font_blob.strong_count(), baseline_refs);
+}
+
+#[test]
+fn touch_kept_layouts_preserves_held_entries_across_end_commit_and_rest() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: keep one layout Rc alive (simulating a memo-reused mounted node) and drop 40 others.
+    let kept = text.layout_rich("Mounted memoized paragraph that skips layout_text on sibling ticks", &[], style, 1.0, Some(300.0));
+    let kept_ptr = std::rc::Rc::as_ptr(&kept);
+    for i in 0..40 {
+        drop(text.layout_rich(&format!("Transient sibling paragraph {i}"), &[], style, 1.0, Some(300.0)));
+    }
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 41);
+
+    // Commit 1: sibling updates without re-entering layout_text for `kept`, then touch_kept_layouts runs.
+    drop(text.layout_rich("Streaming token 1", &[], style, 1.0, Some(300.0)));
+    text.touch_kept_layouts();
+    text.end_commit();
+
+    // Idle rest() keeps `kept` and commit 1's layout while evicting the 40 unheld commit-0 layouts.
+    text.rest();
+    assert_eq!(text.cached_layout_count(), 2, "rest keeps held touched layout and last-commit layout");
+    assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+    // Dropping the mounted node's Rc before resizing lets commit 2 re-break `kept` in place with 0 reshapes.
+    let shaped_before = text.shaped;
+    drop(kept);
+    let resized = text.layout_rich("Mounted memoized paragraph that skips layout_text on sibling ticks", &[], style, 1.0, Some(120.0));
+    assert_eq!(text.shaped, shaped_before, "post-rest resize must re-break in place without reshaping");
+    assert_eq!(std::rc::Rc::as_ptr(&resized), kept_ptr, "post-rest resize must reuse the same Rc allocation");
+    assert!(resized.len() > 1);
+}
+
+#[test]
+fn fonts_gauge_reports_heap_metadata_without_double_counting_shared_collections() {
+    assert_eq!(crate::fonts::FONTS_GAUGE.name(), "rune.text.fonts");
+    assert_eq!(crate::fonts::FONTS_GAUGE.kind(), procwatch::GaugeKind::Heap);
+
+    let mut isolated = TextSystem::with_config(
+        crate::FontConfig::new()
+            .families("Inter", "Inter")
+            .system_fonts(false),
+    );
+    let initial = isolated.fonts_gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(initial > 0, "isolated TextSystem must report bundled collection metadata on rune.text.fonts");
+        assert!(crate::fonts::FONTS_GAUGE.get() >= initial as i64);
+    }
+
+    // Adding a custom font increases metadata bytes cleanly without counting raw font file bytes.
+    const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+    let added = isolated.add_font_bytes(PLEX.to_vec());
+    assert!(!added.is_empty());
+    let after_add = isolated.fonts_gauge_bytes();
+    if procwatch::gauges_enabled() {
+        assert!(after_add > initial, "adding a font must grow rune.text.fonts metadata");
+        assert!(after_add - initial < PLEX.len(), "gauge must count metadata only, not raw font bytes");
+    }
+
+    // Two windows sharing one SharedDefaultFonts must not double-count the shared Collection.
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let w1 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let w2 = TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    if procwatch::gauges_enabled() {
+        assert!(w1.fonts_gauge_bytes() < initial, "shared collection must be leased once, not per window");
+        assert!(w2.fonts_gauge_bytes() < initial, "second shared window must not double-count collection");
+    }
+    drop((w1, w2, isolated));
 }

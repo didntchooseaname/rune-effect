@@ -17,14 +17,14 @@ use jni_sys::{
 
 use crate::platform::android::bridge::{self, jni_clear_exception, jni_guard, jni_method};
 use crate::platform::android::ime_window::{ImeEdit, ImeWindow};
-use crate::platform::android::input::{self, TextInputAction};
+use crate::platform::android::input::{self, MappedKey, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{a11y, document, haptics, links, logcat, presence_jni, selection_jni};
-use crate::{Key, KeyEvent};
+use crate::Key;
 
-use super::emit::dispatch;
+use super::emit::{dispatch, dispatch_with_target};
 use super::selection::step_selection;
 use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge};
 
@@ -54,7 +54,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)V", native_surface_created as *const () as *mut c_void),
             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
-            jni_method(c"nativeFrame", c"()V", native_frame as *const () as *mut c_void),
+            jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
             jni_method(c"nativeDarkMode", c"(Z)V", native_dark_mode as *const () as *mut c_void),
@@ -64,7 +64,8 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
             jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
-            jni_method(c"nativeTouch", c"(IIIFFJ)V", native_touch as *const () as *mut c_void),
+            jni_method(c"nativeTouch", c"(IIIIIFFFFFFFJ)V", native_touch as *const () as *mut c_void),
+            jni_method(c"nativeTouchControls", c"(Z)V", native_touch_controls as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
@@ -135,6 +136,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
         let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
+        let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
         if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
         if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
@@ -162,6 +164,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             open_document_fd,
             update_selection_ui,
             set_surface_translucent,
+            target_refresh_hz,
         })
     }
 }
@@ -219,13 +222,13 @@ pub(crate) fn query_ime_window<R>(f: impl FnOnce(&ImeWindow) -> R) -> Option<R> 
     })
 }
 
-pub(crate) fn deliver_key_up(env: *mut JNIEnv, event: KeyEvent) -> bool {
+pub(crate) fn deliver_key_up(env: *mut JNIEnv, mapped: MappedKey) -> bool {
     let (consumed, needs_frame) = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return (false, false) };
         if host.state.destroyed { return (false, false) };
-        if matches!(event.key, Key::Media(_)) && !host.stack.media_keys() { return (false, false); }
-        (true, host.stack.key_up(event))
+        if matches!(mapped.event.key, Key::Media(_)) && !host.stack.media_keys() { return (false, false); }
+        (true, host.stack.key_up(mapped))
     });
     if needs_frame { let _ = dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
     consumed
@@ -314,9 +317,13 @@ unsafe extern "system" fn native_surface_destroyed(env: *mut JNIEnv, this: jobje
     })
 }
 
-unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject) {
+unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Frame, ptr::null_mut());
+        let target = crate::platform::android::surface::frame_target_from_lag_nanos(
+            crate::time::now(),
+            lag_nanos,
+        );
+        dispatch_with_target(env, this, Event::Frame, ptr::null_mut(), target);
     })
 }
 
@@ -438,11 +445,46 @@ unsafe extern "system" fn native_back(env: *mut JNIEnv, this: jobject) -> jboole
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn native_touch(
-    env: *mut JNIEnv, this: jobject, action: jint, flags: jint, pointer_id: jint, x_px: jfloat, y_px: jfloat, time_ms: jlong,
+    env: *mut JNIEnv,
+    this: jobject,
+    action: jint,
+    flags: jint,
+    pointer_id: jint,
+    tool_type: jint,
+    button_state: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+    pressure: jfloat,
+    tilt_rad: jfloat,
+    orientation_rad: jfloat,
+    touch_major_px: jfloat,
+    touch_minor_px: jfloat,
+    time_ms: jlong,
 ) {
     jni_guard((), || {
-        let _ = dispatch(env, this, Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms }, ptr::null_mut());
+        let telemetry = crate::platform::android::touch::RawAndroidTouchTelemetry {
+            tool_type,
+            button_state,
+            pressure,
+            tilt_rad,
+            orientation_rad,
+            touch_major_px,
+            touch_minor_px,
+        };
+        let _ = dispatch(
+            env,
+            this,
+            Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry },
+            ptr::null_mut(),
+        );
+    })
+}
+
+unsafe extern "system" fn native_touch_controls(env: *mut JNIEnv, this: jobject, touch: jboolean) {
+    jni_guard((), || {
+        let _ = dispatch(env, this, Event::TouchControlsChanged(touch != JNI_FALSE), ptr::null_mut());
     })
 }
 

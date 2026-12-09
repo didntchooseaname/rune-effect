@@ -42,11 +42,17 @@ impl Host {
         }
         drop(w.surface.take());
         self.frame_presented.reset();
+        if let Some(p) = self.app.rt_mut().paint.present.as_deref_mut() { p.notify_device_lost(); }
         self.recover_wake.disconnect();
+        let mut lost_epoch = None;
         let old_gpu = self.gpu.take().map(|(gpu, renderer)| {
+            if gpu.is_lost() {
+                lost_epoch = Some(renderer.device_key().as_u64());
+            }
             drop(renderer);
             gpu
         });
+        super::super::gpu_loss::clear_gpu_residency_fields(self.app.rt(), &self.native_handle, lost_epoch);
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
             self.parked_gpu = None;
@@ -56,7 +62,7 @@ impl Host {
         drop(old_gpu);
         {
             let rt = self.app.rt_mut();
-            rt.text.atlas.invalidate();
+            rt.invalidate_text_atlas();
             rt.images.invalidate();
         }
         let features = self.app.compositor_features();
@@ -70,9 +76,10 @@ impl Host {
         let prev = self.win.as_ref().map(|w| (w.config.width, w.config.height));
         let srgb_blend = self.app.rt().srgb_blend();
         let wide_color = self.wide_color;
+        let wide_color_blend = self.wide_color_blend;
         let vsync = self.vsync;
         let prewarm_effects = self.prewarm_effects;
-        let frame_latency = crate::window::frame_latency(self.frame_latency);
+        let frame_latency = crate::window::window_frame_latency(self.frame_latency, &window);
         let frame_callback_paced = self.wayland;
         let client_frame = self.client_frame(&window);
         let make_surface = |instance: &wgpu::Instance| {
@@ -83,7 +90,7 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, vsync, frame_latency, prewarm_effects };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, vsync, frame_latency, prewarm_effects };
         let setup_surface = |gpu: &Gpu, surface: &wgpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, (raw_size.width, raw_size.height), max_surface_dim(Some(gpu)));
             let (config, ()) = configure_surface(
@@ -105,30 +112,45 @@ impl Host {
                 setup_surface,
             )
             .map_err(|e| ReattachError::other(format_window_setup_error(e)))?,
-            crate::gpu::fallback::GpuMode::Software => Gpu::for_surface_setup_software(
-                features,
-                make_surface,
-                setup_surface,
-            )
-            .map_err(|e| ReattachError {
-                no_software: e.kind == crate::gpu::fallback::Failure::SurfaceUnsupported,
-                message: format_window_setup_error(e),
-            })?,
+            crate::gpu::fallback::GpuMode::Software => {
+                #[cfg(target_os = "windows")]
+                let software = if visual.is_none()
+                    && !transparent
+                    && handover::should_prefer_warp_hwnd_handover(
+                        Gpu::env_fallback_policy(),
+                        wgpu::Dx12SwapchainKind::from_env(),
+                    )
+                {
+                    Gpu::for_surface_setup_software_on(
+                        Gpu::wgpu_dx12_hwnd_instance(),
+                        features,
+                        make_surface,
+                        setup_surface,
+                    )
+                } else {
+                    Gpu::for_surface_setup_software(features, make_surface, setup_surface)
+                };
+                #[cfg(not(target_os = "windows"))]
+                let software = Gpu::for_surface_setup_software(features, make_surface, setup_surface);
+                software.map_err(|e| ReattachError {
+                    no_software: e.kind == crate::gpu::fallback::Failure::SurfaceUnsupported,
+                    message: format_window_setup_error(e),
+                })?
+            }
         };
         self.meter.configured();
         let gpu = Arc::new(gpu);
         // A surface that fell back to opaque draws an opaque window, as the first one did.
         self.app.rt_mut().transparent = transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
-        let wide_active = is_wide_color_config(&config);
-        if wide_active {
-            self.app.rt_mut().set_srgb_blend(false);
+        let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
+        if effective_srgb_blend != srgb_blend {
+            self.app.rt_mut().set_srgb_blend(effective_srgb_blend);
         }
-        let effective_srgb_blend = if wide_active { false } else { srgb_blend };
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         rebuild_renderer_core(&gpu.device, &mut renderer, target_format, self.app.rt_mut());
         let alpha = alpha_pass(&gpu, transparent, &config, target_format);
         #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
+        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, crate::window::wide_color_space_of(&config), self.resize_anchor);
         // The new surface reports presents where the old one did, to the log the window kept
         // (`try_create`): the shadow built on that log keeps re-sampling.
         #[cfg(target_os = "macos")]
@@ -138,6 +160,8 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return Err(ReattachError::other("the window closed while it made a new surface")) };
         w.surface = Some(surface);
         w.config = config;
+        #[cfg(x11)]
+        w.clear_pending_surface_resize();
         w.surface_ok = true;
         w.alpha = alpha;
         w.damage.reset();
@@ -156,6 +180,7 @@ impl Host {
         {
             w.native.present = present;
             w.native.prime.stop();
+            w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady;
             w.reset_launch_display();
             w.reset_present_drain();
             w.native.copy_src.reset();

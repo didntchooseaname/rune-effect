@@ -6,7 +6,7 @@ use rune::{Anim, Color, El, Icon, TextStyle};
 
 use super::DiffView;
 use crate::Kit;
-use crate::diff::model::LineKind;
+use crate::diff::LineKind;
 use crate::diff::state::{GAP_H, HEADER_H, LINE_H, NOTE_H};
 use crate::syntax::SyntaxTheme;
 use crate::tokens::palette::tint;
@@ -67,13 +67,20 @@ impl DiffLook {
         let c = &k.c;
         let bg = c.bg_base;
         let dark = k.dark;
-        let tints = |hue: Color, fg: Color| Tints {
-            line: tint(bg, hue, if dark { 0.13 } else { 0.1 }),
-            gutter: tint(bg, hue, if dark { 0.2 } else { 0.17 }),
-            word: tint(bg, hue, if dark { 0.32 } else { 0.27 }),
-            number: tint(c.text_muted, hue, 0.7),
-            bar: hue,
-            count: fg,
+        let high_contrast = k.is_increased_contrast();
+        let floor = k.text_floor();
+        let tints = |hue: Color, fg: Color| {
+            let gutter = k.change_tint(bg, hue, if dark { 0.2 } else { 0.17 });
+            let raw_number = tint(c.text_muted, hue, 0.7);
+            let number = if high_contrast { crate::legible(raw_number, gutter, floor) } else { raw_number };
+            Tints {
+                line: k.change_tint(bg, hue, if dark { 0.13 } else { 0.1 }),
+                gutter,
+                word: k.change_tint(bg, hue, if dark { 0.32 } else { 0.27 }),
+                number,
+                bar: hue,
+                count: fg,
+            }
         };
         let info = c.info.icon;
         DiffLook {
@@ -89,8 +96,8 @@ impl DiffLook {
             gap_bg: tint(bg, info, if dark { 0.1 } else { 0.06 }),
             separator: tint(bg, if dark { c.white } else { Color::BLACK }, if dark { 0.05 } else { 0.02 }),
             empty_bg: tint(bg, c.text_base, if dark { 0.03 } else { 0.025 }),
-            selected: tint(bg, info, if dark { 0.2 } else { 0.14 }),
-            selected_gutter: tint(bg, info, if dark { 0.32 } else { 0.26 }),
+            selected: k.change_tint(bg, info, if dark { 0.2 } else { 0.14 }),
+            selected_gutter: k.change_tint(bg, info, if dark { 0.32 } else { 0.26 }),
             selection: k.selection(),
             accent: info,
             on_accent: c.white,
@@ -275,9 +282,11 @@ pub(super) struct Look {
     pub(super) selection: Color,
     pub(super) accent: Color,
     pub(super) on_accent: Color,
+    pub(super) focus: Color,
     pub(super) triangle_down: &'static Icon,
     pub(super) triangle_right: &'static Icon,
     pub(super) syntax: SyntaxTheme,
+    pub(super) text_floor: f32,
     pub(super) scale: f32,
     /// Changes when anything above does, for memoised rows.
     pub(super) version: u64,
@@ -406,17 +415,21 @@ impl Look {
             selection: colors.selection,
             accent: colors.accent,
             on_accent: colors.on_accent,
+            focus: k.c.border_focus,
             triangle_down: k.glyph.triangle_down,
             triangle_right: k.glyph.triangle_right,
             syntax: spec.syntax_theme.unwrap_or_else(|| SyntaxTheme::from_kit(k)),
+            text_floor: k.text_floor(),
             scale: k.text_scale(),
             version: 0,
         };
         let mut h = std::hash::DefaultHasher::new();
         colors.hash(&mut h);
+        look.focus.hash(&mut h);
         look.font.hash(&mut h);
         look.adv.to_bits().hash(&mut h);
         look.syntax.hash(&mut h);
+        look.text_floor.to_bits().hash(&mut h);
         look.scale.to_bits().hash(&mut h);
         crate::tokens::kit::hash_anim_pair(look.hover_motion, &mut h);
         look.version = h.finish();

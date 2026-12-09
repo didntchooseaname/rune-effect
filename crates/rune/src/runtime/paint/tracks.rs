@@ -108,7 +108,7 @@ pub(in crate::runtime) fn prev_node<'a>(old_nodes: &'a [Node], nodes: &'a [Node]
 
 /// The colour a node's text or icon draws in.
 pub(in crate::runtime) fn text_color(n: &Node) -> Option<Color> {
-    n.text.as_ref().map(|t| t.color).or(n.vis.icon.map(|(_, c)| c))
+    n.text().map(|t| t.color).or_else(|| n.vis.icon.as_ref().map(|(_, c)| *c))
 }
 
 /// Text or icon colour `c` as it paints while its hover group is `group` hovered (0 to 1):
@@ -193,8 +193,8 @@ impl LiveColors {
         if self.fill { new.vis.fill = old.vis.fill; }
         if self.border { new.vis.set_border_color(old.vis.border()); }
         if self.text && let Some(c) = text_color(old) {
-            if let Some(spec) = &mut new.text { if spec.color != c { spec.color = c; } }
-            else if new.vis.icon.is_some_and(|(_, ic)| ic != c) && let Some((_, ic)) = &mut new.vis.cold_mut().icon { *ic = c; }
+            if let Some(spec) = new.text_mut() { if spec.color != c { spec.color = c; } }
+            else if new.vis.icon.as_ref().is_some_and(|(_, ic)| *ic != c) && let Some((_, ic)) = &mut new.vis.cold_mut().icon { *ic = c; }
         }
         if self.shadow && let Some(c) = old.vis.shadows.first().map(|s| s.color)
             && new.vis.shadows.first().is_some_and(|s| s.color != c)
@@ -355,22 +355,25 @@ pub(in crate::runtime) fn unchanged_node_resting(
     let n = &nodes[i];
     let plain_cold = |nd: &Node| {
         nd.cold.get().is_none_or(|c| {
-            c.matched.is_none()
-                && c.matched_motion.is_none()
-                && c.looping.is_none()
-                && c.loop_times.is_none()
-                && c.live.is_empty()
-                && c.transition.is_none()
-                && c.transition_motion.is_none()
-                && c.frame_motion.is_none()
-                && c.opacity_motion.is_none()
+            c.transition.is_none()
+                && c.rare.get().is_none_or(|r| {
+                    r.matched.is_none()
+                        && r.matched_motion.is_none()
+                        && r.looping.is_none()
+                        && r.loop_times.is_none()
+                        && r.live.is_empty()
+                        && r.transition_motion.is_none()
+                        && r.transition_opacity_motion.is_none()
+                        && r.frame_motion.is_none()
+                        && r.opacity_motion.is_none()
+                })
         })
     };
     n.local == o.local
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
-        && n.parent.map(|p| nodes[p].id) == o.parent.map(|p| tree.nodes[p].id)
+        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.nodes[p].id)
         && plain_cold(n)
         && plain_cold(o)
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))
@@ -378,12 +381,12 @@ pub(in crate::runtime) fn unchanged_node_resting(
         && !parent_virtual.is_some_and(crate::el::virtual_list::VirtualList::replaced_view)
         && memo_reuse::same_visual(&n.vis, &o.vis)
         && text_color(n) == text_color(o)
-        && n.text.as_ref().is_none_or(|t| {
-            t.reveal < 0.0 || motion.reveal_caught_up(n.id, t.content.len())
+        && n.text().is_none_or(|t| {
+            t.reveal < 0.0 || motion.reveal_caught_up(n.id, t.display_str(n.input.as_deref()).len())
         })
         && scene.is_resting_at(n.id, scene_rect)
         && (motion.stacks.is_empty()
-            || n.parent.is_none_or(|p| nodes[p].growth.is_none())
+            || n.parent().is_none_or(|p| nodes[p].growth.is_none())
             || reorder_jump() == 0.0)
 }
 

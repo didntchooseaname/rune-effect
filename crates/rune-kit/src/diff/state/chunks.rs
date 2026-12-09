@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use super::layout::Chunk;
-use crate::diff::model::Side;
+use crate::diff::Side;
 
 /// File, side and chunk index.
 pub(super) type ChunkKey = (u32, Side, u32);
@@ -62,6 +62,18 @@ impl ChunkCache {
                 self.bytes -= old.bytes();
             }
         }
+        self.gauge.set(self.bytes);
+    }
+
+    pub(super) fn remove_file_side(&mut self, file: u32, side: Side) {
+        self.map.retain(|k, chunk| {
+            let keep = !(k.0 == file && k.1 == side);
+            if !keep {
+                self.bytes -= chunk.bytes();
+            }
+            keep
+        });
+        self.order.retain(|k| !(k.0 == file && k.1 == side));
         self.gauge.set(self.bytes);
     }
 

@@ -15,16 +15,18 @@ mod radar;
 /// every 1.8 s, leaving a fading trail, with the centre dot steady at 0.64. Unlit dots rest at
 /// 0.2. Every spinner shares the wall clock's phase, so all of them on screen sweep together, and
 /// under reduced motion each dot holds the pose a fifth of the way into its loop, as Desktop's
-/// do. 18 points by default, at the kit's text scale; Desktop's `ActivityRing` is 14 and its session progress indicator 16,
-/// both in `icon_muted`.
+/// do. Paced at 30 fps by default (`Spinner::fps` overrides it, including `Cycle::DISPLAY_RATE`
+/// for full display-rate sampling). 18 points by default, at the kit's text scale; Desktop's
+/// `ActivityRing` is 14 and its session progress indicator 16, both in `icon_muted`.
 pub struct Spinner {
     size: Option<f32>,
     color: Option<Color>,
+    fps: f32,
 }
 
 impl Spinner {
     pub fn new() -> Spinner {
-        Spinner { size: None, color: None }
+        Spinner { size: None, color: None, fps: radar::DEFAULT_FPS }
     }
     pub fn size(mut self, s: f32) -> Self {
         self.size = Some(s);
@@ -33,6 +35,14 @@ impl Spinner {
     /// The dots' ink (CSS `currentColor`); `std_text` by default.
     pub fn color(mut self, c: Color) -> Self {
         self.color = Some(c);
+        self
+    }
+    /// Sample rate in Hz for the radar sweep (`30.0` Hz by default). Follows
+    /// [`rune_motion::AnimRate::from_fps`]: positive finite values clamp to `>= 1.0` Hz and wake
+    /// on their own timer; `Cycle::DISPLAY_RATE` (`0.0`), non-positive, or non-finite values
+    /// sample on every display frame.
+    pub fn fps(mut self, fps: f32) -> Self {
+        self.fps = rune_motion::AnimRate::from_fps(fps).fps();
         self
     }
     pub fn build(self, k: &Kit) -> El {
@@ -48,7 +58,7 @@ impl Spinner {
             let side = d.size * u;
             let dot = el().key(format!("d{i}")).absolute(d.x * u, d.y * u).size(side, side).radius(side * 0.24).fill(ink).a11y_hidden();
             e = e.child(match d.cycle {
-                Some(c) => dot.cycle(c),
+                Some(c) => dot.cycle(Cycle { fps: self.fps, ..c }),
                 None => dot.opacity(d.still),
             });
         }
@@ -77,8 +87,10 @@ static ARC: Icon = Icon {
 const LOADER_DEFAULT_PERIOD: f64 = 0.9;
 
 /// The v2 loader, for loading that isn't AI activity (`Loader`): a 2-unit ring at 0.2 with a
-/// third of it, round-capped from 12 o'clock, turning once every 900 ms by default; it stops at
-/// 12 o'clock under reduced motion. 16 points by default, at the kit's text scale, in `icon_muted`.
+/// third of it, round-capped from 12 o'clock, turning once every 900 ms at 30 fps by default
+/// (`Loader::fps` overrides it, including `Cycle::DISPLAY_RATE` for full display-rate sampling);
+/// it stops at 12 o'clock under reduced motion. 16 points by default, at the kit's text scale, in
+/// `icon_muted`.
 pub struct Loader {
     size: Option<f32>,
     color: Option<Color>,
@@ -93,7 +105,7 @@ impl Loader {
             size: None,
             color: None,
             period: LOADER_DEFAULT_PERIOD,
-            fps: Cycle::DISPLAY_RATE,
+            fps: rune_motion::AnimRate::DEFAULT_ICON_FPS,
             paused: false,
         }
     }
@@ -106,12 +118,13 @@ impl Loader {
         self.color = Some(c);
         self
     }
-    /// Sample rate in Hz for the rotating arc (`Cycle::DISPLAY_RATE` / full display rate by
-    /// default). Forwarded to [`rune_motion::LoopSpec::fps`]: positive finite values clamp to
-    /// `>= 1.0` Hz and wake on their own timer; `0.0`, non-positive, or non-finite values
-    /// return to display-rate sampling.
+    /// Sample rate in Hz for the rotating arc (`30.0` Hz by default, matching
+    /// [`rune_motion::AnimRate::DEFAULT_ICON_FPS`]). Follows
+    /// [`rune_motion::AnimRate::from_fps`]: positive finite values clamp to `>= 1.0` Hz and wake
+    /// on their own timer; `Cycle::DISPLAY_RATE` (`0.0`), non-positive, or non-finite values
+    /// sample on every display frame.
     pub fn fps(mut self, fps: f32) -> Self {
-        self.fps = fps;
+        self.fps = rune_motion::AnimRate::from_fps(fps).fps();
         self
     }
     /// Full-turn period in seconds (`0.9` s by default). Non-positive or non-finite values fall
@@ -351,7 +364,7 @@ const SKELETON_PULSE: Cycle = Cycle {
     phase: 0.0,
     stops: SKELETON_PULSE_STOPS,
     still: 1.0,
-    fps: Cycle::DISPLAY_RATE,
+    fps: rune_motion::AnimRate::DEFAULT_ICON_FPS,
 };
 
 const SKELETON_DEFAULT_HEIGHT: f32 = 14.0;
@@ -365,16 +378,18 @@ fn non_neg(v: f32) -> f32 {
 /// A pulsing loading placeholder for blocks, circles and multi-line text (`Skeleton`).
 ///
 /// Fills with `k.c.surface_base` at `k.radius.sm` by default and pulses on a shared wall-clock
-/// opacity [`Cycle`] (1.0 → 0.5 → 1.0 over 2 s at [`Cycle::DISPLAY_RATE`]), so every skeleton on
-/// screen stays in phase and rides the runtime's loop-only step without repainting. Offscreen
-/// placeholders cost no frames, reduced motion holds opacity `1.0`, and every bar is hidden from
-/// assistive technology (`.a11y_hidden()`).
+/// opacity [`Cycle`] (1.0 → 0.5 → 1.0 over 2 s at 30 fps by default; [`Self::fps`] overrides it,
+/// including [`Cycle::DISPLAY_RATE`]), so every skeleton on screen stays in phase and rides the
+/// runtime's loop-only step without repainting. Offscreen placeholders cost no frames, reduced
+/// motion holds opacity `1.0`, and every bar is hidden from assistive technology
+/// (`.a11y_hidden()`).
 pub struct Skeleton {
     width: Option<f32>,
     height: f32,
     radius: Option<f32>,
     color: Option<Color>,
     lines: Option<usize>,
+    fps: f32,
 }
 
 impl Skeleton {
@@ -385,6 +400,7 @@ impl Skeleton {
             radius: None,
             color: None,
             lines: None,
+            fps: rune_motion::AnimRate::DEFAULT_ICON_FPS,
         }
     }
 
@@ -436,12 +452,22 @@ impl Skeleton {
         self
     }
 
+    /// Sample rate in Hz for the opacity pulse (`30.0` Hz by default). Follows
+    /// [`rune_motion::AnimRate::from_fps`]: positive finite values clamp to `>= 1.0` Hz and wake
+    /// on their own timer; `Cycle::DISPLAY_RATE` (`0.0`), non-positive, or non-finite values
+    /// sample on every display frame.
+    pub fn fps(mut self, fps: f32) -> Self {
+        self.fps = rune_motion::AnimRate::from_fps(fps).fps();
+        self
+    }
+
     pub fn build(self, k: &Kit) -> El {
         let fill = self.color.unwrap_or(k.c.surface_base);
         let radius = self.radius.unwrap_or(k.radius.sm);
+        let cycle = Cycle { fps: self.fps, ..SKELETON_PULSE };
         // Put `.a11y_hidden()` and `.cycle(...)` on every leaf bar so `CyclePaint` records each
         // bar for zero-repaint `loop_step` ticks (containers with children cannot take a cycle).
-        let bar = |base: El| base.h(self.height).radius(radius).fill(fill).a11y_hidden().cycle(SKELETON_PULSE);
+        let bar = |base: El| base.h(self.height).radius(radius).fill(fill).a11y_hidden().cycle(cycle);
 
         match self.lines {
             None => {

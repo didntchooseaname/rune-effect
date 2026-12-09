@@ -6,6 +6,7 @@ mod lock;
 pub mod native_surface;
 pub mod recorder;
 pub mod video;
+pub mod voice;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "video/windows/state.rs"]
 #[allow(dead_code)]
@@ -45,9 +46,11 @@ pub use recorder::RecordFormat;
 pub use recorder::Recorder;
 pub use recorder::RecorderState;
 pub use recorder::Recording;
+pub use video::ByteStream;
 pub use video::MediaInfo;
 pub use video::MediaRequest;
 pub use video::MediaSource;
+pub use video::MediaStream;
 pub use video::Player;
 pub use video::PlayerState;
 pub use video::Thumbnail;
@@ -56,3 +59,12 @@ pub use video::ThumbnailRequest;
 pub use video::Thumbnails;
 pub use video::Video;
 pub use video::probe_media;
+pub use voice::FakeVoice;
+pub use voice::Voice;
+pub use voice::VoiceError;
+pub use voice::VoiceEvent;
+pub use voice::VoiceMic;
+pub use voice::VoicePushError;
+pub use voice::VoiceSpeaker;
+pub use voice::VoiceSpec;
+pub use voice::VoiceState;

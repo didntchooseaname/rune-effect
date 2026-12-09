@@ -126,7 +126,7 @@ fn rebuilding_a_view_runs_the_highlighter_once_per_block() {
         Markdown::new("```py\nx = 1\n```\n\n```go\nvar y = 2\n```")
             .highlight(|lang, code| {
                 RUNS.set(RUNS.get() + 1);
-                crate::syntax::builtin(lang, code)
+                Highlighter::builtin().highlight(lang, code).to_vec()
             })
             .render(&style)
     }
@@ -250,8 +250,7 @@ fn a_stream_drops_the_strings_it_grew_from() {
         doc_cached(&stream[..end]);
     }
     CACHE.with_borrow(|c| {
-        let last = c.peek(stream.as_str(), Dialect::default()).expect("the whole stream is cached");
-        let bytes = 2 * stream.len() + 64 * last.cuts.len() + 128;
+        let bytes = c.expected_bytes(stream.as_str(), Dialect::default()).expect("the whole stream is cached");
         assert_eq!(c.docs.bytes(), held + bytes, "only the newest string of the stream is held");
         for doc in &docs {
             assert!(c.peek(doc.as_str(), Dialect::default()).is_some(), "{doc:?} was evicted");

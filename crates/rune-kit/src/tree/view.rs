@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{Color, El, GrowthSpec, Icon, Key, KeyEvent, PointerPress, ScrollSpec, Span, TextStyle, Tx, TxHandler, col, el, icon, rich, row, text};
 
 use crate::list_nav::allows_list_mods;
 use crate::{Checkbox, Kit, ScrollBarStyle};
@@ -219,7 +219,7 @@ fn leading_slot(leading: El) -> El {
         .key("leading")
         .role("none")
         .center_y()
-        .on_press_tx_any(|tx| tx.live_only())
+        .on_press(TxHandler::any(|tx| tx.live_only()))
         .focusable(false)
         .preserve_focus_on_press(true)
         .child(leading)
@@ -433,14 +433,14 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             // A click selects the row (Shift extends and Cmd toggles, in a multi-select tree);
             // on a folder it also opens or closes it, as a file tree's does.
             let (pick, sel, toggle, get_mut) = (id.clone(), sel.clone(), toggle.clone(), get_mut.clone());
-            e = e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            e = e.on_press(move |s: &mut S, tx: &mut Tx| {
                 let toggled = get_mut(s).meta.click_row(&pick, openable, tx.mods());
                 if let Some(f) = &sel { f(s, &pick, tx); }
                 if let (Some(f), Some(open)) = (&toggle, toggled) { f(s, &pick, open, tx); }
             });
             if !openable && let Some(f) = open.clone() {
                 let target = id.clone();
-                e = e.on_double_press_tx(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
+                e = e.on_double_press(move |s: &mut S, tx: &mut Tx| f(s, &target, tx));
             }
             if let Some(f) = menu.clone() {
                 e = e.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| f(s, &id, p, tx));
@@ -569,6 +569,10 @@ impl TreeCore {
 }
 
 /// A virtualised tree over a [`TreeModel`] in the app's state `S`.
+///
+/// Inside a [`crate::Sidebar`], pass the built tree to [`crate::Sidebar::body`] (or mount it
+/// directly in [`crate::shell::SplitView::sidebar`]) instead of [`crate::Sidebar::child`], whose
+/// outer scroll column collapses the tree's viewport.
 pub struct Tree<S, T> {
     core: TreeCore,
     handlers: TreeHandlers<S, T>,
@@ -735,7 +739,8 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     /// ([`TreeModel::set_right_to_left`]).
     pub fn right_to_left(mut self, on: bool) -> Self { self.core.rtl = on; self }
 
-    /// The tree, filling the height its parent gives it (set one with `.h(..)` or `.grow(..)`).
+    /// The tree, filling the height its parent gives it (set one with `.h(..)`, `.grow(..)`,
+    /// or [`crate::Sidebar::body`]).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
         let (key, count, cursor) = (model.meta.key_str().to_owned(), model.visible_len(), model.cursor().map(str::to_owned));

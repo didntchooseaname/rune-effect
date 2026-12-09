@@ -66,7 +66,7 @@ fn sample_layer(local_bounds: [i32; 4], screen_bounds: [i32; 4], blur: f32, turn
         opacity_bits: f32_bits(1.0),
         blur_bits: f32_bits(blur),
         blend: 0,
-        turn_bits: turn.map(|(a, p)| [f32_bits(a), f32_bits(p[0]), f32_bits(p[1])]),
+        turn_bits: turn.map(|(a, p)| [1, f32_bits(a), f32_bits(p[0]), f32_bits(p[1]), 0, 0, 0, 0, 0, 0]),
         free: turn.is_some(),
         fade: [0; 4],
         hole_bits: [0; 4],
@@ -374,8 +374,9 @@ fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
     let blur_rect = [40.0, 24.0, 60.0, 40.0];
     let swatch_dirty = [[238u32, 38, 36, 36]];
 
-    // Frame 1: seeds retained texture whole despite active disjoint BackdropBlur.
+    // Frames 1..2: prime direct then seed retained texture whole despite active disjoint BackdropBlur.
     let s1 = build(Some((blur_rect, 8.0)), [1.0, 0.0, 0.0, 1.0], false, None);
+    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &s1, Some(&swatch_dirty), clear, size).1, Ok(KeptDraw::Whole));
     let (px1, d1) = render_armed_scene(&gpu, &mut renderer, atlas, &s1, Some(&swatch_dirty), clear, size);
     assert_eq!(d1, Ok(KeptDraw::Whole));
     assert_eq!(px1, render_fresh(&gpu, atlas, &s1, clear, size));
@@ -448,7 +449,7 @@ fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
     };
     let swatch_dirty = [[238u32, 38, 28, 28]];
     let s1 = build(true, [0.9, 0.1, 0.1, 1.0], [1.0, 0.0, 0.0, 1.0]);
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &s1, Some(&swatch_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &s1, Some(&swatch_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
 
     // Strictly disjoint from both A and B stays partial.
     let s2 = build(true, [0.9, 0.1, 0.1, 1.0], [0.0, 0.9, 0.2, 1.0]);
@@ -489,7 +490,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     ];
     let far_dirty = [[238u32, 58, 36, 36]];
     let b1 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 0.2, 1.0, 1.0]);
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
     assert!(!renderer.layers.in_place(), "global Layers::in_place stays false for blurred layer");
     let b2 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 1.0, 0.2, 1.0]);
     let (px_b2, d_b2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size);
@@ -595,10 +596,11 @@ fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_
     let indicator_idx = insts.len() as u32;
     insts.push(rect_inst([260.0, 80.0, 20.0, 20.0], [1.0, 0.0, 0.0, 1.0]));
 
-    // Seed held instances and retained frame with the disjoint indicator rect.
-    renderer.next_instances(1, None);
-    let (_, seed) = render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&[[258, 78, 24, 24]]), clear, size);
-    assert_eq!(seed, Ok(KeptDraw::Whole));
+    // Prime then seed held instances and retained frame with the disjoint indicator rect.
+    for _ in 0..2 {
+        renderer.next_instances(1, None, &insts);
+        assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&[[258, 78, 24, 24]]), clear, size).1, Ok(KeptDraw::Whole));
+    }
 
     // Patch the disjoint indicator via arm_loop -> keeps partial damage and leaves layers untouched.
     insts[indicator_idx as usize].fill = [0.0, 1.0, 0.3, 1.0];
@@ -607,7 +609,7 @@ fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_
     );
     assert!(armed.is_ok(), "disjoint arm_loop should succeed: {armed:?}");
     assert!(renderer.cycle_leaves_layers(), "disjoint indicator must leave layers untouched");
-    renderer.next_instances(1, Some(vec![indicator_idx]));
+    renderer.next_instances(1, Some(vec![indicator_idx]), &insts);
     let (px, drawn) = render_armed_scene(&gpu, &mut renderer, atlas, &insts, None, clear, size);
     assert_eq!(drawn, Ok(KeptDraw::Partial));
     assert_eq!(px, render_fresh(&gpu, atlas, &insts, clear, size));
@@ -749,7 +751,7 @@ fn gpu_partial_damage_rejects_root_backdrop_blur_when_dst_lacks_copy_src() {
         Instance::end_layer(),
         rect_inst([240.0, 40.0, 24.0, 24.0], [1.0, 0.0, 0.0, 1.0]),
     ];
-    for expected in [Ok(KeptDraw::Whole), Ok(KeptDraw::Partial)] {
+    for expected in [Ok(KeptDraw::Whole), Ok(KeptDraw::Whole), Ok(KeptDraw::Partial)] {
         nested[5].fill = if expected == Ok(KeptDraw::Whole) { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] };
         renderer.arm_damage_culled(&gpu.device, &gpu.queue, &nested, &disjoint, clear, size, OFFSCREEN_FORMAT, true);
         renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, &nested, size);
@@ -786,23 +788,25 @@ fn gpu_rejected_arm_loop_fallback_replans_layers_and_clears_loop_units() {
     let mid_idx = 4u32;
     let mid_dirty = [[98u32, 118, 28, 28]];
 
-    // Frame 1: seed kept frame and held instances.
-    renderer.next_instances(1, None);
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    // Frames 1..2: prime then seed kept frame and held instances.
+    for _ in 0..2 {
+        renderer.next_instances(1, None, &insts);
+        assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, Some(&mid_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    }
 
     // Frame 2: valid arm_loop on disjoint middle swatch populates cached `loop_units`.
     insts[mid_idx as usize].fill = [0.1, 0.9, 0.5, 1.0];
     assert!(renderer.arm_loop(&gpu.device, &gpu.queue, 1, &insts, &[mid_idx], clear, size, OFFSCREEN_FORMAT, true).is_ok());
     assert!(renderer.cycle_leaves_layers(), "gap_barrier must keep adjacent turned layer unreached");
     assert!(renderer.lock_damage().loop_units.is_some());
-    renderer.next_instances(1, Some(vec![mid_idx]));
+    renderer.next_instances(1, Some(vec![mid_idx]), &insts);
     assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &insts, None, clear, size).1, Ok(KeptDraw::Partial));
 
     // Frame 3: mirror `window/host/render.rs:285` calling `next_instances(paint, Some(patched))`
     // BEFORE `arm_loop` rejects a moved+recolored child inside the turned layer.
     insts[child_idx as usize].fill = [0.1, 0.9, 1.0, 1.0];
     insts[child_idx as usize].rect = [20.0, 60.0, 28.0, 30.0];
-    renderer.next_instances(1, Some(vec![child_idx]));
+    renderer.next_instances(1, Some(vec![child_idx]), &insts);
     assert_eq!(
         renderer.arm_loop(&gpu.device, &gpu.queue, 1, &insts, &[child_idx], clear, size, OFFSCREEN_FORMAT, true),
         Err("layer"),
@@ -892,6 +896,7 @@ fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
     for with_bot in [false, true] {
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let f1 = scene_after(white, with_bot);
+        assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &f1, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
         let (p1, d1) = render_armed_scene(&gpu, &mut renderer, atlas, &f1, Some(&caret_dirty), clear, size);
         assert_eq!(d1, Ok(KeptDraw::Whole), "seed with_bot={with_bot}");
         assert_eq!(p1, render_fresh(&gpu, atlas, &f1, clear, size));
@@ -913,7 +918,7 @@ fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
     };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let b1 = scene_before(white);
-    assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+    for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
     let b2 = scene_before(dim);
     let (pb2, db2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&caret_dirty), clear, size);
     assert_eq!(db2, Err("backdrop blur"));
@@ -926,7 +931,7 @@ fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
     ] {
         let mut s = scene_after(white, false);
         let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &s, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+        for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &s, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
         s[5] = rect_inst(overlap_rect, dim);
         let (po, do_res) = render_armed_scene(&gpu, &mut r, atlas, &s, Some(&overlap_dirty), clear, size);
         assert_eq!(do_res, Err("backdrop blur"));
@@ -939,11 +944,13 @@ fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
         let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let mut insts = scene_after(white, false);
         let caret_idx = 5u32;
-        r.next_instances(1, None);
-        assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &insts, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+        for _ in 0..2 {
+            r.next_instances(1, None, &insts);
+            assert_eq!(render_armed_scene(&gpu, &mut r, atlas, &insts, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
+        }
         insts[caret_idx as usize].fill = dim;
         assert!(r.arm_loop(&gpu.device, &gpu.queue, 1, &insts, &[caret_idx], clear, size, OFFSCREEN_FORMAT, true).is_ok());
-        r.next_instances(1, Some(vec![caret_idx]));
+        r.next_instances(1, Some(vec![caret_idx]), &insts);
         let (pl, dl) = render_armed_scene(&gpu, &mut r, atlas, &insts, None, clear, size);
         assert_eq!(dl, Ok(KeptDraw::Partial));
         assert_eq!(pl, render_fresh(&gpu, atlas, &insts, clear, size));

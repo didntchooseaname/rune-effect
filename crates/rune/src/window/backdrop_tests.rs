@@ -507,7 +507,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
         assert_eq!(clear, [0.0; 4]);
         let core = rt.core_mut();
         let atlas = crate::window::surface::damage::GlyphAtlas::of(&core.text.atlas);
-        let plan = damage.plan(&core.instances, size, clear, 1, atlas, true);
+        let plan = damage.plan(renderer.last_instances(), &core.instances, size, clear, 1, atlas, true);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, size);
         let rects = if seed_whole {
             vec![[0, 0, size.0, size.1]]
@@ -525,6 +525,7 @@ fn translucent_blur_window_redraw_does_not_ghost_previous_text() {
         gpu.queue.submit([enc.finish()]);
         (target.read(&gpu.device), drawn)
     };
+    assert_eq!(render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, true).1, Ok(crate::render::KeptDraw::Whole));
     let (_, d1) = render_partial(&mut partial_rt, &mut partial_renderer, &mut damage, true);
     assert_eq!(d1, Ok(crate::render::KeptDraw::Whole));
     partial_rt.update(|label, _| *label = "Second");

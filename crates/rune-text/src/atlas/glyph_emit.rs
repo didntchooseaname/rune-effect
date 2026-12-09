@@ -236,7 +236,7 @@ impl TextSystem {
     /// Rasterizes (once) and appends one glyph at device position `at`, `k` times its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_glyph(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if crate::fonts::platform_face::is(&face.font) {
             if let Some(effect) = self.glyph_effect {
                 return self.push_platform_effect_glyph(face, glyph, at, k, ink, byte, effect, out);
@@ -277,7 +277,7 @@ impl TextSystem {
             Some(e) => {
                 let mask = e.mask();
                 if let Some(a) = mask {
-                    self.atlas.touch(a.page, a.w * a.h);
+                    self.atlas.touch(u16::from(a.page), a.texels());
                 }
                 mask
             }
@@ -416,7 +416,7 @@ impl TextSystem {
     /// A glyph of the browser's face (`platform_face`): the unit it carries drawn on the page's
     /// canvas once per size and quarter-pixel phase, into the atlas (text) or as a colour image
     /// (emoji). Asked for again each frame, as the glyph cache's phases are CoreGraphics'.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     #[allow(clippy::too_many_arguments)]
     fn push_platform_glyph(&mut self, face: &Face, glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Placed {
         let size = face.size * k;
@@ -433,7 +433,7 @@ impl TextSystem {
         }
         if let Some(entry) = self.atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch(a.page, a.w * a.h);
+                self.atlas.touch(u16::from(a.page), a.texels());
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
@@ -513,10 +513,10 @@ pub(crate) enum Placed {
 /// The quad of atlas mask `a` for a pen at whole-pixel x `fx` and baseline `gy`.
 pub(crate) fn atlas_quad(a: AtlasGlyph, fx: f32, gy: f32, ink: u32, byte: u32) -> GlyphQuad {
     // A subpixel mask is three texels a pixel.
-    let w = if a.lcd { a.w / 3 } else { a.w };
+    let w = if a.lcd { u32::from(a.w) / 3 } else { u32::from(a.w) };
     GlyphQuad {
-        rect: [fx + a.left as f32, gy.round() - a.top as f32, w as f32, a.h as f32],
-        uv: [a.x as f32, (a.page as u32 * ATLAS_SIZE + a.y) as f32],
+        rect: [fx + f32::from(a.left), gy.round() - f32::from(a.top), w as f32, f32::from(a.h)],
+        uv: [f32::from(a.x), (u32::from(a.page) * ATLAS_SIZE + u32::from(a.y)) as f32],
         ink,
         byte,
         color: 0,

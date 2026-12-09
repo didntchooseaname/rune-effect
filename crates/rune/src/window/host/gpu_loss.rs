@@ -18,8 +18,23 @@ use crate::window::file_drop::FileDrop;
 use crate::window::keys::map_key_event;
 use crate::window::state::MinimizeEvent;
 use crate::window::surface::{
-    BackoffEvent, SurfaceParams, alpha_pass, configure_surface, drawable_size, is_wide_color_config, max_surface_dim,
+    BackoffEvent, SurfaceParams, alpha_pass, configure_surface, drawable_size, effective_srgb_blend_for_config, max_surface_dim,
 };
+
+/// Field-split helper clearing cached per-window GPU residency when another `Host` field is borrowed.
+pub(in crate::window) fn clear_gpu_residency_fields(
+    rt: &crate::runtime::RuntimeCore,
+    handle: &crate::window::handle::WindowHandle,
+    lost_epoch: Option<u64>,
+) {
+    let wid = rt.residency_window_id();
+    rt.set_gpu_residency(None);
+    handle.set_residency(None);
+    crate::render::residency::remove_window_residency(wid);
+    if let Some(epoch) = lost_epoch {
+        crate::render::residency::purge_lost_device_epoch(epoch);
+    }
+}
 
 /// The wake hook a window registers on its terminal latch: publishes the first failure reason
 /// into `SharedCore::window_error` before waking the event loop, so `AppHandle::window_error()` is
@@ -231,6 +246,8 @@ impl Host {
         }
         self.reset_frame_presented();
         self.recover_wake.disconnect();
+        let lost_epoch = self.gpu.as_ref().map(|(_, r)| r.device_key().as_u64());
+        self.clear_gpu_residency(lost_epoch);
         self.gpu = None;
         #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
         {
@@ -260,11 +277,17 @@ impl Host {
         self.files = FileDrop::default();
         if let Some(w) = &mut self.win {
             w.apply_pointer_lock_core(self.app.rt_mut(), false);
-            w.apply_cursor_core(self.app.rt(), false);
+            w.reset_cursor_core(self.app.rt());
         }
         self.mods = ModifiersState::empty();
         self.idle = true;
         self.reset_frame_hold();
+    }
+
+    /// Clears cached per-window GPU residency across `rt`, `native_handle`, and the global ledger,
+    /// purging `lost_epoch` when the torn-down GPU device was lost.
+    pub(in crate::window) fn clear_gpu_residency(&self, lost_epoch: Option<u64>) {
+        clear_gpu_residency_fields(self.app.rt(), &self.native_handle, lost_epoch);
     }
 
     /// Drains updates, runs one `AppSpec::poll` (`poll_hidden`, no view rebuild/layout/draw) when
@@ -400,8 +423,9 @@ impl Host {
             srgb_blend,
             frame_callback_paced: self.wayland,
             wide_color: self.wide_color,
+            wide_color_blend: self.wide_color_blend,
             vsync: self.vsync,
-            frame_latency: crate::window::frame_latency(self.frame_latency),
+            frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
         };
         let transparent = self.options.transparent;
@@ -441,18 +465,17 @@ impl Host {
             drop(surface);
             return false;
         }
-        let wide_active = is_wide_color_config(&config);
-        if wide_active {
-            self.app.rt_mut().set_srgb_blend(false);
-            if let Some((_, renderer)) = self.gpu.as_mut() {
-                renderer.set_srgb_blend(false);
-            }
+        let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);
+        if effective_srgb_blend != srgb_blend {
+            self.app.rt_mut().set_srgb_blend(effective_srgb_blend);
         }
-        let effective_srgb_blend = if wide_active { false } else { srgb_blend };
+        if let Some((_, renderer)) = self.gpu.as_mut() {
+            renderer.set_srgb_blend(effective_srgb_blend);
+        }
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         let alpha = self.gpu.as_ref().and_then(|(gpu, _)| alpha_pass(gpu, transparent, &config, target_format));
         #[cfg(target_os = "macos")]
-        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, wide_active, self.resize_anchor);
+        crate::platform::macos::pin_contents(&surface, self.macos_window.color_space, crate::window::wide_color_space_of(&config), self.resize_anchor);
         #[cfg(target_os = "macos")]
         let present = self.win.as_ref()
             .and_then(|w| w.native.present_log.clone())
@@ -460,6 +483,8 @@ impl Host {
         let Some(w) = self.win.as_mut() else { return false };
         w.surface = Some(surface);
         w.config = config;
+        #[cfg(x11)]
+        w.clear_pending_surface_resize();
         w.surface_ok = true;
         w.alpha = alpha;
         w.backoff_step(BackoffEvent::Lapsed);
@@ -475,7 +500,7 @@ impl Host {
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.note_surface_configured(); }
+        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.note_surface_configured(); }
         self.sync_window_backdrop(true);
         true
     }
@@ -566,7 +591,8 @@ pub(in crate::window) fn classify_latched_wake_event(event: &crate::window::Wake
         | WakeEvent::ResizeAnchor(_, _)
         | WakeEvent::SizeLimits(_, _)
         | WakeEvent::AspectRatio(_, _)
-        | WakeEvent::KeepAwake(_, _) => LatchedWakeAction::NonGpuShell,
+        | WakeEvent::KeepAwake(_, _)
+        | WakeEvent::Opacity(_, _) => LatchedWakeAction::NonGpuShell,
         _ => LatchedWakeAction::Drop,
     }
 }
@@ -645,17 +671,18 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        self.shutdown_retained_present();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.flush_wayland_external_links(None);
         self.notify_window_released();
         self.recover_wake.disconnect();
         self.terminal_loss.disconnect_wake();
-        self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
-        // What a give-back left in flight on a device another window or overlay keeps gets one
-        // last poll without waiting, so finished work retires now.
-        if let Some(gpu) = self.retire.take_gpu().filter(|gpu| !gpu.is_lost()) {
+        // Drop the surface, compositor holds, readbacks, and renderers before polling any shared
+        // device still kept alive by another window or overlay so the window's last submission
+        // retires without blocking on the GPU or waiting for another window to submit.
+        self.release_gpu_for_drop(|gpu| {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-        }
+        });
     }
 }
 

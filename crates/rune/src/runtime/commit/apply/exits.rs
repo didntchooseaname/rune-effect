@@ -1,6 +1,18 @@
 //! Live-binding handoff and retiring/concealing removed nodes during `RuntimeCore::apply`.
 use super::*;
 
+#[inline]
+pub(super) fn sync_transition_motion(scene: &mut rune_motion::Scene, id: NodeId, node: &Node) {
+    match node.transition_motion.as_deref() {
+        Some(&(enter, exit)) => scene.set_transition_motion(id, enter, exit),
+        None => scene.clear_transition_motion(id),
+    }
+    match node.transition_opacity_motion.as_deref() {
+        Some(&(enter, exit)) => scene.set_transition_opacity_motion(id, enter, exit),
+        None => scene.clear_transition_opacity_motion(id),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FlexCollapse {
     horizontal: bool,
@@ -207,7 +219,7 @@ fn collapse_container(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
 ) -> Option<FlexCollapse> {
     let parent = &nodes[parent_idx];
-    if parent.growth.is_some() || parent.virtual_list() || parent.text.is_some() {
+    if parent.growth.is_some() || parent.virtual_list() || parent.text().is_some() {
         return None;
     }
     let style = taffy.style(parent.taffy);
@@ -225,7 +237,7 @@ fn collapse_container(
     let virtual_before = if virtuals.is_empty() {
         0.0
     } else {
-        virtuals.get(&parent.path).map_or(0.0, |v| v.before)
+        virtuals.get(parent.path.as_str()).map_or(0.0, crate::el::virtual_list::VirtualList::taffy_before)
     };
     Some(FlexCollapse { horizontal, reverse, virtual_before })
 }
@@ -262,7 +274,7 @@ fn plan_hold_layout_collapses(
         if !flying.is_empty() && flying.iter().any(|f| f.0 == old.id) {
             continue;
         }
-        let Some(old_parent_idx) = old.parent else { continue };
+        let Some(old_parent_idx) = old.parent() else { continue };
         let Some(&old_parent_id) = old_ids.get(old_parent_idx) else { continue };
         let Some(&parent_idx) = node_index.get(&old_parent_id).filter(|&&p| p < present_len) else { continue };
         let Some(flex) = collapse_container(parent_idx, nodes, taffy, virtuals) else { continue };
@@ -297,11 +309,11 @@ fn plan_hold_layout_collapses(
         let siblings = siblings_by_parent.entry(old_parent_idx).or_insert_with(|| {
             let mut out = Vec::new();
             let mut push_sib = |k: usize, s: &Node| {
-                if s.parent != Some(old_parent_idx) || !s.in_flow() {
+                if s.parent() != Some(old_parent_idx) || !s.in_flow() {
                     return;
                 }
                 let Some(&new_idx) = node_index.get(&s.id).filter(|&&idx| idx < present_len) else { return };
-                if !nodes[new_idx].in_flow() || nodes[new_idx].parent != Some(parent_idx) {
+                if !nodes[new_idx].in_flow() || nodes[new_idx].parent() != Some(parent_idx) {
                     return;
                 }
                 let (old_start, old_end) = axis_edges(s.local, flex.horizontal);
@@ -318,7 +330,7 @@ fn plan_hold_layout_collapses(
             };
             if old_parent_idx < live_end {
                 for (offset, s) in old_nodes[old_parent_idx + 1..live_end].iter().enumerate() {
-                    if s.parent.is_none_or(|p| p < old_parent_idx) {
+                    if s.parent().is_none_or(|p| p < old_parent_idx) {
                         break;
                     }
                     push_sib(old_parent_idx + 1 + offset, s);
@@ -330,7 +342,7 @@ fn plan_hold_layout_collapses(
                 let tail = tail_by_parent.get_or_insert_with(|| {
                     let mut grouped: HashMap<usize, Vec<usize>> = HashMap::default();
                     for (offset, s) in old_nodes[live_end..].iter().enumerate() {
-                        if let Some(p) = s.parent
+                        if let Some(p) = s.parent()
                             && s.in_flow()
                             && node_index.get(&s.id).is_some_and(|&idx| idx < present_len)
                         {
@@ -399,27 +411,33 @@ fn plan_hold_layout_collapses(
 // Kept inlined into `RuntimeCore::apply` so the common path with no live bindings stays a
 // tight scan without an extra call frame.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn carry_live_bindings(
     node_index: &NodeIndex,
     scene: &mut Scene,
     nodes: &mut [Node],
     old_nodes: &[Node],
+    reused: &[memo_reuse::ReusedSpan],
+    spans_scratch: &mut Vec<(usize, usize)>,
     tx: &Tx,
 ) {
     // A node reused from the last commit keeps its bindings' latches, which a commit that
     // lands drops as a rebuilt node's are (below).
     if tx.commit.lands() {
-        for n in nodes.iter_mut().filter(|n| n.cold.get().is_some_and(|c| !c.live.is_empty())) {
-            if let Some(cold) = n.cold.get_mut_if_some() { cold.live.iter_mut().for_each(|b| b.seen = None); }
+        for n in nodes.iter_mut().filter(|n| n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.live.is_empty())) {
+            if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                rare.live.iter_mut().for_each(|b| b.seen = None);
+            }
         }
     }
-    for old in old_nodes {
-        if old.cold.get().is_none_or(|c| c.live.is_empty()) { continue; }
+    memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, true, spans_scratch, |oi| {
+        let old = &old_nodes[oi];
+        if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { return; }
         if let Some(&i) = node_index.get(&old.id) {
             let mut kept = paint_tracks::LiveColors::default();
             let mut kept_range = false;
-            if let Some(cold) = nodes[i].cold.get_mut_if_some() {
-                for bound in &mut cold.live {
+            if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+                for bound in &mut rare.live {
                     if let Some(previous) = old.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
                         // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
                         // re-apply the current or finished tween value on the upcoming latch pass.
@@ -445,6 +463,8 @@ pub(super) fn carry_live_bindings(
                         crate::live::Property::Offset => scene.set(old.id, prop::OFFSET, rune_motion::Vec2::ZERO),
                         crate::live::Property::Scale => scene.set(old.id, prop::SCALE, 1.0),
                         crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
+                        crate::live::Property::MotionBlur => { scene.store_mut().remove(old.id, P_MOTION_BLUR); }
+                        crate::live::Property::MotionBlurAffine => { scene.store_mut().remove(old.id, P_MOTION_BLUR_AFFINE); }
                         crate::live::Property::IconProgress => { scene.store_mut().remove(old.id, P_ICON_PROGRESS); }
                         crate::live::Property::WidthFrac => { scene.store_mut().remove(old.id, P_W_FRAC); }
                         crate::live::Property::HeightFrac => { scene.store_mut().remove(old.id, P_H_FRAC); }
@@ -455,7 +475,7 @@ pub(super) fn carry_live_bindings(
                 }
             }
         }
-    }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,7 +519,7 @@ pub(super) fn retire_removed_nodes(
             pruned.push(old);
             continue;
         }
-        let old_parent_id = old.parent.and_then(|p| old_ids.get(p).copied());
+        let old_parent_id = old.parent().and_then(|p| old_ids.get(p).copied());
         let parent_remained_present =
             old_parent_id.is_none_or(|pid| node_index.get(&pid).is_some_and(|&i| i < present_len));
         let mut collapse = None;
@@ -533,6 +553,27 @@ pub(super) fn retire_removed_nodes(
                         );
                         scene.set_transition_motion(old.id, enter, exit);
                     }
+                    if !is_exiting
+                        && let Some(exit) = vis.child_exit_opacity_motion.as_deref().copied()
+                    {
+                        let enter = old
+                            .transition_opacity_motion
+                            .as_deref()
+                            .or_else(|| old.transition_motion.as_deref())
+                            .map_or_else(
+                                || {
+                                    let t = vis
+                                        .child_exit
+                                        .as_deref()
+                                        .copied()
+                                        .or_else(|| old.transition.as_deref().copied())
+                                        .unwrap_or_else(Transition::opacity);
+                                    Anim::from(t.springs.enter)
+                                },
+                                |&(enter, _)| enter,
+                            );
+                        scene.set_transition_opacity_motion(old.id, enter, exit);
+                    }
                 }
                 scene.remove(old.id);
                 if let Some(plan) = collapses.get(&oi).copied() && scene.contains(old.id) {
@@ -546,13 +587,16 @@ pub(super) fn retire_removed_nodes(
             // A lifted flight paints outside its ancestors, so it can't fade with an exiting one.
             scene.remove(old.id);
         }
-        old.parent = old_parent_id.and_then(|pid| node_index.get(&pid).copied());
-        if let Some(cold) = old.cold.get_mut_if_some() { cold.live.clear(); }
+        old.set_parent(old_parent_id.and_then(|pid| node_index.get(&pid).copied()));
+        if let Some(rare) = old.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+            rare.live.clear();
+            rare.native_view = None;
+        }
         // Exit visuals outlive their model. Never call an accessor captured by
         // a deleted row while normalizing a later focus change.
-        if old.cold.get().is_some_and(|c| c.input.is_some()) {
+        if old.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
             let cold = &mut *old.cold;
-            if let Some(input) = cold.input.as_deref_mut() {
+            if let Some(input) = cold.rare.get_mut_if_some().and_then(|r| r.input.as_deref_mut()) {
                 let was_revealed = input.edit.masking() == crate::edit::Masking::Shown;
                 input.access = None;
                 input.key = None;
@@ -565,36 +609,38 @@ pub(super) fn retire_removed_nodes(
                 input.edit.focused = false;
                 input.edit.cancel_composition();
                 input.edit.conceal();
-                if was_revealed && let Some(spec) = &mut old.text {
+                if was_revealed && let Some(tn) = old.text_node.as_deref_mut() {
+                    let spec = &mut tn.spec;
                     spec.replace_content(input.edit.display().0);
                     if input.edit.is_hidden_multiline() { spec.wrap = false; }
                     let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);
                     let wrap = spec.wrap.then_some(w * scale);
-                    old.text_layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
+                    tn.layout = Some(TextLayout::Single(text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))));
                     cold.elided = None;
-                    old.text_epoch = text.text_epoch();
+                    tn.epoch = text.text_epoch();
                 }
             }
-        } else if let Some(spec) = &mut old.text
-            && spec.redacted
-            && spec.cold.secure_revealed
+        } else if let Some(tn) = old.text_node.as_deref_mut()
+            && tn.spec.redacted
+            && tn.spec.cold.secure_revealed
         {
+            let spec = &mut tn.spec;
             spec.conceal();
             let w = (old.local.w - old.inset[0] - old.inset[2]).max(0.0);
             let wrap = spec.wrap.then_some(w * scale);
             let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec));
             let mut elided = None;
             if spec.truncate && layout.full_width() > w * scale + 0.5
-                && let Some((cut, e)) = truncated(text, spec, scale, w * scale)
+                && let Some((cut, e)) = truncated(text, spec, spec.content_str(), scale, w * scale)
             {
                 (layout, elided) = (cut, Some(e));
             }
-            old.text_layout = Some(TextLayout::Single(layout));
+            tn.layout = Some(TextLayout::Single(layout));
+            tn.epoch = text.text_epoch();
             old.set_elided(elided);
-            old.text_epoch = text.text_epoch();
         }
         // A resize that laid the tree out again took the text layouts before the view ran.
-        if old.text_layout.is_none() { relayout::lay_out_text_in_place(text, &mut old, scale); }
+        if old.text_layout().is_none() { relayout::lay_out_text_in_place(text, &mut old, scale); }
         if let Some(collapsed_local) = collapse {
             old.local = collapsed_local;
             old.set_collapsing(true);

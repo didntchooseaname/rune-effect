@@ -301,6 +301,60 @@ impl Gradient {
         };
         Gradient { kind, stops: self.stops.clone() }
     }
+
+    /// Constructs a gradient from a pre-validated [`GradientKind`] and raw stop list.
+    pub(crate) fn from_kind_and_stops(kind: GradientKind, stops: &[(f32, Color)]) -> Gradient {
+        Gradient { kind, stops: normalize_stops(stops) }
+    }
+
+    /// Returns a copy transformed by column-major 2×3 affine matrix `[a, b, c, d, tx, ty]`
+    /// (`x' = a * x + c * y + tx`, `y' = b * x + d * y + ty`).
+    pub fn transformed(&self, affine: [f32; 6]) -> Gradient {
+        if self.is_empty() || !affine.iter().all(|v| v.is_finite()) {
+            return self.clone();
+        }
+        let [a, b, c, d, tx, ty] = affine;
+        if (a - 1.0).abs() <= 1e-6
+            && b.abs() <= 1e-6
+            && c.abs() <= 1e-6
+            && (d - 1.0).abs() <= 1e-6
+            && tx.abs() <= 1e-6
+            && ty.abs() <= 1e-6
+        {
+            return self.clone();
+        }
+        let xform = |p: [f32; 2]| [a * p[0] + c * p[1] + tx, b * p[0] + d * p[1] + ty];
+        let rot = b.atan2(a);
+        let kind = match self.kind {
+            GradientKind::Linear { start, end } => {
+                let s = xform(start);
+                let e = xform(end);
+                if !(s[0].is_finite() && s[1].is_finite() && e[0].is_finite() && e[1].is_finite()) {
+                    return Gradient { kind: self.kind, stops: Stops::Empty };
+                }
+                GradientKind::Linear { start: s, end: e }
+            }
+            GradientKind::LinearAngle { angle } => {
+                GradientKind::LinearAngle { angle: angle + rot }
+            }
+            GradientKind::Radial { center, radius, rotation } => {
+                let ctr = xform(center);
+                let rx = radius[0] * a.hypot(b);
+                let ry = radius[1] * c.hypot(d);
+                if !(ctr[0].is_finite()
+                    && ctr[1].is_finite()
+                    && rx.is_finite()
+                    && ry.is_finite()
+                    && rx > 0.0
+                    && ry > 0.0)
+                {
+                    return Gradient { kind: self.kind, stops: Stops::Empty };
+                }
+                GradientKind::Radial { center: ctr, radius: [rx, ry], rotation: rotation + rot }
+            }
+        };
+        Gradient { kind, stops: self.stops.clone() }
+    }
 }
 
 /// Rotates `p` clockwise by `(sin, cos)` about `pivot` (matching Rune's y-down screen space).
@@ -458,6 +512,13 @@ impl super::Shape {
                 cap: *cap,
                 color: *color,
             },
+            super::Op::StrokeStyled { points, closed, width, style, color } => super::Op::StrokeStyled {
+                points: points.iter().copied().map(rot).collect(),
+                closed: *closed,
+                width: *width,
+                style: style.clone(),
+                color: *color,
+            },
             super::Op::Fill { points, color, anti_alias } => super::Op::Fill {
                 points: points.iter().copied().map(rot).collect(),
                 color: *color,
@@ -473,6 +534,12 @@ impl super::Shape {
                 area: area.rotated(radians, pivot),
                 color: *color,
                 anti_alias: *anti_alias,
+            },
+            super::Op::FillDiagram { spec, offset, color, budget } => super::Op::FillDiagram {
+                spec: spec.rotated(radians, [pivot[0] - offset[0], pivot[1] - offset[1]]),
+                offset: *offset,
+                color: *color,
+                budget: budget.clone(),
             },
             super::Op::Rect { rect, radii, color } => super::Op::Fill {
                 points: rounded_rect_points(*rect, *radii).into_iter().map(rot).collect(),

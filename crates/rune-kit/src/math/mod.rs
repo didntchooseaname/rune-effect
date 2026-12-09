@@ -18,12 +18,12 @@ use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
 mod cache;
 mod raster;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sandbox;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web_worker;
 mod wire;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod worker_machine;
 
 #[cfg(test)]
@@ -33,9 +33,9 @@ mod inline_tests;
 
 use cache::{CacheEntry, MathCache, Rows, Waiting};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use sandbox::MAX_INPUT_BYTES;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_worker::MAX_INPUT_BYTES;
 
 /// Sources a full worker queue refused, sent as it drains (each at most 16 KiB of TeX).
@@ -163,10 +163,12 @@ impl Client {
 type PendingMath = Vec<(Arc<str>, u64)>;
 
 thread_local! {
-    /// Sources still rendering that the builds now running drew, each with its finish count as it was
-    /// drawn, innermost build last (`collect`).
+    // Scoped synchronous build stack popped on `Drop` by `CollectGuard`; never persists past `collect`.
     static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
-    static ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
+}
+
+fn rows_slot() -> std::rc::Rc<std::cell::RefCell<Rows>> {
+    rune::runtime_slot(Rows::default, None)
 }
 
 struct CollectGuard {
@@ -213,7 +215,7 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
             outer.extend(waiting.iter().cloned());
         }
     });
-    ROWS.with_borrow_mut(|rows| rows.set_waiting(runtime_id, key, waiting));
+    rows_slot().borrow_mut().set_waiting(runtime_id, key, waiting);
     out
 }
 
@@ -222,11 +224,9 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
 /// the cache never moves it.
 pub fn version(key: &str) -> u64 {
     let runtime_id = rune::current_runtime_id();
-    ROWS.with_borrow_mut(|rows| {
-        rows.version(runtime_id, key, |waiting| {
-            let Some(c) = CACHE.get() else { return false };
-            c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
-        })
+    rows_slot().borrow_mut().version(runtime_id, key, |waiting| {
+        let Some(c) = CACHE.get() else { return false };
+        c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
     })
 }
 
@@ -273,9 +273,9 @@ fn pump_waiting() {
 }
 
 fn send(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     return sandbox::enqueue(key, em_pt, ink, scale);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     return web_worker::enqueue(key, em_pt, ink, scale);
 }
 
@@ -444,7 +444,7 @@ pub(crate) fn view(
 }
 
 /// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
     let Some(tex) = inline_tex(raw) else { return };
     let key = MathKey::new(tex.trim(), body_pt, ink, scale);
@@ -455,10 +455,11 @@ pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f
 }
 
 /// Synchronous host-sandbox helper for external proof/fuzz harnesses (never called from the UI).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
     thread_local! {
+        // Reusable Wasmi sandbox for external proof/fuzz harnesses; never called from UI views.
         static PROOF_SB: std::cell::RefCell<Option<sandbox::Sandbox>> = const { std::cell::RefCell::new(None) };
     }
     PROOF_SB.with(|cell| {

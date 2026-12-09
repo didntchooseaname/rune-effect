@@ -40,8 +40,10 @@ impl Wiring {
         let live = Rc::clone(&self.live);
         move |mut s, hsv, outcome, tx| {
             live.set(hsv);
-            if let Some(lens) = &lens {
-                ColorPicker::sync_hex(lens.call(s.reborrow()), hsv);
+            if let Some(lens) = &lens
+                && let Some(edit) = lens.try_call(s.reborrow())
+            {
+                ColorPicker::sync_hex(edit, hsv);
             }
             if let Some(inputs_lens) = &inputs_lens {
                 inputs_lens(s.reborrow()).sync(hsv);
@@ -67,7 +69,7 @@ impl Wiring {
 
     pub(super) fn format_toggle(&self, b: Button, lens: InputsLens) -> Button {
         let live = Rc::clone(&self.live);
-        b.on_press_handler(TxHandler::from_erased(move |s, _tx| {
+        b.on_press(TxHandler::from_erased(move |s, _tx| {
             let st = lens(s);
             st.sync(live.get());
             st.toggle_format();
@@ -83,7 +85,10 @@ impl Wiring {
         let typed_change = self.change.clone();
         let on_type = TxHandler::from_erased(move |mut s, tx| {
             let next = {
-                let Some(parsed) = Hsv::from_hex(&typed_lens.call(s.reborrow()).text) else {
+                let Some(edit) = typed_lens.try_call(s.reborrow()) else {
+                    return;
+                };
+                let Some(parsed) = Hsv::from_hex(&edit.text) else {
                     return;
                 };
                 let cur = typed_live.get();
@@ -108,7 +113,9 @@ impl Wiring {
                 let cur = live.get();
                 let cur_code = cur.hex();
                 let parsed = {
-                    let edit = lens.call(s.reborrow());
+                    let Some(edit) = lens.try_call(s.reborrow()) else {
+                        return;
+                    };
                     if !force && edit.text == cur_code {
                         return;
                     }

@@ -160,9 +160,12 @@ pub(crate) fn exit_action(
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn mark_wayland_display_dead(ptr: usize) {
-    crate::platform::layer_shell::SharedGlobals::mark_display_dead(ptr);
-    crate::platform::wayland::drop::mark_display_dead(ptr);
-    crate::platform::wayland::serial::wire::mark_display_dead(ptr);
+    crate::platform::wayland::teardown::mark_display_dead(ptr);
+    if std::thread::panicking() {
+        crate::platform::wayland::transient::shutdown();
+        #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+        crate::platform::wayland::foreign::wire::shutdown();
+    }
 }
 
 /// Runs `on_drop` once with `display_ptr` on scope exit (normal return or panic unwind).
@@ -325,6 +328,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     };
     let mut windows = Windows {
         factory: Some(factory), args, proxy, hosts: Vec::new(), gpu: Rc::default(),
+        retired_gpus: super::retire::RetireSet::default(),
         any_shown: false, startup_error: None,
         #[cfg(target_os = "macos")]
         panic: super::panic_trap::PanicTrap::default(),
@@ -334,6 +338,7 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: crate::power::PowerWatch::default(),
+        clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
         free_overlay_slots: Vec::new(),
@@ -358,6 +363,10 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     // `event_loop` and disconnects `wl_display`) foreign-display handles are marked dead *before*
     // `windows` drops.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if let Some(ptr) = wayland_display_ptr {
+        crate::platform::wayland::popup::wire::register_display_thread(ptr);
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let dead_display_guard = DisplayCloseGuard::new(wayland_display_ptr, mark_wayland_display_dead);
     crate::marks::mark("loop.run");
     let result = event_loop.run_app(&mut windows);
@@ -375,13 +384,9 @@ fn run_configured(factory: Factory, args: Args, config: LaunchConfig) -> Result<
     let warm_shutdown = crate::render::shutdown_prewarm();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
-        crate::platform::wayland::primary_selection::wire::shutdown();
-        crate::platform::wayland::drop::shutdown();
+        crate::platform::wayland::teardown::shutdown_globals();
         #[cfg(x11)]
         crate::platform::x11::drag_source::shutdown();
-        crate::platform::wayland::backdrop::shutdown();
-        crate::platform::wayland::presentation::shutdown();
-        crate::platform::wayland::serial::wire::shutdown();
     }
     crate::app::service::shutdown();
     crate::clipboard::shutdown(); // Also cover an event-loop error before `exiting`.

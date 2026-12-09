@@ -36,6 +36,8 @@ pub use style::PopupMenuStyle;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as host;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::will_suppress_left_mouse_down;
 #[cfg(target_os = "windows")]
 mod win32;
 #[cfg(target_os = "windows")]
@@ -470,7 +472,7 @@ impl Tx {
     /// # use rune::{PopupMenu, Tx, el};
     /// # struct Settings { theme: String }
     /// # let _ = el()
-    /// .on_press_tx(|_: &mut Settings, tx: &mut Tx| {
+    /// .on_press(|_: &mut Settings, tx: &mut Tx| {
     ///     let menu = PopupMenu::picker([("system", "System"), ("light", "Light"), ("dark", "Dark")], "system");
     ///     tx.popup_menu(menu, "theme-button", |s: &mut Settings, picked, _| {
     ///         if let Some(id) = picked { s.theme = id.into(); }
@@ -523,7 +525,7 @@ impl Tx {
     /// ```
     /// use rune::{Tx, el};
     ///
-    /// let _copy = el().on_press_tx(|_: &mut (), tx: &mut Tx| {
+    /// let _copy = el().on_press(|_: &mut (), tx: &mut Tx| {
     ///     tx.resolve_field_menu(Some("copy"));
     /// });
     /// ```
@@ -737,6 +739,12 @@ impl Presenter {
     pub(crate) fn cancel_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
         self.stop();
         rt.cancel_popups(app);
+    }
+
+    /// Stops any active native menu tracking session after the runtime's pending pop-up has
+    /// already been resolved synthetically (for example via `--inspect-socket`).
+    pub(crate) fn dismiss(&mut self) {
+        self.stop();
     }
 
     fn stop(&mut self) {

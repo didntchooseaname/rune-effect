@@ -69,20 +69,18 @@ impl LiveSheet {
     }
 }
 
-thread_local! {
-    static SHEETS: RefCell<HashMap<(u64, String), Rc<LiveSheet>>> = RefCell::new(HashMap::new());
-}
+#[derive(Default)]
+struct SheetMap(HashMap<String, Rc<LiveSheet>>);
 
-fn live_slot(rt_id: u64, key: &str) -> Rc<LiveSheet> {
-    let entry_key = (rt_id, key.to_owned());
-    SHEETS.with(|map| {
-        let mut map = map.borrow_mut();
-        if map.len() >= KEPT_SHEETS && !map.contains_key(&entry_key) {
-            map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
-            if map.len() >= KEPT_SHEETS { map.retain(|_, v| v.drag_active.get()); }
-        }
-        Rc::clone(map.entry(entry_key).or_insert_with(|| Rc::new(LiveSheet::new())))
-    })
+fn live_slot(key: &str) -> Rc<LiveSheet> {
+    let slot = rune::runtime_slot(SheetMap::default, None);
+    let mut guard = slot.borrow_mut();
+    let map = &mut guard.0;
+    if map.len() >= KEPT_SHEETS && !map.contains_key(key) {
+        map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+        if map.len() >= KEPT_SHEETS { map.retain(|_, v| v.drag_active.get()); }
+    }
+    Rc::clone(map.entry(key.to_owned()).or_insert_with(|| Rc::new(LiveSheet::new())))
 }
 
 /// Styled bottom sheet builder backed by an app-owned [`SheetState`].
@@ -227,7 +225,7 @@ impl<'a> Sheet<'a> {
         let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
         let cfg = self.effective_config();
         let presentation = self.resolved_presentation(metrics.viewport_width);
-        let slot = live_slot(rune::current_runtime_id(), &self.key);
+        let slot = live_slot(&self.key);
         let trig_key = trigger_key(&self.key);
 
         if !self.state.is_open() {
@@ -426,7 +424,7 @@ impl<'a> Sheet<'a> {
                         .a11y_hidden(),
                 );
             if let Some(drag) = drag_handler.clone() { handle = handle.on_drag_handler(drag); }
-            if let Some(toggle) = toggle_handler { handle = handle.on_press_handler(toggle); }
+            if let Some(toggle) = toggle_handler { handle = handle.on_press(toggle); }
             if cfg.has_both_detents() {
                 if detent == SheetDetent::Medium && let Some(h) = expand_handler {
                     handle = handle.a11y_action_handler("expand", "Expand sheet", h);
@@ -476,7 +474,7 @@ impl<'a> Sheet<'a> {
                         .label(lbl)
                         .build(k)
                         .key("close")
-                        .on_press_handler(close),
+                        .on_press(close),
                 );
             }
             panel = panel.child(header);
@@ -601,7 +599,7 @@ impl<'a> Sheet<'a> {
                         .size(k.text_size(20.0), k.text_size(20.0))
                         .mt(-2.0)
                         .mr(-2.0)
-                        .on_press_handler(close),
+                        .on_press(close),
                 );
             }
             panel = panel.child(header);

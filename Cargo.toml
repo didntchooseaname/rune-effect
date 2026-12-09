@@ -5,11 +5,15 @@ members = [
     "crates/rune-cli",
     "crates/rune-core",
     "crates/rune-edit",
+    "crates/rune-embed",
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
+    "crates/rune-paint",
+    "crates/rune-preview",
     "crates/rune-spell",
     "crates/rune-text",
+    "crates/rune-transfer",
     "crates/rune-ref",
     "crates/rune-justify",
     "crates/rune-motion",
@@ -85,8 +89,11 @@ default-members = [
     "crates/rune-gpu",
     "crates/rune-image",
     "crates/rune-media",
+    "crates/rune-paint",
+    "crates/rune-preview",
     "crates/rune-spell",
     "crates/rune-text",
+    "crates/rune-transfer",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
@@ -203,8 +210,10 @@ accesskit_unix = { path = "vendor/accesskit_unix" }
 # `accessibilityFocusedUIElement` to a focused descendant native `NSView`) so embedded native
 # views such as `WKWebView` remain reachable by VoiceOver; and a field past Rune's 64 KiB text-run
 # limit keeps its line, string and selection ranges, answered from its value when a reader asks;
-# and a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
-# a merged cell. Re-made by
+# a table cell's rows and columns reach AppKit (`AXRowIndexRange`, `AXColumnIndexRange`) for
+# a merged cell; and outline/table rows expose `AXIndex`, 0-based `AXDisclosureLevel`,
+# `AXDisclosing`, `AXExpanded`, `AXVisibleRows`, and row expand/collapse notifications.
+# Re-made by
 # `scripts/vendor-accesskit-macos.sh <version>` when AccessKit is bumped; apps that build Rune patch it too.
 accesskit_macos = { path = "vendor/accesskit_macos" }
 
@@ -218,6 +227,7 @@ procwatch = { path = "crates/procwatch" }
 rune = { path = "crates/rune", default-features = false }
 rune-core = { path = "crates/rune-core", default-features = false }
 rune-edit = { path = "crates/rune-edit" }
+rune-embed = { path = "crates/rune-embed" }
 rune-fx = { path = "crates/rune-fx" }
 rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
@@ -232,13 +242,16 @@ rune-mermaid = { path = "crates/rune-mermaid" }
 rune-justify = { path = "crates/rune-justify" }
 rune-motion = { path = "crates/rune-motion" }
 rune-notify = { path = "crates/rune-notify" }
+rune-paint = { path = "crates/rune-paint" }
 rune-perf = { path = "crates/rune-perf" }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
+rune-preview = { path = "crates/rune-preview" }
 rune-ref = { path = "crates/rune-ref" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-staging = { path = "crates/rune-staging" }
 rune-taffy = { path = "crates/rune-taffy" }
 rune-text = { path = "crates/rune-text", default-features = false }
+rune-transfer = { path = "crates/rune-transfer", default-features = false }
 rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
@@ -263,7 +276,7 @@ parley = { version = "0.12", default-features = false }
 parley_engine = { version = "0.12", default-features = false }
 png = "0.18"
 pollster = "1"
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "2cc0576cb323970e87f9b2ba3b49793c4e53da24", default-features = false }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "7d682a3275adadeb48cf32629fc6f0649ac9a8bc", default-features = false }
 resvg = { version = "0.50", default-features = false }
 rustc-hash = "2"
 serde = "1"

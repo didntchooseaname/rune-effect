@@ -147,11 +147,59 @@ Apps that call `Tx::request_user_presence` should declare the normal `USE_BIOMET
 
 Without this permission, `BiometricPrompt` throws a `SecurityException` which Rune reports as `UserPresenceError::Failed`. On desktop, iOS, and web, `Tx::request_user_presence` returns `UserPresenceError::Unavailable` in v1.
 
+### Performance & high refresh (120 Hz)
+
+- **Display pacing, present offload & refresh vote**: `RuneView` paces frames strictly on demand through `Choreographer.FrameCallback` and forwards `frameTimeNanos` lag to anchor Rune's `FrameClock` to the vsync edge. On Vulkan surfaces with plain frames, `AndroidSurface` hands `encoder.finish()`, `queue.submit()`, and `queue.present()` off to a dedicated `PresentWorker` thread (elevated best-effort toward `THREAD_PRIORITY_URGENT_DISPLAY` / `THREAD_PRIORITY_DISPLAY` without downgrading higher inherited priority, draining before the next acquire, resize, reconfigure, or surface detach) so the Android UI thread returns to Choreographer and touch dispatch immediately instead of stalling behind `vkQueuePresentKHR`. On Android 11+ (API 30+), `RuneView` votes the active display's highest supported refresh rate at the current physical resolution via `Surface.setFrameRate` (`FRAME_RATE_COMPATIBILITY_DEFAULT`, plus `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS` on API 31+) when above 60 Hz, and clears the vote on `onPause` / `surfaceDestroyed` so LTPO panels step down cleanly when backgrounded or idle. `AndroidSurface` configures `PresentMode::Mailbox` when advertised by the Vulkan swapchain (falling back to `AutoVsync`, never `Immediate`). On Android 13+ (API 33+), the host also opens an ADPF `APerformanceHintSession` dynamically via `libandroid.so` covering both the UI thread and `PresentWorker` (updating its thread list via `setThreads` on API 34+, reporting combined per-frame CPU/present durations against the active refresh budget, and emitting `notifyWorkloadReset(cpu=true, gpu=true)` on API 36+ when a gesture or frame wakes after `>= 500 ms` idle) while hardware Vulkan splits tile and overlay-chip spans onto outline-free `PinnedRect` / `PinnedGlyphAtlas` / `PinnedImageFast` pipelines.
+- **Image grids**: Decoded premultiplied `ImageCache` images and alpha-tinted masks sample through a single hardware bilinear `textureSampleLevel` tap clamped to each atlas slot's own texel centres (`[lo + 0.5, hi + 0.5]`)—requiring no atlas gutter and running at single-tap cost even on fractional device-pixel rects and scaled thumbnails—and `srgb_encode` runs once per filtered pixel (skipped for tinted masks) instead of once per tap on `Rgba8Unorm` swapchains. Exact 1:1 device-pixel-aligned instances (including straight-alpha `Pixels`) also continue to promote to single-tap `IMAGE_FLAG_NEAREST` on GPU upload. For large photos in scrolling grids, decode thumbnails near the rendered pixel width via `ImageCache::file_scaled`.
+- **Overdraw & rounded corners**: Avoid opaque root or card background fills behind full-bleed opaque images during full-screen scrolls, and put `El::radius` directly on the image element instead of wrapping each tile in `clip_rounded`.
+
 ### Translucent surfaces
 
-Pass `WindowOptions { transparent: true, ..Default::default() }` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:
+Pass `WindowOptions::default().transparent(true)` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:
 
 - `RuneView` automatically switches its `SurfaceHolder` format to `PixelFormat.TRANSLUCENT` (`setSurfaceTranslucent(true)`).
 - Rune clears the surface to transparent black (`[0, 0, 0, 0]`) and configures a translucent swapchain composite alpha mode (`PreMultiplied`, `PostMultiplied` with straight-alpha conversion, or `Inherit` on Vulkan; premultiplied EGL buffer compositing on GLES).
 - The hosting Android `Window` must also allow translucency for content behind it to show through: for an overlay window (such as `TYPE_ACCESSIBILITY_OVERLAY`) set `WindowManager.LayoutParams.format = PixelFormat.TRANSLUCENT` and a transparent window background; for an `Activity`, use a translucent theme (`android:windowIsTranslucent="true"`, `android:windowBackground="@android:color/transparent"`). When compositing `RuneView` over sibling Android `View`s inside the same window, call `setZOrderOnTop(true)` (or `setZOrderMediaOverlay(true)` over another `SurfaceView`) on `RuneView`.
 - `View.alpha` multiplies the whole surface layer uniformly and does not enable per-pixel surface transparency; leave `View.alpha` at `1.0` and use `WindowOptions::transparent` instead.
+
+### Android TV (D-pad / remote navigation & Leanback)
+
+Rune forwards hardware D-pad and TV remote keys from `RuneView` into its focus system so the same binary can run on phones, tablets, Android TV, and Fire TV:
+
+- **Key mapping**:
+  - `KEYCODE_DPAD_UP` / `DOWN` / `LEFT` / `RIGHT` -> `Key::Up` / `Down` / `Left` / `Right`.
+  - `KEYCODE_DPAD_CENTER` (Select/OK), `KEYCODE_ENTER`, `KEYCODE_NUMPAD_ENTER` -> `Key::Enter`.
+  - System **Back** -> `Key::Escape` (unconsumed Back exits/moves task to back via `RuneActivity`).
+  - `KEYCODE_MENU` -> `Key::ContextMenu`.
+  - `KEYCODE_MEDIA_*` (Play/Pause, Play, Pause, Stop, Next, Previous, Rewind, Fast-Forward) -> `Key::Media(...)` when opted in via `App::media_keys(true)`.
+- **2D spatial focus & cold launch**:
+  - Add `.directional_focus()` on your root or grid/shelf container (`El::directional_focus`) and mark cards/buttons `.focusable(true)`.
+  - Unhandled arrow keys move focus geometrically to the nearest reachable descendant (weighted by primary-axis distance and orthogonal alignment), auto-scroll off-screen vertical and horizontal (`scroll_x`) targets into view, skip disabled/hidden/inert elements, and stay contained inside active modals. Focused `TextEdit` inputs, sliders, and `El::focus_group` controls keep their own arrow handling.
+  - On cold launch (when nothing has focus), pressing any unmodified D-pad arrow enters the reachable `directional_focus` scope automatically — focusing an `El::autofocus()` descendant if present, else the first focusable descendant on `Down`/`Right` or the last on `Up`/`Left`. `RuneActivity` calls `runeView.requestFocus()` on startup so D-pad events arrive without a prior tap.
+  - Enable `cx.press_on_return()` (or per-control `El::press_on_return()`) so `KEYCODE_DPAD_CENTER` / `Key::Enter` invokes `on_press` on the focused control.
+- **Visible focus styling (distinct from hover)**:
+  - Use `Cx::focus_ring`, `El::focus_ring` / `focus_ring_radius`, `El::focus_fill`, and `El::focus_border` for keyboard/remote-only (`:focus-visible`) styling, or `El::on_focus_change` + `Tx::focus_visible()` for custom card elevation/scale animations.
+  - On Android TV (`UI_MODE_TYPE_TELEVISION`) and non-touch devices (`TOUCHSCREEN_NOTOUCH` without `FEATURE_TOUCHSCREEN`), `RuneView` automatically reports `Cx::touch_controls() == false` so responsive views can adapt target sizes and chrome (while still flipping to `true` dynamically if a touch event ever arrives).
+- **Leanback manifest & banner**:
+  - Supply a 320x180 px `xhdpi` landscape banner (`res/drawable-xhdpi/tv_banner.png`), mark touchscreen optional, declare `android.software.leanback` (`required="false"` for a shared phone + TV APK, or `"true"` for TV-only), and add `LEANBACK_LAUNCHER` to `dev.rune.RuneActivity`:
+
+```xml
+<uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+<uses-feature android:name="android.software.leanback" android:required="false" />
+
+<application
+    android:banner="@drawable/tv_banner"
+    android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity
+        android:name="dev.rune.RuneActivity"
+        android:exported="true"
+        android:windowSoftInputMode="adjustNothing">
+        <meta-data android:name="dev.rune.lib_name" android:value="your_crate" />
+        <intent-filter>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+        </intent-filter>
+    </activity>
+</application>
+```

@@ -167,6 +167,8 @@ pub(in crate::runtime) struct InhCold {
     pub(in crate::runtime) blur: f32,
     /// Composed `El::brightness` / hover / press brightness multiplier for this subtree (default `1.0`).
     pub(in crate::runtime) brightness: f32,
+    /// Composed 5×4 sRGB colour-matrix filter for this subtree (`None` = identity).
+    pub(in crate::runtime) color_matrix: Option<crate::color_matrix::ColorMatrix>,
     /// The part of `dx`/`dy` from flights' covers above.
     pub(in crate::runtime) cover: [f32; 2],
     /// The nearest `El::press_color` above or here, and how far a press on it is held (0-1).
@@ -197,6 +199,9 @@ pub(in crate::runtime) struct InhCold {
     /// Vertical device-pixel phase in `[-0.5, 0.5)` (1/64 px grid) absorbed from reflow above
     /// stationary rows inside an ancestor scroll viewport (`scroll_drawn::SnapPhase`).
     pub(in crate::runtime) snap_phase: f32,
+    /// Exact `f64` residual of the rigid vertical phase (`snap_phase + snap_phase_err`) when a
+    /// virtual list origin shifts `pinh.rigid[1]` by an off-1/64-px amount.
+    pub(in crate::runtime) snap_phase_err: f64,
     /// Exact unquantized vertical layout-reflow device-pixel phase paired with `snap_phase` on
     /// the same integer wrap branch, cancelled before 1/64-px quantization in `paint_exact_rect`.
     pub(in crate::runtime) snap_phase_exact: f64,
@@ -224,6 +229,9 @@ pub(in crate::runtime) struct InhCold {
     /// Presented bottom edge (device px) of an enclosing streaming growth row, so bordered cards
     /// marked with `El::growth_card` keep their rounded bottom border intact while growing.
     pub(in crate::runtime) growth_bottom: Option<f32>,
+    /// Inherited screen-unit scaling flags (`El::scale_mode`, `El::live_scale_screen`,
+    /// `El::non_scaling_strokes`, `El::screen_text`).
+    pub(in crate::runtime) screen_units: crate::el::ScreenScale,
 }
 
 impl InhCold {
@@ -239,6 +247,7 @@ impl InhCold {
         anchor_to: [0.0; 2],
         blur: 0.0,
         brightness: 1.0,
+        color_matrix: None,
         cover: [0.0; 2],
         pressed: 0.0,
         press_to: None,
@@ -253,6 +262,7 @@ impl InhCold {
         snap_contain: [0.0; 2],
         snap_offset: [0.0; 2],
         snap_phase: 0.0,
+        snap_phase_err: 0.0,
         snap_phase_exact: 0.0,
         snap_shift_int: 0,
         scroll_dy_err: 0.0,
@@ -264,6 +274,7 @@ impl InhCold {
         snap_layer: 0,
         snap_parent: None,
         growth_bottom: None,
+        screen_units: crate::el::ScreenScale::NONE,
     };
 
     /// `El::paint_contained` at `o` (points): children snap against it, rounded on its own.
@@ -282,6 +293,7 @@ impl InhCold {
     #[inline]
     pub(in crate::runtime) fn clear_scroll_snap(&mut self) {
         self.snap_phase = 0.0;
+        self.snap_phase_err = 0.0;
         self.snap_phase_exact = 0.0;
         self.snap_shift_int = 0;
         self.scroll_dy_err = 0.0;
@@ -374,7 +386,9 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
             u8::from(c.group_hidden)
                 | (u8::from(c.scale_lands_at_one) << 1)
                 | (u8::from(c.in_scroll) << 2)
-                | (u8::from(c.has_exact_anchor) << 3),
+                | (u8::from(c.has_exact_anchor) << 3)
+                | (u8::from(c.screen_units.non_scaling_strokes) << 4)
+                | (u8::from(c.screen_units.screen_text) << 5),
         );
         hash_f32s(&mut h, &c.anchor);
         hash_f32s(&mut h, &c.anchor_to);
@@ -384,7 +398,7 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         hash_f32s(&mut h, &c.snap_contain);
         hash_f32s(&mut h, &c.snap_offset);
         hash_f32s(&mut h, &[c.snap_phase]);
-        for v in [c.snap_phase_exact, c.scroll_dy_err, c.scroll_rigid_err, c.exact_anchor_y, c.exact_anchor_to_y] {
+        for v in [c.snap_phase_err, c.snap_phase_exact, c.scroll_dy_err, c.scroll_rigid_err, c.exact_anchor_y, c.exact_anchor_to_y] {
             h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
         }
         h.write_i64(c.snap_shift_int);
@@ -398,6 +412,10 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
         }
         match c.press_to {
             Some(col) => { h.write_u8(1); hash_f32s(&mut h, &[col.r, col.g, col.b, col.a]); }
+            None => h.write_u8(0),
+        }
+        match c.color_matrix {
+            Some(cm) => { h.write_u8(1); std::hash::Hash::hash(&cm, &mut h); }
             None => h.write_u8(0),
         }
         hash_f32s(&mut h, &[c.still.0]);
@@ -418,9 +436,14 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
 }
 
 /// The bits of what a node inherits, resolving `p.cold` against `cold_table`.
+#[cfg(debug_assertions)]
 pub(in crate::runtime) fn inh_key(p: &Inh, cold_table: &[InhCold]) -> u64 {
     match p.cold.checked_sub(1).and_then(|k| cold_table.get(k as usize)) {
         Some(c) => inh_keys(p, c, false).0,
         None => inh_keys(p, &InhCold::DEFAULT, true).0,
     }
 }
+
+#[cfg(test)]
+#[path = "screen_scale_tests.rs"]
+mod screen_scale_tests;

@@ -1,11 +1,11 @@
 //! Item, group, drag-presentation builders, stable key helpers, and shared slot styling for
 //! [`SortableList`](super::SortableList).
 
-use rune::{Anim, El, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
+use rune::{Anim, El, IntoPressHandler, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
 
 use super::machine::{SortableState, SortableTarget};
 use super::measure::SortableMeasure;
-use crate::Kit;
+use crate::{Kit, nonblank};
 
 /// Default opacity of the floating dragged copy in [`SortableDragPresentation::Ghost`].
 pub const DEFAULT_GHOST_OPACITY: f32 = 0.95;
@@ -108,6 +108,7 @@ pub fn drag_count_badge_key(list_key: &str) -> String {
 pub struct SortableItem {
     pub(crate) id: String,
     pub(crate) label: String,
+    pub(crate) description: Option<String>,
     pub(crate) content: El,
     pub(crate) selected: bool,
     pub(crate) draggable: bool,
@@ -126,6 +127,7 @@ impl SortableItem {
         Self {
             id: id.into(),
             label: label.into(),
+            description: None,
             content,
             selected: false,
             draggable: true,
@@ -136,6 +138,18 @@ impl SortableItem {
             on_press: None,
             on_double_press: None,
         }
+    }
+
+    /// Sets an optional accessible description on the rendered `listitem` or `treeitem` slot
+    /// (via [`El::description`]). Blank values are omitted, matching
+    /// [`ListRow::description`](crate::ListRow::description).
+    ///
+    /// Unlike the item `label` passed to [`Self::new`], this text is not included in drag or
+    /// reorder announcements, keeping secondary status text (such as warnings or sync state) out
+    /// of pickup/move/drop announcements.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = nonblank(description);
+        self
     }
 
     /// Marks this item as selected for multi-item pointer drags and accessibility (default `false`).
@@ -209,13 +223,8 @@ impl SortableItem {
     /// focusable with `El::press_on_return`) so single clicks, double clicks, keyboard
     /// activation, and drags share one `"listitem"` / `"treeitem"` target without adding an
     /// extra Tab stop.
-    pub fn on_press<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.on_press_tx(move |s: &mut S, _| f(s))
-    }
-
-    /// Like [`Self::on_press`], passing [`Tx`].
-    pub fn on_press_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_press = Some(TxHandler::new(f));
+    pub fn on_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        self.on_press = Some(handler.into_tx_handler());
         self
     }
 
@@ -232,12 +241,14 @@ impl SortableItem {
     }
 }
 
-/// Applies role, label, selection, outline metadata, and `position_in_set` to an item slot.
+/// Applies role, label, optional description, selection, outline metadata, and `position_in_set`
+/// to an item slot.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_item_slot_a11y(
     mut slot: El,
     tree_mode: bool,
     label: String,
+    description: Option<String>,
     selected: bool,
     level: Option<u32>,
     expanded: Option<bool>,
@@ -247,6 +258,9 @@ pub(crate) fn apply_item_slot_a11y(
     let role = if tree_mode { "treeitem" } else { "listitem" };
     let (pos, size) = position_in_set.unwrap_or(fallback_pos);
     slot = slot.role(role).label(label).focus_selected(selected).position_in_set(pos, size);
+    if let Some(desc) = description {
+        slot = slot.description(desc);
+    }
     if let Some(level) = level {
         slot = slot.level(level);
     }
@@ -274,10 +288,10 @@ pub(crate) fn attach_item_press_handlers(
 ) -> El {
     let has_press = on_press.is_some();
     if let Some(h) = on_press {
-        slot = slot.focusable(true).press_on_return().on_press_handler(h);
+        slot = slot.focusable(true).press_on_return().on_press(h);
     }
     if let Some(h) = on_double_press {
-        slot = slot.on_double_press_handler(h);
+        slot = slot.on_double_press(h);
     }
     if has_press || kbd_focusable {
         slot = apply_slot_focus_ring(slot, k);
@@ -290,6 +304,7 @@ pub(crate) fn attach_item_press_handlers(
 pub struct SortableGroup {
     pub(crate) id: String,
     pub(crate) label: String,
+    pub(crate) description: Option<String>,
     pub(crate) header: Option<El>,
     pub(crate) collapsed: bool,
     pub(crate) empty_placeholder: Option<El>,
@@ -302,11 +317,20 @@ impl SortableGroup {
         Self {
             id: id.into(),
             label: label.into(),
+            description: None,
             header: None,
             collapsed: false,
             empty_placeholder: None,
             items: Vec::new(),
         }
+    }
+
+    /// Sets an optional accessible description on the rendered `group` container element
+    /// (via [`El::description`]). Blank values are omitted, matching
+    /// [`ListRow::description`](crate::ListRow::description).
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = nonblank(description);
+        self
     }
 
     /// Replaces the default themed group header with a custom element. Dragging an item from

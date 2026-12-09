@@ -21,7 +21,7 @@ use super::encode::Rec;
 use super::layout::{COMPUTE, LayoutRaw, PipelineLayout};
 use super::pass::{BoundGroup, GROUPS, SmallU32, bind_group, recycle_pass_keep, set_immediates};
 use super::resource::MetalBuffer;
-use super::shader::{Stage, compile};
+use super::shader::{CompileError, Stage, compile};
 use super::store::SWAPS;
 use super::submit::Keep;
 use super::{Obj, Shared, query, send_sync};
@@ -37,8 +37,8 @@ pub(crate) struct ComputeRaw {
     /// `None` when pipeline creation failed inside an active wgpu error scope: passes skip it.
     state: Option<Obj<dyn MTLComputePipelineState>>,
     layout: Arc<LayoutRaw>,
-    /// The storage bindings whose sizes the shader reads, in order.
-    sized: Vec<naga::ResourceBinding>,
+    /// The `(binding, array_index)` storage entries whose sizes the shader reads, in order.
+    sized: Vec<(naga::ResourceBinding, u32)>,
     /// Byte lengths of each `var<workgroup>` parameter, rounded up to Metal's 16-byte alignment.
     workgroup_memory: Box<[u32]>,
     workgroup: MTLSize,
@@ -49,13 +49,27 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
     let label = desc.label.unwrap_or("compute pipeline");
     // A layout derived from the shaders can fail like the pipeline: both go to the error scope.
     let layout = match desc.layout {
-        Some(layout) => Ok(layout.as_custom::<PipelineLayout>().expect("a Metal pipeline layout").raw.clone()),
-        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }]),
+        Some(layout) => match layout.as_custom::<PipelineLayout>() {
+            Some(pl) if pl.raw.invalid => {
+                return ComputePipeline {
+                    shared: shared.clone(),
+                    raw: Arc::new(ComputeRaw {
+                        state: None,
+                        layout: PipelineLayout::empty(),
+                        sized: Vec::new(),
+                        workgroup_memory: Box::default(),
+                        workgroup: MTLSize { width: 1, height: 1, depth: 1 },
+                    }),
+                };
+            }
+            Some(pl) => Ok(pl.raw.clone()),
+            None => Err("pipeline layout does not belong to Rune's Metal backend".into()),
+        },
+        None => derive::layout(&[Use { module: desc.module, entry: desc.entry_point, kind: naga::ShaderStage::Compute }], shared.device_features, shared.binding_array_limits, shared.ray_query_limits),
     };
-    let layout_err = layout.is_err();
     let stage = Stage { module: desc.module, entry: desc.entry_point, constants: desc.compilation_options.constants,
         kind: naga::ShaderStage::Compute };
-    let built = layout.and_then(|layout| compile(shared, &stage, &layout.stages[COMPUTE], false).and_then(|mut cs| {
+    let built = layout.map_err(CompileError::Validation).and_then(|layout| compile(shared, &stage, &layout, COMPUTE, false).and_then(|mut cs| {
         let d = MTLComputePipelineDescriptor::new();
         d.setComputeFunction(Some(&cs.function));
         #[cfg(debug_assertions)]
@@ -65,15 +79,18 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
             match PipelineCache::of(desc.cache) {
                 Some(cache) => cache.make(|archives| d.setBinaryArchives(Some(archives)), |archive| archive.addComputePipelineFunctionsWithDescriptor_error(&d).is_ok(), make),
                 None => make(MTLPipelineOption::empty()),
-            }.map_err(|e| e.localizedDescription().to_string())
+            }.map_err(|e| CompileError::Internal(e.localizedDescription().to_string()))
         };
         let state = match make_state() {
             Ok(state) => state,
-            Err(err) if cs.from_builtin => {
+            Err(CompileError::Internal(err)) if cs.from_builtin => {
                 shared.disable_builtin();
-                cs = compile(shared, &stage, &layout.stages[COMPUTE], false)?;
+                cs = compile(shared, &stage, &layout, COMPUTE, false)?;
                 d.setComputeFunction(Some(&cs.function));
-                make_state().map_err(|retry_err| format!("{retry_err} (after builtin metallib failed: {err})"))?
+                make_state().map_err(|retry_err| match retry_err {
+                    CompileError::Validation(msg) => CompileError::Validation(msg),
+                    CompileError::Internal(msg) => CompileError::Internal(format!("{msg} (after builtin metallib failed: {err})")),
+                })?
             }
             Err(err) => return Err(err),
         };
@@ -87,8 +104,12 @@ pub(super) fn create(shared: &Arc<Shared>, desc: &wgpu::ComputePipelineDescripto
             (Some(state), cs.sized, workgroup_memory, MTLSize { width: x, height: y, depth: z }, layout)
         }
         Err(error) => {
-            let msg = format!("{label}: {error}");
-            if layout_err || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
+            let (is_validation, text) = match error {
+                CompileError::Validation(msg) => (true, msg),
+                CompileError::Internal(msg) => (false, msg),
+            };
+            let msg = format!("{label}: {text}");
+            if is_validation || !shared.capture_error(wgpu::ErrorFilter::Internal, msg.clone()) {
                 shared.report(wgpu::ErrorFilter::Validation, msg);
             }
             (None, Vec::new(), Box::default(), MTLSize { width: 1, height: 1, depth: 1 }, PipelineLayout::empty())
@@ -132,21 +153,12 @@ impl MetalComputePass {
     }
 
     pub(super) fn begin(rec: Arc<Mutex<Rec>>, desc: &wgpu::ComputePassDescriptor<'_>) -> Self {
-        let valid_ts = desc.timestamp_writes.as_ref().is_none_or(|ts| ts.query_set.as_custom::<query::QuerySet>().expect("a Metal query set").raw.0.is_some());
-        if !valid_ts { return Self::new(rec, None, Keep::default()) }
         let shared = rec.lock().shared_arc();
         let d = MTLComputePassDescriptor::new();
         let mut keep = shared.keep_list();
-        if let Some(ts) = &desc.timestamp_writes {
-            let set = ts.query_set.as_custom::<query::QuerySet>().expect("a Metal query set").raw.clone();
-            // SAFETY: attachment 0 exists on every descriptor; the indices are within the query set, as wgpu validated.
-            unsafe {
-                let attachment = d.sampleBufferAttachments().objectAtIndexedSubscript(0);
-                attachment.setSampleBuffer(set.0.as_deref());
-                attachment.setStartOfEncoderSampleIndex(query::index(ts.beginning_of_pass_write_index));
-                attachment.setEndOfEncoderSampleIndex(query::index(ts.end_of_pass_write_index));
-            }
-            keep.push(set);
+        if !query::attach_compute_timestamps(&shared, &d, &mut keep, desc.timestamp_writes.as_ref()) {
+            shared.recycle(keep);
+            return Self::new(rec, None, Keep::default());
         }
         let open = {
             let mut guard = rec.lock();
@@ -211,18 +223,16 @@ impl MetalComputePass {
                 for (slot, texture) in &binds.textures { enc.setTexture_atIndex(Some(texture), usize::from(base.textures + slot)); }
                 for (slot, sampler) in &binds.samplers { enc.setSamplerState_atIndex(Some(sampler), usize::from(base.samplers + slot)); }
             }
+            super::arg_buffer::apply_compute(enc, base.buffers, &binds.arg_buffers, &group.indirect_resources);
+            if !super::ray_query::apply_compute(&self.rec, enc, group, base.buffers, &mut self.keep) {
+                return false;
+            }
             self.sizes_dirty = true;
         }
-        if std::mem::take(&mut self.sizes_dirty) && let Some(slot) = layout.stages[COMPUTE].sizes_buffer && !pipeline.sized.is_empty() {
-            self.sizes_scratch.clear();
-            for b in &pipeline.sized {
-                let size = self.groups.get(b.group as usize)
-                    .and_then(|slot| slot.group.as_ref())
-                    .and_then(|g| g.sizes.iter().find(|(at, _)| *at == b.binding))
-                    .map_or(0, |&(_, size)| size);
-                self.sizes_scratch.push(size);
-            }
-            bytes(enc, self.sizes_scratch.as_slice(), slot);
+        if std::mem::take(&mut self.sizes_dirty) && let Some(slot) = layout.stages[COMPUTE].sizes_buffer && !pipeline.sized.is_empty()
+            && !super::arg_buffer::upload_compute_sizes(&self.rec, enc, slot, &self.groups, &pipeline.sized, &mut self.sizes_scratch, &mut self.keep)
+        {
+            return false;
         }
         // No more than the layout declares, whatever `set_immediates` wrote past it.
         let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
@@ -286,7 +296,9 @@ impl ComputePassInterface for MetalComputePass {
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps inside passes") }
+    fn write_timestamp(&mut self, set: &DispatchQuerySet, query_index: u32) {
+        query::encode_compute_pass_timestamp(&self.rec, self.raw.as_deref(), &mut self.keep, set, query_index);
+    }
     fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
     fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
@@ -297,12 +309,32 @@ impl ComputePassInterface for MetalComputePass {
     }
     fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &DispatchBuffer, indirect_offset: wgpu::BufferAddress) {
         if self.raw.is_none() { return }
-        let buffer = indirect_buffer.as_custom::<MetalBuffer>().expect("a Metal buffer");
+        let shared = self.rec.lock().shared_arc();
+        if !shared.supports_indirect {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: Metal device does not support indirect dispatch execution".into(),
+            );
+            return;
+        }
+        let Some(buffer) = indirect_buffer.as_custom::<MetalBuffer>() else {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: buffer does not belong to Rune's Metal backend".into(),
+            );
+            return;
+        };
+        if buffer.shared.device_id() != shared.device_id() {
+            shared.report(
+                wgpu::ErrorFilter::Validation,
+                "dispatch_workgroups_indirect: indirect buffer belongs to a different device".into(),
+            );
+            return;
+        }
         let Some(raw) = buffer.raw() else { return };
         let offset = match crate::indirect::validate_dispatch(buffer.usage, indirect_offset, raw.size) {
             Ok(offset) => offset,
             Err(error) => {
-                let shared = self.rec.lock().shared_arc();
                 shared.report(wgpu::ErrorFilter::Validation, error);
                 return;
             }

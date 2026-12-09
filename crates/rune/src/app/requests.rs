@@ -137,9 +137,10 @@ pub(crate) struct SharedCore {
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
     gpu_loss_latch: Mutex<Option<Arc<crate::render::loss_latch::GpuLossLatch>>>,
-    /// Overlays queued dynamically through `AppHandle::overlay`.
     #[cfg(not(target_arch = "wasm32"))]
     overlays: Mutex<OverlayQueue>,
+    #[cfg(target_arch = "wasm32")]
+    web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
     /// Secondary-instance launch payloads queued for `App::on_open_args`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     open_args: Mutex<Vec<crate::LaunchArgs>>,
@@ -170,6 +171,8 @@ impl SharedCore {
         let dropped_services = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services));
         #[cfg(not(target_arch = "wasm32"))]
         self.close_overlays();
+        #[cfg(target_arch = "wasm32")]
+        drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
         drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services));
     }
 
@@ -386,6 +389,8 @@ impl SharedCore {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
@@ -736,12 +741,12 @@ impl<S: 'static> AppHandle<S> {
     /// [`App::run`]) and returns the overlay's configuration and initial state. Requests queued on
     /// the returned handle before `build` runs (such as `show`, `update`, or `close`) apply as
     /// soon as the overlay connects. Inherits this app's fonts, font families, font smoothing
-    /// (unless overridden on [`ConfiguredOverlay`](crate::ConfiguredOverlay)), emoji family,
-    /// prewarmed effects, and GPU-loss policy. Headless runs and web (`wasm32`) return a
-    /// disconnected handle.
-    pub fn overlay<T: 'static, C: Into<crate::ConfiguredOverlay<T>>>(
+    /// (unless overridden on [`OverlaySpec`](crate::OverlaySpec)), emoji family,
+    /// prewarmed effects, and GPU-loss policy. Headless runs host queued overlays on the next
+    /// frame turn; web (`wasm32`) returns a disconnected handle.
+    pub fn overlay<T: 'static>(
         &self,
-        build: impl FnOnce() -> (C, T) + Send + 'static,
+        build: impl FnOnce() -> (crate::OverlaySpec<T>, T) + Send + 'static,
     ) -> crate::overlay::OverlayHandle<T> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -754,8 +759,11 @@ impl<S: 'static> AppHandle<S> {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = build;
-            crate::overlay::OverlayHandle::disconnected()
+            if self.shared.core.is_closed() { return crate::overlay::OverlayHandle::disconnected(); }
+            let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
+            crate::sync::lock_unpoisoned(&self.shared.core.web_overlays).push(builder);
+            self.shared.core.wake();
+            handle
         }
     }
 }

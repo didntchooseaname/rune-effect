@@ -140,6 +140,11 @@ define_flags! {
         value: FlagValue::Required("OUT.png"),
         description: "render offscreen (no window) to a PNG at --at seconds",
     },
+    Plan => {
+        name: "--plan",
+        value: FlagValue::Required("FILE.json|-"),
+        description: "capture a JSON batch plan of playground snapshots in one process (- for stdin)",
+    },
     Scene => {
         name: "--scene",
         value: FlagValue::Required("NAME"),
@@ -197,7 +202,7 @@ define_flags! {
         name: "--inspect-socket",
         value: FlagValue::Required("PATH"),
         experimental: true,
-        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a real window (Unix)",
+        description: "listen on a local JSON-RPC 2.0 socket to inspect and drive a window (or headless with --realtime)",
     },
     ListScenes => {
         name: "--list-scenes",
@@ -248,6 +253,16 @@ define_flags! {
         name: "--theme",
         value: FlagValue::Required("dark|light"),
         description: "system appearance",
+    },
+    Prefer => {
+        name: "--prefer",
+        value: FlagValue::Required("LIST"),
+        description: "accessibility preferences: comma-separated reduce-motion, reduce-transparency, increase-contrast",
+    },
+    TextScale => {
+        name: "--text-scale",
+        value: FlagValue::Required("N"),
+        description: "system text-size scale factor (default 1.0, clamped to 0.25..=5.0)",
     },
     ScrollBars => {
         name: "--scroll-bars",

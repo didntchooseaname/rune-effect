@@ -748,7 +748,6 @@ impl RuntimeCore {
     }
 
     /// Number of committed view/layout passes so far.
-    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     #[inline]
     pub(crate) fn commit_generation(&self) -> u64 {
         self.commit.commits
@@ -779,7 +778,7 @@ impl RuntimeCore {
     #[cfg(target_os = "windows")]
     pub(crate) fn window_drag_hits(&self) -> Vec<DragHit> {
         if self.has_window_modal() { return Vec::new(); }
-        let hits = self.hit.hits();
+        let hits = self.window_drag_source_hits();
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut min_idx = None;
         for (idx, &(id, r)) in hits.iter().enumerate() {

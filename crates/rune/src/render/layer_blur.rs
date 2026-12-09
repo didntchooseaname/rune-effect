@@ -4,10 +4,9 @@ use bytemuck::{Pod, Zeroable};
 
 use super::instance::shader_consts;
 
-pub(crate) const MAX_SIGMA: f32 = 64.0;
-// Not `clamp`: that passes a NaN through, and a NaN blur radius must blur nothing.
-#[allow(clippy::manual_clamp)]
-pub(crate) fn sigma(value: f32) -> f32 { value.max(0.0).min(MAX_SIGMA) }
+pub(crate) const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;
+#[inline]
+pub(crate) fn sigma(value: f32) -> f32 { rune_paint::layer_blur_sigma(value) }
 const TAPS: usize = shader_consts::LAYER_BLUR_TAPS; // centre + ceil(3 * MAX_SIGMA / 2) pairs; padded for Pod arrays
 
 #[repr(C)]
@@ -278,11 +277,10 @@ impl Pipeline {
 
 impl Scratch {
     pub fn bytes(&self) -> u64 {
-        let tex_bytes = |t: &wgpu::Texture| {
-            u64::from(t.width()) * u64::from(t.height()) * u64::from(t.format().block_copy_size(None).unwrap())
-        };
-        tex_bytes(&self.texture) + self.work.as_ref().map_or(0, |(t, _, _)| tex_bytes(t))
+        super::residency::texture_logical_bytes(&self.texture)
+            .saturating_add(self.work.as_ref().map_or(0, |(t, _, _)| super::residency::texture_logical_bytes(t)))
     }
+    pub(super) fn allocations(&self) -> u32 { 1 + u32::from(self.work.is_some()) }
     pub fn passes(&self) -> usize { self.mode.passes() }
 
     /// Makes the next `prepare` write the uniforms again.

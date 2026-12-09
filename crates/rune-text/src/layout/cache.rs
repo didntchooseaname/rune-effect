@@ -7,6 +7,30 @@ use rune_core::HashMap;
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
 
 static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
+pub(crate) static CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.caches");
+
+/// Per-cache lease feeding `rune.text.caches`, defaulting to zero bytes so owners can keep
+/// `#[derive(Default)]` and sum across multiple `TextSystem` instances without overwriting.
+pub(crate) struct CacheLease(procwatch::Lease);
+
+impl Default for CacheLease {
+    fn default() -> Self {
+        Self(procwatch::Lease::empty(&CACHES_GAUGE))
+    }
+}
+
+impl CacheLease {
+    #[inline]
+    pub(crate) fn set(&mut self, bytes: usize) {
+        self.0.set(bytes);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+}
 
 /// Shaped text by hash, tracking the running sum of [`Entry::cost`] across every mutation so
 /// [`evict_to`] can skip scanning buckets while the whole cache fits inside its byte budget.
@@ -220,16 +244,18 @@ const LAYOUT_BASE: usize = 2048;
 
 /// Heap bytes of `layouts` kept after the commits that used them, so a view shown again after a
 /// while (an inactive tab or a list returned to from a grid someone browsed) doesn't reshape:
-/// about 1,500 short labels or 130 long paragraphs. Live entries used in the current and previous
-/// commits are never evicted regardless of budget; `TextSystem::rest` trims stale layouts when the
-/// window idles.
-pub(crate) const STALE_BYTES: usize = 4 << 20;
+/// a single dense active tab can hold ~4.5 MiB of shaped layouts, which exceeded the previous
+/// 4 MiB cap and triggered full reshape thrash on tab switches. 8 MiB (12 MiB combined across all
+/// four active stale caches) keeps recent views warm while active; live entries used in the
+/// current and previous commits are never evicted regardless of budget, and `TextSystem::rest`
+/// still evicts every stale entry to 0 when the window idles.
+pub(crate) const STALE_BYTES: usize = 8 << 20;
 /// Stale byte budget for by-paragraph editor layouts (`TextSystem::paragraphs`).
-pub(crate) const STALE_PARAGRAPH_BYTES: usize = 1 << 20;
+pub(crate) const STALE_PARAGRAPH_BYTES: usize = 2 << 20;
 /// Stale byte budget for middle/tail-elided single-line labels (`TextSystem::elisions`).
-pub(crate) const STALE_ELISION_BYTES: usize = 512 << 10;
+pub(crate) const STALE_ELISION_BYTES: usize = 1 << 20;
 /// Stale byte budget for inline `RunLayout` entries (`TextSystem::runs`).
-pub(crate) const STALE_RUN_BYTES: usize = 512 << 10;
+pub(crate) const STALE_RUN_BYTES: usize = 1 << 20;
 
 /// Drops what `cache` hasn't used in the last two commits once it outgrows `budget` bytes,
 /// least recently used first. A view's layouts all share the commit it was last shown in, so
@@ -309,9 +335,23 @@ impl TextSystem {
     }
 
     /// A window at rest (`window::rest`): drops every layout not used by the last commit,
-    /// shrinks sparse cache tables and scratch buffers, and drops orphaned glyph runs.
-    /// The two-commit grace stays in `end_commit` for active view flips; at rest only what
-    /// redraws the current screen stays cached.
+    /// shrinks sparse cache tables and scratch buffers, evicts cold glyph runs not painted on
+    /// the latest frame, and caps retained glyph cache storage. The two-commit grace stays in
+    /// `end_commit` for active view flips; at rest only what redraws the current screen stays cached.
+    /// Marks cached glyph runs belonging to `layout` as used on the current frame so an upcoming
+    /// [`Self::rest`] preserves them even when the last frame reused `PaintKeep` or `TextQuads`.
+    #[doc(hidden)]
+    pub fn touch_glyph_cache_layout(&mut self, layout: &crate::TextLayout) {
+        self.glyph_cache.touch_text_layouts(std::iter::once(layout));
+    }
+
+    /// Marks cached glyph runs belonging to any visible `TextLayout` in `layouts` as used on the
+    /// current frame in a single pass before [`Self::rest`].
+    #[doc(hidden)]
+    pub fn touch_glyph_cache_layouts<'a>(&mut self, layouts: impl Iterator<Item = &'a crate::TextLayout>) {
+        self.glyph_cache.touch_text_layouts(layouts);
+    }
+
     #[doc(hidden)]
     pub fn rest(&mut self) {
         self.trim_caches(false);
@@ -385,15 +425,31 @@ impl TextSystem {
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
+        let idle_rest = !keep_held;
         self.atlas.trim_unused();
+        self.trim_masks(idle_rest);
         self.paths.trim();
-        self.windows.trim();
+        self.windows.trim(idle_rest);
         self.apple.trim();
+        if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
+            self.evict_unused_color_glyphs(true);
+        }
         shrink_map(&mut self.color_glyphs, 16);
         shrink_vec(&mut self.color_pixels, 16);
         shrink_vec(&mut self.color_used, 16);
+        self.family_stacks.clear();
         self.color_icons.trim();
-        self.glyph_cache.drop_orphans();
+        self.animated_icons.trim(keep_held);
+        self.dynamic_icons.trim();
+        self.glyph_cache.trim(idle_rest);
+        if idle_rest {
+            self.color_faces.clear();
+            if !self.isolated {
+                crate::fonts::system_fonts::blobs::trim_idle();
+                crate::fonts::system_fonts::rest_platform();
+            }
+        }
+        self.sync_fonts_gauge();
         crate::measure::rest();
     }
 
@@ -463,6 +519,30 @@ impl TextSystem {
             }
         }
         layout
+    }
+
+    /// Refreshes `used` to the current commit generation for cached layouts, paragraphs, and
+    /// elisions still held by mounted nodes (`Rc::strong_count > 1`) when a commit fast-pathed
+    /// reused text nodes past [`Self::layout_text`]. Keeps those entries live across
+    /// [`Self::end_commit`] and [`Self::rest`] so a subsequent resize can still re-break in place.
+    #[doc(hidden)]
+    pub fn touch_kept_layouts(&mut self) {
+        let g = self.generation;
+        for (_, e) in self.layouts.iter_mut() {
+            if Rc::strong_count(&e.value) > 1 {
+                e.used = g;
+            }
+        }
+        for (_, e) in self.paragraphs.iter_mut() {
+            if Rc::strong_count(&e.value) > 1 {
+                e.used = g;
+            }
+        }
+        for (_, e) in self.elisions.iter_mut() {
+            if Rc::strong_count(&e.value.layout) > 1 {
+                e.used = g;
+            }
+        }
     }
 
     #[doc(hidden)]

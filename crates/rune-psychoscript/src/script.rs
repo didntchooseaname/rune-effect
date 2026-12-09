@@ -1,7 +1,7 @@
 //! [`Script`]: one sandboxed PsychoScript VM hosted by a Rune app.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,15 +17,21 @@ use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
 use crate::ui::view::{mix, mix_salt, prefixed_id};
 use crate::ui::{Callback, Event, Palette};
-use crate::vm::{Base, Setup, Vm, export_fn_in_ctx};
+use crate::vm::{Base, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
-use crate::{Data, ErrorKind, ScriptError};
+use crate::{AllocatedBytes, Data, ErrorKind, ScriptError};
 
 pub use crate::options::{LogLevel, LogLine, Metrics, Reload};
 
 /// A hosted PsychoScript VM. Keep it in window/app state and call [`Script::poll`] and [`Script::view`].
 pub struct Script {
     pub(crate) inner: Rc<Inner>,
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.inner.shared.close();
+    }
 }
 
 pub(crate) struct Inner {
@@ -37,24 +43,25 @@ pub(crate) struct Inner {
     pub(crate) shadows: RefCell<Option<Shadows>>,
     pub(crate) event_router: RefCell<Option<EventRouter>>,
     pub(crate) event_tags: RefCell<Vec<u64>>,
-    vm: RefCell<Option<Rc<Vm>>>,
+    pub(crate) vm: RefCell<Option<Rc<Vm>>>,
     pub(crate) compiled: RefCell<Option<Compiled>>,
     pub(crate) sources: RefCell<Sources>,
     pub(crate) failed: RefCell<Option<ScriptError>>,
     pub(crate) version: Cell<u64>,
     pub(crate) salt: Cell<u64>,
+    pub(crate) absent_renders: RefCell<crate::absent::AbsentCache>,
     pub(crate) dark: Cell<bool>,
     pub(crate) reduced_motion: Cell<bool>,
     pub(crate) force_reduced_motion: Cell<bool>,
     pub(crate) clock: Cell<f64>,
     deadline: Cell<f64>,
     pub(crate) metrics: Cell<Metrics>,
-    log: RefCell<VecDeque<LogLine>>,
+    pub(crate) log: RefCell<VecDeque<LogLine>>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
     pub(crate) nodes: Rc<[HostNode]>,
     pub(crate) shared: Arc<Shared>,
-    scroll: RefCell<ScrollState>,
-    spare: RefCell<Option<Base>>,
+    pub(crate) scroll: RefCell<ScrollState>,
+    pub(crate) spare: RefCell<Option<Base>>,
     #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
     pub(crate) watch: RefCell<Option<crate::watch::Watch>>,
 }
@@ -68,7 +75,7 @@ impl Script {
     /// Compiles and starts `sources`. On failure the script still exists and renders an error card.
     pub fn with_options(name: &str, sources: Sources, options: ScriptOptions) -> Self {
         let inner = Inner::new_empty(name, sources.clone(), options);
-        let started = sources.compile().and_then(|c| inner.swap(c).map(|_| ()));
+        let started = sources.compile().and_then(|c| inner.swap_private(c).map(|_| ()));
         if let Err(err) = started {
             inner.fail(err);
         }
@@ -109,7 +116,7 @@ impl Script {
         let i = &self.inner;
         let prev = i.effective_reduced_motion();
         if i.force_reduced_motion.replace(on) != on && i.effective_reduced_motion() != prev {
-            i.salt.set(i.salt.get().wrapping_add(1));
+            i.bump_salt();
         }
     }
 
@@ -120,13 +127,13 @@ impl Script {
     /// Replaces the colour palette at runtime and invalidates cached memos.
     pub fn set_palette(&self, palette: Palette) {
         *self.inner.palette.borrow_mut() = palette;
-        self.inner.salt.set(self.inner.salt.get().wrapping_add(1));
+        self.inner.bump_salt();
     }
 
     /// Replaces the elevation shadows resolver at runtime and invalidates cached memos.
     pub fn set_shadows(&self, shadows: Option<Shadows>) {
         *self.inner.shadows.borrow_mut() = shadows;
-        self.inner.salt.set(self.inner.salt.get().wrapping_add(1));
+        self.inner.bump_salt();
     }
 
     /// Runs due async Promise completions, timers, deferred tasks, scroll events, and file-watch reloads.
@@ -171,7 +178,7 @@ impl Script {
         let compile = start.elapsed();
         let mut report = self
             .inner
-            .swap(compiled)
+            .swap_private(compiled)
             .inspect_err(|e| self.inner.log(LogLevel::Error, &e.message))?;
         report.compile = compile;
         *self.inner.sources.borrow_mut() = sources;
@@ -263,8 +270,9 @@ impl Script {
         self.inner.metrics.get()
     }
 
-    /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`) and trims
-    /// host-side scratch tables (call from `App::on_rest`). Also disposes and drops any idle
+    /// Runs a full garbage collection cycle (`GcShrinkMode::Full` inside `psychoscript`), trims
+    /// host-side scratch tables, and releases any remaining cached `.psbc` `CompiledModule` slots
+    /// on the installed bundle (call from `App::on_rest`). Also disposes and drops any idle
     /// prewarmed spare VM from [`Script::prewarm`] unless a watched reload is currently compiling
     /// or ready to apply.
     ///
@@ -288,6 +296,41 @@ impl Script {
         self.inner.vm().map_or(0, |vm| {
             vm.session.try_borrow().map_or(0, |s| s.memory_bytes())
         })
+    }
+
+    /// Detailed breakdown of approximate heap and VM-table memory allocated by the live VM, or
+    /// [`AllocatedBytes::default()`] if the script failed to start, has no live VM, or is
+    /// currently mutably entered on the call stack.
+    pub fn allocated_bytes(&self) -> AllocatedBytes {
+        self.inner
+            .vm
+            .try_borrow()
+            .ok()
+            .and_then(|vm| vm.clone())
+            .map_or_else(AllocatedBytes::default, |vm| {
+                vm.session
+                    .try_borrow()
+                    .map_or_else(|_| AllocatedBytes::default(), |s| s.allocated_bytes())
+            })
+    }
+
+    /// Like [`Script::allocated_bytes`], deduplicating shared `Arc` allocations (`BootImage`,
+    /// compiled modules, runtime host globals) across multiple live scripts via `seen_shared`.
+    ///
+    /// Returns [`AllocatedBytes::default()`] if the script failed to start, has no live VM, or is
+    /// currently mutably entered on the call stack.
+    pub fn allocated_bytes_dedup(&self, seen_shared: &mut HashSet<usize>) -> AllocatedBytes {
+        self.inner
+            .vm
+            .try_borrow()
+            .ok()
+            .and_then(|vm| vm.clone())
+            .map_or_else(AllocatedBytes::default, |vm| {
+                vm.session.try_borrow().map_or_else(
+                    |_| AllocatedBytes::default(),
+                    |s| s.allocated_bytes_dedup(seen_shared),
+                )
+            })
     }
 
     /// Prefix of every memo id this script's surfaces use.
@@ -325,6 +368,7 @@ impl Inner {
         let palette = options.palette.clone();
         let shadows = options.shadows.clone();
         let event_router = options.event_router.clone();
+        let completion_limits = options.completion_limits;
         Rc::new_cyclic(|weak| Inner {
             weak: weak.clone(),
             name: name.into(),
@@ -340,6 +384,7 @@ impl Inner {
             failed: RefCell::new(None),
             version: Cell::new(1),
             salt: Cell::new(1),
+            absent_renders: RefCell::default(),
             dark: Cell::new(true),
             reduced_motion: Cell::new(false),
             force_reduced_motion: Cell::new(false),
@@ -349,7 +394,7 @@ impl Inner {
             log: RefCell::new(VecDeque::new()),
             warned: Rc::default(),
             nodes,
-            shared: Arc::default(),
+            shared: Arc::new(Shared::new(completion_limits)),
             scroll: RefCell::new(ScrollState::default()),
             spare: RefCell::new(None),
             #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
@@ -397,6 +442,13 @@ impl Inner {
 
     fn bump(&self) {
         self.version.set(self.version.get().wrapping_add(1));
+    }
+
+    pub(crate) fn bump_salt(&self) {
+        self.salt.set(self.salt.get().wrapping_add(1));
+        if let Ok(mut absent) = self.absent_renders.try_borrow_mut() {
+            absent.clear();
+        }
     }
 
     pub(crate) fn log(&self, level: LogLevel, message: &str) {
@@ -463,7 +515,7 @@ impl Inner {
         Some(out)
     }
 
-    fn settle(&self, vm: &Vm, tx: Option<&mut Tx>, bump: bool) {
+    pub(crate) fn settle(&self, vm: &Vm, tx: Option<&mut Tx>, bump: bool) {
         if bump {
             self.bump();
         }
@@ -649,7 +701,7 @@ impl Inner {
         let start = rune::time::now();
         let swapped = sources.compile().and_then(|c| {
             let compile = start.elapsed();
-            self.swap(c).map(|r| Reload { compile, ..r })
+            self.swap_private(c).map(|r| Reload { compile, ..r })
         });
         match swapped {
             Ok(report) => self.note_reload(report),
@@ -678,189 +730,6 @@ impl Inner {
         );
     }
 
-    pub(crate) fn swap(&self, compiled: Compiled) -> Result<Reload, ScriptError> {
-        let start = rune::time::now();
-        let old = self.vm();
-        let saved = old.as_ref().and_then(|vm| {
-            let module = vm.module_handle();
-            let res = self.timed(vm, |_, session| {
-                session.with_ctx(|ctx| -> Result<Option<Data>, String> {
-                    let Some(save) = export_fn_in_ctx(ctx, module, "saveHotState") else {
-                        return Ok(None);
-                    };
-                    match ctx.call_fn_val(save, Val::UNDEFINED, &[]) {
-                        Ok(v) => Ok(Some(Data::from_val(ctx, v))),
-                        Err(e) => Err(ctx.format_val(e)),
-                    }
-                })
-            });
-            match res {
-                Ok(Ok(data)) => data,
-                Ok(Err(msg)) => {
-                    self.log(LogLevel::Warn, &format!("saveHotState: {msg}"));
-                    None
-                }
-                Err(diag) => {
-                    self.log(
-                        LogLevel::Warn,
-                        &format!("saveHotState: {}", diag.message_lossy()),
-                    );
-                    None
-                }
-            }
-        });
-
-        let base = match self.spare.take() {
-            Some(base) => base,
-            None => self.base()?,
-        };
-        let (vm, loader) = Vm::new(base, &compiled, self.clock.get())?;
-        let vm = Rc::new(vm);
-
-        self.timed(&vm, |vm, session| -> Result<(), ScriptError> {
-            session
-                .with_ctx(|ctx| -> Result<(), ScriptError> {
-                    let entry_val = loader.load_entry(ctx).map_err(|err_val| {
-                        ScriptError::new(ErrorKind::Runtime, ctx.format_val(err_val))
-                    })?;
-                    vm.set_module_in_ctx(ctx, entry_val)?;
-                    Ok(())
-                })
-                .map_err(ScriptError::from)?
-        })?;
-
-        if let Some(start_fn) = self.options.start.clone() {
-            let module = vm.module_handle();
-            let vm_id = vm.id;
-            self.timed(&vm, |_, session| -> Result<(), ScriptError> {
-                session
-                    .with_ctx(|ctx| -> Result<(), ScriptError> {
-                        let mod_val = module.map_or(Val::UNDEFINED, |h| ctx.get_val(h));
-                        start_fn(ctx, mod_val, vm_id).map_err(ScriptError::from)
-                    })
-                    .map_err(ScriptError::from)?
-            })?;
-        }
-
-        if let Some(saved) = saved {
-            let module = vm.module_handle();
-            self.timed(&vm, |_, session| -> Result<(), ScriptError> {
-                session
-                    .with_ctx(|ctx| -> Result<(), ScriptError> {
-                        if let Some(load) = export_fn_in_ctx(ctx, module, "loadHotState") {
-                            let arg = saved.to_val(ctx);
-                            ctx.call_fn_val(load, Val::UNDEFINED, &[arg]).map_err(|e| {
-                                ScriptError::new(ErrorKind::Runtime, ctx.format_val(e))
-                            })?;
-                        }
-                        Ok(())
-                    })
-                    .map_err(ScriptError::from)?
-            })?;
-        }
-
-        self.timed(&vm, |_, session| task::drain_defers(session));
-        *self.vm.borrow_mut() = Some(vm);
-        *self.compiled.borrow_mut() = Some(compiled);
-        *self.failed.borrow_mut() = None;
-        self.warned.borrow_mut().clear();
-        self.scroll.borrow_mut().clear();
-        self.salt.set(self.salt.get().wrapping_add(1));
-        if let Some(vm) = self.vm() {
-            self.settle(&vm, None, true);
-            if let Ok(mut session) = vm.session.try_borrow_mut() {
-                session.collect_garbage();
-            }
-        }
-        if let Some(old) = old {
-            for err in old.abort_dispose("reload") {
-                self.log(LogLevel::Error, &err.message);
-            }
-            drop(old);
-        }
-        Ok(Reload {
-            compile: Duration::ZERO,
-            swap: start.elapsed(),
-        })
-    }
-
-    fn base(&self) -> Result<Base, ScriptError> {
-        let weak = self.weak.clone();
-        let log: Rc<dyn Fn(LogLevel, String)> = Rc::new(move |level, message| {
-            if let Some(i) = weak.upgrade() {
-                i.log(level, &message);
-            }
-        });
-        Base::new(Setup {
-            shared: self.shared.clone(),
-            memory_limit: self.options.memory_limit,
-            slice_ms: self.options.time_limit.as_millis().max(1) as u64,
-            ui: self.options.ui,
-            nodes: self.nodes.clone(),
-            host: self.options.setup.clone(),
-            log,
-        })
-    }
-
-    pub(crate) fn prewarm(&self) {
-        if self.spare.borrow().is_none() {
-            let base = self.base().ok();
-            *self.spare.borrow_mut() = base;
-        }
-    }
-
-    /// Takes any prewarmed spare VM out of `self.spare` before running its disposal signal so no
-    /// `RefCell` borrow is held across host abort callbacks.
-    pub(crate) fn drop_spare(&self) {
-        let Some(mut base) = self.spare.try_borrow_mut().ok().and_then(|mut s| s.take()) else {
-            return;
-        };
-        for err in base.abort_dispose("disposed") {
-            self.log(LogLevel::Error, &err.message);
-        }
-        drop(base);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_spare_for_test(&self) -> bool {
-        self.spare.borrow().is_some()
-    }
-
-    fn trim_host_buffers(&self) {
-        #[cfg(all(feature = "watch", not(target_arch = "wasm32")))]
-        let keep_spare = crate::watch::has_pending_reload(self);
-        #[cfg(not(all(feature = "watch", not(target_arch = "wasm32"))))]
-        let keep_spare = false;
-        if !keep_spare {
-            self.drop_spare();
-        }
-        if let Ok(compiled) = self.compiled.try_borrow()
-            && let Some(compiled) = compiled.as_ref()
-        {
-            compiled.release_compiled();
-        }
-        if let Ok(mut s) = self.scroll.try_borrow_mut() {
-            s.trim();
-        }
-        if let Ok(mut t) = self.event_tags.try_borrow_mut() {
-            let cap = t.len().saturating_mul(2).max(4);
-            if t.capacity() > cap {
-                t.shrink_to(cap);
-            }
-        }
-        if let Ok(mut l) = self.log.try_borrow_mut() {
-            let cap = l.len().saturating_mul(2).max(16);
-            if l.capacity() > cap {
-                l.shrink_to(cap);
-            }
-        }
-        if let Ok(mut w) = self.warned.try_borrow_mut() {
-            let cap = w.len().saturating_mul(2).max(16);
-            if w.capacity() > cap {
-                w.shrink_to(cap);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

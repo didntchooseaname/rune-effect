@@ -97,16 +97,17 @@ impl<'a> RenderFrame<'a> {
     }
 
     fn list(
+        s: &MarkdownStyle,
         list_dir: Option<rune::Direction>,
         start: Option<u64>,
         items: &'a [Vec<Block>],
         pre_items: Option<&'a [memo::PreItem]>,
         item_maps: &'a [Vec<BlockMap>],
         saved_flow: Flow,
-        indent: f32,
         open_tail: bool,
         allow_memo: bool,
     ) -> Self {
+        let (indent, space) = s.list_column(start, list_real_count(items.len(), item_maps), saved_flow.lists > 0);
         RenderFrame::List {
             list_dir,
             start,
@@ -115,7 +116,7 @@ impl<'a> RenderFrame<'a> {
             item_maps,
             saved_flow,
             indent,
-            space: None,
+            space,
             open_tail,
             allow_memo,
             idx: 0,
@@ -241,19 +242,15 @@ impl Renderer<'_> {
             Block::List { start, items } => {
                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
                 let saved = self.flow.get();
-                let indent = match self.s.list_nested {
-                    Some([bullets, numbers]) if saved.lists > 0 => if start.is_some() { numbers } else { bullets },
-                    _ => self.s.list_indent,
-                };
                 let list_dir = pb.map_or_else(|| dirs.of(b), |p| p.dir);
                 self.run_frames(
-                    vec![RenderFrame::list(list_dir, *start, items, pb.map(|p| &*p.items), item_maps, saved, indent, false, false)],
+                    vec![RenderFrame::list(self.s, list_dir, *start, items, pb.map(|p| &*p.items), item_maps, saved, false, false)],
                     dirs,
                     quote_plain_cache,
                     None,
                 )
             }
-            _ => self.leaf_block(b, pb, map, top_level),
+            _ => self.leaf_block(b, pb, map, top_level, false),
         }
     }
 
@@ -373,16 +370,12 @@ impl Renderer<'_> {
                                 *pending = Some((key, top, prose, cap_prose, own));
                                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
                                 let saved = self.flow.get();
-                                let indent = match self.s.list_nested {
-                                    Some([bullets, numbers]) if saved.lists > 0 => if start.is_some() { numbers } else { bullets },
-                                    _ => self.s.list_indent,
-                                };
-                                stack.push(RenderFrame::list(own, *start, items, pb.map(|p| &*p.items), item_maps, saved, indent, child_open_tail, am));
+                                stack.push(RenderFrame::list(self.s, own, *start, items, pb.map(|p| &*p.items), item_maps, saved, child_open_tail, am));
                                 descended = true;
                                 break;
                             }
                             _ => {
-                                let mut child_el = self.leaf_block(b, pb, map, *top_level);
+                                let mut child_el = self.leaf_block(b, pb, map, *top_level, child_open_tail);
                                 if let (true, Block::Para(_), Some(lines)) = (child_open_tail, b, self.reveal_lines) {
                                     child_el = self.revealing(child_el, lines);
                                 }
@@ -432,7 +425,7 @@ impl Renderer<'_> {
                 }
                 RenderFrame::List { start, items, pre_items, item_maps, saved_flow, indent, space, open_tail, allow_memo, idx, col: list_col, pending_item, .. } => {
                     let n = items.len();
-                    let real_n = n - usize::from(n > 0 && matches!(item_maps.last().map(Vec::as_slice), Some([BlockMap::DeepTail { .. }])));
+                    let real_n = list_real_count(n, *item_maps);
                     if let Some(item_body) = ret.take() {
                         let (k, gap_mt, task, is_deep_tail) = pending_item.take().unwrap();
                         if is_deep_tail {
@@ -478,7 +471,7 @@ impl Renderer<'_> {
                             let task = self.tasks.get(task_idx).copied().flatten();
                             let lead = match (task, st) {
                                 (Some((state, _)), _) => Lead::Task(state),
-                                (None, Some(num)) => Lead::Number(num + k as u64),
+                                (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),
                                 (None, None) => Lead::Bullet,
                             };
                             let item_inset = if task.is_some() {
@@ -594,15 +587,13 @@ impl Renderer<'_> {
         if start.is_none() && s.list_outside {
             el().w(indent).h(s.body.line_px()).child(el().outside_list_disc(s.body).fill(s.muted))
         } else {
-            let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num + k as u64));
+            let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num.saturating_add(k as u64)));
             // CSS Lists Level 3 / Blink UA stylesheet sets `::marker { font-variant-numeric: tabular-nums; }`
             // so `1.` aligns with `2.` and `3.`.
             let font = if start.is_some() { TextStyle { features: table::with_tnum(s.body.features), ..s.body } } else { s.body };
             let marker = text(words).font(font).color(s.muted).exact_lines().w(indent);
             if s.list_outside {
-                let sp = *space.get_or_insert_with(|| {
-                    rune::text::measure("x x", &[], s.body, None).0 - rune::text::measure("xx", &[], s.body, None).0
-                });
+                let sp = *space.get_or_insert_with(|| s.list_marker_space());
                 marker.align(Align::End).pr(sp)
             } else {
                 marker.align(Align::Center)
@@ -610,7 +601,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool) -> El {
+    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool) -> El {
         let s = &self.s;
         // The width a code block or equation actually gets: the text width, less the prose
         // measure where a block is capped by it (top-level under `prose_center`, or inside a
@@ -632,14 +623,14 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.justify),
+            Block::Para(inl) => self.para(inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
             Block::Heading(l, inl) => self
                 .para(
                     inl,
                     inl_map,
                     s.headings[(*l as usize).clamp(1, 4) - 1],
                     s.heading_color.unwrap_or(if *l >= 4 { s.muted } else { s.text }),
-                    false,
+                    super::inline::ParaJustify::Ragged,
                 )
                 .role("heading")
                 .level(u32::from(*l)),
@@ -732,6 +723,10 @@ impl Renderer<'_> {
             Block::List { .. } | Block::Quote(_) => unreachable!(),
         }
     }
+}
+
+fn list_real_count(n: usize, item_maps: &[Vec<BlockMap>]) -> usize {
+    n - usize::from(n > 0 && matches!(item_maps.last().map(Vec::as_slice), Some([BlockMap::DeepTail { .. }])))
 }
 
 fn list_container(start: Option<u64>) -> El {

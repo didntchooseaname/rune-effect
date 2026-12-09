@@ -304,7 +304,7 @@ impl IslandManager {
             }
             let pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>> = Rc::default();
             if let Some(shared_gpu) = shared_webgpu.as_ref()
-                && pending.compositor_features.is_empty()
+                && crate::gpu::experimental::filter(pending.compositor_features).is_empty()
             {
                 *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
             } else {
@@ -518,7 +518,7 @@ impl IslandManager {
                 input,
                 web_images: Default::default(),
                 clipboard,
-                frame_capture,
+                frame_capture, in_canvas: Default::default(),
             });
             slot.window.request_redraw();
         }
@@ -718,7 +718,8 @@ impl IslandManager {
                     r.full_redraw = true;
                     slot.window.request_redraw();
                 }
-                if side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost(), r.app.rt_mut()) {
+                let completed = side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost());
+                if r.app.rt_mut().resolve_subtree_captures(completed) {
                     r.full_redraw = true;
                     slot.window.request_redraw();
                 }

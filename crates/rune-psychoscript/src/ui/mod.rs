@@ -4,7 +4,12 @@
 //! decoded once per VM via [`Templates`].
 
 pub(crate) mod atoms;
+mod colors;
 pub(crate) mod effects;
+
+pub(crate) use colors::ColorCache;
+#[cfg(test)]
+pub(crate) use colors::{COLOR_CACHE_CAP, MAX_COLOR_KEY_BYTES};
 pub(crate) mod host;
 pub(crate) mod motion;
 pub(crate) mod nodes;
@@ -18,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{FnHandle, HostCtx, Key, Val};
-use rune::{Color, El};
+use rune::{Color, El, Tx};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::handle::{PinGuard, Record};
@@ -102,7 +107,8 @@ pub(crate) struct Env {
     pub(crate) each_seq: Cell<u32>,
     pub(crate) nodes: Rc<[host::HostNode]>,
     pub(crate) warned: Rc<RefCell<FxHashSet<String>>>,
-    pub(crate) colors: RefCell<Resolved>,
+    pub(crate) colors: Rc<RefCell<ColorCache>>,
+    pub(crate) text_color: Cell<Option<Color>>,
     pub(crate) templates: Rc<RefCell<Templates>>,
     pub(crate) recording: RefCell<Option<Resolved>>,
 }
@@ -189,7 +195,7 @@ impl Templates {
         props: props::Props,
         colors: Vec<(Box<str>, Color)>,
     ) {
-        if self.nodes.len() >= TEMPLATES_CAP {
+        if self.nodes.len() >= TEMPLATES_CAP && !self.nodes.contains_key(&key) {
             self.nodes.clear();
         }
         let h = ctx.pin_val(style_val);
@@ -242,7 +248,7 @@ pub(crate) fn attach<S: 'static>() -> &'static Attach {
 }
 
 fn press<S: 'static>(el: &mut El, cb: Rc<Callback>, key: Option<Rc<str>>, fields: Fields) {
-    el.set_on_press_tx(move |s: &mut S, tx| run_press(s, tx, &cb, key.clone(), &fields));
+    el.set_on_press(move |s: &mut S, tx: &mut rune::Tx| run_press(s, tx, &cb, key.clone(), &fields));
 }
 
 pub(crate) fn run_press<S: 'static>(
@@ -380,7 +386,7 @@ fn scroll(el: El, cb: Rc<Callback>, key: Option<Rc<str>>) -> El {
 }
 
 fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
-    el.on_press_tx(move |s: &mut S, tx| {
+    el.on_press(move |s: &mut S, tx: &mut Tx| {
         if let Some(script) = script.upgrade() {
             script.around_write(s, Some(tx), |tx| {
                 if let Some(tx) = tx {
@@ -392,7 +398,7 @@ fn reload<S: 'static>(el: El, script: Weak<Inner>) -> El {
 }
 
 fn copy<S: 'static>(el: El, text: Rc<str>) -> El {
-    el.on_press_tx(move |_s: &mut S, tx| {
+    el.on_press(move |_s: &mut S, tx: &mut Tx| {
         tx.copy(text.as_ref());
     })
 }
@@ -693,23 +699,21 @@ impl Env {
             self.warn_once(format!("unknown colour {name}"));
             Color::TRANSPARENT
         };
-        self.colors.borrow_mut().push((name.into(), c));
+        self.colors.borrow_mut().insert(name, self.render, c);
         self.note(name, c);
         Ok(c)
     }
 
+    #[inline]
     fn note(&self, name: &str, c: Color) {
         if let Some(r) = self.recording.borrow_mut().as_mut() {
             r.push((name.into(), c));
         }
     }
 
+    #[inline]
     fn cached(&self, name: &str) -> Option<Color> {
-        self.colors
-            .borrow()
-            .iter()
-            .find(|(n, _)| &**n == name)
-            .map(|(_, c)| *c)
+        self.colors.borrow().get(name, self.render)
     }
 
     pub(crate) fn color(&self, name: &str) -> Option<Color> {
@@ -718,17 +722,18 @@ impl Env {
             return Some(c);
         }
         let c = (self.palette)(name, self.dark)?;
-        self.colors.borrow_mut().push((name.into(), c));
+        self.colors.borrow_mut().insert(name, self.render, c);
         self.note(name, c);
         Some(c)
     }
 
     pub(crate) fn text_color(&self) -> Color {
-        self.color("text").unwrap_or(if self.dark {
-            Color::WHITE
-        } else {
-            Color::BLACK
-        })
+        if let Some(c) = self.text_color.get() && self.recording.borrow().is_none() {
+            return c;
+        }
+        let c = self.color("text").unwrap_or(if self.dark { Color::WHITE } else { Color::BLACK });
+        self.text_color.set(Some(c));
+        c
     }
 
     pub(crate) fn warn_once(&self, message: String) {

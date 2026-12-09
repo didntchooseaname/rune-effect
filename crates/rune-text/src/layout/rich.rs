@@ -327,6 +327,21 @@ impl TextSystem {
         style: TextStyle,
         options: RichLayoutOptions,
     ) -> (f32, f32) {
+        if self.has_measurer() && spans.is_empty() && span_styles.is_empty() {
+            let wrap = if options.wrap_anywhere { PlainWrap::Anywhere } else { PlainWrap::Word };
+            if let (Some(min_m), Some(max_m)) = (
+                self.try_measure_custom(
+                    text, style, TextWidth::MinContent, wrap, options.align,
+                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                ),
+                self.try_measure_custom(
+                    text, style, TextWidth::MaxContent, wrap, options.align,
+                    options.line_height_mode, true, options.mono_tab_columns, 1.0,
+                ),
+            ) {
+                return (min_m.width(), max_m.width());
+            }
+        }
         let input = TextInput {
             span_styles,
             mono_tab_columns: options.mono_tab_columns,
@@ -438,8 +453,8 @@ impl TextSystem {
         align: Alignment,
     ) -> Rc<Layout<Ink>> {
         let keep = if spec.redacted { Keep::Secret } else { Keep::Owned };
-        let no_wrap = max_width.is_none() && !cfg!(target_arch = "wasm32");
-        self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false)
+        let no_wrap = max_width.is_none() && !cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+        self.layout_input_mode(&TextInput { shape_key: None, ..*spec }, scale, max_width, align, keep, no_wrap, false, false)
     }
 
     /// [`Self::layout_blocks_inner`] of a cut of `spec`'s content, in its direction.
