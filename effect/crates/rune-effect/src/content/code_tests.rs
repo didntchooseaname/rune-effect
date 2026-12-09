@@ -110,7 +110,7 @@ mod markdown {
     #[test]
     fn text_links_find_prefixed_words_and_labelled_texts() {
         let rt = runtime(
-            r#"el(1, "markdown", 0, { id: "doc", w: 400, source: "Fixed in #42 by ACME, not in `#7`.", textLinks: [{ prefix: "#", target: "issue:" }, { text: "ACME", target: "org:acme", label: "Acme Corp" }] }, ["link"]);"#,
+            r##"el(1, "markdown", 0, { id: "doc", w: 400, source: "Fixed in #42 by ACME, not in `#7`.", textLinks: [{ prefix: "#", target: "issue:" }, { text: "ACME", target: "org:acme", label: "Acme Corp" }] }, ["link"]);"##,
         );
         assert_eq!(links(&rt), ["issue:42", "org:acme"]);
         assert!(texts(&rt).contains("Acme Corp"), "{}", texts(&rt));

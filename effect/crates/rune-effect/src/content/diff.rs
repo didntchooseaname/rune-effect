@@ -156,13 +156,15 @@ fn marks_at(ui: &EffectUi, id: NodeId, file: usize, at: LineRef, find: &FindHigh
         .collect()
 }
 
+type SetColor = fn(DiffLook, rune::Color) -> DiffLook;
+
 /// `diffColors`: the diff's palette over the kit's.
 fn look<S>(b: &Build<S>) -> Option<DiffLook> {
     let v = b.n.prop(Prop::DiffColors)?;
     let c = |k: &str| field(v, k).and_then(|x| color(b.env, x));
     let sub = |k: &str, a: &str| field(v, k).and_then(|x| field(x, a)).and_then(|x| color(b.env, x));
     let mut look = DiffLook::from_kit(b.kit());
-    let singles: [(&str, fn(DiffLook, rune::Color) -> DiffLook); 15] = [
+    let singles: [(&str, SetColor); 15] = [
         ("bg", DiffLook::bg),
         ("text", DiffLook::text),
         ("muted", DiffLook::muted),
