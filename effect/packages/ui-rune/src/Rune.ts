@@ -684,6 +684,14 @@ export interface WindowOptions {
   readonly tabbingMode?: "automatic" | "preferred" | "disallowed" | undefined
   /** Moves and sizes the whole frame, title bar and borders included, in desktop points (Wayland keeps its own place). */
   readonly outerFrame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
+  /** Holds every animated image in the window on its current frame; resuming continues from there. */
+  readonly pauseAnimatedImages?: boolean | undefined
+  /** Presses don't focus controls other than text fields; Tab, `focus` and assistive technology still do. */
+  readonly keyboardFocusOnly?: boolean | undefined
+  /** When the focused control goes away or is disabled, focus ends instead of moving to a neighbour. */
+  readonly noFocusRescue?: boolean | undefined
+  /** The cursor over disabled controls. */
+  readonly disabledCursor?: CursorName | null | undefined
 }
 
 export interface WindowStyle extends Style {

@@ -19,6 +19,7 @@ pub(crate) mod values;
 
 pub use a11y::role;
 pub(crate) use a11y::actions as a11y_actions;
+pub(crate) use interaction::cursor;
 pub use layout::{Size, parse_size, rect_anchor_key, rect_of};
 pub use text::{text_style, weight};
 

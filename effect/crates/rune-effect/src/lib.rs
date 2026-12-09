@@ -276,6 +276,7 @@ impl EffectUi {
         {
             w();
         }
+        self.system.windows.view_flags(system::windows::MAIN).ask(cx);
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
         self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion, keyboard: cx.keyboard_inset() });
@@ -382,7 +383,7 @@ impl EffectUi {
                 self.dispatch(id, event, payload, tx);
             }
         }
-        let redraw = content::poll(self, now, tx);
+        let redraw = content::poll(self, now, tx) | self.system.windows.take_restyled();
         self.bridge.tree.borrow_mut().take_dirty() | redraw
     }
 

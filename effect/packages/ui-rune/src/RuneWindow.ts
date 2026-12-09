@@ -101,8 +101,9 @@ const done = <B, C>(handlers: Done<B, C> | undefined) =>
 /**
  * Changes the window keyed `window` (`main`, or a `window` element's `id`): title, size, limits,
  * position (`center: true` centers it), always on top, full screen, maximized, backdrop, colour
- * scheme, keeping the display awake, its aspect ratio, its document, screen capture and clicks
- * (`null` clears `aspectRatio` and `representedFile`).
+ * scheme, keeping the display awake, its aspect ratio, its document, screen capture and clicks,
+ * animated images, how presses take focus and the cursor over disabled controls (`null` clears
+ * `aspectRatio`, `representedFile` and `disabledCursor`).
  */
 export const update = <B = Component.Noop, C = Component.Noop>(
   window: string,

@@ -14,6 +14,7 @@ const Msg = UiSchema.TaggedEnum({
   Tabs: {},
   Zoom: {},
   Pointer: {},
+  Canvas: {},
   Register: {},
   Finish: {},
   Got: { text: Schema.String }
@@ -58,6 +59,13 @@ const App = Rune.component({
     Tabs: ($) => $.run(RuneWindow.tabs("main", "merge", { onSuccess: (done) => got(`tabs:${done}`), onFailure: failed })),
     Zoom: ($) => $.run(RuneWindow.zoom("main")),
     Pointer: ($) => $.run(RuneWindow.movePointer("main", { x: 4, y: 8 })),
+    Canvas: ($) =>
+      $.run(RuneWindow.update("main", {
+        pauseAnimatedImages: true,
+        keyboardFocusOnly: true,
+        noFocusRescue: true,
+        disabledCursor: "not-allowed"
+      })),
     Register: ($) =>
       $.run(RuneSystem.registerRemoteNotifications({ onSuccess: () => got("registered"), onFailure: failed })),
     Finish: ($) => $.run(RuneSystem.finishRemoteNotification(3, "newData")),
@@ -105,7 +113,7 @@ describe("platform services", () => {
     Effect.gen(function*() {
       const t = yield* RuneTest.mount(App, {})
       yield* t.settle
-      for (const m of [Msg.Tabs(), Msg.Zoom(), Msg.Pointer(), Msg.Register(), Msg.Finish()]) {
+      for (const m of [Msg.Tabs(), Msg.Zoom(), Msg.Pointer(), Msg.Canvas(), Msg.Register(), Msg.Finish()]) {
         t.root.send(m)
         yield* t.settle
       }
@@ -114,6 +122,17 @@ describe("platform services", () => {
       expect(calls).toContainEqual(["windowTabs", { window: "main", action: "merge" }])
       expect(calls).toContainEqual(["windowZoom", { window: "main" }])
       expect(calls).toContainEqual(["windowPointer", { window: "main", x: 4, y: 8 }])
+      expect(calls).toContainEqual([
+        "windowUpdate",
+        {
+          pauseAnimatedImages: true,
+          keyboardFocusOnly: true,
+          noFocusRescue: true,
+          disabledCursor: "not-allowed",
+          window: "main",
+          center: false
+        }
+      ])
       expect(calls).toContainEqual(["remoteNotificationDone", { id: 3, result: "newData" }])
     }).pipe(Effect.scoped))
 

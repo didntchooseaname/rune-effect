@@ -625,3 +625,32 @@ fn a_hinge_is_a_separating_display_feature() {
     assert_eq!(data.get("occluding"), Some(&Data::Bool(true)));
     assert_eq!(data.get("separating"), Some(&Data::Bool(true)));
 }
+
+#[test]
+fn window_view_options_are_checked_and_follow_updates() {
+    let ok = Data::map([
+        ("pauseAnimatedImages", Data::Bool(true)),
+        ("keyboardFocusOnly", Data::Bool(true)),
+        ("noFocusRescue", Data::Bool(false)),
+        ("disabledCursor", Data::str("not-allowed")),
+    ]);
+    assert_eq!(super::windows::check(&ok), Ok(()));
+    assert!(super::windows::check(&Data::map([("disabledCursor", Data::str("sideways"))])).is_err());
+    assert!(super::windows::check(&Data::map([("keyboardFocusOnly", Data::str("yes"))])).is_err());
+
+    let (mut rt, _) = runtime(r#"el(1, "view", 0, { id: "off", w: 80, h: 30, role: "button", disabled: true }, ["press"]);"#);
+    let (x, y) = rt.find("off").expect("off");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    let before = rt.cursor();
+    assert_ne!(before, rune::Cursor::NotAllowed);
+    eval(&mut rt, r#"ask("windowUpdate", { disabledCursor: "not-allowed", keyboardFocusOnly: true, pauseAnimatedImages: true })"#);
+    rt.pointer_move(x + 1.0, y);
+    settle(&mut rt);
+    assert_eq!(rt.cursor(), rune::Cursor::NotAllowed);
+    eval(&mut rt, r#"ask("windowUpdate", { disabledCursor: null })"#);
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert_eq!(rt.cursor(), before);
+    assert_eq!(js(&rt, "answers.join(' ')"), "windowUpdate:{} windowUpdate:{}");
+}

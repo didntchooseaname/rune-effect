@@ -84,7 +84,7 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
     })
 }
 
-pub(super) fn cursor(s: &str) -> Option<Cursor> {
+pub(crate) fn cursor(s: &str) -> Option<Cursor> {
     Some(match s {
         "default" => Cursor::Default,
         "pointer" => Cursor::Pointer,

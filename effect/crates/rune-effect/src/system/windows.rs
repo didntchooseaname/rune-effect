@@ -3,8 +3,8 @@ use std::collections::HashMap;
 
 use rune::machine::Effects;
 use rune::{
-    CloseResponse, ColorScheme, ConfiguredWindowOptions, Cx, El, MacTabbingMode, MacWindowOptions, SharedWindowSpec, Tx, WindowBackdrop,
-    WindowHandle, WindowPlacement,
+    CloseResponse, ColorScheme, ConfiguredWindowOptions, Cursor, Cx, El, MacTabbingMode, MacWindowOptions, SharedWindowSpec, Tx,
+    WindowBackdrop, WindowHandle, WindowPlacement,
 };
 use rune_effect_js::Data;
 
@@ -43,6 +43,30 @@ pub(crate) struct Spec {
     tabbing_mode: Option<MacTabbingMode>,
     /// The frame's top-left and size, title bar and borders included.
     outer_frame: Option<(f64, f64, f32, f32)>,
+    animated_paused: bool,
+    view: ViewFlags,
+}
+
+/// What a window's view asks of Rune on every run.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ViewFlags {
+    keyboard_focus_only: bool,
+    no_focus_rescue: bool,
+    disabled_cursor: Option<Cursor>,
+}
+
+impl ViewFlags {
+    pub(crate) fn ask<S>(self, cx: &mut Cx<S>) {
+        if self.keyboard_focus_only {
+            cx.keyboard_focus_only();
+        }
+        if self.no_focus_rescue {
+            cx.no_focus_rescue();
+        }
+        if let Some(cursor) = self.disabled_cursor {
+            cx.disabled_cursor(cursor);
+        }
+    }
 }
 
 fn pair(v: &Data, w: &str, h: &str) -> Option<(f32, f32)> {
@@ -109,6 +133,12 @@ pub(crate) fn parse(v: &Data) -> Spec {
         tabbing: text(v, "tabbingIdentifier").map(str::to_owned),
         tabbing_mode: tabbing_mode(text(v, "tabbingMode")),
         outer_frame: v.get("outerFrame").and_then(frame),
+        animated_paused: flag(v, "pauseAnimatedImages").unwrap_or(false),
+        view: ViewFlags {
+            keyboard_focus_only: flag(v, "keyboardFocusOnly").unwrap_or(false),
+            no_focus_rescue: flag(v, "noFocusRescue").unwrap_or(false),
+            disabled_cursor: text(v, "disabledCursor").and_then(crate::style::cursor),
+        },
     }
 }
 
@@ -131,7 +161,9 @@ pub(crate) fn check(v: &Data) -> Result<(), String> {
             }
             "x" | "y" => matches!(v, Data::Num(n) if n.is_finite()),
             "alwaysOnTop" | "fullScreen" | "maximized" | "resizable" | "decorations" | "transparent" | "keepAwake" | "center"
-            | "excludeFromCapture" | "clickThrough" | "documentEdited" | "skipTaskbar" => matches!(v, Data::Bool(_)),
+            | "excludeFromCapture" | "clickThrough" | "documentEdited" | "skipTaskbar" | "pauseAnimatedImages" | "keyboardFocusOnly"
+            | "noFocusRescue" => matches!(v, Data::Bool(_)),
+            "disabledCursor" => v.as_str().and_then(crate::style::cursor).is_some(),
             "representedFile" | "tabbingIdentifier" => matches!(v, Data::Str(_)),
             "tabbingMode" => tabbing_mode(v.as_str()).is_some(),
             "outerFrame" => frame(v).is_some(),
@@ -175,6 +207,10 @@ pub(crate) enum Op {
     Transparent(bool),
     OuterFrame(f64, f64, f32, f32),
     Zoom,
+    AnimatedImagesPaused(bool),
+    KeyboardFocusOnly(bool),
+    NoFocusRescue(bool),
+    DisabledCursor(Option<Cursor>),
 }
 
 fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
@@ -197,6 +233,10 @@ fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
         (from.document_edited != to.document_edited).then_some(Op::DocumentEdited(to.document_edited)),
         (from.transparent != to.transparent).then_some(Op::Transparent(to.transparent)),
         to.outer_frame.filter(|f| Some(*f) != from.outer_frame).map(|(x, y, w, h)| Op::OuterFrame(x, y, w, h)),
+        (from.animated_paused != to.animated_paused).then_some(Op::AnimatedImagesPaused(to.animated_paused)),
+        (from.view.keyboard_focus_only != to.view.keyboard_focus_only).then_some(Op::KeyboardFocusOnly(to.view.keyboard_focus_only)),
+        (from.view.no_focus_rescue != to.view.no_focus_rescue).then_some(Op::NoFocusRescue(to.view.no_focus_rescue)),
+        (from.view.disabled_cursor != to.view.disabled_cursor).then_some(Op::DisabledCursor(to.view.disabled_cursor)),
     ]
     .into_iter()
     .flatten()
@@ -231,6 +271,9 @@ pub(crate) fn patch(args: &Data) -> Vec<Op> {
         ("clickThrough", Op::ClickThrough(spec.click_through)),
         ("documentEdited", Op::DocumentEdited(spec.document_edited)),
         ("transparent", Op::Transparent(spec.transparent)),
+        ("pauseAnimatedImages", Op::AnimatedImagesPaused(spec.animated_paused)),
+        ("keyboardFocusOnly", Op::KeyboardFocusOnly(spec.view.keyboard_focus_only)),
+        ("noFocusRescue", Op::NoFocusRescue(spec.view.no_focus_rescue)),
     ];
     ops.extend(flags.into_iter().filter(|(k, _)| has(k)).map(|(_, op)| op));
     if has("backdrop") {
@@ -239,12 +282,15 @@ pub(crate) fn patch(args: &Data) -> Vec<Op> {
     if has("colorScheme") {
         ops.push(Op::Scheme(spec.scheme));
     }
-    // `null` clears these two.
+    // `null` clears these three.
     if args.get("aspectRatio").is_some() {
         ops.push(Op::Aspect(spec.aspect));
     }
     if args.get("representedFile").is_some() {
         ops.push(Op::RepresentedFile(spec.represented_file));
+    }
+    if args.get("disabledCursor").is_some() {
+        ops.push(Op::DisabledCursor(spec.view.disabled_cursor));
     }
     if let Some((x, y, w, h)) = spec.outer_frame {
         ops.push(Op::OuterFrame(x, y, w, h));
@@ -305,9 +351,28 @@ pub(crate) struct Windows {
     /// What views saw, by window node, and the `window` events that came of it.
     seen: RefCell<HashMap<NodeId, Seen>>,
     events: RefCell<Vec<(NodeId, Data)>>,
+    /// What each window's view asks of Rune, by key, and whether that changed since the last poll.
+    views: HashMap<String, ViewFlags>,
+    restyled: bool,
 }
 
 impl Windows {
+    pub(crate) fn view_flags(&self, key: &str) -> ViewFlags {
+        self.views.get(key).copied().unwrap_or_default()
+    }
+
+    /// Whether a view flag changed, so the views run again.
+    pub(crate) fn take_restyled(&mut self) -> bool {
+        std::mem::take(&mut self.restyled)
+    }
+
+    fn set_view(&mut self, key: &str, set: impl FnOnce(&mut ViewFlags)) {
+        let flags = self.views.entry(key.to_owned()).or_default();
+        let before = *flags;
+        set(flags);
+        self.restyled |= *flags != before;
+    }
+
     pub(crate) fn node_of(&self, key: &str) -> Option<NodeId> {
         self.entries.iter().find(|e| e.key == key).map(|e| e.node)
     }
@@ -355,6 +420,9 @@ impl Windows {
                 (Some(h), Op::Transparent(on)) => h.set_transparent(on),
                 (Some(h), Op::OuterFrame(x, y, w, hh)) => h.set_outer_frame((x, y), (w, hh)),
                 (Some(h), Op::Zoom) => h.zoom(),
+                (_, Op::KeyboardFocusOnly(on)) => self.set_view(key, |v| v.keyboard_focus_only = on),
+                (_, Op::NoFocusRescue(on)) => self.set_view(key, |v| v.no_focus_rescue = on),
+                (_, Op::DisabledCursor(cursor)) => self.set_view(key, |v| v.disabled_cursor = cursor),
                 (_, op) => later.push(op),
             }
         }
@@ -411,6 +479,7 @@ pub(crate) fn sync(ui: &mut EffectUi, tx: &mut Tx) {
         }
         closing.extend(step(&mut e.state, Event::Removed));
         w.seen.borrow_mut().remove(&e.node);
+        w.views.remove(&e.key);
         false
     });
     for effect in closing {
@@ -443,6 +512,10 @@ pub(crate) fn sync(ui: &mut EffectUi, tx: &mut Tx) {
             (spec.exclude_capture, Op::ExcludeCapture(true)),
             (spec.represented_file.is_some(), Op::RepresentedFile(spec.represented_file.clone())),
             (spec.document_edited, Op::DocumentEdited(true)),
+            (spec.animated_paused, Op::AnimatedImagesPaused(true)),
+            (spec.view.keyboard_focus_only, Op::KeyboardFocusOnly(true)),
+            (spec.view.no_focus_rescue, Op::NoFocusRescue(true)),
+            (spec.view.disabled_cursor.is_some(), Op::DisabledCursor(spec.view.disabled_cursor)),
         ]
         .into_iter()
         .filter_map(|(on, op)| on.then_some(op))
@@ -480,6 +553,9 @@ pub(crate) fn apply(ui: &mut EffectUi, tx: &mut Tx) {
             Op::RepresentedFile(path) => tx.set_represented_file(path.map(std::path::PathBuf::from)),
             Op::DocumentEdited(on) => tx.set_document_edited(on),
             Op::Transparent(on) => tx.set_window_transparent(on),
+            Op::AnimatedImagesPaused(paused) => tx.set_animated_images_paused(paused),
+            // `queue` keeps these for the window's view.
+            Op::KeyboardFocusOnly(_) | Op::NoFocusRescue(_) | Op::DisabledCursor(_) => {}
             // Only a handle can do these; the main window has none in a headless run.
             Op::Focus
             | Op::AlwaysOnTop(_)
@@ -606,6 +682,8 @@ impl EffectUi {
 
     pub(crate) fn window_view<S: HostState>(&self, cx: &mut Cx<S>) -> El {
         let Some(node) = cx.window_key().and_then(|k| self.system.windows.node_of(k)) else { return rune::el() };
+        let flags = cx.window_key().map(|k| self.system.windows.view_flags(k)).unwrap_or_default();
+        flags.ask(cx);
         let env = self.env(cx);
         if let Some(e) = &self.error {
             return crate::error_card(e, &env);
