@@ -2,8 +2,21 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
-import { chorded, formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading, toggled } from "./internal/parts.ts"
+import {
+  chorded,
+  constraintStyle,
+  formField,
+  heading,
+  type HeadingTag,
+  keyed,
+  layout,
+  type LayoutTag,
+  ownId,
+  reading,
+  toggled
+} from "./internal/parts.ts"
 import { type ListItem, moveHighlight, PopupAlign, PopupSide, slug, valuesOf } from "./internal/listbox.ts"
+import * as Validity from "./Validity.ts"
 
 const itemSchema = <S extends Schema.Codec<string, string>>(value: S) =>
   Schema.Struct({ value, label: Schema.String, disabled: Schema.optional(Schema.Boolean), group: Schema.optional(Schema.String) })
@@ -38,6 +51,7 @@ const propsSchema = <S extends Schema.Codec<string, string>>(value: S) =>
     disabled: Schema.optional(Schema.Boolean),
     readOnly: Schema.optional(Schema.Boolean),
     required: Schema.optional(Schema.Boolean),
+    customValidity: Schema.optional(Schema.String),
     name: Schema.optional(Schema.String),
     form: Schema.optional(Schema.String),
     id: Schema.optional(Schema.String),
@@ -59,7 +73,9 @@ export type SelectEvents = typeof SelectEvents.Type
 
 /**
  * A select whose items are typed by `options.value`. The consumer owns `open` and `value` and
- * stores what `RequestedOpen`, `RequestedClose` and `Picked` ask for.
+ * stores what `RequestedOpen`, `RequestedClose` and `Picked` ask for. A required select with no
+ * value (an empty string counts as none) fails its constraints: a `Form` with `validate` refuses to submit and
+ * focuses the trigger.
  */
 export const makeSelect = <V extends string>(options: { readonly value: Schema.Codec<V, string> }) => {
   const Events = eventsSchema(options.value)
@@ -117,6 +133,12 @@ export const makeSelect = <V extends string>(options: { readonly value: Schema.C
       const itemId = (v: V) => `${listId}-${slug(v)}`
       const labels = values.map((v) => props.items.find((i) => i.value === v)?.label ?? v)
       const isSelected = (v: V) => values.includes(v)
+      // An empty string counts as no value, as in a native select.
+      const validity = Validity.choice(values.some((v) => v !== ""), {
+        required: props.required === true,
+        customValidity: props.customValidity,
+        kind: "list"
+      })
       const item = p.part(layout, (b, value: V) => {
         const it = props.items.find((i) => i.value === value)
         const off = disabled || it?.disabled === true
@@ -144,6 +166,7 @@ export const makeSelect = <V extends string>(options: { readonly value: Schema.C
         disabled,
         readOnly: props.readOnly === true,
         required: props.required === true,
+        validity,
         multiple: props.multiple === true,
         side: props.side ?? "bottom",
         align: props.align ?? "start",
@@ -160,7 +183,8 @@ export const makeSelect = <V extends string>(options: { readonly value: Schema.C
               labelledBy: labelId,
               disabled,
               focusable: !disabled,
-            ...formField(props.name, props.form, props.multiple === true ? values : values[0] ?? ""),
+              ...formField(props.name, props.form, props.multiple === true ? values : values[0] ?? ""),
+              ...constraintStyle(validity, props.required === true, !disabled)
             })
             return disabled ? el : el.on("press", Message.PressedTrigger()).on("keydown", (k) =>
               !chorded(k) && (k.key === "ArrowDown" || k.key === "ArrowUp") ? Message.KeyedTrigger({ key: k.key }) : undefined, { preventDefault: true })

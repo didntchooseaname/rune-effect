@@ -10,6 +10,7 @@ export const PropsFields = {
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  customValidity: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   form: Schema.optional(Schema.String)
 }
@@ -65,6 +66,23 @@ export const step = <A>(
     BlurredInput: () => (locked ? (model.draft === null ? kept : drafted(idle)) : commit(false)),
     PressedEnter: () => (locked ? kept : commit(true))
   })
+}
+
+/**
+ * The value the field holds as the user sees it, for its constraints: the draft read with
+ * `parse` while there is one, `null` for empty text, and `badInput` for text that isn't a value.
+ */
+export const shownValue = <A>(
+  props: Props,
+  model: Model,
+  parse: (text: string) => A | null,
+  current: A | null
+): { readonly value: A | null; readonly badInput: boolean } => {
+  if (model.draft === null || props.disabled === true) return { value: current, badInput: false }
+  const text = toAsciiDigits(model.draft.replace(formatControls, ""), props.locale).trim()
+  if (text === "") return { value: null, badInput: false }
+  const value = parse(text)
+  return { value, badInput: value === null }
 }
 
 // A disabled input may not report blur, so its draft is dropped here.

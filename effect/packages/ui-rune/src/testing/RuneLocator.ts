@@ -60,6 +60,9 @@ export const valueOf = (node: Locator.Node): string => {
 /** A boolean style prop, such as `disabled` or `checked`: `false` when it isn't set. */
 export const flagOf = (node: Locator.Node, name: string): boolean => prop(node, name) === true
 
+/** Whether the element is disabled, as `toBeDisabled` and `toBeEnabled` read it: its `disabled` style prop. */
+export const isDisabled = (node: Locator.Node): boolean => flagOf(node, "disabled")
+
 /** The element whose `id` style prop is `id`. */
 export const id = (id: string): Locator.Locator =>
   Locator.make(`#${id}`, (root) => Locator.elements(root).filter((n) => idOf(n) === id))

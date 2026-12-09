@@ -1,10 +1,15 @@
 import type { Rune } from "@effect/ui-rune"
+import { constraintStyle } from "./internal/parts.ts"
+import * as Validity from "./Validity.ts"
 
 export interface SwitchProps {
   readonly checked: boolean
   readonly disabled?: boolean | undefined
   readonly readOnly?: boolean | undefined
+  /** A `Form` with `validate` refuses to submit while a required switch is off. */
   readonly required?: boolean | undefined
+  /** A message that makes the switch invalid, as the DOM's `setCustomValidity`. */
+  readonly customValidity?: string | undefined
   /** The name a `Form` gets the switch's value under: `value` (`"on"` by default) while on, `uncheckedValue` while off. */
   readonly name?: string | undefined
   readonly value?: string | undefined
@@ -17,13 +22,20 @@ export interface SwitchParts {
   readonly checked: boolean
   readonly disabled: boolean
   readonly readOnly: boolean
+  readonly required: boolean
+  /** Whether the switch passes its constraints, and why not. */
+  readonly validity: Validity.Validity
   /** The switch itself: role, state, focus and the press. */
   readonly root: <B extends Builder>(builder: B) => B
   /** The knob: moves with `layout` springs when the consumer animates it. */
   readonly thumb: <B extends Builder>(builder: B) => B
 }
 
-/** A switch whose value lives in the consumer's Model. Returns what `view` returns. */
+/**
+ * A switch whose value lives in the consumer's Model. Returns what `view` returns. A required
+ * switch that is off fails its constraints: a `Form` with `validate` refuses to submit and focuses it, unless
+ * it is disabled.
+ */
 export const Switch = <Msg, A>(
   _h: Rune.H<Msg>,
   options: {
@@ -35,16 +47,27 @@ export const Switch = <Msg, A>(
   const { onToggle, props } = options
   const disabled = props.disabled === true
   const readOnly = props.readOnly === true
+  const required = props.required === true
   const interactive = !disabled && !readOnly && onToggle !== undefined
+  const validity = Validity.checked(props.checked, props)
   return options.view({
     checked: props.checked,
     disabled,
     readOnly,
+    required,
+    validity,
     root: (b) => {
       const field = props.name === undefined
         ? {}
         : { name: props.name, formValue: props.checked ? props.value ?? "on" : props.uncheckedValue }
-      const el = b.style({ role: "switch", checked: props.checked, disabled, focusable: !disabled, ...field })
+      const el = b.style({
+        role: "switch",
+        checked: props.checked,
+        disabled,
+        focusable: !disabled,
+        ...field,
+        ...constraintStyle(validity, required, !disabled)
+      })
       return interactive ? el.on("press", () => onToggle({ checked: !props.checked })) : el
     },
     thumb: (b) => b.style({ layout: true })

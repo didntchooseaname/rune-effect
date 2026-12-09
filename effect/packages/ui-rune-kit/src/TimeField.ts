@@ -3,8 +3,9 @@ import { escape } from "effect/RegExp"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import { cached, formatControls, formatterOf, type Locale } from "./internal/calendar.ts"
-import { formField } from "./internal/parts.ts"
+import { constraintStyle, formField } from "./internal/parts.ts"
 import * as TextField from "./internal/textField.ts"
+import * as Validity from "./Validity.ts"
 
 /**
  * A time of day with no day or time zone: `"HH:mm"`, or `"HH:mm:ss"` when the seconds aren't
@@ -115,7 +116,9 @@ export const parseTimeOfDay = (text: string, options?: ClockOptions): TimeOfDay 
  * 12-hour or 24-hour text unless `hourCycle` is set, and `pattern` spells it (`"hh:mm am"`),
  * for a placeholder. Leaving the input or Enter commits the draft: `Committed` carries the
  * parsed `TimeOfDay`, or `null` for empty text. 24-hour `H:mm` is read too; seconds only with
- * `seconds`. Text that isn't a time stays on Enter and reverts on leaving.
+ * `seconds`. Text that isn't a time stays on Enter and reverts on leaving. A required field with
+ * no time fails its constraints, and so does text that isn't a time: a `Form` with `validate` refuses to submit
+ * and focuses the input.
  */
 export const TimeField = Rune.component({
   name: "TimeField",
@@ -140,16 +143,25 @@ export const TimeField = Rune.component({
     const disabled = p.props.disabled === true
     const readOnly = p.props.readOnly === true
     const inputValue = model.draft !== null && !disabled ? model.draft : value === null ? "" : format(clock, value)
+    const required = p.props.required === true
+    const shown = TextField.shownValue(p.props, model, (text) => parseTimeOfDay(text, p.props), value)
+    const validity = Validity.parsed(shown.value !== null, { required, customValidity: p.props.customValidity }, shown.badInput)
     return {
       value,
       inputValue,
       pattern: clock.pattern,
       disabled,
       readOnly,
-      required: p.props.required === true,
+      required,
+      validity,
       input: p.part(["input"], (b) => {
         // With a `name`, a `Form` gets the time as `HH:mm` or `HH:mm:ss`, or "" while empty.
-        const el = b.style({ disabled, readOnly, ...formField(p.props.name, p.props.form, value ?? "") }).value(inputValue)
+        const el = b.style({
+          disabled,
+          readOnly,
+          ...formField(p.props.name, p.props.form, value ?? ""),
+          ...constraintStyle(validity, required, !disabled && !readOnly)
+        }).value(inputValue)
         return disabled ? el : el
           .on("input", (e) => TextField.Message.UpdatedInput({ value: e.value }))
           .on("blur", TextField.Message.BlurredInput())

@@ -4,7 +4,19 @@ import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { type TextFilter, textFilter } from "./internal/filter.ts"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug, valuesOf } from "./internal/listbox.ts"
-import { formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading, toggled } from "./internal/parts.ts"
+import {
+  constraintStyle,
+  formField,
+  heading,
+  type HeadingTag,
+  keyed,
+  layout,
+  type LayoutTag,
+  ownId,
+  reading,
+  toggled
+} from "./internal/parts.ts"
+import * as Validity from "./Validity.ts"
 
 export const ComboboxFilterMode = FilterMode
 export type ComboboxFilterMode = FilterMode
@@ -58,6 +70,7 @@ export const ComboboxProps = Schema.Struct({
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  customValidity: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   form: Schema.optional(Schema.String),
   id: Schema.optional(Schema.String)
@@ -114,7 +127,9 @@ export const makeComboboxFilter = (locale?: string | undefined): ComboboxFilter 
 /**
  * An input that filters a list of items to pick from. The consumer owns `open`, `inputValue`
  * and `value`. Focus stays in the input: arrow keys highlight an item, Enter picks it. The
- * pointer highlights items once it moves over the list.
+ * pointer highlights items once it moves over the list. A required combobox with no value
+ * picked (an empty string counts as none) fails its constraints, whatever the input holds: a
+ * `Form` with `validate` refuses to submit and focuses the input.
  */
 export const Combobox = Rune.component({
   name: "Combobox",
@@ -205,6 +220,11 @@ export const Combobox = Rune.component({
     const itemId = (v: string) => `${listId}-${slug(v)}`
     const highlighted = props.open ? model.highlighted : null
     const isSelected = (v: string) => values.includes(v)
+    const validity = Validity.choice(values.some((v) => v !== ""), {
+      required: props.required === true,
+      customValidity: props.customValidity,
+      kind: "list"
+    })
     const none = <B>(_: B) => undefined
     const item = p.part(layout, (b, value: string) => {
       const it = props.items.find((i) => i.value === value)
@@ -234,6 +254,7 @@ export const Combobox = Rune.component({
       disabled,
       readOnly: props.readOnly === true,
       required: props.required === true,
+      validity,
       multiple: props.multiple === true,
       side: props.side ?? "bottom",
       align: props.align ?? "start",
@@ -255,6 +276,7 @@ export const Combobox = Rune.component({
             labelledBy: labelId,
             disabled,
             ...formField(props.name, props.form, props.multiple === true ? values : values[0] ?? ""),
+            ...constraintStyle(validity, props.required === true, !disabled && props.readOnly !== true),
             ...(highlighted === null ? {} : { activeDescendant: itemId(highlighted) }),
             ...(props.placeholder === undefined ? {} : { placeholder: props.placeholder })
           }).value(props.inputValue)

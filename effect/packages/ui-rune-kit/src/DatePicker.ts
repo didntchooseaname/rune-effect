@@ -27,6 +27,7 @@ export const DatePickerProps = Schema.Struct({
   open: Schema.Boolean,
   ...CalendarGridPropsFields,
   required: Schema.optional(Schema.Boolean),
+  customValidity: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   form: Schema.optional(Schema.String),
   side: Schema.optional(PopupSide),
@@ -83,7 +84,8 @@ type Keyable<Tag extends string> = View.PartTarget<Tag> & { readonly key: (key: 
  * `open` and `month`. The trigger asks to open and close the popup; opening focuses the
  * calendar's Tab-stop day. A day press asks for the date and then to close, Escape and a press
  * outside the popup ask to close, and focus that was in the popup goes back to the trigger.
- * A typed date outside `min` and `max` asks for nothing, and the input reverts.
+ * A typed date outside `min` and `max` asks for nothing, and the input reverts. The input is
+ * the form control, checked as a `DateField` is.
  */
 export const DatePicker = Rune.component({
   name: "DatePicker",
@@ -185,6 +187,7 @@ export const DatePicker = Rune.component({
         disabled: props.disabled,
         readOnly: props.readOnly,
         required: props.required,
+        customValidity: props.customValidity,
         name: props.name,
         form: props.form
       },

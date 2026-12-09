@@ -1,5 +1,6 @@
 import type { Rune } from "@effect/ui-rune"
 import type * as View from "effect/ui/View"
+import type { Validity } from "../Validity.ts"
 
 type Styled = { readonly elementProps: Readonly<Record<string, unknown>>; style(options: any): any }
 
@@ -66,6 +67,21 @@ export const formField = (
   value: string | ReadonlyArray<string> | undefined
 ): { readonly name?: string; readonly form?: string; readonly formValue?: string | ReadonlyArray<string> } =>
   name === undefined ? {} : { name, ...(form === undefined ? {} : { form }), ...(value === undefined ? {} : { formValue: value }) }
+
+/**
+ * The constraint props of a control's element: `required`, and the `validationMessage` a `Form`
+ * reads, which is `""` while the control is valid or doesn't `check` (it is disabled or barred,
+ * as a read-only input is). A `Form` checks a required element without one by its value, so a
+ * required control always writes it.
+ */
+export const constraintStyle = (
+  validity: Validity,
+  required: boolean,
+  checks: boolean
+): { readonly required?: true; readonly validationMessage?: string } => ({
+  ...(required ? { required: true as const } : {}),
+  ...(required || (checks && !validity.valid) ? { validationMessage: checks ? validity.message : "" } : {})
+})
 
 /** Toggles `item` in `value`: alone unless `multiple`, appended or removed otherwise. */
 export const toggled = (value: ReadonlyArray<string>, item: string, on: boolean, multiple: boolean): ReadonlyArray<string> =>

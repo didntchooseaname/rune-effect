@@ -4,7 +4,8 @@ import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { type TextFilter, textFilter } from "./internal/filter.ts"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug } from "./internal/listbox.ts"
-import { formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
+import { constraintStyle, formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
+import * as Validity from "./Validity.ts"
 
 export const AutocompleteFilterMode = FilterMode
 export type AutocompleteFilterMode = FilterMode
@@ -52,6 +53,7 @@ export const AutocompleteProps = Schema.Struct({
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  customValidity: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   form: Schema.optional(Schema.String),
   id: Schema.optional(Schema.String)
@@ -99,7 +101,8 @@ export const makeAutocompleteFilter = (locale?: string | undefined): Autocomplet
 /**
  * A text input that suggests completions. The input's text is the value: typing emits
  * `Updated`, and picking a suggestion emits `Updated` with it and closes the list. The pointer
- * highlights suggestions once it moves over the list.
+ * highlights suggestions once it moves over the list. The input is the form control: a required
+ * autocomplete with no text fails its constraints, and a `Form` with `validate` refuses to submit and focuses it.
  */
 export const Autocomplete = Rune.component({
   name: "Autocomplete",
@@ -176,6 +179,7 @@ export const Autocomplete = Rune.component({
     const labelId = `${base}-label`
     const itemId = (v: string) => `${listId}-${slug(v)}`
     const highlighted = props.open ? model.highlighted : null
+    const validity = Validity.text(props.value, { required: props.required === true, customValidity: props.customValidity })
     const none = <B>(_: B) => undefined
     const item = p.part(layout, (b, value: string) => {
       const it = props.items.find((i) => i.value === value)
@@ -198,6 +202,7 @@ export const Autocomplete = Rune.component({
       disabled,
       readOnly: props.readOnly === true,
       required: props.required === true,
+      validity,
       highlighted,
       items: shown,
       groups: groupsOf(shown),
@@ -215,6 +220,7 @@ export const Autocomplete = Rune.component({
             labelledBy: labelId,
             disabled,
             ...formField(props.name, props.form, props.value),
+            ...constraintStyle(validity, props.required === true, !disabled && props.readOnly !== true),
             ...(highlighted === null ? {} : { activeDescendant: itemId(highlighted) }),
             ...(props.placeholder === undefined ? {} : { placeholder: props.placeholder })
           }).value(props.value)

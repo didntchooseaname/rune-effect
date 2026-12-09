@@ -404,6 +404,12 @@ export interface Style {
   readonly busy?: boolean | undefined
   readonly invalid?: boolean | undefined
   readonly required?: boolean | undefined
+  /**
+   * Why the element fails its form constraints, as the DOM's `validationMessage`, or `""` while
+   * it passes them. `RuneCommand.reportValidity` refuses a form while an element in it has one,
+   * and focuses that element. Only the JS host keeps it: Rune never sees it.
+   */
+  readonly validationMessage?: string | undefined
   readonly multiselectable?: boolean | undefined
   /** How a column header sorts its table. */
   readonly sorted?: "ascending" | "descending" | "none" | undefined
@@ -1457,6 +1463,18 @@ export interface Rect {
 
 export type ScrollAlign = "start" | "center" | "end" | "nearest"
 
+/** An element of a form that fails its checks: see `Host.formInvalid`. */
+export interface FormInvalid {
+  readonly node: RuneNode
+  /** The element's `id` and `name` style props, when it has them. */
+  readonly id: string | undefined
+  readonly name: string | undefined
+  /** Where focus goes for it: the element, or the Tab stop inside it; none when nothing there takes focus. */
+  readonly target: RuneNode | undefined
+  /** Why it fails its constraints; `""` for an element only marked `invalid`. */
+  readonly message: string
+}
+
 export class Host extends Context.Service<Host, {
   readonly quit: () => void
   readonly setTitle: (title: string) => void
@@ -1478,6 +1496,12 @@ export class Host extends Context.Service<Host, {
   readonly scrollToItem: (node: RuneNode, index: number, align: ScrollAlign, smooth: boolean, offset?: number) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
+  /**
+   * The elements of the form `node` that fail its checks, in tree order: with `marked`, the ones
+   * marked `invalid`; otherwise the ones a submit refuses, enabled and failing their constraints
+   * (a `validationMessage`, or `required` with no value).
+   */
+  readonly formInvalid: (node: RuneNode, marked: boolean) => ReadonlyArray<FormInvalid>
   /** Asks `node` to scroll, take focus or select (see `RuneCommand.act`). */
   readonly act: (node: RuneNode, act: Act) => void
   /** Asks a host service; answers `{ ok }` or `{ error, message }`. */
