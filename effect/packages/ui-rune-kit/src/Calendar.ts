@@ -184,15 +184,13 @@ export const Calendar = Rune.component({
       return $.model.stepped ? next.run(RuneCommand.announce(titles(context, $.props))) : next
     }
   },
-  subscriptions: ({ model, props }) => {
-    const monthStart = startOfMonth(props.month)
-    const months = monthCount(props.months)
-    return [
-      (!sameMonth(monthStart, model.shownMonth) || months !== model.shownMonths) &&
-      Subscription.make("syncedMonth", [dateKey(monthStart), months], () => Stream.make(CalendarMessage.SyncedMonth())),
-      model.focused && props.disabled === true && Subscription.make("disabledWhileFocused", Stream.make(CalendarMessage.BlurredDay()))
-    ]
-  },
+  onPropsChange: (props, previous) =>
+    sameMonth(startOfMonth(props.month), startOfMonth(previous.month)) && monthCount(props.months) === monthCount(previous.months)
+      ? undefined
+      : CalendarMessage.SyncedMonth(),
+  subscriptions: ({ model, props }) => [
+    model.focused && props.disabled === true && Subscription.make("disabledWhileFocused", Stream.make(CalendarMessage.BlurredDay()))
+  ],
   parts: (p, model) => {
     const props = p.props
     const disabled = props.disabled === true
