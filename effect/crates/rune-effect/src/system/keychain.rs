@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use rune::credentials::{Credential, CredentialError, Credentials};
+use rune::{UserPresenceError, UserPresenceOptions, UserPresenceResult};
 use rune_effect_js::Data;
 
-use super::{Failure, Inbox, text};
+use super::{Failure, Inbox, flag, text};
 use crate::protocol::Call as Op;
 
 fn failure(e: CredentialError) -> Failure {
@@ -49,4 +50,30 @@ pub(crate) fn call(op: Op, args: &Data, token: u32, inbox: &Arc<Inbox>) {
     std::thread::spawn(work);
     #[cfg(target_arch = "wasm32")]
     work();
+}
+
+/// `userPresence { reason, cancel, allowDeviceCredential }`.
+pub(crate) fn presence_options(args: &Data) -> UserPresenceOptions {
+    let mut o = UserPresenceOptions::new(text(args, "reason").unwrap_or_default());
+    if let Some(cancel) = text(args, "cancel") {
+        o = o.cancel(cancel);
+    }
+    if let Some(allow) = flag(args, "allowDeviceCredential") {
+        o = o.allow_device_credential(allow);
+    }
+    o
+}
+
+/// How the biometric or device lock prompt ended: `verified`, `cancelled`, `notEnrolled` or
+/// `lockedOut`. Where there is no prompt it fails as unsupported.
+pub(crate) fn presence(result: UserPresenceResult) -> Result<Data, Failure> {
+    let outcome = match result {
+        Ok(()) => "verified",
+        Err(UserPresenceError::Cancelled) => "cancelled",
+        Err(UserPresenceError::NotEnrolled) => "notEnrolled",
+        Err(UserPresenceError::LockedOut) => "lockedOut",
+        Err(UserPresenceError::Unavailable) => return Err(Failure::Unsupported("this platform can't verify the person".into())),
+        Err(e) => return Err(Failure::Failed(e.to_string())),
+    };
+    Ok(Data::str(outcome))
 }

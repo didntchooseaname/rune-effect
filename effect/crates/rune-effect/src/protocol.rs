@@ -605,6 +605,16 @@ vocabulary! {
         FieldMenuResolve = "fieldMenuResolve",
         WindowAttention = "windowAttention",
         Relaunch = "relaunch",
+        WindowZoom = "windowZoom",
+        WindowTabs = "windowTabs",
+        WindowPointer = "windowPointer",
+        PickPhotos = "pickPhotos",
+        UserPresence = "userPresence",
+        RemoteNotifications = "remoteNotifications",
+        RemoteNotificationDone = "remoteNotificationDone",
+        SearchReplace = "searchReplace",
+        Diagnostics = "diagnostics",
+        TrayHost = "trayHost",
     }
 }
 

@@ -1,6 +1,10 @@
+import * as Option from "effect/Option"
+import * as Schema from "effect/Schema"
+import * as Command from "effect/ui/Command"
 import type * as Subscription from "effect/ui/Subscription"
-import { listen } from "./internal/services.ts"
+import { listen, register, ServiceError } from "./internal/services.ts"
 import { describe, find, type MenuItem } from "./RuneMenu.ts"
+import { handle, type Handlers } from "./RuneSystem.ts"
 
 export interface TrayItem<Msg> {
   /** Names the item; one item per id. */
@@ -8,21 +12,64 @@ export interface TrayItem<Msg> {
   /** Text beside the icon (macOS, Linux). */
   readonly title?: string | undefined
   readonly tooltip?: string | undefined
+  /** What a screen reader says for it (macOS; Windows while there is no tooltip). */
+  readonly accessibilityLabel?: string | undefined
   /** PNG bytes; a plain disc without. */
   readonly icon?: Uint8Array | undefined
-  /** A flat menu: actions, checkable items and separators. */
+  /** Actions, checkable items, separators and submenus, with their shortcuts shown. */
   readonly menu?: ReadonlyArray<MenuItem<Msg>> | undefined
+  /** A primary click opens the menu as well, instead of sending `onActivate`. */
+  readonly menuOnPrimaryClick?: boolean | undefined
   /** Sent on a primary click. */
   readonly onActivate?: Msg | undefined
+  /** Sent as the menu is about to open. */
+  readonly onMenuOpened?: Msg | undefined
+  /**
+   * Whether a tray host shows the item, once that is known and on each change (Linux, Windows:
+   * a desktop may have no tray, or its tray may restart).
+   */
+  readonly onHostChanged?: ((shown: boolean) => Msg | undefined) | undefined
 }
 
 interface TrayPayload {
   readonly tray: string
-  readonly type: "activate" | "menu"
+  readonly type: "activate" | "menu" | "menuopened" | "host"
   readonly item?: string
+  readonly shown?: boolean
 }
 
+export class HostShown extends Command.Service<HostShown>()("RuneTray.hostShown", {
+  args: { id: Schema.String },
+  success: Schema.Option(Schema.Boolean),
+  error: ServiceError
+}) {}
+
+declare module "effect/ui/Command" {
+  interface FrameworkServices {
+    readonly RuneTrayHostShown: HostShown
+  }
+}
+
+register(HostShown, "trayHost", (ok): Option.Option<boolean> => typeof ok === "boolean" ? Option.some(ok) : Option.none())
+
+/** Whether a tray host shows the item `id` now; none until the system says. */
+export const hostShown = <B, C>(id: string, handlers: Handlers<Option.Option<boolean>, B, C>) =>
+  HostShown.make({ id }).pipe(Command.match(handle(handlers)))
+
 const live = new Map<string, number>()
+
+const message = <Msg>(spec: TrayItem<Msg>, p: TrayPayload): Msg | undefined => {
+  switch (p.type) {
+    case "menu":
+      return find(spec.menu ?? [], p.item ?? "")
+    case "menuopened":
+      return spec.onMenuOpened
+    case "host":
+      return spec.onHostChanged?.(p.shown === true)
+    default:
+      return spec.onActivate
+  }
+}
 
 /**
  * A tray icon (Windows), status item (macOS) or StatusNotifierItem (Linux) while subscribed,
@@ -34,13 +81,15 @@ export const item = <Msg>(spec: TrayItem<Msg>): Subscription.Subscription<Msg> =
     title: spec.title ?? "",
     tooltip: spec.tooltip ?? spec.title ?? "",
     icon: spec.icon,
-    menu: describe(spec.menu ?? [])
+    menu: describe(spec.menu ?? []),
+    ...(spec.accessibilityLabel === undefined ? {} : { accessibilityLabel: spec.accessibilityLabel }),
+    ...(spec.menuOnPrimaryClick === undefined ? {} : { menuOnPrimaryClick: spec.menuOnPrimaryClick })
   }
   return listen<TrayPayload, Msg>(
     "@effect/ui-rune/tray",
     [spec.id, JSON.stringify({ ...wire, icon: spec.icon?.length })],
     "tray",
-    { handler: (p: TrayPayload) => p.type === "menu" ? find(spec.menu ?? [], p.item ?? "") : spec.onActivate },
+    { handler: (p: TrayPayload) => message(spec, p) },
     {
       accept: (p) => p.tray === spec.id,
       start: (host) => {
