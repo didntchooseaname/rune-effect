@@ -49,7 +49,7 @@ const resolve = (props: CheckboxProps, group: typeof CheckboxGroupShared.Type | 
  * value. Inside a `CheckboxGroup` the group ticks it instead. With a `name`, a `Form` gets its
  * `value` (`"on"` by default) while it is ticked and its `uncheckedValue`, if any, otherwise.
  * A required checkbox that isn't ticked fails its constraints, as a native one does: a `Form`
- * refuses to submit and focuses it, unless it is disabled. `customValidity` fails it with a
+ * with `validate` refuses to submit and focuses it, unless it is disabled. `customValidity` fails it with a
  * message of the consumer's.
  */
 export const Checkbox = Rune.component({

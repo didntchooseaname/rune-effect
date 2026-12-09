@@ -117,7 +117,7 @@ export const parseTimeOfDay = (text: string, options?: ClockOptions): TimeOfDay 
  * for a placeholder. Leaving the input or Enter commits the draft: `Committed` carries the
  * parsed `TimeOfDay`, or `null` for empty text. 24-hour `H:mm` is read too; seconds only with
  * `seconds`. Text that isn't a time stays on Enter and reverts on leaving. A required field with
- * no time fails its constraints, and so does text that isn't a time: a `Form` refuses to submit
+ * no time fails its constraints, and so does text that isn't a time: a `Form` with `validate` refuses to submit
  * and focuses the input.
  */
 export const TimeField = Rune.component({

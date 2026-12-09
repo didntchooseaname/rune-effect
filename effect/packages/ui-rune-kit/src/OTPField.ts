@@ -56,7 +56,7 @@ const patterns: Record<OTPFieldValidationType, RegExp> = {
  * an empty slot clears the one before, and a paste fills the slots from the one it lands in.
  * Emits `Completed` once every slot holds a character. Left and Right swap under a
  * right-to-left `DirectionProvider`. A code started but not complete fails its constraints, and
- * so does an empty one while `required`, whose slots are each required: a `Form` refuses to
+ * so does an empty one while `required`, whose slots are each required: a `Form` with `validate` refuses to
  * submit and focuses a slot.
  */
 export const OTPField = Rune.component({

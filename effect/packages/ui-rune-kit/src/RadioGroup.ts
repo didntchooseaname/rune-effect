@@ -54,7 +54,7 @@ const backward = new Set(["ArrowUp", "ArrowLeft"])
  * `DirectionProvider`). With a `name`, a `Form` gets the picked value. Draw `radioGroup.radio({ element, value })`
  * for each item and `radioGroup.indicator({ element, value })`, which is `undefined` while its
  * radio is unchecked unless `keepMounted`. `required` and `invalid` set the root's accessibility
- * state. A required group with nothing picked fails its constraints: a `Form` refuses to submit
+ * state. A required group with nothing picked fails its constraints: a `Form` with `validate` refuses to submit
  * and focuses its Tab stop. A group whose radios are all disabled checks nothing.
  */
 export const makeRadioGroup = <V extends string>(options: { readonly value: Schema.Codec<V, string> }) => {

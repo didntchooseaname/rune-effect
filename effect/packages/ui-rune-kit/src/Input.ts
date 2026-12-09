@@ -16,7 +16,7 @@ type InputBuilder<Msg> = Rune.H<Msg>["input"]
 
 /**
  * A text input whose value lives in the consumer's Model. `onUpdate` gets each edit. The input
- * checks its value against its constraints as a native one does: a `Form` refuses to submit
+ * checks its value against its constraints as a native one does: a `Form` with `validate` refuses to submit
  * while it fails and focuses it. `Validity.text(value, props)` gives the same answer, to show it.
  */
 export const Input = <Msg>(

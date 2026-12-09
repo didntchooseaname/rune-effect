@@ -74,7 +74,7 @@ export type SelectEvents = typeof SelectEvents.Type
 /**
  * A select whose items are typed by `options.value`. The consumer owns `open` and `value` and
  * stores what `RequestedOpen`, `RequestedClose` and `Picked` ask for. A required select with no
- * value (an empty string counts as none) fails its constraints: a `Form` refuses to submit and
+ * value (an empty string counts as none) fails its constraints: a `Form` with `validate` refuses to submit and
  * focuses the trigger.
  */
 export const makeSelect = <V extends string>(options: { readonly value: Schema.Codec<V, string> }) => {

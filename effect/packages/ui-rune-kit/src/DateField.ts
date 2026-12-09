@@ -110,7 +110,7 @@ export const parseDate = (text: string, locale?: Locale): DateTime.Utc | null =>
  * the user types as a draft. Leaving the input or Enter commits it: `Committed` carries the
  * parsed day, or `null` for empty text. ISO `YYYY-MM-DD` is read too; text that isn't a date
  * stays on Enter and reverts on leaving. A required field with no date fails its constraints,
- * and so does text that isn't a date: a `Form` refuses to submit and focuses the input.
+ * and so does text that isn't a date: a `Form` with `validate` refuses to submit and focuses the input.
  */
 export const DateField = Rune.component({
   name: "DateField",

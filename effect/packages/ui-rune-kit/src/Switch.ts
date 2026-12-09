@@ -6,7 +6,7 @@ export interface SwitchProps {
   readonly checked: boolean
   readonly disabled?: boolean | undefined
   readonly readOnly?: boolean | undefined
-  /** A `Form` refuses to submit while a required switch is off. */
+  /** A `Form` with `validate` refuses to submit while a required switch is off. */
   readonly required?: boolean | undefined
   /** A message that makes the switch invalid, as the DOM's `setCustomValidity`. */
   readonly customValidity?: string | undefined
@@ -33,7 +33,7 @@ export interface SwitchParts {
 
 /**
  * A switch whose value lives in the consumer's Model. Returns what `view` returns. A required
- * switch that is off fails its constraints: a `Form` refuses to submit and focuses it, unless
+ * switch that is off fails its constraints: a `Form` with `validate` refuses to submit and focuses it, unless
  * it is disabled.
  */
 export const Switch = <Msg, A>(

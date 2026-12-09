@@ -215,7 +215,7 @@ const plain = { shift: false, alt: false }
  * be typed, and a second sign or decimal separator is refused. Typing emits `Updated`; leaving
  * the input, Enter, the arrow keys, the step buttons and the scrub area emit `Committed` too.
  * The value is checked as a number input checks it: `required`, `min` and `max`, `step` (1
- * unless set, `"any"` for every fraction) and text that isn't a number. A `Form` refuses to
+ * unless set, `"any"` for every fraction) and text that isn't a number. A `Form` with `validate` refuses to
  * submit while one fails and focuses the input.
  */
 export const NumberField = Rune.component({

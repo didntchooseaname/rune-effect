@@ -86,6 +86,7 @@ const fruits = [{ value: "apple", label: "Apple" }, { value: "pear", label: "Pea
 
 const Order = Rune.component({
   name: "Order",
+  props: Schema.Struct({ validate: Schema.Boolean }),
   model: Schema.Struct({ fixed: Schema.Array(Schema.String), sent: Schema.String }),
   message: OrderMessage
 }).make({
@@ -98,6 +99,7 @@ const Order = Rune.component({
     const fixed = (field: string) => model.fixed.includes(field)
     return h.col.children(
       Form(h, {
+        props: { validate: h.props.validate },
         onEmit: { Submitted: ({ entries }) => OrderMessage.Submitted({ entries }) },
         view: (form) =>
           form.root(h.col.style({ id: "order" })).children(
@@ -198,7 +200,7 @@ const ProfileMessage = UiSchema.TaggedEnum({
 
 const Profile = Rune.component({
   name: "Profile",
-  props: Schema.Struct({ noValidate: Schema.Boolean }),
+  props: Schema.Struct({ validate: Schema.Boolean }),
   model: Schema.Struct({ taken: Schema.Boolean, sent: Schema.String }),
   message: ProfileMessage
 }).make({
@@ -209,7 +211,7 @@ const Profile = Rune.component({
   },
   view: (h, model) =>
     Form(h, {
-      props: { noValidate: h.props.noValidate },
+      props: { validate: h.props.validate },
       onEmit: { Submitted: ({ entries }) => ProfileMessage.Submitted({ entries }) },
       view: (form) =>
         form.root(h.col.style({ id: "profile" })).children(
@@ -233,9 +235,22 @@ const Profile = Rune.component({
 })
 
 layer(TestHost.layer(), { buildPerTest: true })("Form validation", (it) => {
-  it.effect("refuses a submit while a control fails its constraints, focusing it and saying why", () =>
+  it.effect("submits controls that fail their constraints by default, as the DOM kit's Form does", () =>
     Effect.gen(function*() {
-      const play = yield* RunePlay.make(Order, {})
+      const play = yield* RunePlay.make(Order, { validate: false })
+      yield* play.expect(RuneLocator.id("terms")).toHaveProp("validationMessage", "Please check this box if you want to proceed.")
+      yield* play.click(send)
+      yield* play.expect(RuneLocator.id("sent")).toHaveText(
+        "color=&fruit=&handle=Ada&nick=ab&mail=ada&qty=4&code=12&day="
+      )
+      yield* play.expect(refusal).toHaveText("not refused")
+      yield* play.expect(send).toBeFocused()
+      assert.deepStrictEqual(play.calls.filter(([name]) => name === "announce" || name === "act"), [])
+    }))
+
+  it.effect("with validate, refuses a submit while a control fails its constraints, focusing it and saying why", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Order, { validate: true })
       yield* play.expect(refusal).toHaveText("not refused")
       yield* play.expect(RuneLocator.id("terms")).toHaveProp("required", true)
       yield* play.expect(RuneLocator.id("terms")).toHaveProp("validationMessage", "Please check this box if you want to proceed.")
@@ -259,20 +274,24 @@ layer(TestHost.layer(), { buildPerTest: true })("Form validation", (it) => {
 
   it.effect("focuses the control a Field marks invalid once Submitted is handled", () =>
     Effect.gen(function*() {
-      const play = yield* RunePlay.make(Profile, { noValidate: true })
+      const play = yield* RunePlay.make(Profile, { validate: false })
       yield* play.click(send)
-      // `noValidate` lets the unticked required checkbox through.
+      // Without `validate` the unticked required checkbox goes through.
       yield* play.expect(RuneLocator.id("sent")).toHaveText("nick=ada")
       yield* play.expect(RuneLocator.id("nick")).toHaveProp("invalid", true)
       yield* play.expect(RuneLocator.id("nick")).toBeFocused()
+      assert.deepStrictEqual(play.calls.filter(([name]) => name === "announce"), [])
     }))
 
-  it.effect("checks the constraints without noValidate", () =>
+  it.effect("with validate, refuses the unticked required checkbox", () =>
     Effect.gen(function*() {
-      const play = yield* RunePlay.make(Profile, { noValidate: false })
+      const play = yield* RunePlay.make(Profile, { validate: true })
       yield* play.click(send)
       yield* play.expect(RuneLocator.id("terms")).toBeFocused()
       yield* play.expect(RuneLocator.id("sent")).toHaveText("")
       yield* play.expect(RuneLocator.id("nick")).toHaveProp("invalid", undefined)
+      assert.deepStrictEqual(play.calls.filter(([name]) => name === "announce"), [
+        ["announce", "Please check this box if you want to proceed.", false]
+      ])
     }))
 })

@@ -129,7 +129,7 @@ export const makeComboboxFilter = (locale?: string | undefined): ComboboxFilter 
  * and `value`. Focus stays in the input: arrow keys highlight an item, Enter picks it. The
  * pointer highlights items once it moves over the list. A required combobox with no value
  * picked (an empty string counts as none) fails its constraints, whatever the input holds: a
- * `Form` refuses to submit and focuses the input.
+ * `Form` with `validate` refuses to submit and focuses the input.
  */
 export const Combobox = Rune.component({
   name: "Combobox",

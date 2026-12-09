@@ -102,7 +102,7 @@ export const makeAutocompleteFilter = (locale?: string | undefined): Autocomplet
  * A text input that suggests completions. The input's text is the value: typing emits
  * `Updated`, and picking a suggestion emits `Updated` with it and closes the list. The pointer
  * highlights suggestions once it moves over the list. The input is the form control: a required
- * autocomplete with no text fails its constraints, and a `Form` refuses to submit and focuses it.
+ * autocomplete with no text fails its constraints, and a `Form` with `validate` refuses to submit and focuses it.
  */
 export const Autocomplete = Rune.component({
   name: "Autocomplete",
