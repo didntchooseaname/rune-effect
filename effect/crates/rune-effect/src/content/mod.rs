@@ -89,6 +89,9 @@ pub(crate) fn is_content(tag: Tag) -> bool {
             | Tag::ImagePreview
             | Tag::PreviewFrame
             | Tag::Thumbnail
+            | Tag::Skeleton
+            | Tag::Callout
+            | Tag::DescriptionList
     )
 }
 
@@ -98,12 +101,14 @@ pub(crate) fn is_editor(tag: Tag) -> bool {
 }
 
 /// The events a content element wires itself, which an element's common handlers leave to it:
-/// an editor's keys, a rich text pill's press, a preview's keys and closing.
+/// an editor's keys, a rich text pill's press, a preview's keys and closing, a callout's close
+/// button and a split pane's overlay.
 pub(crate) fn own_events(tag: Tag) -> u64 {
     match tag {
         Tag::CodeEditor => Event::KeyDown.bit(),
         Tag::RichText => Event::KeyDown.bit() | Event::Press.bit(),
         Tag::ImagePreview | Tag::PreviewFrame => Event::KeyDown.bit() | Event::Dismiss.bit(),
+        Tag::Callout | Tag::SplitPane => Event::Dismiss.bit(),
         _ => 0,
     }
 }
@@ -141,7 +146,7 @@ pub(crate) struct Content {
     stale: Vec<NodeId>,
     waker: Option<Waker>,
     #[cfg(feature = "kit")]
-    kits: std::cell::OnceCell<Box<[rune_kit::Kit; 2]>>,
+    kits: std::cell::OnceCell<Box<[rune_kit::Kit; 4]>>,
     #[cfg(feature = "markdown")]
     pub(crate) markdown: markdown::Shared,
     #[cfg(feature = "media")]
@@ -181,9 +186,14 @@ impl Content {
     }
 
     #[cfg(feature = "kit")]
-    pub(crate) fn kit(&self, dark: bool) -> &rune_kit::Kit {
-        let kits = self.kits.get_or_init(|| Box::new([rune_kit::Kit::neutral(false), rune_kit::Kit::neutral(true)]));
-        &kits[usize::from(dark)]
+    /// The kit content draws with, light or dark, and with the system's increased contrast.
+    pub(crate) fn kit(&self, dark: bool, contrast: bool) -> &rune_kit::Kit {
+        let kits = self.kits.get_or_init(|| {
+            let [day, night] = [rune_kit::Kit::neutral(false), rune_kit::Kit::neutral(true)];
+            let [day_more, night_more] = [day.increased_contrast(), night.increased_contrast()];
+            Box::new([day, night, day_more, night_more])
+        });
+        &kits[usize::from(dark) + 2 * usize::from(contrast)]
     }
 
     #[cfg_attr(not(feature = "mermaid"), allow(dead_code))]
@@ -219,7 +229,7 @@ impl<S> Build<'_, S> {
 
     #[cfg(feature = "kit")]
     pub(crate) fn kit(&self) -> &rune_kit::Kit {
-        self.ui.content.kit(self.env.dark)
+        self.ui.content.kit(self.env.dark, self.env.increased_contrast)
     }
 }
 
@@ -266,7 +276,10 @@ pub(crate) fn element<S: HostState>(b: &Build<S>, children: Vec<El>) -> El {
         | Tag::RollingText
         | Tag::Card
         | Tag::ColorPicker
-        | Tag::SplitPane => widgets::build(b, tag, children),
+        | Tag::SplitPane
+        | Tag::Skeleton
+        | Tag::Callout
+        | Tag::DescriptionList => widgets::build(b, tag, children),
         _ => missing(b, tag),
     }
 }

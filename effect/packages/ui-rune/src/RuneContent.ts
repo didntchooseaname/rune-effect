@@ -3,7 +3,7 @@ import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Command from "effect/ui/Command"
 import * as Renderer from "effect/ui/Renderer"
-import type { RichSelectionPayload } from "./internal/content.ts"
+import type { MarkdownDialect, RichSelectionPayload } from "./internal/content.ts"
 import * as Rune from "./Rune.ts"
 
 /** What a content call answered, or why it failed (no such element, or the host refused). */
@@ -271,8 +271,20 @@ export const insertPill = <Msg>(
 
 export type MatchCase = "insensitive" | "sensitive" | "folded"
 
+const DialectSchema = Schema.Struct({
+  autolink: Schema.optional(Schema.Boolean),
+  hardBreaks: Schema.optional(Schema.Boolean),
+  htmlAsText: Schema.optional(Schema.Boolean),
+  mathAllowSuffix: Schema.optional(Schema.Boolean)
+})
+
 export const FindMarkdown: Command.Factory<
-  { readonly source: string; readonly query: string; readonly case: MatchCase | undefined },
+  {
+    readonly source: string
+    readonly query: string
+    readonly case: MatchCase | undefined
+    readonly dialect: typeof DialectSchema.Type | undefined
+  },
   ReadonlyArray<ReadonlyArray<Range>>
 > = Command.make(
   "RuneContent.findMarkdown",
@@ -280,24 +292,28 @@ export const FindMarkdown: Command.Factory<
     args: {
       source: Schema.String,
       query: Schema.String,
-      case: Schema.UndefinedOr(Schema.Literals(["insensitive", "sensitive", "folded"]))
+      case: Schema.UndefinedOr(Schema.Literals(["insensitive", "sensitive", "folded"])),
+      dialect: Schema.UndefinedOr(DialectSchema)
     }
   },
-  ({ case: matchCase, query, source }) =>
-    Effect.map(call<ReadonlyArray<ReadonlyArray<Range>>>("findMarkdown", undefined, { source, query, case: matchCase }), (o) => done(o, []))
+  ({ case: matchCase, dialect, query, source }) =>
+    Effect.map(
+      call<ReadonlyArray<ReadonlyArray<Range>>>("findMarkdown", undefined, { source, query, case: matchCase, dialect }),
+      (o) => done(o, [])
+    )
 )
 
 /**
  * Where `query` shows in Markdown `source` as it reads, skipping its markup: each match's ranges
  * of the source in string indices, in order (a `markdown` element's `highlightText` marks the
- * same ones).
+ * same ones, given its `dialect`).
  */
 export const findMarkdown = <Msg>(
   source: string,
   query: string,
   f: (matches: ReadonlyArray<ReadonlyArray<Range>>) => Msg,
-  options?: { readonly case?: MatchCase | undefined }
-) => Command.map(FindMarkdown.make({ source, query, case: options?.case }), f)
+  options?: { readonly case?: MatchCase | undefined; readonly dialect?: MarkdownDialect | undefined }
+) => Command.map(FindMarkdown.make({ source, query, case: options?.case, dialect: options?.dialect }), f)
 
 export const MermaidSvg: Command.Factory<
   { readonly source: string; readonly dark: boolean | undefined; readonly bare: boolean },

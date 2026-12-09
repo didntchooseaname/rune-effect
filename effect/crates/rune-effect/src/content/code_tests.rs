@@ -10,6 +10,17 @@ fn code_draws_highlighted_lines_with_numbers() {
     assert!(drawn.contains("fn main() {") && drawn.contains("1\n2\n3"), "{drawn}");
 }
 
+#[test]
+fn code_numbers_lines_from_its_first_line_and_wraps_anywhere() {
+    let rt = runtime(
+        r#"el(1, "code", 0, { id: "snippet", w: 120, source: "let a = 1;\nlet b = 2;\nlet c = 3;", lineNumbers: true, firstLine: 9, activeLine: 10,
+             softWrap: "anywhere", highlightText: { text: "let", current: 1 }, highlights: [{ start: 4, end: 5, color: "accent" }] }, []);"#,
+    );
+    let drawn = texts(&rt);
+    assert!(drawn.contains("9\n") && drawn.contains("11"), "{drawn}");
+    assert!(drawn.contains("let b = 2;"), "{drawn}");
+}
+
 const EDITOR: &str = r#"el(1, "codeEditor", 0, { id: "src", w: 300, h: 120, value: "let a = 1", language: "ts", label: "Source" }, ["input", "select", "submit"]);"#;
 
 #[test]
@@ -50,7 +61,7 @@ fn a_diff_draws_both_sides_of_a_change() {
 #[cfg(feature = "markdown")]
 mod markdown {
     use super::*;
-    use crate::content::tests::answer;
+    use crate::content::tests::{answer, call};
 
     const DOC: &str = r#"el(1, "markdown", 0, { id: "doc", w: 400, source: "Hello **world** and [Effect](https://effect.website)\n\n- [ ] task" }, ["link", "toggle"]);"#;
 
@@ -90,6 +101,37 @@ mod markdown {
         settle(&mut rt);
         let drawn = texts(&rt);
         assert!(drawn.contains("fn main() {}") && drawn.contains("Done."), "{drawn}");
+    }
+
+    fn links(rt: &rune::Runtime<crate::EffectUi>) -> Vec<String> {
+        rt.elements().into_iter().filter(|e| e.role == "link").filter_map(|e| e.key).collect()
+    }
+
+    #[test]
+    fn text_links_find_prefixed_words_and_labelled_texts() {
+        let rt = runtime(
+            r#"el(1, "markdown", 0, { id: "doc", w: 400, source: "Fixed in #42 by ACME, not in `#7`.", textLinks: [{ prefix: "#", target: "issue:" }, { text: "ACME", target: "org:acme", label: "Acme Corp" }] }, ["link"]);"#,
+        );
+        assert_eq!(links(&rt), ["issue:42", "org:acme"]);
+        assert!(texts(&rt).contains("Acme Corp"), "{}", texts(&rt));
+    }
+
+    #[test]
+    fn link_targets_keep_only_the_destinations_named() {
+        let rt = runtime(
+            r#"el(1, "markdown", 0, { id: "doc", w: 400, source: "[site](https://example.com) and [hosts](file:///etc/hosts)", linkTargets: ["https:"] }, ["link"]);"#,
+        );
+        assert_eq!(links(&rt), ["https://example.com"]);
+        assert!(texts(&rt).contains("site and hosts"), "{}", texts(&rt));
+    }
+
+    #[test]
+    fn a_dialect_draws_raw_html_as_text_and_finds_in_it() {
+        let source = "Press <kbd>q</kbd> to quit";
+        let mut rt = runtime(&format!(r#"el(1, "markdown", 0, {{ id: "doc", w: 400, source: {source:?}, dialect: {{ htmlAsText: true, autolink: false }} }}, []);"#));
+        assert!(texts(&rt).contains("<kbd>q</kbd>"), "{}", texts(&rt));
+        call(&mut rt, "findMarkdown", -1, &format!("{{ source: {source:?}, query: 'kbd', dialect: {{ htmlAsText: true }} }}"));
+        assert_eq!(answer(&rt), "[[[7,10]],[[14,17]]]");
     }
 
     #[test]

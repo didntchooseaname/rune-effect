@@ -66,6 +66,9 @@ vocabulary! {
         ImagePreview = "imagePreview",
         PreviewFrame = "previewFrame",
         Thumbnail = "thumbnail",
+        Skeleton = "skeleton",
+        Callout = "callout",
+        DescriptionList = "descriptionList",
     }
 }
 
@@ -442,6 +445,21 @@ vocabulary! {
         FoldFeather = "foldFeather",
         RowFace = "rowFace",
         WholeRows = "wholeRows",
+        DiffColors = "diffColors",
+        Dialect = "dialect",
+        LinkTargets = "linkTargets",
+        TextLinks = "textLinks",
+        Icon = "icon",
+        Fps = "fps",
+        Period = "period",
+        MaxLabels = "maxLabels",
+        MinSizes = "minSizes",
+        MinApplies = "minApplies",
+        OverlayBelow = "overlayBelow",
+        OverlayScrim = "overlayScrim",
+        FirstLine = "firstLine",
+        ActiveLine = "activeLine",
+        Lines = "lines",
     }
 }
 
