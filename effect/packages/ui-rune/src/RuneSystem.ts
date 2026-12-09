@@ -27,6 +27,22 @@ const ignored = { onSuccess: () => Component.noop, onFailure: () => Component.no
 export const handle = <A, B, C>(handlers: Handlers<A, B, C> | undefined): Handlers<A, B, C> =>
   (handlers ?? ignored) as Handlers<A, B, C>
 
+/** A fold or hinge across the main window (foldable Android phones), in the window's points. */
+export const DisplayFeature = Schema.Struct({
+  x: Schema.Number,
+  y: Schema.Number,
+  width: Schema.Number,
+  height: Schema.Number,
+  kind: Schema.Literals(["fold", "hinge"]),
+  orientation: Schema.Literals(["vertical", "horizontal"]),
+  state: Schema.Literals(["flat", "halfOpened"]),
+  /** What is under it doesn't show. */
+  occluding: Schema.Boolean,
+  /** It splits the window in two areas to lay out apart. */
+  separating: Schema.Boolean
+})
+export type DisplayFeature = typeof DisplayFeature.Type
+
 /** The system settings the app runs under. */
 export const SystemInfo = Schema.Struct({
   dark: Schema.Boolean,
@@ -40,9 +56,12 @@ export const SystemInfo = Schema.Struct({
   /** The system accent and focus colours as `#rrggbb`. */
   accent: Schema.String,
   focusColor: Schema.String,
+  /** The highlight behind selected text, as `#rrggbb`. */
+  selectionColor: Schema.optional(Schema.String),
   /** The system's languages, most preferred first. */
   languages: Schema.Array(Schema.String),
-  locale: Schema.optional(Schema.String)
+  locale: Schema.optional(Schema.String),
+  displayFeatures: Schema.optional(Schema.Array(DisplayFeature))
 })
 export type SystemInfo = typeof SystemInfo.Type
 
@@ -134,6 +153,16 @@ export class SetColorScheme extends Command.Service<SetColorScheme>()("RuneSyste
   error: ServiceError
 }) {}
 export class Relaunch extends Command.Service<Relaunch>()("RuneSystem.relaunch", { error: ServiceError }) {}
+export class RegisterRemoteNotifications extends Command.Service<RegisterRemoteNotifications>()(
+  "RuneSystem.registerRemoteNotifications",
+  { error: ServiceError }
+) {}
+export const FetchResult = Schema.Literals(["newData", "noData", "failed"])
+export type FetchResult = typeof FetchResult.Type
+export class FinishRemoteNotification extends Command.Service<FinishRemoteNotification>()(
+  "RuneSystem.finishRemoteNotification",
+  { args: { id: Schema.Number, result: FetchResult }, error: ServiceError }
+) {}
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
@@ -148,10 +177,17 @@ declare module "effect/ui/Command" {
     readonly RuneSystemSetDockIcon: SetDockIcon
     readonly RuneSystemSetColorScheme: SetColorScheme
     readonly RuneSystemRelaunch: Relaunch
+    readonly RuneSystemRegisterRemoteNotifications: RegisterRemoteNotifications
+    readonly RuneSystemFinishRemoteNotification: FinishRemoteNotification
   }
 }
 
-const decodeInfo = (ok: any): SystemInfo => ({ ...ok, locale: optional(ok?.locale) })
+const decodeInfo = (ok: any): SystemInfo => ({
+  ...ok,
+  locale: optional(ok?.locale),
+  selectionColor: optional(ok?.selectionColor),
+  displayFeatures: ok?.displayFeatures ?? []
+})
 
 register(Info, "systemInfo", decodeInfo)
 register(Displays, "displays", (ok) => ok ?? [])
@@ -164,6 +200,8 @@ register(SetAppIcon, "appIcon", undefined, (args) => args.icon === "bundle" ? { 
 register(SetDockIcon, "dockIcon")
 register(SetColorScheme, "appScheme")
 register(Relaunch, "relaunch")
+register(RegisterRemoteNotifications, "remoteNotifications")
+register(FinishRemoteNotification, "remoteNotificationDone")
 
 /** The system settings now. `onSystem` hears them change. */
 export const info = <B, C>(handlers: Handlers<SystemInfo, B, C>) => Info.make().pipe(Command.match(handle(handlers)))
@@ -235,6 +273,20 @@ export const setColorScheme = <B = Component.Noop, C = Component.Noop>(scheme: C
 export const relaunch = <B = Component.Noop, C = Component.Noop>(handlers?: Handlers<void, B, C>) =>
   Relaunch.make().pipe(Command.match(handle(handlers)))
 
+/**
+ * Asks Apple's push service for this device's token (iOS), which comes through
+ * `onRemoteNotificationToken`. `Unsupported` elsewhere.
+ */
+export const registerRemoteNotifications = <B = Component.Noop, C = Component.Noop>(handlers?: Handlers<void, B, C>) =>
+  RegisterRemoteNotifications.make().pipe(Command.match(handle(handlers)))
+
+/** Says what the background push `id` brought, once its work is done. */
+export const finishRemoteNotification = <B = Component.Noop, C = Component.Noop>(
+  id: number,
+  result: FetchResult,
+  handlers?: Handlers<void, B, C>
+) => FinishRemoteNotification.make({ id, result }).pipe(Command.match(handle(handlers)))
+
 const settings = holder()
 
 /** A key of the desktop's settings and its value. */
@@ -290,8 +342,11 @@ export type PowerPayload =
   | { readonly type: "wake"; readonly user: boolean }
   | { readonly type: "lock" }
   | { readonly type: "unlock" }
+  /** The person switched back to this session, or away to another (fast user switching). */
+  | { readonly type: "sessionActive" }
+  | { readonly type: "sessionInactive" }
 
-/** The system sleeping, waking, and the screen locking and unlocking. */
+/** The system sleeping, waking, the screen locking and unlocking, and switching sessions. */
 export const onPower = <Msg>(handler: View.Handler<Msg, PowerPayload>): Subscription.Subscription<Msg> =>
   listen<PowerPayload, Msg>("@effect/ui-rune/power", [], "power", { handler })
 
@@ -318,3 +373,78 @@ export const onOpen = <Msg>(handler: View.Handler<Msg, OpenPayload>): Subscripti
 export const onReopen = <Msg>(
   handler: View.Handler<Msg, { readonly visible: boolean }>
 ): Subscription.Subscription<Msg> => listen("@effect/ui-rune/reopen", [], "reopen", { handler }, { claim: true })
+
+/** What the person sent the app through a macOS Service (`Options::services` names them). */
+export interface ServicePayload {
+  /** The `NSMessage` of the Service. */
+  readonly message: string
+  readonly text?: string | undefined
+  readonly urls: ReadonlyArray<string>
+  readonly files: ReadonlyArray<string>
+  /** PNG or TIFF bytes. */
+  readonly image?: Uint8Array | undefined
+  readonly userData?: string | undefined
+}
+
+export const onService = <Msg>(handler: View.Handler<Msg, ServicePayload>): Subscription.Subscription<Msg> =>
+  listen<ServicePayload, Msg>("@effect/ui-rune/service", [], "service", { handler })
+
+/** The device token for push providers, in hex, or why Apple gave none. */
+export type RemoteTokenPayload = { readonly token: string } | { readonly error: string }
+
+export const onRemoteNotificationToken = <Msg>(
+  handler: View.Handler<Msg, RemoteTokenPayload>
+): Subscription.Subscription<Msg> => listen<RemoteTokenPayload, Msg>("@effect/ui-rune/remote-token", [], "remotetoken", { handler })
+
+/** A background push (iOS): its `userInfo` dictionary, parsed. */
+export interface RemoteNotification {
+  readonly id: number
+  readonly userInfo: unknown
+}
+
+const parse = (json: unknown): unknown => {
+  try {
+    return typeof json === "string" ? JSON.parse(json) : json
+  } catch {
+    return json
+  }
+}
+
+/**
+ * A background push (iOS). A message claims it: answer with `finishRemoteNotification` once its
+ * work is done, within the 30 seconds iOS gives. Pushes nobody claims finish with no data.
+ */
+export const onRemoteNotification = <Msg>(
+  handler: View.Handler<Msg, RemoteNotification>
+): Subscription.Subscription<Msg> => {
+  const parsed = (raw: RemoteNotification): Msg | undefined => {
+    const n: RemoteNotification = { id: raw.id, userInfo: parse(raw.userInfo) }
+    return typeof handler === "function" ? (handler as (n: RemoteNotification) => Msg | undefined)(n) : handler
+  }
+  return listen<RemoteNotification, Msg>("@effect/ui-rune/remote-notification", [], "remotenotification", {
+    handler: parsed
+  }, { claim: true })
+}
+
+/** Something Rune reported about itself: a GPU fallback, a lost surface, a failed shader or image. */
+export interface Diagnostic {
+  /** `gpu`, `surface`, `shader`, `overlay` or `image`. */
+  readonly subsystem: string
+  /** `degraded`: drawing goes on a slower path; `fatal`: a window gave up its surface. */
+  readonly severity: "degraded" | "error" | "fatal"
+  /** A stable `snake_case` code. */
+  readonly code: string
+  readonly message: string
+  readonly window?: string | undefined
+}
+
+const diagnostics = holder()
+
+export const onDiagnostic = <Msg>(handler: View.Handler<Msg, Diagnostic>): Subscription.Subscription<Msg> =>
+  listen<Diagnostic, Msg>("@effect/ui-rune/diagnostic", [], "diagnostic", { handler }, {
+    start: (host) => {
+      diagnostics.hold("diagnostics")
+      void host.call("diagnostics", { on: true })
+    },
+    stop: (host) => diagnostics.release("diagnostics", () => void host.call("diagnostics", { on: false }))
+  })

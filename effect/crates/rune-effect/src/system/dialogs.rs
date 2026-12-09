@@ -1,20 +1,28 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::io::Read;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
 use rune::machine::{Attempt, Effects, Seq};
-use rune::{FileDialogError, FileDialogOptions, Tx};
+use rune::{
+    FileDialogError, FileDialogOptions, FileHandle, PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult,
+    PhotoRepresentation, SaveFileChoice, Tx,
+};
 use rune_effect_js::Data;
 
-use super::{Attach, Failure, flag, settle, strings, text};
+use super::{Attach, Failure, fail, flag, number, ok, settle, strings, text};
 use crate::js::Completer;
 use crate::protocol::Call as Op;
 use crate::{EffectUi, HostState};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Kind {
     Open { multiple: bool },
-    Save,
+    /// `with_filter` answers the filter the person chose too.
+    Save { with_filter: bool },
     Folder,
+    /// The photo library; picks are read into bytes, or copied into `save_to`.
+    Photos { options: PhotoPickerOptions, save_to: Option<PathBuf> },
 }
 
 struct Ask {
@@ -80,6 +88,15 @@ fn options(args: &Data) -> FileDialogOptions {
     }
     o.directory = text(args, "directory").map(PathBuf::from);
     o.file_name = text(args, "fileName").map(str::to_owned);
+    if let Some(label) = text(args, "filterLabel") {
+        o = o.filter_label(label);
+    }
+    if let Some(add) = flag(args, "addToRecent") {
+        o = o.add_to_recent(add);
+    }
+    if let Some(allow) = flag(args, "allowDirectories") {
+        o = o.allow_directories(allow);
+    }
     if let Some(Data::List(filters)) = args.get("filters") {
         for f in filters {
             let extensions = strings(f, "extensions");
@@ -89,8 +106,64 @@ fn options(args: &Data) -> FileDialogOptions {
     o
 }
 
+/// `{ filter: images | videos | imagesAndVideos, limit, representation: compatible | current }`;
+/// `limit` is 1 by default and 0 for any number.
+fn photo_options(args: &Data) -> PhotoPickerOptions {
+    let filter = match text(args, "filter") {
+        Some("videos") => PhotoFilter::Videos,
+        Some("imagesAndVideos") => PhotoFilter::ImagesAndVideos,
+        _ => PhotoFilter::Images,
+    };
+    let representation = match text(args, "representation") {
+        Some("current") => PhotoRepresentation::Current,
+        _ => PhotoRepresentation::Compatible,
+    };
+    let limit = number(args, "limit").map_or(1, |n| n.max(0.0) as usize);
+    PhotoPickerOptions::new().filter(filter).representation(representation).selection_limit(NonZeroUsize::new(limit))
+}
+
 fn path(p: PathBuf) -> Data {
     Data::str(&p.to_string_lossy())
+}
+
+fn choice(c: SaveFileChoice) -> Data {
+    Data::map([("path", path(c.path)), ("filter", c.filter_index.map_or(Data::Nil, |i| Data::Num(i as f64)))])
+}
+
+/// Picked photos are files that go when their handles drop: read them now, off the UI thread.
+fn picked(done: Completer, result: PhotoPickerResult, save_to: Option<PathBuf>) {
+    let handles = match result {
+        Ok(Some(handles)) => handles,
+        Ok(None) => return ok(done, Data::Nil),
+        Err(PhotoPickerError::Unsupported) => return fail(done, Failure::Unsupported("this platform has no photo library picker".into())),
+        Err(PhotoPickerError::Failed(why)) => return fail(done, Failure::Failed(why)),
+    };
+    super::off_thread(move || {
+        let photos = handles.iter().map(|h| photo(h, save_to.as_deref())).collect::<Result<Vec<_>, _>>();
+        settle(done, photos.map(Data::List));
+    });
+}
+
+/// `{ name, mime, bytes }`, or `{ name, mime, path }` once copied into `save_to`.
+pub(crate) fn photo(h: &FileHandle, save_to: Option<&Path>) -> Result<Data, Failure> {
+    let failed = |e: std::io::Error| Failure::Failed(format!("can't read `{}`: {e}", h.name()));
+    let mut reader = h.reader().map_err(failed)?;
+    let mut fields = vec![("name", Data::str(h.name())), ("mime", h.mime().map_or(Data::Nil, Data::str))];
+    match save_to {
+        Some(dir) => {
+            let name = Path::new(h.name()).file_name().map_or_else(|| "photo".into(), |n| n.to_owned());
+            let to = dir.join(name);
+            let mut file = std::fs::File::create(&to).map_err(failed)?;
+            std::io::copy(&mut reader, &mut file).map_err(failed)?;
+            fields.push(("path", path(to)));
+        }
+        None => {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map_err(failed)?;
+            fields.push(("bytes", Data::Bytes(bytes.into())));
+        }
+    }
+    Ok(Data::map(fields))
 }
 
 fn answer(outcome: Result<Option<Data>, FileDialogError>) -> Result<Data, Failure> {
@@ -111,8 +184,9 @@ fn shown(effects: Effects<Effect>, ui: &mut EffectUi, attach: &Attach, tx: &mut 
 
 pub(crate) fn ask(ui: &mut EffectUi, attach: &Attach, op: Op, args: &Data, done: Completer, tx: &mut Tx) {
     let kind = match op {
-        Op::SaveFile => Kind::Save,
+        Op::SaveFile => Kind::Save { with_filter: flag(args, "withFilter").unwrap_or(false) },
         Op::OpenFolder => Kind::Folder,
+        Op::PickPhotos => Kind::Photos { options: photo_options(args), save_to: text(args, "saveTo").map(PathBuf::from) },
         _ => Kind::Open { multiple: flag(args, "multiple").unwrap_or(false) },
     };
     let d = &mut ui.system.dialogs;
@@ -130,20 +204,33 @@ fn answered<S: HostState>(s: &mut S, attempt: Attempt, tx: &mut Tx) {
     shown(effects, ui, attach, tx);
 }
 
-pub(crate) fn show<S: HostState>(tx: &mut Tx, kind: Kind, options: FileDialogOptions, attempt: Attempt, done: Completer) {
-    if let Kind::Open { multiple: true } = kind {
-        return tx.open_files(options, move |s: &mut S, r: Result<Option<Vec<PathBuf>>, FileDialogError>, tx: &mut Tx| {
-            settle(done, answer(r.map(|p| p.map(|paths| Data::List(paths.into_iter().map(path).collect())))));
-            answered(s, attempt, tx);
-        });
-    }
-    let one = move |s: &mut S, r: Result<Option<PathBuf>, FileDialogError>, tx: &mut Tx| {
+fn one<S: HostState>(done: Completer, attempt: Attempt) -> impl FnOnce(&mut S, Result<Option<PathBuf>, FileDialogError>, &mut Tx) + 'static {
+    move |s, r, tx| {
         settle(done, answer(r.map(|p| p.map(path))));
         answered(s, attempt, tx);
-    };
+    }
+}
+
+pub(crate) fn show<S: HostState>(tx: &mut Tx, kind: Kind, options: FileDialogOptions, attempt: Attempt, done: Completer) {
     match kind {
-        Kind::Save => tx.save_file(options, one),
-        Kind::Folder => tx.open_folder(options, one),
-        Kind::Open { .. } => tx.open_file(options, one),
+        Kind::Open { multiple: true } => {
+            tx.open_files(options, move |s: &mut S, r: Result<Option<Vec<PathBuf>>, FileDialogError>, tx: &mut Tx| {
+                settle(done, answer(r.map(|p| p.map(|paths| Data::List(paths.into_iter().map(path).collect())))));
+                answered(s, attempt, tx);
+            })
+        }
+        Kind::Save { with_filter: true } => {
+            tx.save_file_with_filter(options, move |s: &mut S, r: Result<Option<SaveFileChoice>, FileDialogError>, tx: &mut Tx| {
+                settle(done, answer(r.map(|c| c.map(choice))));
+                answered(s, attempt, tx);
+            })
+        }
+        Kind::Photos { options, save_to } => tx.pick_photos(options, move |s: &mut S, r: PhotoPickerResult, tx: &mut Tx| {
+            picked(done, r, save_to);
+            answered(s, attempt, tx);
+        }),
+        Kind::Save { .. } => tx.save_file(options, one::<S>(done, attempt)),
+        Kind::Folder => tx.open_folder(options, one::<S>(done, attempt)),
+        Kind::Open { .. } => tx.open_file(options, one::<S>(done, attempt)),
     }
 }

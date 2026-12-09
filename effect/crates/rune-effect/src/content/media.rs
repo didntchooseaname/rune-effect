@@ -10,6 +10,7 @@ use rune_effect_js::Data;
 use super::props::{flag, num, str};
 use super::{Build, Content, Entry};
 use crate::HostState;
+use crate::js::Completer;
 use crate::protocol::{Event, Prop, Tag};
 use crate::tree::{Node, NodeId};
 
@@ -225,6 +226,41 @@ pub(crate) fn seek(content: &mut Content, id: NodeId, args: &Data) -> Result<Dat
         w();
     }
     Ok(Data::Nil)
+}
+
+/// `RuneContent.pictureInPicture`: `{ on }` floats the video in the system's own window (macOS,
+/// the web), answering whether it can.
+pub(crate) fn picture_in_picture(content: &Content, id: NodeId, args: &Data) -> Result<Data, String> {
+    let Some(Entry::Media(MediaEntry { player: Some(player), .. })) = content.entries.get(&id) else {
+        return Err("picture in picture needs a video element with a source".into());
+    };
+    if args.get("on").and_then(Data::as_bool).unwrap_or(true) {
+        if !player.can_enter_picture_in_picture() {
+            return Ok(Data::Bool(false));
+        }
+        player.request_picture_in_picture();
+    } else {
+        player.exit_picture_in_picture();
+    }
+    Ok(Data::Bool(true))
+}
+
+/// `RuneContent.probeMedia`: `{ src }`'s duration, size, frame time and sound, read from the
+/// container without playing it (macOS, Windows).
+pub(crate) fn probe(args: &Data, done: Completer) {
+    let src = args.get("src").and_then(Data::as_str).map(str::to_owned);
+    super::calls::blocking(done, move || {
+        let info = rune::probe_media(src.ok_or("probeMedia needs a `src`")?)?;
+        let size = info.natural_size;
+        Ok(Data::map([
+            ("duration", info.duration.map_or(Data::Nil, Data::Num)),
+            ("frameDuration", info.frame_duration.map_or(Data::Nil, Data::Num)),
+            ("width", size.map_or(Data::Nil, |(w, _)| Data::Num(w.into()))),
+            ("height", size.map_or(Data::Nil, |(_, h)| Data::Num(h.into()))),
+            ("sound", Data::Bool(info.has_sound)),
+            ("wideGamut", Data::Bool(info.gamut == rune::ColorGamut::DisplayP3)),
+        ]))
+    });
 }
 
 pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {

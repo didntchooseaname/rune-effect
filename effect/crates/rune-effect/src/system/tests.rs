@@ -454,6 +454,203 @@ fn window_options_carry_the_document_and_the_shape() {
     );
     let answers = js(&rt, "answers.join(' ')");
     assert!(answers.contains("windowUpdate:{}"), "{answers}");
-    let attention = if cfg!(target_os = "windows") { "windowAttention:{}" } else { r#"windowAttention:{"error":"unsupported""# };
+    let asks = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux"));
+    let attention = if asks { "windowAttention:{}" } else { r#"windowAttention:{"error":"unsupported""# };
     assert!(answers.contains(attention), "{answers}");
+}
+
+#[test]
+fn window_options_open_as_tabs_off_the_taskbar_and_in_a_frame() {
+    let frame = |width: f64| Data::map([("x", Data::Num(10.0)), ("y", Data::Num(20.0)), ("width", Data::Num(width)), ("height", Data::Num(200.0))]);
+    let ok = Data::map([
+        ("skipTaskbar", Data::Bool(true)),
+        ("tabbingIdentifier", Data::str("docs")),
+        ("tabbingMode", Data::str("preferred")),
+        ("outerFrame", frame(300.0)),
+    ]);
+    assert_eq!(super::windows::check(&ok), Ok(()));
+    assert!(super::windows::check(&Data::map([("tabbingMode", Data::str("sometimes"))])).is_err());
+    assert!(super::windows::check(&Data::map([("outerFrame", frame(-1.0))])).is_err());
+}
+
+#[test]
+fn window_zoom_tabs_and_the_pointer_go_to_the_named_window() {
+    let (mut rt, _) = runtime(INSPECTOR);
+    eval(
+        &mut rt,
+        r#"ask("windowZoom", { window: "inspector" });
+        ask("windowTabs", { window: "inspector", action: "merge" });
+        ask("windowPointer", { window: "inspector" });
+        ask("windowPointer", { window: "inspector", x: 4, y: 4 });
+        ask("windowZoom", { window: "nowhere" });"#,
+    );
+    let answers = js(&rt, "answers.join(' ')");
+    let tabs = if cfg!(target_os = "macos") { "windowTabs:" } else { r#"windowTabs:{"error":"unsupported""# };
+    for want in [
+        "windowZoom:{}",
+        tabs,
+        r#"windowPointer:{"error":"failed""#,
+        r#"windowPointer:{"error":"unsupported""#,
+        r#"windowZoom:{"error":"failed""#,
+    ] {
+        assert!(answers.contains(want), "{want} in {answers}");
+    }
+}
+
+#[test]
+fn tray_hosts_search_replacement_and_pushes_answer_where_the_platform_has_none() {
+    let (mut rt, _) = runtime("");
+    eval(
+        &mut rt,
+        r#"ask("trayHost", { id: "status" });
+        ask("searchReplace", { domain: "notes", items: [{ id: "a", title: "Alpha" }] });
+        ask("remoteNotifications", {});
+        ask("remoteNotificationDone", { id: 7, result: "newData" });"#,
+    );
+    settle(&mut rt);
+    let answers = js(&rt, "answers.join(' ')");
+    for want in [
+        r#"trayHost:{"error":"unsupported""#,
+        r#"searchReplace:{"error":"unsupported""#,
+        r#"remoteNotifications:{"error":"unsupported""#,
+        "remoteNotificationDone:{}",
+    ] {
+        assert!(answers.contains(want), "{want} in {answers}");
+    }
+}
+
+#[test]
+fn a_presence_prompt_answers_how_it_ended() {
+    let (mut rt, _) = runtime("");
+    eval(&mut rt, r#"ask("userPresence", { reason: "Show the password", cancel: "Not now" })"#);
+    rt.resolve_user_presence(Err(rune::UserPresenceError::Cancelled)).expect("a prompt is open");
+    assert_eq!(until(&mut rt, "answers[0]"), r#"userPresence:{"ok":"cancelled"}"#);
+}
+
+#[test]
+fn presence_results_map_to_outcomes_and_failures() {
+    use rune::UserPresenceError as E;
+    let presence = super::keychain::presence;
+    assert_eq!(presence(Ok(())), Ok(Data::str("verified")));
+    assert_eq!(presence(Err(E::NotEnrolled)), Ok(Data::str("notEnrolled")));
+    assert_eq!(presence(Err(E::LockedOut)), Ok(Data::str("lockedOut")));
+    assert!(matches!(presence(Err(E::Unavailable)), Err(Failure::Unsupported(_))));
+    assert!(matches!(presence(Err(E::Failed("busy".into()))), Err(Failure::Failed(_))));
+}
+
+#[test]
+fn picked_photos_come_back_as_bytes() {
+    let (mut rt, _) = runtime("");
+    eval(&mut rt, r#"ask("pickPhotos", { filter: "images", limit: 0 })"#);
+    let photo = rune::FileHandle::from_bytes("beach.jpg", vec![1u8, 2, 3]).with_mime("image/jpeg");
+    rt.resolve_file_dialog_handles(Some(vec![photo])).expect("the picker is open");
+    let answer = until(&mut rt, "answers[0]");
+    assert_eq!(answer, r#"pickPhotos:{"ok":[{"name":"beach.jpg","mime":"image/jpeg","bytes":{"0":1,"1":2,"2":3}}]}"#);
+}
+
+#[test]
+fn a_save_dialog_says_which_format_was_chosen() {
+    let (mut rt, _) = runtime("");
+    eval(
+        &mut rt,
+        r#"ask("saveFile", { withFilter: true, fileName: "notes", filters: [{ name: "Text", extensions: ["txt"] }, { name: "Markdown", extensions: ["md"] }] })"#,
+    );
+    let choice = rune::SaveFileChoice { path: "notes.md".into(), filter_index: Some(1) };
+    rt.resolve_save_file_dialog(Some(choice)).expect("the dialog is open");
+    assert_eq!(until(&mut rt, "answers[0]"), r#"saveFile:{"ok":{"path":"notes.md","filter":1}}"#);
+}
+
+#[test]
+fn runtime_diagnostics_reach_the_app_while_it_listens() {
+    use rune::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem};
+    let emit = |message: &str| {
+        rune::diagnostic::emit(DiagnosticSubsystem::Surface, DiagnosticSeverity::Degraded, DiagnosticCode::GpuSurfaceReplaceRetry, None, message);
+    };
+    let (mut rt, _) = runtime("");
+    eval(&mut rt, r#"ask("diagnostics", { on: true })"#);
+    emit("the surface came back");
+    settle(&mut rt);
+    eval(&mut rt, r#"ask("diagnostics", { on: false })"#);
+    emit("nobody listens now");
+    settle(&mut rt);
+    let heard = js(&rt, "heard.filter((h) => h.startsWith('diagnostic:')).join(' ')");
+    assert!(heard.contains(r#""code":"gpu_surface_replace_retry""#) && heard.contains("the surface came back"), "{heard}");
+    assert!(!heard.contains("nobody listens now"), "{heard}");
+}
+
+#[test]
+fn tray_events_say_when_the_menu_opens_and_the_host_changes() {
+    let event = |e| super::native::tray_event("status", e);
+    let tray = ("tray", Data::str("status"));
+    let opened = Data::map([tray.clone(), ("type", Data::str("menuopened"))]);
+    assert_eq!(event(rune::TrayEvent::MenuOpened), Some(opened));
+    let host = Data::map([tray.clone(), ("type", Data::str("host")), ("shown", Data::Bool(false))]);
+    assert_eq!(event(rune::TrayEvent::HostChanged(false)), Some(host));
+    let item = Data::map([tray, ("type", Data::str("menu")), ("item", Data::str("quit"))]);
+    assert_eq!(event(rune::TrayEvent::Menu("quit".into())), Some(item));
+}
+
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn a_service_hands_over_its_text_urls_files_and_image() {
+    let mut input = rune::ServiceInput::default();
+    input.text = Some("hello".into());
+    input.urls = vec!["https://example.com".into()];
+    input.files = vec!["notes.md".into()];
+    input.image = Some(vec![1, 2]);
+    let data = super::hooks::service("Summarize", &input);
+    assert_eq!(data.get("message"), Some(&Data::str("Summarize")));
+    assert_eq!(data.get("text"), Some(&Data::str("hello")));
+    assert_eq!(data.get("urls"), Some(&Data::List(vec![Data::str("https://example.com")])));
+    assert_eq!(data.get("files"), Some(&Data::List(vec![Data::str("notes.md")])));
+    assert_eq!(data.get("image"), Some(&Data::Bytes(vec![1u8, 2].into())));
+    assert_eq!(data.get("userData"), Some(&Data::Nil));
+}
+
+#[test]
+fn a_device_token_comes_as_hex() {
+    assert_eq!(super::remote::token_data(Ok(vec![0x0a, 0xff, 0x01])), Data::map([("token", Data::str("0aff01"))]));
+    assert_eq!(super::remote::token_data(Err("offline".into())), Data::map([("error", Data::str("offline"))]));
+}
+
+#[test]
+fn a_hinge_is_a_separating_display_feature() {
+    use rune::{DisplayFeature, DisplayFeatureKind, DisplayFeatureOrientation, DisplayFeatureState};
+    let bounds = [300.0, 0.0, 20.0, 800.0];
+    let hinge = DisplayFeature::new(bounds, DisplayFeatureKind::Hinge, DisplayFeatureOrientation::Vertical, DisplayFeatureState::Flat);
+    let data = super::state::feature(&hinge);
+    assert_eq!(data.get("kind"), Some(&Data::str("hinge")));
+    assert_eq!(data.get("orientation"), Some(&Data::str("vertical")));
+    assert_eq!(data.get("width"), Some(&Data::Num(20.0)));
+    assert_eq!(data.get("occluding"), Some(&Data::Bool(true)));
+    assert_eq!(data.get("separating"), Some(&Data::Bool(true)));
+}
+
+#[test]
+fn window_view_options_are_checked_and_follow_updates() {
+    let ok = Data::map([
+        ("pauseAnimatedImages", Data::Bool(true)),
+        ("keyboardFocusOnly", Data::Bool(true)),
+        ("noFocusRescue", Data::Bool(false)),
+        ("disabledCursor", Data::str("not-allowed")),
+    ]);
+    assert_eq!(super::windows::check(&ok), Ok(()));
+    assert!(super::windows::check(&Data::map([("disabledCursor", Data::str("sideways"))])).is_err());
+    assert!(super::windows::check(&Data::map([("keyboardFocusOnly", Data::str("yes"))])).is_err());
+
+    let (mut rt, _) = runtime(r#"el(1, "view", 0, { id: "off", w: 80, h: 30, role: "button", disabled: true }, ["press"]);"#);
+    let (x, y) = rt.find("off").expect("off");
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    let before = rt.cursor();
+    assert_ne!(before, rune::Cursor::NotAllowed);
+    eval(&mut rt, r#"ask("windowUpdate", { disabledCursor: "not-allowed", keyboardFocusOnly: true, pauseAnimatedImages: true })"#);
+    rt.pointer_move(x + 1.0, y);
+    settle(&mut rt);
+    assert_eq!(rt.cursor(), rune::Cursor::NotAllowed);
+    eval(&mut rt, r#"ask("windowUpdate", { disabledCursor: null })"#);
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert_eq!(rt.cursor(), before);
+    assert_eq!(js(&rt, "answers.join(' ')"), "windowUpdate:{} windowUpdate:{}");
 }

@@ -65,3 +65,25 @@ fn a_video_element_reports_that_it_loaded_or_why_it_cannot_play() {
         assert_ne!(js(&rt, "log.at(-1).payload.message"), "");
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn picture_in_picture_needs_a_video_with_a_source() {
+    use crate::content::tests::{answer, call};
+    use crate::tests::runtime;
+    let mut rt = runtime(r#"el(1, "video", 0, { id: "clip", w: 160, h: 90 }, []);"#);
+    call(&mut rt, "pictureInPicture", 1, r#"{ on: true }"#);
+    let floated = answer(&rt);
+    assert!(floated.starts_with("failed: "), "{floated}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn probing_a_missing_file_fails() {
+    use crate::content::tests::{answer, call};
+    use crate::tests::runtime;
+    let mut rt = runtime("");
+    call(&mut rt, "probeMedia", -1, r#"{ src: "/nonexistent/clip.mp4" }"#);
+    let probed = answer(&rt);
+    assert!(probed.starts_with("failed: "), "{probed}");
+}

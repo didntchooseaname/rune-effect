@@ -708,7 +708,7 @@ export interface WindowOptions {
   readonly resizable?: boolean | undefined
   /** The system's frame and window controls; set at open only. */
   readonly decorations?: boolean | undefined
-  /** A see-through window; set at open only. */
+  /** A see-through window. */
   readonly transparent?: boolean | undefined
   /** The system material behind the content (Windows 11: Mica and Acrylic; macOS: blur). */
   readonly backdrop?: "none" | "mica" | "micaAlt" | "acrylic" | "blur" | undefined
@@ -725,6 +725,25 @@ export interface WindowOptions {
   readonly representedFile?: string | null | undefined
   /** Unsaved changes: the dot in the close button (macOS). */
   readonly documentEdited?: boolean | undefined
+  /** Leaves the window off the taskbar (Windows); set at open only. */
+  readonly skipTaskbar?: boolean | undefined
+  /** Windows that share it can be tabs of one window (macOS); set at open only. */
+  readonly tabbingIdentifier?: string | undefined
+  /**
+   * Whether it opens as a tab (macOS): `preferred` always, `disallowed` never, `automatic` as the
+   * person's settings say; set at open only.
+   */
+  readonly tabbingMode?: "automatic" | "preferred" | "disallowed" | undefined
+  /** Moves and sizes the whole frame, title bar and borders included, in desktop points (Wayland keeps its own place). */
+  readonly outerFrame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
+  /** Holds every animated image in the window on its current frame; resuming continues from there. */
+  readonly pauseAnimatedImages?: boolean | undefined
+  /** Presses don't focus controls other than text fields; Tab, `focus` and assistive technology still do. */
+  readonly keyboardFocusOnly?: boolean | undefined
+  /** When the focused control goes away or is disabled, focus ends instead of moving to a neighbour. */
+  readonly noFocusRescue?: boolean | undefined
+  /** The cursor over disabled controls. */
+  readonly disabledCursor?: CursorName | null | undefined
 }
 
 export interface WindowStyle extends Style {
