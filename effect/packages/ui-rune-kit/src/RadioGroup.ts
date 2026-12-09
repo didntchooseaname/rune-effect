@@ -3,7 +3,8 @@ import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
-import { keyed, layout } from "./internal/parts.ts"
+import { constraintStyle, keyed, layout } from "./internal/parts.ts"
+import * as Validity from "./Validity.ts"
 
 const itemSchema = <S extends Schema.Codec<string, string>>(value: S) =>
   Schema.Struct({ value, disabled: Schema.optional(Schema.Boolean), readOnly: Schema.optional(Schema.Boolean) })
@@ -23,6 +24,7 @@ const propsSchema = <S extends Schema.Codec<string, string>>(value: S) =>
     readOnly: Schema.optional(Schema.Boolean),
     required: Schema.optional(Schema.Boolean),
     invalid: Schema.optional(Schema.Boolean),
+    customValidity: Schema.optional(Schema.String),
     name: Schema.optional(Schema.String),
     form: Schema.optional(Schema.String)
   })
@@ -51,7 +53,9 @@ const backward = new Set(["ArrowUp", "ArrowLeft"])
  * keys, which also move focus and wrap at the ends (Left and Right swap under a right-to-left
  * `DirectionProvider`). With a `name`, a `Form` gets the picked value. Draw `radioGroup.radio({ element, value })`
  * for each item and `radioGroup.indicator({ element, value })`, which is `undefined` while its
- * radio is unchecked unless `keepMounted`.
+ * radio is unchecked unless `keepMounted`. `required` and `invalid` set the root's accessibility
+ * state. A required group with nothing picked fails its constraints: a `Form` refuses to submit
+ * and focuses its Tab stop. A group whose radios are all disabled checks nothing.
  */
 export const makeRadioGroup = <V extends string>(options: { readonly value: Schema.Codec<V, string> }) => {
   const Events = eventsSchema(options.value)
@@ -100,6 +104,8 @@ export const makeRadioGroup = <V extends string>(options: { readonly value: Sche
       const readOnly = p.props.readOnly === true
       const required = p.props.required === true
       const invalid = p.props.invalid === true
+      const validity = Validity.choice(p.props.value !== null, { required, customValidity: p.props.customValidity, kind: "radio" })
+      const checks = !disabled && p.props.items.some((item) => enabled(p.props, item))
       const indicatorPart = p.part(layout, (b, checked: boolean) => (checked ? b : b.style({ opacity: 0 })))
       return {
         value: p.props.value,
@@ -107,11 +113,14 @@ export const makeRadioGroup = <V extends string>(options: { readonly value: Sche
         readOnly,
         required,
         invalid,
+        validity,
         root: p.part(layout, (b) =>
           b.style({
             role: "radiogroup",
             focusGroup: true,
             disabled,
+            ...(invalid ? { invalid } : {}),
+            ...constraintStyle(validity, required, checks),
             ...(p.props.name === undefined ? {} : { name: p.props.name, formValue: p.props.value ?? undefined }),
             ...(p.props.form === undefined ? {} : { form: p.props.form })
           })),

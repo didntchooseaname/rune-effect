@@ -6,6 +6,12 @@ import { layout } from "./internal/parts.ts"
 
 const Entries = Schema.Array(Schema.Tuple([Schema.String, Schema.String]))
 
+export const FormProps = Schema.Struct({
+  /** Submits without checking the controls' constraints, as HTML's `novalidate`. */
+  noValidate: Schema.optional(Schema.Boolean)
+})
+export type FormProps = typeof FormProps.Type
+
 export const FormEvents = UiSchema.TaggedEnum({
   Submitted: { fields: Schema.Record(Schema.String, Schema.String), entries: Entries }
 })
@@ -13,7 +19,8 @@ export type FormEvents = typeof FormEvents.Type
 
 const FormMessage = UiSchema.TaggedEnum({
   Submit: {},
-  Collected: { entries: Entries }
+  Collected: { entries: Entries },
+  Refused: { message: Schema.String }
 })
 
 const formRef = Rune.ref("form-root")
@@ -26,28 +33,54 @@ const firstOfEach = (entries: ReadonlyArray<readonly [string, string]>): Record<
 }
 
 /**
- * A form: Enter in one of its inputs or a press on its submit part emits `Submitted` with the
- * named controls, as the browser's `FormData` gathers them: every element inside the root with
- * a `name`, or naming the root's `id` with `form`, that isn't disabled, in tree order. An input
+ * Focuses the first control of the form `ref` names that is marked `invalid`, as `Form` does
+ * after a submit. Run it from the `update` that records errors arriving later, such as a
+ * server's, with the consumer's own ref on the root.
+ */
+export const FormFocusInvalid = RuneCommand.FocusInvalid
+
+/**
+ * A form: Enter in one of its inputs or a press on its submit part submits it. A submit first
+ * checks the constraints of its controls, as a browser does: a required control with no value,
+ * an `Input`'s `pattern`, `minLength`, `maxLength` and `type`, a `NumberField`'s range and step,
+ * a `customValidity`, and so on. While one fails, the form refuses: it focuses the first that
+ * fails and announces why, and `refused` and `message` say so until a submit goes through.
+ * `noValidate` skips the check. A submit that goes through emits `Submitted` with the named
+ * controls, as the browser's `FormData` gathers them: every element inside the root with a
+ * `name`, or naming the root's `id` with `form`, that isn't disabled, in tree order. An input
  * gives its value; the kit's controls give the `formValue` their `name` prop sets. `fields`
- * holds the first value of each name, `entries` every name and value. Rune has no native
- * submission, so draw the inputs that submit on Enter with `form.input` and the button with
- * `form.submit`.
+ * holds the first value of each name, `entries` every name and value. Once the render that
+ * follows is committed, focus goes to the first control marked `invalid`, such as a `Field`'s
+ * the consumer's `update` for `Submitted` marks. Rune has no native submission, so draw the
+ * inputs that submit on Enter with `form.input` and the button with `form.submit`.
  */
 export const Form = Rune.component({
   name: "Form",
-  model: Schema.Struct({}),
+  props: FormProps,
+  model: Schema.Struct({ message: Schema.NullOr(Schema.String) }),
   message: FormMessage,
   events: FormEvents
 }).make({
-  init: () => ({}),
+  init: () => ({ message: null }),
   update: {
-    Submit: ($) => $.run(RuneCommand.formData(formRef, (entries) => FormMessage.Collected({ entries }))),
-    Collected: ($, m) => $.emit(FormEvents.Submitted({ fields: firstOfEach(m.entries), entries: m.entries }))
+    Submit: ($) =>
+      $.props.noValidate === true
+        ? $.run(RuneCommand.formData(formRef, (entries) => FormMessage.Collected({ entries })))
+        : $.run(RuneCommand.reportValidity(formRef, ({ entries, invalid }) =>
+          invalid.length === 0 ? FormMessage.Collected({ entries }) : FormMessage.Refused({ message: invalid[0]!.message }))),
+    Collected: ($, m) =>
+      $.set({ message: null })
+        .run(RuneCommand.focusInvalid(formRef))
+        .emit(FormEvents.Submitted({ fields: firstOfEach(m.entries), entries: m.entries })),
+    Refused: ($, m) => $.set({ message: m.message }).run(RuneCommand.announce(m.message))
   },
-  parts: (p) => {
+  parts: (p, model) => {
     const input = p.part(["input"], (b, name: string) => b.style({ name }).on("submit", FormMessage.Submit()))
     return {
+      /** Whether the last submit was refused because a control fails its constraints. */
+      refused: model.message !== null,
+      /** Why the last submit was refused: the first failing control's message, `""` otherwise. */
+      message: model.message ?? "",
       root: p.part(layout, (b) => b.style({ role: "form" }).ref(formRef)),
       /** An input submitted under `name`, whose Enter submits the form. */
       input: <B extends View.PartTarget<"input">>(options: { readonly element: B; readonly name: string }): ReturnType<B["attr"]> =>

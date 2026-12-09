@@ -22,7 +22,8 @@ const control = ["input", "view", "row", "col"] as const
 /**
  * A form control with its label, description and error. The label names the control and the
  * control is described by the error while the field is invalid, by the description otherwise.
- * `field.error(builder)` is `undefined` unless the field is invalid and enabled.
+ * `field.error(builder)` is `undefined` unless the field is invalid and enabled; while it is
+ * shown, `control` and each `member` are marked `invalid`, for a `Form` to focus after a submit.
  */
 export const Field = Rune.component({
   name: "Field",
@@ -48,6 +49,7 @@ export const Field = Rune.component({
     const describedBy = showError ? errorId : p.props.described === true ? descriptionId : undefined
     const focusable = <B extends { on(event: "focus" | "blur", handler: any): B }>(b: B) =>
       b.on("focus", FieldMessage.Focused()).on("blur", FieldMessage.Blurred())
+    const marked = showError ? { invalid: true } : {}
     const error = p.part(heading, (b) => b.style({ id: errorId, role: "alert" }))
     return {
       disabled,
@@ -60,11 +62,11 @@ export const Field = Rune.component({
       root: p.part(layout, (b) => b.style({ disabled })),
       label: p.part(heading, (b) => b.style({ id: labelId })),
       control: p.part(control, (b) =>
-        focusable(b.style({ id: controlId, labelledBy: labelId, describedBy, disabled }))),
+        focusable(b.style({ id: controlId, labelledBy: labelId, describedBy, disabled, ...marked }))),
       legend: p.part(heading, (b) => b.style({ id: legendId })),
       focusWithin: p.part(layout, (b) => b.style({ disabled })),
       group: p.part(layout, (b) => b.style({ role: "group", labelledBy: legendId, describedBy, disabled })),
-      member: p.part(control, (b) => focusable(b.style({ describedBy, disabled }))),
+      member: p.part(control, (b) => focusable(b.style({ describedBy, disabled, ...marked }))),
       description: p.part(heading, (b) => b.style({ id: descriptionId })),
       error: <B extends Parameters<typeof error>[0]>(b: B) => (showError ? error(b) : undefined)
     }

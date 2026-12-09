@@ -2,7 +2,8 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import { CheckboxGroupKey, CheckboxGroupMessage, type CheckboxGroupShared } from "./internal/checkboxGroup.ts"
-import { layout } from "./internal/parts.ts"
+import { constraintStyle, layout } from "./internal/parts.ts"
+import * as Validity from "./Validity.ts"
 
 export const CheckboxProps = Schema.Struct({
   checked: Schema.optional(Schema.Boolean),
@@ -10,6 +11,7 @@ export const CheckboxProps = Schema.Struct({
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  customValidity: Schema.optional(Schema.String),
   value: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   uncheckedValue: Schema.optional(Schema.String),
@@ -46,6 +48,9 @@ const resolve = (props: CheckboxProps, group: typeof CheckboxGroupShared.Type | 
  * A checkbox whose value lives in the consumer's Model; emits `Toggled` with the asked-for
  * value. Inside a `CheckboxGroup` the group ticks it instead. With a `name`, a `Form` gets its
  * `value` (`"on"` by default) while it is ticked and its `uncheckedValue`, if any, otherwise.
+ * A required checkbox that isn't ticked fails its constraints, as a native one does: a `Form`
+ * refuses to submit and focuses it, unless it is disabled. `customValidity` fails it with a
+ * message of the consumer's.
  */
 export const Checkbox = Rune.component({
   name: "Checkbox",
@@ -85,12 +90,14 @@ export const Checkbox = Rune.component({
     // member without a `name` takes its group's, and a parent submits nothing.
     const name = r.role === "parent" ? undefined : p.props.name ?? (r.role === "member" ? p.reads.group?.name ?? undefined : undefined)
     const formValue = r.checked ? p.props.value ?? "on" : p.props.uncheckedValue
+    const validity = Validity.checked(r.checked, { required: r.required, customValidity: p.props.customValidity })
     return {
       checked: r.checked,
       indeterminate: r.indeterminate,
       disabled: r.disabled,
       readOnly: r.readOnly,
       required: r.required,
+      validity,
       root: p.part(layout, (b) =>
         b.style({
           role: "checkbox",
@@ -100,7 +107,8 @@ export const Checkbox = Rune.component({
           focusable: !r.disabled,
           ...(id === undefined ? {} : { id }),
           ...(name === undefined ? {} : { name, formValue }),
-          ...(r.controls === "" ? {} : { controls: r.controls })
+          ...(r.controls === "" ? {} : { controls: r.controls }),
+          ...constraintStyle(validity, r.required, !r.disabled)
         }).on("press", CheckboxMessage.Pressed())),
       indicator: p.part(layout, (b) => b)
     }

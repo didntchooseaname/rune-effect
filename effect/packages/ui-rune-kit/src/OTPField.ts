@@ -4,7 +4,8 @@ import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
-import { formField, layout } from "./internal/parts.ts"
+import { constraintStyle, formField, layout } from "./internal/parts.ts"
+import * as Validity from "./Validity.ts"
 
 export const OTPFieldValidationType = Schema.Literals(["numeric", "alpha", "alphanumeric", "none"])
 export type OTPFieldValidationType = typeof OTPFieldValidationType.Type
@@ -18,6 +19,7 @@ export const OTPFieldProps = Schema.Struct({
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  customValidity: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   form: Schema.optional(Schema.String)
 })
@@ -53,7 +55,9 @@ const patterns: Record<OTPFieldValidationType, RegExp> = {
  * A one-time code entered one character per slot. Typing moves to the next slot, Backspace on
  * an empty slot clears the one before, and a paste fills the slots from the one it lands in.
  * Emits `Completed` once every slot holds a character. Left and Right swap under a
- * right-to-left `DirectionProvider`.
+ * right-to-left `DirectionProvider`. A code started but not complete fails its constraints, and
+ * so does an empty one while `required`, whose slots are each required: a `Form` refuses to
+ * submit and focuses a slot.
  */
 export const OTPField = Rune.component({
   name: "OTPField",
@@ -120,12 +124,18 @@ export const OTPField = Rune.component({
     const length = Math.max(0, Math.floor(p.props.length))
     const chars = [...Redacted.value(p.props.value)].slice(0, length)
     const disabled = p.props.disabled === true
+    const readOnly = p.props.readOnly === true
+    const required = p.props.required === true
+    const validity = Validity.code(chars.join(""), length, { required, customValidity: p.props.customValidity })
     const id = p.props.id ?? p.id("slot")
     const slot = p.part(["input"], (b, index: number) => {
       const el = b.style({
         id: index === 0 ? id : `${id}-${index}`,
         label: `Character ${index + 1} of ${length}`,
         disabled,
+        ...(readOnly ? { readOnly } : {}),
+        // The root reports the code, so an empty slot doesn't fail on its own.
+        ...(required ? { required, validationMessage: "" } : {}),
         ...(p.props.mask === true ? { secure: true } : {})
       }).value(chars[index] ?? "").focused(model.focus === index)
       return disabled ? el : el
@@ -144,10 +154,17 @@ export const OTPField = Rune.component({
       filled: chars.length > 0,
       focused: model.focus !== null,
       disabled,
-      readOnly: p.props.readOnly === true,
-      required: p.props.required === true,
+      readOnly,
+      required,
+      validity,
       root: p.part(layout, (b) =>
-        b.style({ role: "group", disabled, ...formField(p.props.name, p.props.form, chars.join("")) })),
+        b.style({
+          role: "group",
+          disabled,
+          ...formField(p.props.name, p.props.form, chars.join("")),
+          // `required` goes on the slots: a group can't be required.
+          ...constraintStyle(validity, false, !disabled && !readOnly)
+        })),
       input: <B extends View.PartTarget<"input">>(options: { readonly element: B; readonly index: number }): ReturnType<B["attr"]> =>
         slot(options.element, options.index)
     }

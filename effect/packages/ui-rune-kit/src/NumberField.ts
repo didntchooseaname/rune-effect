@@ -14,7 +14,8 @@ import {
   typingOf,
   validated
 } from "./internal/number.ts"
-import { formField, layout, type LayoutTag, ownId, reading, targets } from "./internal/parts.ts"
+import { constraintStyle, formField, layout, type LayoutTag, ownId, reading, targets } from "./internal/parts.ts"
+import * as Validity from "./Validity.ts"
 
 /**
  * How a `NumberField` writes its number: the options of `Intl.NumberFormat`, such as
@@ -62,6 +63,7 @@ export const NumberFieldProps = Schema.Struct({
   disabled: Schema.optional(Schema.Boolean),
   readOnly: Schema.optional(Schema.Boolean),
   required: Schema.optional(Schema.Boolean),
+  customValidity: Schema.optional(Schema.String),
   name: Schema.optional(Schema.String),
   form: Schema.optional(Schema.String)
 })
@@ -212,6 +214,9 @@ const plain = { shift: false, alt: false }
  * separators, the currency, the percent sign and the unit. Only what the format can show may
  * be typed, and a second sign or decimal separator is refused. Typing emits `Updated`; leaving
  * the input, Enter, the arrow keys, the step buttons and the scrub area emit `Committed` too.
+ * The value is checked as a number input checks it: `required`, `min` and `max`, `step` (1
+ * unless set, `"any"` for every fraction) and text that isn't a number. A `Form` refuses to
+ * submit while one fails and focuses the input.
  */
 export const NumberField = Rune.component({
   name: "NumberField",
@@ -311,6 +316,16 @@ export const NumberField = Rune.component({
     const value = s.value
     const inputValue = textOf(s, model)
     const interactive = !s.locked
+    const required = p.props.required === true
+    const badInput = model.text !== null && model.text.trim() !== "" && parse(s, model.text) === null
+    const validity = Validity.number(value, {
+      required,
+      min: s.min,
+      max: s.max,
+      step: p.props.step ?? 1,
+      customValidity: p.props.customValidity,
+      format: (n) => formatNumber(n, s.locale, s.format)
+    }, badInput)
     let inputId = p.id("input")
     const button = (direction: -1 | 1) => {
       const part = p.part(layout, (b, off: boolean) => {
@@ -331,7 +346,8 @@ export const NumberField = Rune.component({
       inputValue,
       disabled: s.disabled,
       readOnly: s.readOnly,
-      required: p.props.required === true,
+      required,
+      validity,
       scrubbing: model.scrubFrom !== null,
       root: p.part(layout, (b) => b.style({ disabled: s.disabled })),
       group: p.part(layout, (b) => b.style({ role: "group", disabled: s.disabled })),
@@ -341,7 +357,9 @@ export const NumberField = Rune.component({
             id,
             role: "spinbutton",
             disabled: s.disabled,
+            ...(s.readOnly ? { readOnly: true } : {}),
             ...formField(p.props.name, p.props.form, value === null ? "" : String(value)),
+            ...constraintStyle(validity, required, !s.locked),
             ...(value !== null && s.min !== undefined && s.max !== undefined ? { range: [value, s.min, s.max] as const, step: s.step } : {})
           }).value(inputValue)
           return interactive

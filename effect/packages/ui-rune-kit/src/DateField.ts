@@ -4,8 +4,9 @@ import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import { cached, CalendarDate, dateKey, formatControls, formatterOf, type Locale, normalizeOptional } from "./internal/calendar.ts"
-import { formField } from "./internal/parts.ts"
+import { constraintStyle, formField } from "./internal/parts.ts"
 import * as TextField from "./internal/textField.ts"
+import * as Validity from "./Validity.ts"
 
 export const DateFieldProps = Schema.Struct({
   value: Schema.NullOr(CalendarDate),
@@ -108,7 +109,8 @@ export const parseDate = (text: string, locale?: Locale): DateTime.Utc | null =>
  * the date in the locale's numeric order (`pattern` spells it, for a placeholder) and keeps what
  * the user types as a draft. Leaving the input or Enter commits it: `Committed` carries the
  * parsed day, or `null` for empty text. ISO `YYYY-MM-DD` is read too; text that isn't a date
- * stays on Enter and reverts on leaving.
+ * stays on Enter and reverts on leaving. A required field with no date fails its constraints,
+ * and so does text that isn't a date: a `Form` refuses to submit and focuses the input.
  */
 export const DateField = Rune.component({
   name: "DateField",
@@ -133,17 +135,22 @@ export const DateField = Rune.component({
     const disabled = p.props.disabled === true
     const readOnly = p.props.readOnly === true
     const inputValue = model.draft !== null && !disabled ? model.draft : formatDate(value, locale)
+    const required = p.props.required === true
+    const shown = TextField.shownValue(p.props, model, (text) => parseDate(text, locale), value)
+    const validity = Validity.parsed(shown.value !== null, { required, customValidity: p.props.customValidity }, shown.badInput)
     return {
       value,
       inputValue,
       pattern: localeOf(locale).pattern,
       disabled,
       readOnly,
-      required: p.props.required === true,
+      required,
+      validity,
       input: p.part(["input"], (b) => {
         // With a `name`, a `Form` gets the date as `YYYY-MM-DD`, or "" while empty.
         const field = formField(p.props.name, p.props.form, value === null ? "" : dateKey(value))
-        const el = b.style({ disabled, readOnly, ...field }).value(inputValue)
+        const el = b.style({ disabled, readOnly, ...field, ...constraintStyle(validity, required, !disabled && !readOnly) })
+          .value(inputValue)
         return disabled ? el : el
           .on("input", (e) => TextField.Message.UpdatedInput({ value: e.value }))
           .on("blur", TextField.Message.BlurredInput())
