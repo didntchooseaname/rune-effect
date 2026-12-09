@@ -2,10 +2,15 @@ import type { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 
+/**
+ * Where `scrollTo` goes: an item by index or by key, a distance from the start of the list, or
+ * its end. An item's `offset` shifts the span `align` places, so with `start` the viewport starts
+ * `offset` into the item (`start` is the default then).
+ */
 export const ScrollTarget = UiSchema.TaggedEnum({
   End: {},
-  Index: { index: Schema.Number },
-  Key: { key: Schema.String },
+  Index: { index: Schema.Number, offset: Schema.optional(Schema.Number) },
+  Key: { key: Schema.String, offset: Schema.optional(Schema.Number) },
   Offset: { offset: Schema.Number }
 })
 export type ScrollTarget = typeof ScrollTarget.Type
@@ -33,7 +38,9 @@ export const RowsAxis = {
   viewport: Schema.Number,
   length: Schema.Number,
   scrolling: Schema.Boolean,
-  changed: Schema.Boolean
+  changed: Schema.Boolean,
+  /** How far the viewport's start is into `first`. */
+  firstOffset: Schema.optional(Schema.Number)
 }
 
 export const Rows = { ...RowsAxis, columns: Schema.optional(Schema.Struct(RowsAxis)) }
@@ -104,6 +111,10 @@ export const specOf = (axis: Axis, extra: { readonly horizontal?: boolean; reado
   return spec
 }
 
+/** Where an item `to` asks for lands: as asked, or at the start with an offset into it. */
+export const alignOf = (to: ScrollTo): Align =>
+  to.align ?? ((to.target._tag === "Index" || to.target._tag === "Key") && to.target.offset !== undefined ? "start" : "nearest")
+
 /** The offset that brings `target` into a viewport of `viewport` at `offset`, aligned as asked. */
 export const targetOffset = (axis: Axis, to: ScrollTo, offset: number, viewport: number): number | undefined => {
   const length = lengthOf(axis)
@@ -118,9 +129,10 @@ export const targetOffset = (axis: Axis, to: ScrollTo, offset: number, viewport:
     case "Key": {
       const index = to.target._tag === "Index" ? to.target.index : (axis.keys ?? []).indexOf(to.target.key)
       if (index < 0 || index >= axis.count) return undefined
-      const start = offsetOf(axis, index)
+      const shift = to.target.offset ?? 0
+      const start = offsetOf(axis, index) + shift
       const end = start + sizeOf(axis, index)
-      switch (to.align ?? "nearest") {
+      switch (alignOf(to)) {
         case "start":
           return clampTo(start)
         case "end":

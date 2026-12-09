@@ -519,6 +519,12 @@ export interface Style {
   readonly selectionColor?: Color | undefined
   readonly caretColor?: Color | undefined
   readonly caretBlink?: boolean | undefined
+  /**
+   * The caret of a field, or of selectable text browsed with the keyboard, inside: its width,
+   * the inset at its ends and its corner radius in points, and `pulse`, a full cycle in
+   * milliseconds of a caret that fades instead of blinking.
+   */
+  readonly caretStyle?: CaretStyle | undefined
   /** Files a drag starting on this element carries out to other apps (`dragout` tells how it ended). */
   readonly dragFiles?: ReadonlyArray<string> | undefined
   /**
@@ -857,6 +863,12 @@ export interface TextStyle extends Style {
   readonly roundedLines?: boolean | undefined
   /** Every line but the first is indented by this many characters of its font. */
   readonly hangingIndentChars?: number | undefined
+  /**
+   * By source line (split at `\n`): where its first line and its wrapped lines start, in points
+   * from the start edge, and `nowrap` for a line that runs on instead of wrapping. `null` leaves
+   * a line as it is.
+   */
+  readonly lineLayouts?: ReadonlyArray<LineLayout | null> | undefined
   /** The pointer over its links while it is `selectable` (the hand unless this says). */
   readonly linkCursor?: CursorName | undefined
   /** `false` turns off the Open Link and Copy Link menu of its links. */
@@ -975,6 +987,8 @@ export interface InputStyle extends TextStyle {
   readonly revealCaretOnFocus?: boolean | undefined
   /** Lets layout that depends on it move when its text changes. */
   readonly animateEditLayout?: boolean | undefined
+  /** Selects all its text when it takes focus from the keyboard or the app; a click places the caret. */
+  readonly selectAllOnFocus?: boolean | undefined
 }
 
 export interface TextareaStyle extends InputStyle {
@@ -982,6 +996,28 @@ export interface TextareaStyle extends InputStyle {
   readonly minRows?: number | undefined
   /** Grows with its text up to this many lines, then scrolls. */
   readonly maxRows?: number | undefined
+  /**
+   * What Return does, with `submit` heard: `true` breaks the line and the primary modifier with
+   * Return (Cmd on Apple platforms, Ctrl elsewhere) submits; `false` submits and Shift or Option
+   * with Return breaks the line. Left out, Return breaks the line and nothing submits.
+   */
+  readonly returnInsertsNewline?: boolean | undefined
+}
+
+/** How a caret looks: in points, and `pulse`, a full fade in milliseconds instead of a blink. */
+export interface CaretStyle {
+  readonly width?: number | undefined
+  readonly inset?: number | undefined
+  readonly radius?: number | undefined
+  readonly pulse?: number | undefined
+}
+
+/** Where a source line of a text starts: its first line and its wrapped lines, in points. */
+export interface LineLayout {
+  readonly firstLineX?: number | undefined
+  readonly wrapX?: number | undefined
+  /** Runs on past the edge instead of wrapping. */
+  readonly nowrap?: boolean | undefined
 }
 
 export interface ImageStyle extends Style {
@@ -1190,6 +1226,11 @@ export interface RowsAxis {
   readonly scrolling: boolean
   /** What shows (`first`, `last`, an edge or `scrolling`) changed since the last report. */
   readonly changed: boolean
+  /**
+   * How far the viewport's start is into `first`, in points (negative while the list starts
+   * below it): `scrollToItem` with this `offset` and `start` comes back to the same place.
+   */
+  readonly firstOffset: number
 }
 
 /** A virtual list's items to hold moved, or what shows changed. */
@@ -1369,13 +1410,38 @@ export interface Events {
   readonly keyup: KeyPayload
 }
 
+/**
+ * A press on a field before it moves its focus, caret or selection: where it landed, around the
+ * field (`x`, `y`) and in the window, the caret offset there and the character under it (UTF-16
+ * code units, left out on a secure field or past the text), the click count and the modifiers.
+ * Preventing its default claims the press, so the field leaves all of them as they were.
+ */
+export interface InputPressPayload {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly windowX: number
+  readonly windowY: number
+  readonly offset?: number | undefined
+  readonly glyphOffset?: number | undefined
+  readonly clicks: number
+  readonly touch: boolean
+  readonly shift: boolean
+  readonly ctrl: boolean
+  readonly alt: boolean
+  readonly meta: boolean
+  readonly mod: boolean
+}
+
 export type FieldEvents = Omit<Events, "select"> & {
   readonly input: ValuePayload
   readonly select: FieldSelectPayload
+  readonly inputpress: InputPressPayload
 }
 
 export type EventsOf<K extends string> = K extends "input" ? FieldEvents & { readonly submit: ValuePayload }
-  : K extends "textarea" ? FieldEvents
+  : K extends "textarea" ? FieldEvents & { readonly submit: ValuePayload }
   : K extends "image" ? Events & { readonly load: LoadPayload }
   : K extends "span" ? { readonly press: PressPayload; readonly hover: HoverPayload; readonly contextmenu: ContextMenuPayload }
   : K extends "window" ? Events & { readonly window: WindowEventPayload }
@@ -1405,8 +1471,11 @@ export class Host extends Context.Service<Host, {
   readonly announce: (text: string, assertive: boolean) => void
   /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
-  /** Scrolls the virtual list `node` to item `index` (its end for -1), drawn or not. */
-  readonly scrollToItem: (node: RuneNode, index: number, align: ScrollAlign, smooth: boolean) => void
+  /**
+   * Scrolls the virtual list `node` to item `index` (its end for -1), drawn or not; `offset`
+   * shifts the item's span that `align` places.
+   */
+  readonly scrollToItem: (node: RuneNode, index: number, align: ScrollAlign, smooth: boolean, offset?: number) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
   /** Asks `node` to scroll, take focus or select (see `RuneCommand.act`). */

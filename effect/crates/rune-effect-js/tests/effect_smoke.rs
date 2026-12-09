@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rune_effect_js::{ClockMode, Engine, EngineOptions};
@@ -8,7 +9,14 @@ fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
+/// The smoke suite's bundle, built once per test binary: tests run in parallel, and one reading
+/// the file while another rewrites it would read it empty.
 fn bundle(minify: bool) -> Option<String> {
+    static BUILT: [OnceLock<Option<String>>; 2] = [OnceLock::new(), OnceLock::new()];
+    BUILT[usize::from(minify)].get_or_init(|| build(minify)).clone()
+}
+
+fn build(minify: bool) -> Option<String> {
     if let Ok(path) = std::env::var("RUNE_EFFECT_SMOKE_BUNDLE") {
         return Some(std::fs::read_to_string(path).expect("RUNE_EFFECT_SMOKE_BUNDLE"));
     }

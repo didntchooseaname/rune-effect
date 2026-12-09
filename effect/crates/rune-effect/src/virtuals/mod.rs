@@ -2,6 +2,7 @@
 //! the rows it should hold move (`ask`) or what shows changes, and the mirror holds only those
 //! rows, each the subtree of an element with an `index`.
 
+mod anchor;
 mod el;
 mod motion;
 mod scroll;
@@ -18,8 +19,9 @@ use rune_effect_js::Data;
 
 use crate::tree::NodeId;
 
+pub(crate) use anchor::{read as read_anchors, with_anchor};
 pub(crate) use el::{list, viewport};
-pub(crate) use scroll::{Align, scroll_to_item};
+pub(crate) use scroll::{Align, ToItem, scroll_to_item};
 pub(crate) use window::Axis;
 
 /// Where a viewport stands along one axis.
@@ -94,6 +96,15 @@ impl Track {
         Report { first: self.visible.start, end: self.visible.end, at_start, at_end, scrolling: self.motion.scrolling() }
     }
 
+    /// How far the viewport's start is into the first item that shows, from the known sizes;
+    /// a list Rune measures learns it from Rune's anchor when the payload goes out (`anchor`).
+    fn first_offset(&self, first: usize) -> f32 {
+        match (&self.axis, self.pos) {
+            (Some(axis), Some(pos)) => pos.offset - axis.start(first),
+            _ => 0.0,
+        }
+    }
+
     fn payload(&self, report: Report, changed: bool) -> Data {
         let num = |n: f64| Data::Num(n);
         let pos = self.pos.unwrap_or_default();
@@ -109,6 +120,7 @@ impl Track {
             ("length", num(pos.length.into())),
             ("scrolling", Data::Bool(report.scrolling)),
             ("changed", Data::Bool(changed)),
+            ("firstOffset", num(self.first_offset(report.first).into())),
         ])
     }
 
@@ -285,6 +297,11 @@ impl Virtuals {
     /// How long the viewport around list `id` is along the list, once it has scrolled.
     pub(crate) fn viewport_of(&self, id: NodeId) -> Option<f32> {
         self.lists.get(&id)?.rows.pos.map(|p| p.viewport)
+    }
+
+    /// The items of list `id` that show, once Rune has said.
+    pub(crate) fn visible_of(&self, id: NodeId) -> Option<Range<usize>> {
+        self.lists.get(&id).filter(|l| l.rows.seen).map(|l| l.rows.visible.clone())
     }
 }
 

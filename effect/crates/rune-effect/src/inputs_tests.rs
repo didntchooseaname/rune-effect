@@ -106,3 +106,52 @@ fn paste_reaches_the_field_unless_prevented() {
     settle(&mut rt);
     assert_eq!(js(&rt, &last("input", "value")), "yes", "the app took it");
 }
+
+#[test]
+fn select_all_on_focus_selects_the_text_a_tab_lands_on() {
+    let mut rt = runtime(r#"el(1, "input", 0, { id: "field", w: 200, value: "hello", selectAllOnFocus: true }, []);"#);
+    press(&mut rt, Key::Tab);
+    assert_eq!(rt.state.edits.get(&1).expect("edit").range(), (0, 5));
+}
+
+#[test]
+fn return_inserts_newline_picks_what_return_does_in_a_textarea() {
+    let mut rt = runtime(
+        r#"el(1, "textarea", 0, { id: "doc", w: 200, returnInsertsNewline: true }, ["input", "submit"]);
+        el(2, "textarea", 0, { id: "chat", w: 200, returnInsertsNewline: false }, ["input", "submit"]);"#,
+    );
+    let primary = Mods { cmd: true, ..Mods::default() };
+    tap(&mut rt, "doc");
+    typed(&mut rt, "a");
+    press(&mut rt, Key::Enter);
+    typed(&mut rt, "b");
+    assert_eq!(js(&rt, &last("input", "value")), "a\nb");
+    rt.key(KeyEvent { key: Key::Enter, mods: primary });
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("submit", "value")), "a\nb", "primary and Return submit");
+    tap(&mut rt, "chat");
+    typed(&mut rt, "c");
+    press(&mut rt, Key::Enter);
+    assert_eq!(js(&rt, &last("submit", "value")), "c", "Return submits");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods { shift: true, ..Mods::default() } });
+    settle(&mut rt);
+    typed(&mut rt, "d");
+    assert_eq!(js(&rt, &last("input", "value")), "c\nd", "Shift and Return break the line");
+}
+
+#[test]
+fn inputpress_hears_a_press_on_a_field_before_it_moves_the_caret() {
+    let mut rt = runtime(
+        r#"el(1, "input", 0, { id: "field", w: 200, value: "hello" }, ["inputpress", "focus"]);
+        globalThis.claim = true;
+        r.register((id, event, payload) => { log.push({ id, event, payload }); return event === "inputpress" && claim ? 3 : 1 });"#,
+    );
+    tap(&mut rt, "field");
+    assert_eq!(js(&rt, &last("inputpress", "clicks")), "1");
+    assert!(js(&rt, &last("inputpress", "offset")).parse::<f64>().is_ok(), "a caret offset");
+    assert_eq!(js(&rt, &last("inputpress", "mod")), "false");
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'focus').length"), "0", "the app took the press");
+    rt.state.engine().enter(|ctx| ctx.eval::<(), _>("claim = false")).expect("evaluates");
+    tap(&mut rt, "field");
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'focus').length"), "1");
+}

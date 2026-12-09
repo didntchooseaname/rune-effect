@@ -197,7 +197,10 @@ const makeContext = (transport: Transport, window?: { readonly key: string; read
       openUrl: (url) => transport.openUrl(url),
       announce: (text, assertive) => transport.announce(text, assertive),
       scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth),
-      scrollToItem: (node, index, align, smooth) => transport.scrollToItem(node.id, index, align, smooth),
+      scrollToItem: (node, index, align, smooth, offset) =>
+        offset === undefined || offset === 0
+          ? transport.scrollToItem(node.id, index, align, smooth)
+          : transport.scrollToItem(node.id, index, align, smooth, offset),
       formData: (node) => formEntries(runeTree, node),
       act: (node, act) =>
         transport.act(

@@ -47,6 +47,8 @@ mod zoom;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(feature = "kit")]
+use std::rc::Rc;
 
 use rune::{El, Tx, Waker};
 use rune_effect_js::Data;
@@ -148,7 +150,7 @@ pub(crate) struct Content {
     stale: Vec<NodeId>,
     waker: Option<Waker>,
     #[cfg(feature = "kit")]
-    kits: std::cell::OnceCell<Box<[rune_kit::Kit; 4]>>,
+    kits: ByKit<rune_kit::Kit>,
     #[cfg(feature = "markdown")]
     pub(crate) markdown: markdown::Shared,
     #[cfg(feature = "media")]
@@ -188,14 +190,10 @@ impl Content {
     }
 
     #[cfg(feature = "kit")]
-    /// The kit content draws with, light or dark, and with the system's increased contrast.
-    pub(crate) fn kit(&self, dark: bool, contrast: bool) -> &rune_kit::Kit {
-        let kits = self.kits.get_or_init(|| {
-            let [day, night] = [rune_kit::Kit::neutral(false), rune_kit::Kit::neutral(true)];
-            let [day_more, night_more] = [day.increased_contrast(), night.increased_contrast()];
-            Box::new([day, night, day_more, night_more])
-        });
-        &kits[usize::from(dark) + 2 * usize::from(contrast)]
+    /// The kit content draws with: light or dark, with the system's increased contrast, and its
+    /// text at `scale` times the kit's own.
+    pub(crate) fn kit(&self, dark: bool, contrast: bool, scale: f32) -> Rc<rune_kit::Kit> {
+        self.kits.get((dark, contrast, scale.to_bits()), || neutral_kit(dark, contrast, scale))
     }
 
     #[cfg_attr(not(feature = "mermaid"), allow(dead_code))]
@@ -213,6 +211,48 @@ impl Content {
     }
 }
 
+/// rune-kit's neutral kit, light or dark, with more contrast, its text at `scale` times its own.
+#[cfg(feature = "kit")]
+pub(crate) fn neutral_kit(dark: bool, contrast: bool, scale: f32) -> rune_kit::Kit {
+    let kit = rune_kit::Kit::neutral(dark);
+    let kit = if contrast { kit.increased_contrast() } else { kit };
+    if (scale - 1.0).abs() < 1e-6 { kit } else { kit.with_text_scale(scale) }
+}
+
+/// Light or dark, increased contrast, and the text scale's bits.
+#[cfg(feature = "kit")]
+pub(crate) type KitKey = (bool, bool, u32);
+
+/// What is built from a kit, by `KitKey`: light and dark, with and without more contrast, for a
+/// text scale and the one before it. Older ones are dropped.
+#[cfg(feature = "kit")]
+pub(crate) struct ByKit<T>(RefCell<Vec<(KitKey, Rc<T>)>>);
+
+#[cfg(feature = "kit")]
+impl<T> Default for ByKit<T> {
+    fn default() -> Self {
+        ByKit(RefCell::new(Vec::new()))
+    }
+}
+
+#[cfg(feature = "kit")]
+impl<T> ByKit<T> {
+    const KEPT: usize = 8;
+
+    pub(crate) fn get(&self, key: KitKey, make: impl FnOnce() -> T) -> Rc<T> {
+        if let Some((_, v)) = self.0.borrow().iter().find(|(k, _)| *k == key) {
+            return v.clone();
+        }
+        let v = Rc::new(make());
+        let mut kept = self.0.borrow_mut();
+        if kept.len() >= Self::KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, v.clone()));
+        v
+    }
+}
+
 /// What a content element is drawn from.
 pub(crate) struct Build<'a, S> {
     pub(crate) ui: &'a EffectUi,
@@ -222,16 +262,32 @@ pub(crate) struct Build<'a, S> {
     pub(crate) n: &'a Node,
     pub(crate) env: &'a Env,
     pub(crate) key: String,
+    #[cfg(feature = "kit")]
+    kit: std::cell::OnceCell<Rc<rune_kit::Kit>>,
 }
 
-impl<S> Build<'_, S> {
+impl<'a, S> Build<'a, S> {
+    pub(crate) fn new(ui: &'a EffectUi, state: Option<&'a S>, id: NodeId, n: &'a Node, env: &'a Env, key: String) -> Self {
+        Build {
+            ui,
+            state,
+            id,
+            n,
+            env,
+            key,
+            #[cfg(feature = "kit")]
+            kit: std::cell::OnceCell::new(),
+        }
+    }
+
     pub(crate) fn wants(&self, event: Event) -> bool {
         self.n.events & event.bit() != 0
     }
 
+    /// The kit for the environment: light or dark, its contrast, and the app's text size.
     #[cfg(feature = "kit")]
     pub(crate) fn kit(&self) -> &rune_kit::Kit {
-        self.ui.content.kit(self.env.dark, self.env.increased_contrast)
+        self.kit.get_or_init(|| self.ui.content.kit(self.env.dark, self.env.increased_contrast, self.env.text_scale))
     }
 }
 

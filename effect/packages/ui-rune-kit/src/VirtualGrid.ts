@@ -4,7 +4,19 @@ import * as Stream from "effect/Stream"
 import * as Subscription from "effect/ui/Subscription"
 import * as UiSchema from "effect/ui/UiSchema"
 import { indexed, layout } from "./internal/parts.ts"
-import { type Axis, lengthOf, offsetOf, range, requestKey, Rows, ScrollTo, sizeOf, specOf, targetOffset } from "./internal/virtual.ts"
+import {
+  alignOf,
+  type Axis,
+  lengthOf,
+  offsetOf,
+  range,
+  requestKey,
+  Rows,
+  ScrollTo,
+  sizeOf,
+  specOf,
+  targetOffset
+} from "./internal/virtual.ts"
 
 export const VirtualGridAxis = Schema.Struct({
   count: Schema.optional(Schema.Number),
@@ -27,7 +39,9 @@ const Scrolled = {
   offset: Schema.Number,
   height: Schema.Number,
   length: Schema.Number,
-  scrolling: Schema.Boolean
+  scrolling: Schema.Boolean,
+  /** How far the viewport's start is into `first`: the `offset` of an `Index` target that comes back to it. */
+  firstOffset: Schema.Number
 }
 
 export const VirtualGridEvents = UiSchema.TaggedEnum({ ScrolledColumns: Scrolled, ScrolledRows: Scrolled })
@@ -61,7 +75,8 @@ const initial: Span = { start: 0, end: -1, offset: 0, viewport: 0 }
  * A grid that draws only the rows and columns near the visible part of its viewport, which
  * scrolls both ways. Rune lays out and scrolls the rows itself and asks for rows and columns only
  * when the ones it needs move. Draw a `row` for each index in `rows` inside `body`, and in each a
- * `cell` for each index in `columns`. Sizes are exact: `size`, or `sizes[index]`.
+ * `cell` for each index in `columns`. Sizes are exact: `size`, or `sizes[index]`. An `Index` target
+ * with the `firstOffset` an event reported for its `first` comes back to the same place.
  */
 export const VirtualGrid = Rune.component({
   name: "VirtualGrid",
@@ -90,7 +105,8 @@ export const VirtualGrid = Rune.component({
         offset: a.offset,
         height: a.viewport,
         length: a.length,
-        scrolling: a.scrolling
+        scrolling: a.scrolling,
+        firstOffset: a.firstOffset ?? 0
       })
       const events = [
         ...(m.changed ? [VirtualGridEvents.ScrolledRows(scrolled(m))] : []),
@@ -113,7 +129,9 @@ export const VirtualGrid = Rune.component({
           default: {
             const index = to.target._tag === "Index" ? to.target.index : -1
             if (index < 0 || index >= ($.props.rows.count ?? 0)) return $.model
-            return $.run(RuneCommand.scrollToItem(bodyRef, { index, align: to.align ?? "nearest", smooth }, done))
+            const offset = to.target.offset
+            const at = { index, align: alignOf(to), smooth, ...(offset === undefined ? {} : { offset }) }
+            return $.run(RuneCommand.scrollToItem(bodyRef, at, done))
           }
         }
       }

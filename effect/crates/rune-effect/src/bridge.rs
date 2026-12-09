@@ -131,10 +131,13 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn scroll_to_item(&self, id: f64, index: f64, align: &str, smooth: bool) {
+    /// `offset`, in points, shifts the item's span that `align` places (0 when left out).
+    pub(crate) fn scroll_to_item(&self, id: f64, index: f64, align: &str, smooth: bool, offset: Option<f64>) {
         let Some(list) = id_of(id) else { return };
         let index = (index >= 0.0 && index.is_finite()).then_some(index as usize);
-        self.request(Request::ScrollToItem { list, index, align: crate::virtuals::Align::of(align), smooth });
+        let offset = offset.filter(|o| o.is_finite()).unwrap_or(0.0) as f32;
+        let to = crate::virtuals::ToItem { index, align: crate::virtuals::Align::of(align), smooth, offset };
+        self.request(Request::ScrollToItem { list, to });
     }
 
     /// A `RuneContent` call; `id` is -1 for one about no element.
