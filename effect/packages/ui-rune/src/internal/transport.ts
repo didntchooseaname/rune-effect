@@ -31,9 +31,10 @@ export interface Transport {
   act(id: number, action: string, arg: unknown): void
   /**
    * Scrolls the virtual list `id` to item `index` (its end for -1), placed by `align` (`start`,
-   * `center`, `end` or `nearest`), whether or not that item is drawn.
+   * `center`, `end` or `nearest`), whether or not that item is drawn; `offset` shifts the span
+   * `align` places, in points (0 when left out).
    */
-  scrollToItem(id: number, index: number, align: string, smooth: boolean): void
+  scrollToItem(id: number, index: number, align: string, smooth: boolean, offset?: number): void
   /** Asks a host service (`calls` in the protocol); answers `{ ok }` or `{ error, message }`. */
   call(op: number, args: unknown): Promise<unknown>
   /** A content call (`RuneContent`) about node `id`, or none with -1; rejects with why it failed. */

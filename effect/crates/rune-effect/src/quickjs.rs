@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rune::Waker;
+use rune_effect_js::rquickjs::function::Opt;
 use rune_effect_js::rquickjs::{Ctx, Function, IntoJs, Object, Persistent, Value};
 use rune_effect_js::{AsyncHandle, Data, Engine, EngineError, EngineOptions, host_fn};
 
@@ -155,7 +156,9 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     native!("scrollIntoView", |b, id: f64| b.scroll_into_view(id));
     native!("copy", |b, text: String| b.request(Request::Copy(text)));
     native!("scrollTo", |b, id: f64, x: f64, y: f64, smooth: bool| b.scroll_to(id, x, y, smooth));
-    native!("scrollToItem", |b, id: f64, index: f64, align: String, smooth: bool| b.scroll_to_item(id, index, &align, smooth));
+    native!("scrollToItem", |b, id: f64, index: f64, align: String, smooth: bool, offset: Opt<f64>| {
+        b.scroll_to_item(id, index, &align, smooth, offset.0)
+    });
     native!("openUrl", |b, url: String| b.request(Request::OpenUrl(url)));
     native!("announce", |b, text: String, assertive: bool| b.request(Request::Announce(text, assertive)));
     native!("act", |b, id: f64, action: String, arg: Value<'_>| b.act(id, action, Data::from_js(&arg)));

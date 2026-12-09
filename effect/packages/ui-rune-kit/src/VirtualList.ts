@@ -4,7 +4,7 @@ import * as Stream from "effect/Stream"
 import * as Subscription from "effect/ui/Subscription"
 import * as UiSchema from "effect/ui/UiSchema"
 import { indexed, layout } from "./internal/parts.ts"
-import { Align, type Axis, range, Rows, requestKey, ScrollTarget, ScrollTo, sizeOf, specOf } from "./internal/virtual.ts"
+import { Align, alignOf, type Axis, range, Rows, requestKey, ScrollTarget, ScrollTo, sizeOf, specOf } from "./internal/virtual.ts"
 
 export const VirtualListScrollTarget = ScrollTarget
 export type VirtualListScrollTarget = ScrollTarget
@@ -34,7 +34,12 @@ const Scrolled = {
   offset: Schema.Number,
   height: Schema.Number,
   length: Schema.Number,
-  scrolling: Schema.Boolean
+  scrolling: Schema.Boolean,
+  /**
+   * How far the viewport's start is into `first`: the `offset` of an `Index` or `Key` target that
+   * comes back to the same place.
+   */
+  firstOffset: Schema.Number
 }
 
 export const VirtualListEvents = UiSchema.TaggedEnum({ Scrolled })
@@ -71,6 +76,11 @@ const axisOf = (props: VirtualListProps): Axis => ({
  * and scrolls it, and asks for items only when the ones it needs move, so scrolling runs no
  * JavaScript. Draw an `item` for each index in `items`. Items are measured, starting from
  * `itemSize` (or `sizes[index]`); with `measure: false` those sizes are exact.
+ *
+ * To come back to a place after a remount, keep `first` and `firstOffset` from `Scrolled` and ask
+ * for `Index` (or `Key`) with that `offset`: an `Offset` target would land elsewhere once the items
+ * above are only estimated. Like `offset`, `firstOffset` is as of the last `Scrolled`, which comes
+ * when what shows changes and when a scroll ends. Rune places an item's offset on vertical lists.
  */
 export const VirtualList = Rune.component({
   name: "VirtualList",
@@ -88,7 +98,10 @@ export const VirtualList = Rune.component({
       const step = same ? $ : $.set({ start: m.start, end: m.end, atStart: m.atStart, atEnd: m.atEnd, scrolling: m.scrolling })
       if (!m.changed) return same ? $.model : step
       const { atEnd, atStart, first, last, length, offset, scrolling, viewport } = m
-      return step.emit(VirtualListEvents.Scrolled({ first, last, atStart, atEnd, offset, height: viewport, length, scrolling }))
+      const firstOffset = m.firstOffset ?? 0
+      return step.emit(
+        VirtualListEvents.Scrolled({ first, last, atStart, atEnd, offset, height: viewport, length, scrolling, firstOffset })
+      )
     },
     RequestedScroll: ($) => {
       const to = $.props.scrollTo
@@ -107,7 +120,9 @@ export const VirtualList = Rune.component({
           const axis = axisOf($.props)
           const index = to.target._tag === "Index" ? to.target.index : (axis.keys ?? []).indexOf(to.target.key)
           if (index < 0 || index >= axis.count) return $.model
-          return $.run(RuneCommand.scrollToItem(listRef, { index, align: to.align ?? "nearest", smooth }, done))
+          const offset = to.target.offset
+          const at = { index, align: alignOf(to), smooth, ...(offset === undefined ? {} : { offset }) }
+          return $.run(RuneCommand.scrollToItem(listRef, at, done))
         }
       }
     },

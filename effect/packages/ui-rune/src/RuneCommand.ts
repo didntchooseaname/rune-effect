@@ -221,7 +221,13 @@ export const scrollTo = <Msg>(
 ) => Command.map(ScrollTo.make({ ref, x: to.x, y: to.y, smooth: to.smooth ?? false }), f)
 
 export const ScrollToItem: Command.Factory<
-  { readonly ref: Renderer.Ref<any>; readonly index: number; readonly align: Rune.ScrollAlign; readonly smooth: boolean },
+  {
+    readonly ref: Renderer.Ref<any>
+    readonly index: number
+    readonly align: Rune.ScrollAlign
+    readonly smooth: boolean
+    readonly offset: number
+  },
   Found
 > = Command.make(
   "RuneCommand.scrollToItem",
@@ -230,19 +236,31 @@ export const ScrollToItem: Command.Factory<
       ref: Renderer.Ref,
       index: Schema.Number,
       align: Schema.Literals(["start", "center", "end", "nearest"]),
-      smooth: Schema.Boolean
+      smooth: Schema.Boolean,
+      offset: Schema.Number
     }
   },
-  ({ align, index, ref, smooth }) => found(ref, (host, node) => host.scrollToItem(node, index, align, smooth))
+  ({ align, index, offset, ref, smooth }) => found(ref, (host, node) => host.scrollToItem(node, index, align, smooth, offset))
 )
 
 /**
  * Scrolls the virtual list `ref` names (its `virtual` element) to item `index`, or to its end for
  * -1, whether or not that item is drawn: `nearest` (the default) only as far as it takes to show
- * it whole.
+ * it whole. `offset`, in points, shifts the item's span that `align` places: with `start` the
+ * viewport starts that far into the item, so the `firstOffset` a `rows` event reported for its
+ * `first` item returns to the same place. Rune places an offset on vertical lists only.
  */
 export const scrollToItem = <Msg>(
   ref: Renderer.Ref<any>,
-  to: { readonly index: number; readonly align?: Rune.ScrollAlign | undefined; readonly smooth?: boolean | undefined },
+  to: {
+    readonly index: number
+    readonly align?: Rune.ScrollAlign | undefined
+    readonly smooth?: boolean | undefined
+    readonly offset?: number | undefined
+  },
   f: (result: Found) => Msg
-) => Command.map(ScrollToItem.make({ ref, index: to.index, align: to.align ?? "nearest", smooth: to.smooth ?? false }), f)
+) =>
+  Command.map(
+    ScrollToItem.make({ ref, index: to.index, align: to.align ?? "nearest", smooth: to.smooth ?? false, offset: to.offset ?? 0 }),
+    f
+  )

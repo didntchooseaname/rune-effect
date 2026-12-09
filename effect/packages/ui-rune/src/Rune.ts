@@ -1171,6 +1171,11 @@ export interface RowsAxis {
   readonly scrolling: boolean
   /** What shows (`first`, `last`, an edge or `scrolling`) changed since the last report. */
   readonly changed: boolean
+  /**
+   * How far the viewport's start is into `first`, in points (negative while the list starts
+   * below it): `scrollToItem` with this `offset` and `start` comes back to the same place.
+   */
+  readonly firstOffset: number
 }
 
 /** A virtual list's items to hold moved, or what shows changed. */
@@ -1386,8 +1391,11 @@ export class Host extends Context.Service<Host, {
   readonly announce: (text: string, assertive: boolean) => void
   /** Scrolls the viewport `node` (or the nearest one around it) to show its content from `x`, `y`. */
   readonly scrollTo: (node: RuneNode, x: number, y: number, smooth: boolean) => void
-  /** Scrolls the virtual list `node` to item `index` (its end for -1), drawn or not. */
-  readonly scrollToItem: (node: RuneNode, index: number, align: ScrollAlign, smooth: boolean) => void
+  /**
+   * Scrolls the virtual list `node` to item `index` (its end for -1), drawn or not; `offset`
+   * shifts the item's span that `align` places.
+   */
+  readonly scrollToItem: (node: RuneNode, index: number, align: ScrollAlign, smooth: boolean, offset?: number) => void
   /** The `[name, value]` entries the form `node` submits, as the browser's `FormData` gathers them. */
   readonly formData: (node: RuneNode) => ReadonlyArray<readonly [string, string]>
   /** Asks `node` to scroll, take focus or select (see `RuneCommand.act`). */

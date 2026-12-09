@@ -40,6 +40,40 @@ const Feed = Rune.component({
   }
 })
 
+const ChatMsg = UiSchema.TaggedEnum({ Scrolled: { first: Schema.Number, firstOffset: Schema.Number }, Return: {} })
+
+/** Keeps where it was, `first` and how far into it, and comes back there. */
+const Chat = Rune.component({
+  name: "Chat",
+  model: Schema.Struct({ first: Schema.Number, into: Schema.Number, returns: Schema.Number }),
+  message: ChatMsg
+}).make({
+  init: () => ({ first: 0, into: 0, returns: 0 }),
+  update: {
+    Scrolled: ($, m) => $.evolve({ first: () => m.first, into: () => m.firstOffset }),
+    Return: ($) => $.evolve({ returns: (n) => n + 1 })
+  },
+  view: (h, model) => {
+    const scrollTo: VirtualListScrollTo | undefined = model.returns === 0
+      ? undefined
+      : { target: { _tag: "Index", index: model.first, offset: model.into }, id: model.returns }
+    return h.col.children(
+      VirtualList(h, {
+        props: { count: 1000, itemSize: 20, ...(scrollTo === undefined ? {} : { scrollTo }) },
+        onEmit: { Scrolled: ({ first, firstOffset }) => ChatMsg.Scrolled({ first, firstOffset }) },
+        view: (list) =>
+          list.viewport(h.scroll.style({ id: "chat-viewport", h: 100 })).children(
+            list.list(h.col.style({ id: "chat" })).children(
+              ...list.items.map((i) => list.item({ element: h.row.key(String(i)), index: i }).children(h.text(`Message ${i}`)))
+            )
+          )
+      }),
+      h.row.style({ id: "return" }).on("press", ChatMsg.Return()),
+      h.text.style({ id: "place" }).children(`${model.first}+${model.into}`)
+    )
+  }
+})
+
 const mailKeys = ["a", "b", "c"]
 
 const Mail = Rune.component({ name: "Mail", model: Schema.Null, message: Schema.Never }).make({
@@ -119,6 +153,21 @@ describe("VirtualList", () => {
       const t = yield* RuneTest.mount(Feed, {})
       yield* t.press("jump")
       expect(t.ops).toContainEqual(["scrollToItem", t.find("list")!, 500, "start", false])
+    }).pipe(Effect.scoped))
+
+  it.effect("reports how far into its first item it starts, and comes back there", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Chat, {})
+      const chat = t.find("chat")!
+      yield* t.emitTo(chat, "rows", { ...rows(0, 12, 0, 4), firstOffset: 0 })
+      expect(t.text("place")).toBe("0+0")
+      yield* t.emitTo(chat, "rows", { ...rows(40, 60, 47, 52), firstOffset: 12.5 })
+      expect(t.text("place")).toBe("47+12.5")
+      yield* t.emitTo(chat, "rows", rows(50, 70, 55, 60))
+      expect(t.text("place")).toBe("55+0")
+      yield* t.emitTo(chat, "rows", { ...rows(40, 60, 47, 52), firstOffset: 12.5 })
+      yield* t.press("return")
+      expect(t.ops).toContainEqual(["scrollToItem", chat, 47, "start", false, 12.5])
     }).pipe(Effect.scoped))
 })
 
