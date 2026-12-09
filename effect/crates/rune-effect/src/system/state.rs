@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 
-use rune::Cx;
+use rune::{Cx, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 use rune_effect_js::Data;
 
 /// The system settings a view reads, as the app's `system` event carries them.
@@ -14,8 +14,11 @@ pub(crate) struct Snapshot {
     scale: f32,
     accent: String,
     focus: String,
+    selection: String,
     languages: Vec<String>,
     locale: Option<String>,
+    /// Folds and hinges across the main window.
+    features: Vec<DisplayFeature>,
 }
 
 impl Snapshot {
@@ -29,8 +32,10 @@ impl Snapshot {
             scale: cx.env().scale,
             accent: cx.accent().hex(),
             focus: cx.focus_color().hex(),
+            selection: cx.selection_color().hex(),
             languages: cx.system_languages().to_vec(),
             locale: cx.locale().map(str::to_owned),
+            features: cx.display_features().to_vec(),
         }
     }
 
@@ -45,10 +50,41 @@ impl Snapshot {
             ("scale", Data::Num(self.scale.into())),
             ("accent", Data::str(&self.accent)),
             ("focusColor", Data::str(&self.focus)),
+            ("selectionColor", Data::str(&self.selection)),
             ("languages", languages),
             ("locale", self.locale.as_deref().map_or(Data::Nil, Data::str)),
+            ("displayFeatures", Data::List(self.features.iter().map(feature).collect())),
         ])
     }
+}
+
+/// `{ x, y, width, height, kind: fold | hinge, orientation, state: flat | halfOpened, occluding,
+/// separating }`, in the window's points.
+pub(crate) fn feature(f: &DisplayFeature) -> Data {
+    let [x, y, width, height] = f.bounds.map(|v| Data::Num(v.into()));
+    let kind = match f.kind {
+        DisplayFeatureKind::Hinge => "hinge",
+        _ => "fold",
+    };
+    let orientation = match f.orientation {
+        DisplayFeatureOrientation::Horizontal => "horizontal",
+        _ => "vertical",
+    };
+    let state = match f.state {
+        DisplayFeatureState::HalfOpened => "halfOpened",
+        _ => "flat",
+    };
+    Data::map([
+        ("x", x),
+        ("y", y),
+        ("width", width),
+        ("height", height),
+        ("kind", Data::str(kind)),
+        ("orientation", Data::str(orientation)),
+        ("state", Data::str(state)),
+        ("occluding", Data::Bool(f.occlusion == DisplayFeatureOcclusion::Full)),
+        ("separating", Data::Bool(f.separating)),
+    ])
 }
 
 /// The last snapshot the main window's view took, and whether the app has heard it.

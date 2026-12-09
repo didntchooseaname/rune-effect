@@ -2,12 +2,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rune::machine::Effects;
-use rune::{CloseResponse, ColorScheme, Cx, El, SharedWindowSpec, Tx, WindowBackdrop, WindowHandle, WindowPlacement};
+use rune::{
+    CloseResponse, ColorScheme, ConfiguredWindowOptions, Cx, El, MacTabbingMode, MacWindowOptions, SharedWindowSpec, Tx, WindowBackdrop,
+    WindowHandle, WindowPlacement,
+};
 use rune_effect_js::Data;
 
-use super::{Failure, fail, flag, number, ok, text};
-use crate::js::Completer;
-use crate::protocol::{Call as CallOp, Event as UiEvent, Prop, answer};
+use super::{flag, number, text};
+use crate::protocol::{Event as UiEvent, Prop, answer};
 use crate::tree::NodeId;
 use crate::{EffectUi, HostState, key_of};
 
@@ -36,6 +38,11 @@ pub(crate) struct Spec {
     click_through: bool,
     represented_file: Option<String>,
     document_edited: bool,
+    skip_taskbar: bool,
+    tabbing: Option<String>,
+    tabbing_mode: Option<MacTabbingMode>,
+    /// The frame's top-left and size, title bar and borders included.
+    outer_frame: Option<(f64, f64, f32, f32)>,
 }
 
 fn pair(v: &Data, w: &str, h: &str) -> Option<(f32, f32)> {
@@ -51,6 +58,21 @@ fn backdrop(s: Option<&str>) -> Option<WindowBackdrop> {
         "blur" => WindowBackdrop::Blur,
         _ => return None,
     })
+}
+
+fn tabbing_mode(s: Option<&str>) -> Option<MacTabbingMode> {
+    Some(match s? {
+        "automatic" => MacTabbingMode::Automatic,
+        "preferred" => MacTabbingMode::Preferred,
+        "disallowed" => MacTabbingMode::Disallowed,
+        _ => return None,
+    })
+}
+
+/// `{ x, y, width, height }`.
+fn frame(f: &Data) -> Option<(f64, f64, f32, f32)> {
+    let (w, h) = pair(f, "width", "height").filter(|(w, h)| *w >= 0.0 && *h >= 0.0)?;
+    Some((number(f, "x")?, number(f, "y")?, w, h))
 }
 
 fn scheme(s: Option<&str>) -> Option<ColorScheme> {
@@ -83,6 +105,10 @@ pub(crate) fn parse(v: &Data) -> Spec {
         click_through: flag(v, "clickThrough").unwrap_or(false),
         represented_file: text(v, "representedFile").map(str::to_owned),
         document_edited: flag(v, "documentEdited").unwrap_or(false),
+        skip_taskbar: flag(v, "skipTaskbar").unwrap_or(false),
+        tabbing: text(v, "tabbingIdentifier").map(str::to_owned),
+        tabbing_mode: tabbing_mode(text(v, "tabbingMode")),
+        outer_frame: v.get("outerFrame").and_then(frame),
     }
 }
 
@@ -105,8 +131,10 @@ pub(crate) fn check(v: &Data) -> Result<(), String> {
             }
             "x" | "y" => matches!(v, Data::Num(n) if n.is_finite()),
             "alwaysOnTop" | "fullScreen" | "maximized" | "resizable" | "decorations" | "transparent" | "keepAwake" | "center"
-            | "excludeFromCapture" | "clickThrough" | "documentEdited" => matches!(v, Data::Bool(_)),
-            "representedFile" => matches!(v, Data::Str(_)),
+            | "excludeFromCapture" | "clickThrough" | "documentEdited" | "skipTaskbar" => matches!(v, Data::Bool(_)),
+            "representedFile" | "tabbingIdentifier" => matches!(v, Data::Str(_)),
+            "tabbingMode" => tabbing_mode(v.as_str()).is_some(),
+            "outerFrame" => frame(v).is_some(),
             "aspectRatio" => matches!(v, Data::List(l) if l.len() == 2 && l.iter().all(|n| n.as_f32().is_some_and(|n| n > 0.0))),
             "backdrop" => backdrop(v.as_str()).is_some(),
             "colorScheme" => scheme(v.as_str()).is_some(),
@@ -144,6 +172,9 @@ pub(crate) enum Op {
     RepresentedFile(Option<String>),
     DocumentEdited(bool),
     Attention(bool),
+    Transparent(bool),
+    OuterFrame(f64, f64, f32, f32),
+    Zoom,
 }
 
 fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
@@ -164,6 +195,8 @@ fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
         (from.click_through != to.click_through).then_some(Op::ClickThrough(to.click_through)),
         (from.represented_file != to.represented_file).then(|| Op::RepresentedFile(to.represented_file.clone())),
         (from.document_edited != to.document_edited).then_some(Op::DocumentEdited(to.document_edited)),
+        (from.transparent != to.transparent).then_some(Op::Transparent(to.transparent)),
+        to.outer_frame.filter(|f| Some(*f) != from.outer_frame).map(|(x, y, w, h)| Op::OuterFrame(x, y, w, h)),
     ]
     .into_iter()
     .flatten()
@@ -171,7 +204,7 @@ fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
 }
 
 /// The changes a `windowUpdate` names: only the options it carries.
-fn patch(args: &Data) -> Vec<Op> {
+pub(crate) fn patch(args: &Data) -> Vec<Op> {
     let spec = parse(args);
     let has = |k: &str| !matches!(args.get(k), None | Some(Data::Nil));
     let mut ops = Vec::new();
@@ -197,6 +230,7 @@ fn patch(args: &Data) -> Vec<Op> {
         ("excludeFromCapture", Op::ExcludeCapture(spec.exclude_capture)),
         ("clickThrough", Op::ClickThrough(spec.click_through)),
         ("documentEdited", Op::DocumentEdited(spec.document_edited)),
+        ("transparent", Op::Transparent(spec.transparent)),
     ];
     ops.extend(flags.into_iter().filter(|(k, _)| has(k)).map(|(_, op)| op));
     if has("backdrop") {
@@ -211,6 +245,9 @@ fn patch(args: &Data) -> Vec<Op> {
     }
     if args.get("representedFile").is_some() {
         ops.push(Op::RepresentedFile(spec.represented_file));
+    }
+    if let Some((x, y, w, h)) = spec.outer_frame {
+        ops.push(Op::OuterFrame(x, y, w, h));
     }
     ops
 }
@@ -275,7 +312,7 @@ impl Windows {
         self.entries.iter().find(|e| e.key == key).map(|e| e.node)
     }
 
-    fn handle(&self, key: &str) -> Option<WindowHandle> {
+    pub(crate) fn handle(&self, key: &str) -> Option<WindowHandle> {
         if key == MAIN {
             return super::hooks::main_window();
         }
@@ -315,6 +352,9 @@ impl Windows {
                     }
                 }
                 (Some(h), Op::Attention(on)) => h.flash(on),
+                (Some(h), Op::Transparent(on)) => h.set_transparent(on),
+                (Some(h), Op::OuterFrame(x, y, w, hh)) => h.set_outer_frame((x, y), (w, hh)),
+                (Some(h), Op::Zoom) => h.zoom(),
                 (_, op) => later.push(op),
             }
         }
@@ -396,7 +436,7 @@ pub(crate) fn sync(ui: &mut EffectUi, tx: &mut Tx) {
         }
         let Some(attach) = attach else { continue };
         let handle = (attach.open)(tx, &key, &spec);
-        let first: Vec<Op> = [
+        let mut first: Vec<Op> = [
             (spec.full_screen, Op::FullScreen(true)),
             (spec.maximized, Op::Maximized(true)),
             (spec.aspect.is_some(), Op::Aspect(spec.aspect)),
@@ -407,6 +447,7 @@ pub(crate) fn sync(ui: &mut EffectUi, tx: &mut Tx) {
         .into_iter()
         .filter_map(|(on, op)| on.then_some(op))
         .collect();
+        first.extend(spec.outer_frame.map(|(x, y, w, h)| Op::OuterFrame(x, y, w, h)));
         w.entries.push(Entry { node, key: key.clone(), spec, state: State::Open { handle } });
         if !first.is_empty() {
             w.queue(&key, first);
@@ -438,6 +479,7 @@ pub(crate) fn apply(ui: &mut EffectUi, tx: &mut Tx) {
             Op::Aspect(ratio) => tx.set_window_aspect_ratio(ratio),
             Op::RepresentedFile(path) => tx.set_represented_file(path.map(std::path::PathBuf::from)),
             Op::DocumentEdited(on) => tx.set_document_edited(on),
+            Op::Transparent(on) => tx.set_window_transparent(on),
             // Only a handle can do these; the main window has none in a headless run.
             Op::Focus
             | Op::AlwaysOnTop(_)
@@ -445,12 +487,14 @@ pub(crate) fn apply(ui: &mut EffectUi, tx: &mut Tx) {
             | Op::Badge(_)
             | Op::ExcludeCapture(_)
             | Op::ClickThrough(_)
-            | Op::Attention(_) => {}
+            | Op::Attention(_)
+            | Op::OuterFrame(..)
+            | Op::Zoom => {}
         }
     }
 }
 
-fn placement_data(p: &WindowPlacement) -> Data {
+pub(crate) fn placement_data(p: &WindowPlacement) -> Data {
     let n = |v: f64| Data::Num(v);
     Data::map([
         ("x", n(p.position.0.into())),
@@ -464,47 +508,6 @@ fn placement_data(p: &WindowPlacement) -> Data {
     ])
 }
 
-fn badge(args: &Data) -> rune::Taskbar {
-    let progress = match text(args, "progress") {
-        Some("busy") => rune::TaskbarProgress::Busy,
-        Some("paused") => rune::TaskbarProgress::Paused,
-        Some("error") => rune::TaskbarProgress::Error,
-        _ => rune::TaskbarProgress::None,
-    };
-    let count = number(args, "count").unwrap_or(0.0).max(0.0) as u32;
-    rune::Taskbar::new().progress(progress).badge(count, text(args, "label").unwrap_or_default())
-}
-
-/// The window calls: `windowUpdate`, `windowFocus`, `windowClose`, `windowMinimize`,
-/// `windowInfo`, `badge` and `windowAttention`.
-pub(crate) fn call(ui: &mut EffectUi, op: CallOp, args: &Data, done: Completer, _tx: &mut Tx) {
-    let key = text(args, "window").unwrap_or(MAIN).to_owned();
-    let w = &mut ui.system.windows;
-    if key != MAIN && w.node_of(&key).is_none() {
-        return fail(done, Failure::Failed(format!("no window `{key}` is open")));
-    }
-    let ops = match op {
-        CallOp::WindowUpdate => patch(args),
-        CallOp::WindowFocus => vec![Op::Focus],
-        CallOp::WindowClose => vec![Op::Close],
-        CallOp::WindowMinimize => vec![Op::Minimize],
-        CallOp::Badge if w.handle(&key).is_none() => {
-            return fail(done, Failure::Unsupported("this window has no badge".into()));
-        }
-        CallOp::Badge => vec![Op::Badge(badge(args))],
-        CallOp::WindowAttention if !cfg!(target_os = "windows") => {
-            return fail(done, Failure::Unsupported("only Windows flashes a window's taskbar button".into()));
-        }
-        CallOp::WindowAttention => vec![Op::Attention(flag(args, "on").unwrap_or(true))],
-        _ => {
-            let info = w.handle(&key).and_then(|h| h.placement()).map_or(Data::Nil, |p| placement_data(&p));
-            return ok(done, info);
-        }
-    };
-    w.queue(&key, ops);
-    ok(done, Data::Nil);
-}
-
 pub(crate) fn open<S: HostState>(tx: &mut Tx, key: &str, spec: &Spec) -> WindowHandle {
     let options = rune::WindowOptions {
         transparent: spec.transparent,
@@ -516,8 +519,19 @@ pub(crate) fn open<S: HostState>(tx: &mut Tx, key: &str, spec: &Spec) -> WindowH
         max_size: spec.max,
         ..Default::default()
     };
+    let mac = |m: MacWindowOptions| {
+        let m = match &spec.tabbing {
+            Some(id) => m.tabbing_identifier(id.as_str()),
+            None => m,
+        };
+        match spec.tabbing_mode {
+            Some(mode) => m.tabbing_mode(mode),
+            None => m,
+        }
+    };
+    let configured = ConfiguredWindowOptions::from(options).macos(mac).windows(|w| w.skip_taskbar(spec.skip_taskbar));
     let window = SharedWindowSpec::new(key, spec.title.as_str(), spec.size, view::<S>)
-        .options(options)
+        .configured_options(configured)
         .color_scheme(spec.scheme)
         .window_backdrop(spec.backdrop)
         .poll(poll::<S>)

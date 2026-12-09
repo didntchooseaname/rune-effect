@@ -1,5 +1,5 @@
 use rune::machine::Attempt;
-use rune::{ClipboardContent, ClipboardOffer, FileDialogOptions, PopupAnchor, PopupMenu, Tx, WindowHandle};
+use rune::{ClipboardContent, ClipboardOffer, FileDialogOptions, PopupAnchor, PopupMenu, Tx, UserPresenceOptions, WindowHandle};
 use rune_effect_js::Data;
 
 use super::dialogs::Kind;
@@ -20,6 +20,7 @@ pub(crate) struct Attach {
     pub(crate) read_format: fn(&mut Tx, String, Completer),
     pub(crate) offer_primary: fn(&mut Tx, String),
     pub(crate) read_primary: fn(&mut Tx, Completer),
+    pub(crate) presence: fn(&mut Tx, UserPresenceOptions, Completer),
 }
 
 pub(crate) fn attach<S: HostState>() -> &'static Attach {
@@ -59,6 +60,9 @@ pub(crate) fn attach<S: HostState>() -> &'static Attach {
             tx.read_primary_selection(move |_: &mut S, found: Option<String>, _: &mut Tx| {
                 ok(done, found.map_or(Data::Nil, |t| Data::str(&t)));
             })
+        },
+        presence: |tx, options, done| {
+            tx.request_user_presence(options, move |_: &mut S, r, _: &mut Tx| settle(done, super::keychain::presence(r)));
         },
     }
 }

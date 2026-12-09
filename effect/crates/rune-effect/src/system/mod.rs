@@ -10,9 +10,11 @@ mod keychain;
 mod menus;
 mod native;
 mod printing;
+mod remote;
 mod search;
 mod shortcuts;
 mod state;
+mod window_calls;
 pub(crate) mod windows;
 
 use std::collections::HashMap;
@@ -27,6 +29,7 @@ use crate::js::Completer;
 use crate::protocol::Call as Op;
 
 pub(crate) use attach::{Attach, attach};
+pub(crate) use hooks::services;
 pub use hooks::install;
 pub use native::{Failure, Native, RuneNative};
 pub(crate) use state::Snapshot;
@@ -93,6 +96,17 @@ pub(crate) fn bytes(args: &Data, key: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Runs `job` off the UI thread natively; the web has no thread to move it to.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn off_thread(job: impl FnOnce() + Send + 'static) {
+    rune_effect_js::spawn_blocking(job);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn off_thread(job: impl FnOnce() + 'static) {
+    job();
+}
+
 enum Note {
     Event(&'static str, Data),
     Reply(u32, Result<Data, Failure>),
@@ -148,6 +162,9 @@ pub(crate) struct System {
     /// Events that wait for the app to listen.
     events: Vec<(&'static str, Data)>,
     attach: Option<&'static Attach>,
+    pushes: remote::Pushes,
+    /// Held while the app listens to Rune's diagnostics.
+    diagnostics: Option<rune::DiagnosticGuard>,
 }
 
 impl System {
@@ -165,6 +182,8 @@ impl System {
             next: 0,
             events: Vec::new(),
             attach: None,
+            pushes: remote::Pushes::default(),
+            diagnostics: None,
         }
     }
 
@@ -210,7 +229,10 @@ impl EffectUi {
             | Op::WindowMinimize
             | Op::WindowInfo
             | Op::Badge
-            | Op::WindowAttention => windows::call(self, op, &args, done, tx),
+            | Op::WindowAttention
+            | Op::WindowZoom
+            | Op::WindowTabs
+            | Op::WindowPointer => window_calls::call(self, op, &args, done, tx),
             Op::KeepAwake => {
                 let ops = vec![windows::Op::KeepAwake(flag(&args, "on").unwrap_or(false))];
                 self.system.windows.queue(text(&args, "window").unwrap_or(windows::MAIN), ops);
@@ -235,6 +257,7 @@ impl EffectUi {
                 self.system.native.tray_remove(text(&args, "id").unwrap_or("tray"));
                 ok(done, Data::Nil);
             }
+            Op::TrayHost => settle(done, self.system.native.tray_host(text(&args, "id").unwrap_or("tray"))),
             Op::Notify => settle(done, self.system.native.notify(&args).map(|()| Data::Nil)),
             Op::NotifyRemove => {
                 self.system.native.notify_remove(&strings(&args, "ids"));
@@ -250,7 +273,7 @@ impl EffectUi {
                 self.system.native.login_item(flag(&args, "enabled"), token, &self.system.inbox);
             }
             Op::MessageDialog => settle(done, self.system.native.message_dialog(&args)),
-            Op::OpenFile | Op::SaveFile | Op::OpenFolder => {
+            Op::OpenFile | Op::SaveFile | Op::OpenFolder | Op::PickPhotos => {
                 let Some(a) = attach else { return Some(Call { op, args, done }) };
                 dialogs::ask(self, a, op, &args, done, tx);
             }
@@ -329,16 +352,32 @@ impl EffectUi {
             Op::AppIcon => settle(done, self.system.native.app_icon(&args).map(|()| Data::Nil)),
             Op::SearchIndex => settle(done, self.system.native.search_index(list(&args, "items")).map(|()| Data::Nil)),
             Op::SearchRemove => settle(done, self.system.native.search_remove(&args).map(|()| Data::Nil)),
+            Op::SearchReplace => {
+                let token = self.system.token(done);
+                let domain = text(&args, "domain").unwrap_or_default();
+                self.system.native.search_replace(domain, list(&args, "items"), token, &self.system.inbox);
+            }
             Op::CredentialRead | Op::CredentialWrite | Op::CredentialDelete => {
                 let token = self.system.token(done);
                 keychain::call(op, &args, token, &self.system.inbox);
             }
+            Op::UserPresence => match attach {
+                None => return Some(Call { op, args, done }),
+                Some(a) => (a.presence)(tx, keychain::presence_options(&args), done),
+            },
             Op::Print | Op::PrintPdf => settle(done, printing::call(op, &args)),
             Op::Haptic => settle(done, desktop::haptic(&args, tx)),
             Op::DockIcon => settle(done, desktop::dock_icon(&args)),
             Op::AppScheme => settle(done, desktop::app_scheme(&args)),
             Op::Relaunch => {
                 tx.relaunch();
+                ok(done, Data::Nil);
+            }
+            Op::RemoteNotifications => settle(done, remote::register(tx)),
+            Op::RemoteNotificationDone => settle(done, remote::done(&mut self.system.pushes, &args)),
+            Op::Diagnostics => {
+                let on = flag(&args, "on").unwrap_or(false);
+                self.system.diagnostics = on.then(|| remote::tap(&self.system.inbox));
                 ok(done, Data::Nil);
             }
             Op::SystemInfo => {

@@ -1,5 +1,5 @@
 //! Host calls `RuneContent` makes (`__rune.content(op, node, args)`): seeking media, formatting
-//! rich text, carets, spelling, search, zoom, diagrams as SVG, recording and audio streams.
+//! rich text, carets, spelling, search, zoom, diagrams as SVG, recording, audio streams and clips.
 
 use rune::Tx;
 use rune_effect_js::Data;
@@ -31,9 +31,13 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
         #[cfg(feature = "media")]
         "seek" => node(id).and_then(|id| super::media::seek(&mut ui.content, id, &args)),
         #[cfg(feature = "media")]
+        "pictureInPicture" => node(id).and_then(|id| super::media::picture_in_picture(&ui.content, id, &args)),
+        #[cfg(feature = "media")]
+        "probeMedia" => return super::media::probe(&args, done),
+        #[cfg(feature = "media")]
         "recordStart" | "recordStop" | "recordCancel" | "recordStatus" => return super::recording::run(&mut ui.content, &op, &args, done),
         #[cfg(feature = "media")]
-        "audioOpen" | "audioInputOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
+        "audioOpen" | "audioInputOpen" | "audioClipOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
             return super::pcm::run(&mut ui.content.pcm, &op, &args, done);
         }
         #[cfg(feature = "kit")]

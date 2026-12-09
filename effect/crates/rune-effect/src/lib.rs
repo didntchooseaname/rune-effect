@@ -91,6 +91,11 @@ pub struct Options {
     /// reverse-DNS id: a later launch hands its arguments to this one (`RuneSystem.onOpen`) and
     /// returns.
     pub single_instance: Option<String>,
+    /// The macOS Services the app offers, by the `NSMessage` of each `NSServices` entry in its
+    /// bundle: what the person sends reaches `RuneSystem.onService`.
+    pub services: Vec<String>,
+    /// How long Wayland holds a close or a quit for a pending attention request to be seen.
+    pub flash_wait: Option<std::time::Duration>,
 }
 
 impl Default for Options {
@@ -117,6 +122,8 @@ impl Default for Options {
             native: None,
             in_window_menus: false,
             single_instance: None,
+            services: Vec::new(),
+            flash_wait: None,
         }
     }
 }
@@ -652,8 +659,12 @@ pub fn app(mut app: App) -> rune::App<EffectUi> {
     let canvas = app.canvas.take();
     #[cfg(not(target_arch = "wasm32"))]
     system_languages(&mut app.options);
-    let in_window_menus = app.options.in_window_menus;
-    let mut rune_app = install(rune::App::new(spec(app)), in_window_menus);
+    let (in_window_menus, flash_wait) = (app.options.in_window_menus, app.options.flash_wait);
+    let services = std::mem::take(&mut app.options.services);
+    // iOS: a tap on a notification that launched the app needs the delegate before launch ends.
+    rune_notify::prepare();
+    let rune_app = install(rune::App::new(spec(app)), in_window_menus).flash_wait(flash_wait);
+    let mut rune_app = system::services(rune_app, &services);
     if let Some(id) = canvas {
         rune_app = rune_app.canvas_id(id);
     }

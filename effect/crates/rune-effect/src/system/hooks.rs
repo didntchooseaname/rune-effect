@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{
-    AppHandle, ColorScheme, FieldMenuRequest, LaunchArgs, PopupMenuRequest, PowerEvent, QuitResponse, Shortcut, ShortcutError,
-    ShortcutId, ShortcutPhase, Tx, WindowHandle,
+    AppHandle, ColorScheme, FieldMenuRequest, LaunchArgs, PopupMenuRequest, PowerEvent, QuitResponse, ServiceInput, Shortcut,
+    ShortcutError, ShortcutId, ShortcutPhase, Tx, WindowHandle,
 };
 use rune_effect_js::Data;
 
 use super::shortcuts::{Spec, Trigger};
-use super::{Inbox, menus, native, windows};
+use super::{Inbox, menus, native, remote, windows};
 use crate::protocol::answer;
 use crate::{EffectUi, HostState};
 
@@ -116,6 +116,8 @@ pub fn install<S: HostState>(app: rune::App<S>, in_window_menus: bool) -> rune::
     .on_quit_request(quit_request::<S>)
     .on_placement(windows::placement::<S>)
     .on_power(power::<S>)
+    .on_remote_notification_token(remote::token::<S>)
+    .on_remote_notification(remote::notification::<S>)
     .on_open_url(open_url::<S>)
     .on_open_files(open_files::<S>)
     .on_open_args(open_args::<S>)
@@ -124,6 +126,30 @@ pub fn install<S: HostState>(app: rune::App<S>, in_window_menus: bool) -> rune::
     .in_window_popup_menus(in_window_menus)
     .on_popup_menu(popup_request::<S>)
     .on_field_menu(field_menu::<S>)
+}
+
+/// The macOS Services the app offers (`NSServices` in its bundle), by message: what each one
+/// hands over reaches the app's `service` listeners.
+pub(crate) fn services<S: HostState>(mut app: rune::App<S>, messages: &[String]) -> rune::App<S> {
+    for message in messages {
+        let name = message.clone();
+        app = app.on_service(message.as_str(), move |s: &mut S, input: &ServiceInput, tx: &mut Tx| {
+            s.effect_ui_mut().system_event("service", service(&name, input), tx);
+        });
+    }
+    app
+}
+
+pub(crate) fn service(message: &str, input: &ServiceInput) -> Data {
+    let maybe = |s: &Option<String>| s.as_deref().map_or(Data::Nil, Data::str);
+    Data::map([
+        ("message", Data::str(message)),
+        ("text", maybe(&input.text)),
+        ("urls", Data::List(input.urls.iter().map(|u| Data::str(u)).collect())),
+        ("files", Data::List(input.files.iter().map(|p| Data::str(&p.to_string_lossy())).collect())),
+        ("image", input.image.as_deref().map_or(Data::Nil, |b| Data::Bytes(b.into()))),
+        ("userData", maybe(&input.user_data)),
+    ])
 }
 
 fn visibility<S: HostState>(s: &mut S, visible: bool, tx: &mut Tx) {
@@ -144,6 +170,8 @@ fn power<S: HostState>(s: &mut S, event: PowerEvent, tx: &mut Tx) {
         PowerEvent::DidWake { user } => vec![("type", Data::str("wake")), ("user", Data::Bool(user))],
         PowerEvent::ScreenLocked => vec![("type", Data::str("lock"))],
         PowerEvent::ScreenUnlocked => vec![("type", Data::str("unlock"))],
+        PowerEvent::SessionActive => vec![("type", Data::str("sessionActive"))],
+        PowerEvent::SessionInactive => vec![("type", Data::str("sessionInactive"))],
         _ => return,
     };
     s.effect_ui_mut().system_event("power", Data::map(fields), tx);

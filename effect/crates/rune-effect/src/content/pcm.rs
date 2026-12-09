@@ -7,10 +7,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rune::{AudioEvent, AudioInputConfig, AudioInputState, AudioInputStream, AudioOutput, AudioOutputSpec, AudioOutputState, AudioPushError, SampleFormat};
+use rune::{
+    AudioClipPlayer, AudioEvent, AudioInputConfig, AudioInputState, AudioInputStream, AudioOutput, AudioOutputSpec, AudioOutputState,
+    AudioPushError, SampleFormat,
+};
 use rune_effect_js::Data;
 
 use super::calls::blocking;
+use super::clip;
 use crate::js::Completer;
 
 /// The most streams open at once, outputs and inputs together.
@@ -27,6 +31,7 @@ enum Slot {
     Opening,
     Output(AudioOutput),
     Input(AudioInputStream),
+    Clip(AudioClipPlayer),
 }
 
 type Slots = Arc<Mutex<HashMap<u32, Slot>>>;
@@ -42,7 +47,7 @@ fn lock(slots: &Slots) -> MutexGuard<'_, HashMap<u32, Slot>> {
     slots.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn num(args: &Data, key: &str) -> Option<f64> {
+pub(super) fn num(args: &Data, key: &str) -> Option<f64> {
     match args.get(key)? {
         Data::Num(n) if n.is_finite() => Some(*n),
         _ => None,
@@ -93,6 +98,8 @@ fn input_config(args: &Data) -> AudioInputConfig {
 enum Want {
     Output(AudioOutputSpec),
     Input(AudioInputConfig),
+    /// The `audioClipOpen` arguments.
+    Clip(Data),
 }
 
 pub(crate) fn run(pcm: &mut Pcm, op: &str, args: &Data, done: Completer) {
@@ -103,6 +110,7 @@ pub(crate) fn run(pcm: &mut Pcm, op: &str, args: &Data, done: Completer) {
             Err(e) => done.settle(Err(e)),
         },
         "audioInputOpen" => open(pcm, Want::Input(input_config(args)), args, done),
+        "audioClipOpen" => open(pcm, Want::Clip(args.clone()), args, done),
         "audioClose" => close(pcm, handle, done),
         _ => done.settle(handle.ok_or_else(|| format!("{op} needs a `handle`")).and_then(|h| act(&pcm.slots, h, op, args))),
     }
@@ -130,6 +138,7 @@ fn open(pcm: &mut Pcm, want: Want, args: &Data, done: Completer) {
                 let input = if silent { AudioInputStream::open_silent(config) } else { AudioInputStream::open(config) };
                 input.map(|i| (info(handle, i.sample_rate(), i.channels(), None), Slot::Input(i))).map_err(|e| e.to_string())
             }
+            Want::Clip(args) => clip::open(&args).map(|p| (clip::info(handle, &p), Slot::Clip(p))),
         };
         let mut open = lock(&slots);
         let still_wanted = matches!(open.get(&handle), Some(Slot::Opening));
@@ -186,6 +195,11 @@ fn act(slots: &Slots, handle: u32, op: &str, args: &Data) -> Result<Data, String
         (Some(Slot::Output(out)), "audioStatus") => Ok(output_status(out)),
         (Some(Slot::Input(input)), "audioRead") => Ok(read(input, args)),
         (Some(Slot::Input(input)), "audioStatus") => Ok(input_status(input)),
+        (Some(Slot::Clip(player)), "audioControl") => {
+            clip::control(player, args)?;
+            Ok(clip::status(player))
+        }
+        (Some(Slot::Clip(player)), "audioStatus") => Ok(clip::status(player)),
         (Some(Slot::Opening), _) => Err(format!("audio stream {handle} is still opening")),
         (Some(_), op) => Err(format!("`{op}` doesn't apply to audio stream {handle}")),
         (None, _) => Err(format!("no audio stream {handle}")),
@@ -232,14 +246,7 @@ fn output_status(out: &AudioOutput) -> Data {
         AudioOutputState::DeviceLost(why) => ("lost", Some(why)),
         _ => ("unknown", None),
     };
-    let events = out.take_events().into_iter().map(|e| {
-        Data::str(match e {
-            AudioEvent::Underrun => "underrun",
-            AudioEvent::Ended => "ended",
-            AudioEvent::DeviceLost(_) => "lost",
-            _ => "unknown",
-        })
-    });
+    let events = out.take_events().into_iter().map(event);
     let at = out.position();
     Data::map([
         ("state", Data::str(state)),
@@ -252,6 +259,16 @@ fn output_status(out: &AudioOutput) -> Data {
         ("muted", Data::Bool(out.muted())),
         ("events", Data::List(events.collect())),
     ])
+}
+
+pub(super) fn event(e: AudioEvent) -> Data {
+    Data::str(match e {
+        AudioEvent::Underrun => "underrun",
+        AudioEvent::Ended => "ended",
+        AudioEvent::DeviceLost(_) => "lost",
+        AudioEvent::DeviceChanged { .. } => "deviceChanged",
+        _ => "unknown",
+    })
 }
 
 fn input_status(input: &AudioInputStream) -> Data {
