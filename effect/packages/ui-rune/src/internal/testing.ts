@@ -27,6 +27,12 @@ const flag = (name: string, phrase: string) => (expected = true): Play.Matcher =
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b)
 
+const checkDisabled = (expected = true): Play.Matcher =>
+  single((node) => {
+    const disabled = RuneLocator.isDisabled(node)
+    return disabled === expected ? undefined : `it is ${disabled ? "disabled" : "enabled"}`
+  })
+
 /** The checks a Rune Scene and Play add to `expect(locator)`. */
 export const matchers = {
   toHaveValue: (expected: string): Play.Matcher =>
@@ -34,7 +40,10 @@ export const matchers = {
       const value = RuneLocator.valueOf(node)
       return value === expected ? undefined : `its value is ${JSON.stringify(value)}`
     }),
-  toBeDisabled: flag("disabled", "disabled"),
+  /** Asserts that the element is disabled, or isn't with `false`. */
+  toBeDisabled: checkDisabled,
+  /** Asserts that the element is enabled. */
+  toBeEnabled: (): Play.Matcher => checkDisabled(false),
   toBeChecked: flag("checked", "checked"),
   toBeSelected: flag("selected", "selected"),
   toBeExpanded: flag("expanded", "expanded"),

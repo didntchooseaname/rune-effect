@@ -54,6 +54,7 @@ describe("RuneScene", () => {
         .type(draft, "Milk")
         .expect(draft).toHaveValue("Milk")
         .expect(add).toBeDisabled(false)
+        .expect(add).toBeEnabled()
         .click("Add")
         .expect(RuneLocator.id("item-0")).toHaveText("Milk")
         .expect(draft).toHaveValue("")
