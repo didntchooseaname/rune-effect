@@ -468,6 +468,10 @@ export const props = {
   firstLine: 414,
   activeLine: 415,
   lines: 416,
+  selectAllOnFocus: 417,
+  returnInsertsNewline: 418,
+  caretStyle: 419,
+  lineLayouts: 420,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */
@@ -515,6 +519,7 @@ export const events = {
   intersection: 40,
   wheel: 41,
   keyup: 42,
+  inputpress: 43,
 } as const
 
 /** Host services by id, for `call`. */

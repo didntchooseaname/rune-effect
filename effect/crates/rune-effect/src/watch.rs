@@ -1,10 +1,10 @@
 //! Element events on Rune's finer hooks: crossing a visibility threshold, wheel deltas before
-//! any scroll view takes them, key releases and dropped text.
+//! any scroll view takes them, key releases, presses on a field and dropped text.
 
-use rune::{El, GesturePhase, IntersectionEntry, IntersectionSpec, KeyEvent, Tx, WheelEvent};
+use rune::{El, GesturePhase, InputPress, IntersectionEntry, IntersectionSpec, KeyEvent, Tx, WheelEvent};
 use rune_effect_js::Data;
 
-use crate::HostState;
+use crate::{EffectUi, HostState};
 use crate::protocol::{Event, Prop, Tag, answer};
 use crate::style::values;
 use crate::tree::{Node, NodeId};
@@ -101,12 +101,42 @@ fn wheel_payload(w: &WheelEvent) -> Data {
     ])
 }
 
+/// Where a press on a field landed: around the field and in the window, and the caret offset and
+/// the character under it in UTF-16 code units (left out on a secure field or in blank space).
+fn input_press_payload(ui: &EffectUi, id: NodeId, press: &InputPress) -> Data {
+    let at = press.pointer();
+    let mods = press.mods();
+    let text = ui.edits.get(&id).map(|edit| edit.text.as_str());
+    let utf16 = |b: Option<usize>| match (b, text) {
+        (Some(b), Some(text)) => Data::Num(values::byte_to_utf16(text, b) as f64),
+        _ => Data::Nil,
+    };
+    Data::map([
+        ("x", num(at.x)),
+        ("y", num(at.y)),
+        ("width", num(at.w)),
+        ("height", num(at.h)),
+        ("windowX", num(at.window_x)),
+        ("windowY", num(at.window_y)),
+        ("offset", utf16(press.offset())),
+        ("glyphOffset", utf16(press.glyph_offset())),
+        ("clicks", Data::Num(press.clicks().into())),
+        ("touch", Data::Bool(press.touch())),
+        ("shift", Data::Bool(mods.shift)),
+        ("ctrl", Data::Bool(mods.ctrl)),
+        ("alt", Data::Bool(mods.alt)),
+        ("meta", Data::Bool(mods.logo)),
+        ("mod", Data::Bool(mods.cmd)),
+    ])
+}
+
 fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx: &mut Tx) -> u32 {
     s.effect_ui_mut().dispatch_handler(id, event, payload, tx)
 }
 
-/// `intersection`, `wheel` and `keyup`, and `drop` with text for an element with `dropText`. A
-/// `wheel` or `keyup` handler that prevents its default takes the input from what is around.
+/// `intersection`, `wheel`, `keyup`, `inputpress` on a field, and `drop` with text for an element
+/// with `dropText`. A `wheel` or `keyup` handler that prevents its default takes the input from
+/// what is around.
 pub(crate) fn attach<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) -> El {
     let has = |ev: Event| mask & ev.bit() != 0;
     if has(Event::Intersection) {
@@ -125,6 +155,13 @@ pub(crate) fn attach<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, t
         e = e.on_key_up(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             let payload = crate::keys::key_payload_tx(ev, tx, editable);
             dispatch(s, id, Event::KeyUp, payload, tx) & answer::PREVENTED != 0
+        });
+    }
+    // Before the field moves its caret or focus: preventing the default keeps both.
+    if has(Event::InputPress) && matches!(tag, Tag::Input | Tag::Textarea) {
+        e = e.on_input_press(move |s: &mut S, press: &InputPress, tx: &mut Tx| {
+            let payload = input_press_payload(s.effect_ui(), id, press);
+            dispatch(s, id, Event::InputPress, payload, tx) & answer::PREVENTED != 0
         });
     }
     if has(Event::Drop) && n.prop(Prop::DropText) == Some(&Data::Bool(true)) {

@@ -64,3 +64,30 @@ fn columns_middle_cuts_spoken_spans_and_budgets_build_and_are_checked() {
     bad(Prop::MaxLength, Data::map([("max", Data::Num(4.0)), ("unit", Data::str("bytes"))]));
     bad(Prop::FieldMenu, Data::Num(0.0));
 }
+
+#[test]
+fn carets_line_layouts_and_field_keys_build_and_are_checked() {
+    let rt = runtime(
+        r##"el(1, "col", 0, { id: "doc", w: 300, caretBrowsing: true, caretStyle: { width: 2, radius: 1 } }, []);
+        el(2, "text", 1, { id: "list", w: 300, lineLayouts: [{ firstLineX: -12, wrapX: 0 }, null, { nowrap: true }] }, []);
+        r.createText(3, "- one\ntwo\nthree runs on past the edge of the text"); r.insert(2, 3, -1);
+        el(4, "input", 1, { id: "field", w: 200, caretStyle: { width: 3, inset: 2, pulse: 1200 }, selectAllOnFocus: true }, []);
+        el(5, "textarea", 1, { id: "notes", w: 200, returnInsertsNewline: false, lineLayouts: [{ wrapX: 16 }] }, []);"##,
+    );
+    let drawn = rt.elements().into_iter().filter_map(|e| e.key).collect::<Vec<_>>();
+    for key in ["list", "field", "notes"] {
+        assert!(drawn.iter().any(|k| k == key), "{key} in {drawn:?}");
+    }
+    let good = |p: Prop, v: Data| assert_eq!(check(p, &v), Ok(()), "{}", p.name());
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    good(Prop::CaretStyle, Data::map([("width", Data::Num(2.0)), ("pulse", Data::Nil)]));
+    bad(Prop::CaretStyle, Data::map([("width", Data::Num(-1.0))]));
+    bad(Prop::CaretStyle, Data::map([("color", Data::str("accent"))]));
+    bad(Prop::CaretStyle, Data::Num(2.0));
+    good(Prop::LineLayouts, Data::List(vec![Data::Nil, Data::map([("nowrap", Data::Bool(true))])]));
+    bad(Prop::LineLayouts, Data::List(vec![Data::map([("indent", Data::Num(4.0))])]));
+    bad(Prop::LineLayouts, Data::List(vec![Data::Num(4.0)]));
+    bad(Prop::LineLayouts, Data::map([("wrapX", Data::Num(4.0))]));
+    bad(Prop::SelectAllOnFocus, Data::Num(1.0));
+    bad(Prop::ReturnInsertsNewline, Data::str("yes"));
+}

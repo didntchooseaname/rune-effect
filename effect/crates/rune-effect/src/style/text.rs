@@ -86,6 +86,51 @@ fn selection_style(env: &Env, v: &Data) -> Option<rune::SelectionStyle> {
     })
 }
 
+/// `caretStyle: { width, inset, radius, pulse }`: points, and a full pulse in milliseconds for a
+/// caret that fades instead of blinking.
+fn caret_style(v: &Data) -> Option<rune::CaretStyle> {
+    let Data::Map(fields) = v else { return None };
+    let mut c = rune::CaretStyle::new();
+    for (k, x) in fields {
+        if matches!(x, Data::Nil) {
+            continue;
+        }
+        let n = x.as_f32().filter(|n| n.is_finite() && *n >= 0.0)?;
+        c = match &**k {
+            "width" => c.width(n),
+            "inset" => c.inset(n),
+            "radius" => c.radius(n),
+            "pulse" => c.pulse(std::time::Duration::from_millis(n.min(120_000.0) as u64)),
+            _ => return None,
+        };
+    }
+    Some(c)
+}
+
+/// `lineLayouts`: by source line, `{ firstLineX, wrapX, nowrap }` (points from the line's start for
+/// its first and wrapped lines, and whether it wraps), or null for a plain line.
+fn line_layouts(v: &Data) -> Option<Vec<rune::LineLayout>> {
+    let Data::List(lines) = v else { return None };
+    if lines.len() > 16_384 {
+        return None;
+    }
+    let one = |x: &Data| {
+        let mut out = rune::LineLayout::default();
+        let Data::Map(fields) = x else { return matches!(x, Data::Nil).then_some(out) };
+        for (k, y) in fields {
+            match (&**k, y) {
+                (_, Data::Nil) => {}
+                ("firstLineX", Data::Num(n)) if n.is_finite() => out.first_line_x = *n as f32,
+                ("wrapX", Data::Num(n)) if n.is_finite() => out.wrap_x = *n as f32,
+                ("nowrap", Data::Bool(b)) => out.nowrap = *b,
+                _ => return None,
+            }
+        }
+        Some(out)
+    };
+    lines.iter().map(one).collect()
+}
+
 fn opt_style<T>(s: rune::SelectionStyle, v: Option<T>, f: impl FnOnce(rune::SelectionStyle, T) -> rune::SelectionStyle) -> rune::SelectionStyle {
     match v {
         Some(x) => f(s, x),
@@ -192,6 +237,14 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             true => Ok(()),
             false => bad(prop, v, "\"chromium\" or { highlight, ink, inactive, inactiveInk }"),
         },
+        Prop::CaretStyle => match caret_style(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "{ width, inset, radius, pulse } in points, pulse in milliseconds"),
+        },
+        Prop::LineLayouts => match line_layouts(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "a list of { firstLineX, wrapX, nowrap } or null, one by source line"),
+        },
         _ => return None,
     })
 }
@@ -261,6 +314,7 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::SelectionColor => return Step::Done(opt(e, color(), |e, c| e.selection_color(c))),
         Prop::CaretColor => return Step::Done(opt(e, color(), |e, c| e.caret_color(c))),
         Prop::CaretBlink => return Step::Done(e.caret_blink(flag)),
+        Prop::CaretStyle => return Step::Done(opt(e, caret_style(v), |e, c| e.caret_style(c))),
         Prop::CaretBrowsing => return Step::Done(e.caret_browsing(flag)),
         Prop::CaretRowStops => return Step::Done(e.caret_row_stops(flag)),
         Prop::TrailingSpaceOnDoubleClick => return Step::Done(e.trailing_space_on_double_click(flag)),
@@ -331,6 +385,7 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
                 v => e.text_shadows([one(v)]),
             }
         }
+        Prop::LineLayouts => opt(e, line_layouts(v), |e, l| e.line_layouts(l)),
         Prop::ByLine if flag => e.by_line(),
         Prop::RoundedLines if flag => e.rounded_lines(),
         // The text reads these when it is built (`rich`), or once it holds its spans.

@@ -445,7 +445,8 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
     if editable {
         e = e.on_input_change(move |s: &mut S, tx: &mut Tx| s.effect_ui_mut().input_changed(id, tx));
     }
-    if tag == Tag::Input && has(Event::Submit) {
+    let submits = tag == Tag::Input || (tag == Tag::Textarea && n.prop(Prop::ReturnInsertsNewline).is_some_and(|v| v.as_bool().is_some()));
+    if submits && has(Event::Submit) {
         e = e.on_submit(move |s: &mut S, tx: &mut Tx| {
             let value = s.effect_ui().edit_text(id);
             dispatch(s, id, Event::Submit, Data::map([("value", Data::str(&value))]), tx);

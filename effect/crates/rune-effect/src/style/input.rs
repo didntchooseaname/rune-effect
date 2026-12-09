@@ -91,9 +91,14 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "[start, end] in UTF-16 code units"),
         },
         Prop::PlaceholderColor => super::paint::color(prop, v),
-        Prop::Spellcheck | Prop::Revealed | Prop::LineHomeEnd | Prop::RevealCaretOnFocus | Prop::AnimateEditLayout | Prop::FieldMenu => {
-            flag(prop, v)
-        }
+        Prop::Spellcheck
+        | Prop::Revealed
+        | Prop::LineHomeEnd
+        | Prop::RevealCaretOnFocus
+        | Prop::AnimateEditLayout
+        | Prop::FieldMenu
+        | Prop::SelectAllOnFocus
+        | Prop::ReturnInsertsNewline => flag(prop, v),
         _ => return None,
     })
 }
@@ -108,8 +113,9 @@ pub(super) fn apply(e: El, _cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::LineHomeEnd => e.line_home_end(v.as_bool().unwrap_or(false)),
         Prop::RevealCaretOnFocus => e.reveal_caret_on_focus(v.as_bool().unwrap_or(false)),
         Prop::AnimateEditLayout if v.as_bool() == Some(true) => e.animate_edit_layout(),
+        Prop::SelectAllOnFocus => e.select_all_on_focus(v.as_bool().unwrap_or(false)),
         // The field reads these when it is built (`inputs`).
-        Prop::Revealed | Prop::Selection | Prop::MinRows | Prop::MaxRows | Prop::PlaceholderColor => e,
+        Prop::Revealed | Prop::Selection | Prop::MinRows | Prop::MaxRows | Prop::PlaceholderColor | Prop::ReturnInsertsNewline => e,
         _ => return Step::Pass(e),
     })
 }
