@@ -44,6 +44,9 @@ export const tags = {
   imagePreview: 38,
   previewFrame: 39,
   thumbnail: 40,
+  skeleton: 41,
+  callout: 42,
+  descriptionList: 43,
 } as const
 
 /** Element props by id. */
@@ -450,6 +453,21 @@ export const props = {
   a11yModal: 399,
   a11yOmitBounds: 400,
   dropText: 401,
+  diffColors: 402,
+  dialect: 403,
+  linkTargets: 404,
+  textLinks: 405,
+  icon: 406,
+  fps: 407,
+  period: 408,
+  maxLabels: 409,
+  minSizes: 410,
+  minApplies: 411,
+  overlayBelow: 412,
+  overlayScrim: 413,
+  firstLine: 414,
+  activeLine: 415,
+  lines: 416,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */

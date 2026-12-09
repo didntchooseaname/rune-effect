@@ -237,6 +237,7 @@ impl EffectUi {
         Env {
             dark: cx.system_dark(),
             reduced_motion: cx.is_reduced_motion(),
+            increased_contrast: cx.system_increased_contrast(),
             palette: self.options.palette.clone(),
             text: self.options.text,
         }

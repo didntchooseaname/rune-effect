@@ -19,3 +19,20 @@ pub(crate) fn find(args: &Data) -> Result<Data, String> {
     });
     Ok(Data::List(ranges.collect()))
 }
+
+/// Where `query` shows in `text`, in bytes: exactly (`sensitive`), as a person expects
+/// (`folded`: case, width and accents), or ignoring ASCII case.
+#[cfg(feature = "code")]
+pub(crate) fn matches(text: &str, query: &str, case: Option<&str>) -> Vec<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    match case {
+        Some("sensitive") => text.match_indices(query).map(|(at, m)| at..at + m.len()).collect(),
+        Some("folded") => Fold::default().find(text, query),
+        _ => {
+            let (text, query) = (text.to_ascii_lowercase(), query.to_ascii_lowercase());
+            text.match_indices(&query).map(|(at, m)| at..at + m.len()).collect()
+        }
+    }
+}

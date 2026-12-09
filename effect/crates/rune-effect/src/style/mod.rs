@@ -54,6 +54,8 @@ pub fn default_palette() -> Palette {
 pub struct Env {
     pub dark: bool,
     pub reduced_motion: bool,
+    /// The system asks for more contrast: content elements draw with a higher-contrast kit.
+    pub increased_contrast: bool,
     pub palette: Palette,
     pub text: TextStyle,
 }
