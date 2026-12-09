@@ -19,8 +19,19 @@ const Placement = Schema.Struct({
   scale: Schema.Number,
   maximized: Schema.Boolean,
   minimized: Schema.Boolean,
-  fullScreen: Schema.Boolean
+  fullScreen: Schema.Boolean,
+  outerWidth: Schema.optional(Schema.Number),
+  outerHeight: Schema.optional(Schema.Number),
+  tabbingIdentifier: Schema.optional(Schema.String)
 })
+
+/** Where the window is, with its outer size (title bar and borders included) and its tab group. */
+export interface WindowInfo extends Rune.WindowPlacement {
+  readonly outerWidth?: number | undefined
+  readonly outerHeight?: number | undefined
+  /** macOS: the tab group it joins. */
+  readonly tabbingIdentifier?: string | undefined
+}
 
 const Target = { window: Schema.String }
 
@@ -45,6 +56,16 @@ export class Attention extends Command.Service<Attention>()("RuneWindow.attentio
   args: { window: Schema.String, on: Schema.Boolean },
   error: ServiceError
 }) {}
+export class Zoom extends Command.Service<Zoom>()("RuneWindow.zoom", { args: Target, error: ServiceError }) {}
+export class Tabs extends Command.Service<Tabs>()("RuneWindow.tabs", {
+  args: { window: Schema.String, action: Schema.Literals(["merge", "toggleBar", "add"]), other: Schema.optional(Schema.String) },
+  success: Schema.Boolean,
+  error: ServiceError
+}) {}
+export class MovePointer extends Command.Service<MovePointer>()("RuneWindow.movePointer", {
+  args: { window: Schema.String, x: Schema.Number, y: Schema.Number },
+  error: ServiceError
+}) {}
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
@@ -55,6 +76,9 @@ declare module "effect/ui/Command" {
     readonly RuneWindowInfo: Info
     readonly RuneWindowBadge: Badge
     readonly RuneWindowAttention: Attention
+    readonly RuneWindowZoom: Zoom
+    readonly RuneWindowTabs: Tabs
+    readonly RuneWindowMovePointer: MovePointer
   }
 }
 
@@ -65,6 +89,9 @@ register(Minimize, "windowMinimize")
 register(Info, "windowInfo", (ok) => Option.fromNullishOr(ok))
 register(Badge, "badge")
 register(Attention, "windowAttention")
+register(Zoom, "windowZoom")
+register(Tabs, "windowTabs", (ok) => ok === true)
+register(MovePointer, "windowPointer")
 
 type Done<B, C> = Partial<Handlers<void, B, C>>
 
@@ -98,7 +125,7 @@ export const minimize = <B = Component.Noop, C = Component.Noop>(window: string,
   Minimize.make({ window }).pipe(Command.match(done(handlers)))
 
 /** Where the window is, when the system says (not on Wayland, the web or in a headless run). */
-export const info = <B, C>(window: string, handlers: Handlers<Option.Option<Rune.WindowPlacement>, B, C>) =>
+export const info = <B, C>(window: string, handlers: Handlers<Option.Option<WindowInfo>, B, C>) =>
   Info.make({ window }).pipe(Command.match(handle(handlers)))
 
 /**
@@ -121,14 +148,40 @@ export const setBadge = <B = Component.Noop, C = Component.Noop>(
   }).pipe(Command.match(done(options)))
 
 /**
- * Flashes the window's taskbar button until the window comes to the front (`on: false` stops
- * it), for something that needs the person. Windows only: `Unsupported` elsewhere.
+ * Asks for the person without taking focus, until the window comes to the front (`on: false`
+ * stops it): Windows flashes its taskbar button, macOS bounces the Dock icon, Linux marks it
+ * urgent. `Unsupported` on the web and on phones.
  */
 export const requestAttention = <B = Component.Noop, C = Component.Noop>(
   window: string,
   on: boolean,
   handlers?: Done<B, C>
 ) => Attention.make({ window, on }).pipe(Command.match(done(handlers)))
+
+/** The title bar's double click: macOS zooms the window, elsewhere it maximizes or restores. */
+export const zoom = <B = Component.Noop, C = Component.Noop>(window: string, handlers?: Done<B, C>) =>
+  Zoom.make({ window }).pipe(Command.match(done(handlers)))
+
+/**
+ * macOS window tabs: `merge` gathers the windows of the same `tabbingIdentifier` as tabs,
+ * `toggleBar` shows or hides the tab bar. Answers whether AppKit did it; `Unsupported` elsewhere.
+ */
+export const tabs = <B, C>(window: string, action: "merge" | "toggleBar", handlers: Handlers<boolean, B, C>) =>
+  Tabs.make({ window, action }).pipe(Command.match(handle(handlers)))
+
+/** Adds the window `other` as a tab beside `window` (macOS). */
+export const addTab = <B, C>(window: string, other: string, handlers: Handlers<boolean, B, C>) =>
+  Tabs.make({ window, action: "add", other }).pipe(Command.match(handle(handlers)))
+
+/**
+ * Moves the pointer to `x`, `y` in the window's points. Fails where the system refuses, such as
+ * Wayland without the pointer over the window, and on phones and the web.
+ */
+export const movePointer = <B = Component.Noop, C = Component.Noop>(
+  window: string,
+  at: { readonly x: number; readonly y: number },
+  handlers?: Done<B, C>
+) => MovePointer.make({ window, x: at.x, y: at.y }).pipe(Command.match(done(handlers)))
 
 /**
  * What happens to windows: focus, size, scale, placement, close requests (a message claims the

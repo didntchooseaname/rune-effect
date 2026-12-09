@@ -53,6 +53,42 @@ export const Seek: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly s
 export const seek = <Msg>(ref: Renderer.Ref<any>, seconds: number, f: (result: Found) => Msg) =>
   Command.map(Seek.make({ ref, seconds }), f)
 
+export const PictureInPicture: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly on: boolean }, Outcome<boolean>> =
+  Command.make(
+    "RuneContent.pictureInPicture",
+    { args: { ref: Renderer.Ref, on: Schema.Boolean } },
+    ({ on, ref }) => call<boolean>("pictureInPicture", ref, { on })
+  )
+
+/**
+ * Floats the `video` element `ref` names in the system's own window over other apps (`on`), or
+ * brings it back. `Done(false)` where it can't: only macOS and browsers have one.
+ */
+export const pictureInPicture = <Msg>(ref: Renderer.Ref<any>, on: boolean, f: (result: Outcome<boolean>) => Msg) =>
+  Command.map(PictureInPicture.make({ ref, on }), f)
+
+/** What a media file holds, read from its container without playing it. */
+export interface MediaInfo {
+  readonly duration?: number | undefined
+  /** Seconds per video frame. */
+  readonly frameDuration?: number | undefined
+  /** The upright picture size in pixels; none for sound alone. */
+  readonly width?: number | undefined
+  readonly height?: number | undefined
+  readonly sound: boolean
+  /** Display P3 or wider colours. */
+  readonly wideGamut: boolean
+}
+
+export const ProbeMedia: Command.Factory<{ readonly src: string }, Outcome<MediaInfo>> = Command.make(
+  "RuneContent.probeMedia",
+  { args: { src: Schema.String } },
+  ({ src }) => call<MediaInfo>("probeMedia", undefined, { src })
+)
+
+/** The length, size and tracks of the file or URL `src` (macOS, Windows; fails elsewhere). */
+export const probeMedia = <Msg>(src: string, f: (info: Outcome<MediaInfo>) => Msg) => Command.map(ProbeMedia.make({ src }), f)
+
 export type FormatAction =
   | "bold"
   | "italic"
@@ -426,9 +462,11 @@ export interface AudioOutputStatus {
   readonly free: number
   readonly volume: number
   readonly muted: boolean
-  /** What happened since the last status: it ran dry, it ended, the device was lost. */
-  readonly events: ReadonlyArray<"underrun" | "ended" | "lost" | "unknown">
+  /** What happened since the last status: it ran dry, it ended, it moved to another device, the device was lost. */
+  readonly events: ReadonlyArray<AudioEvent>
 }
+
+export type AudioEvent = "underrun" | "ended" | "deviceChanged" | "lost" | "unknown"
 
 export interface AudioInputStatus {
   readonly state: "running" | "stopped" | "lost" | "unknown"
@@ -523,15 +561,78 @@ export const controlAudio = <Msg>(
   f: (status: Outcome<AudioOutputStatus>) => Msg
 ) => Command.map(ControlAudio.make({ handle, action: control.action, volume: control.volume, muted: control.muted }), f)
 
-export const AudioStatus: Command.Factory<{ readonly handle: number }, Outcome<AudioOutputStatus | AudioInputStatus>> = Command.make(
+export type AnyAudioStatus = AudioOutputStatus | AudioInputStatus | AudioClipStatus
+
+export const AudioStatus: Command.Factory<{ readonly handle: number }, Outcome<AnyAudioStatus>> = Command.make(
   "RuneContent.audioStatus",
   { args: { handle: Schema.Number } },
-  ({ handle }) => call<AudioOutputStatus | AudioInputStatus>("audioStatus", undefined, { handle })
+  ({ handle }) => call<AnyAudioStatus>("audioStatus", undefined, { handle })
 )
 
-/** Where an output or input stands, for a meter or a feeder that polls it. */
-export const audioStatus = <Msg>(handle: number, f: (status: Outcome<AudioOutputStatus | AudioInputStatus>) => Msg) =>
+/** Where an output, input or clip stands, for a meter or a feeder that polls it. */
+export const audioStatus = <Msg>(handle: number, f: (status: Outcome<AnyAudioStatus>) => Msg) =>
   Command.map(AudioStatus.make({ handle }), f)
+
+/**
+ * A whole sound to play from memory: WAV, MP3, AAC, Ogg (Vorbis, Opus), FLAC or AIFF. `extension`
+ * is a hint such as `mp3`.
+ */
+export type AudioClipSource =
+  | { readonly bytes: Uint8Array; readonly extension?: string | undefined }
+  | { readonly path: string }
+
+export interface AudioClipControl {
+  readonly action?: "play" | "pause" | "stop" | undefined
+  /** Where to play from. */
+  readonly seconds?: number | undefined
+  /** Loops without a gap, over `loopStart` to `loopEnd` when both are given (seconds). */
+  readonly loop?: boolean | undefined
+  readonly loopStart?: number | undefined
+  readonly loopEnd?: number | undefined
+  readonly volume?: number | undefined
+  readonly muted?: boolean | undefined
+}
+
+export interface AudioClipStatus {
+  readonly state: AudioOutputStatus["state"]
+  readonly error?: string | undefined
+  /** Seconds into the clip. */
+  readonly time: number
+  readonly duration: number
+  /** Loops heard since it started or was last moved. */
+  readonly loops: number
+  readonly volume: number
+  readonly muted: boolean
+  readonly events: ReadonlyArray<AudioEvent>
+}
+
+export const OpenAudioClip: Command.Factory<{ readonly options: unknown }, Outcome<AudioStream & { readonly duration: number }>> =
+  Command.make(
+    "RuneContent.openAudioClip",
+    { args: { options: Schema.Unknown } },
+    ({ options }) => call<AudioStream & { readonly duration: number }>("audioClipOpen", undefined, options as object)
+  )
+
+/**
+ * Decodes a sound and opens an output for it (`silent` plays nothing, for tests): play, loop and
+ * move it with `controlAudioClip`, close it with `closeAudio`.
+ */
+export const openAudioClip = <Msg>(
+  source: AudioClipSource,
+  options: AudioClipControl & { readonly silent?: boolean | undefined },
+  f: (clip: Outcome<AudioStream & { readonly duration: number }>) => Msg
+) => Command.map(OpenAudioClip.make({ options: { ...source, ...options } }), f)
+
+export const ControlAudioClip: Command.Factory<{ readonly handle: number; readonly control: unknown }, Outcome<AudioClipStatus>> =
+  Command.make(
+    "RuneContent.controlAudioClip",
+    { args: { handle: Schema.Number, control: Schema.Unknown } },
+    ({ control, handle }) => call<AudioClipStatus>("audioControl", undefined, { ...(control as object), handle })
+  )
+
+/** Plays, pauses, stops, moves or loops a clip, and sets its volume; answers the status after. */
+export const controlAudioClip = <Msg>(handle: number, control: AudioClipControl, f: (status: Outcome<AudioClipStatus>) => Msg) =>
+  Command.map(ControlAudioClip.make({ handle, control }), f)
 
 const toFloats = (bytes: Uint8Array): Float32Array => {
   const out = new Float32Array(Math.floor(bytes.byteLength / 4))

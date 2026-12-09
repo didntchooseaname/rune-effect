@@ -145,6 +145,59 @@ describe("content vocabulary", () => {
       expect(t.text("seek")).toBe("seeked:false")
       expect(t.ops.some(([op]) => op === "content")).toBe(false)
     }).pipe(Effect.scoped))
+
+  it.effect("media Commands float a video, probe a file and open a clip", () =>
+    Effect.gen(function*() {
+      const MediaMsg = UiSchema.TaggedEnum({ Float: {}, Probe: {}, Clip: {}, Got: { text: Schema.String } })
+      const outcome = <A>(o: RuneContent.Outcome<A>, f: (a: A) => string) =>
+        MediaMsg.Got({ text: o._tag === "Done" ? f(o.value) : `failed:${o.message}` })
+      const Media = Rune.component({ name: "Media", model: Schema.Array(Schema.String), message: MediaMsg }).make({
+        init: () => [],
+        update: {
+          Float: ($) => $.run(RuneContent.pictureInPicture(video, true, (o) => outcome(o, (on) => `pip:${on}`))),
+          Probe: ($) =>
+            $.run(RuneContent.probeMedia("clip.mp4", (o) => outcome(o, (i) => `probe:${i.width}x${i.height}:${i.duration}`))),
+          Clip: ($) =>
+            $.run(
+              RuneContent.openAudioClip(
+                { bytes: new Uint8Array(4), extension: "wav" },
+                { loop: true, silent: true },
+                (o) => outcome(o, (s) => `clip:${s.handle}:${s.duration}`)
+              )
+            ),
+          Got: ($, { text }) => [...$.model, text]
+        },
+        view: (h, log) =>
+          h.col.children(
+            h.video.style({ id: "clip", src: "clip.mp4" }).ref(video),
+            h.row.style({ id: "float" }).on("press", MediaMsg.Float()).children(h.text("Float")),
+            h.row.style({ id: "probe" }).on("press", MediaMsg.Probe()).children(h.text("Probe")),
+            h.row.style({ id: "play" }).on("press", MediaMsg.Clip()).children(h.text("Play")),
+            h.text.style({ id: "log" }).children(log.join(" "))
+          )
+      })
+      const t = yield* RuneTest.mount(Media, {})
+      t.answerContent((op) => {
+        switch (op) {
+          case "pictureInPicture":
+            return true
+          case "probeMedia":
+            return { width: 640, height: 360, duration: 4, sound: true, wideGamut: false }
+          case "audioClipOpen":
+            return { handle: 1, sampleRate: 48000, channels: 2, duration: 2.5 }
+          default:
+            return undefined
+        }
+      })
+      for (const id of ["float", "probe", "play"]) yield* t.press(id)
+      expect(t.text("log")).toBe("pip:true probe:640x360:4 clip:1:2.5")
+      const calls = t.ops.filter(([op]) => op === "content").map(([, name, node, args]) => [name, node, args])
+      expect(calls).toEqual([
+        ["pictureInPicture", t.find("clip"), { on: true }],
+        ["probeMedia", -1, { src: "clip.mp4" }],
+        ["audioClipOpen", -1, { bytes: new Uint8Array(4), extension: "wav", loop: true, silent: true }]
+      ])
+    }).pipe(Effect.scoped))
 })
 
 describe("content on the web transport", () => {
