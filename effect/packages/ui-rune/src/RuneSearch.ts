@@ -33,15 +33,22 @@ export class Remove extends Command.Service<Remove>()("RuneSearch.remove", {
   error: ServiceError
 }) {}
 
+export class ReplaceDomain extends Command.Service<ReplaceDomain>()("RuneSearch.replaceDomain", {
+  args: { domain: Schema.String, items: Schema.Unknown },
+  error: ServiceError
+}) {}
+
 declare module "effect/ui/Command" {
   interface FrameworkServices {
     readonly RuneSearchIndex: Index
     readonly RuneSearchRemove: Remove
+    readonly RuneSearchReplaceDomain: ReplaceDomain
   }
 }
 
 register(Index, "searchIndex")
 register(Remove, "searchRemove")
+register(ReplaceDomain, "searchReplace")
 
 /** Adds `items` to the system's search index, or updates them. macOS only: `Unsupported` elsewhere. */
 export const index = <B = Component.Noop, C = Component.Noop>(items: ReadonlyArray<Item>, handlers?: Handlers<void, B, C>) =>
@@ -55,6 +62,16 @@ export const removeDomain = <B = Component.Noop, C = Component.Noop>(domain: str
 
 export const removeAll = <B = Component.Noop, C = Component.Noop>(handlers?: Handlers<void, B, C>) =>
   Remove.make({}).pipe(Command.match(handle(handlers)))
+
+/**
+ * Makes `items` the whole of `domain` in the index: what it held goes first, and the answer comes
+ * once the index has the new ones. Items without a domain of their own join `domain`.
+ */
+export const replaceDomain = <B = Component.Noop, C = Component.Noop>(
+  domain: string,
+  items: ReadonlyArray<Item>,
+  handlers?: Handlers<void, B, C>
+) => ReplaceDomain.make({ domain, items }).pipe(Command.match(handle(handlers)))
 
 /** The person opened an item from the system's search: its `id`. */
 export const onOpen = <Msg>(handler: View.Handler<Msg, { readonly id: string }>): Subscription.Subscription<Msg> =>

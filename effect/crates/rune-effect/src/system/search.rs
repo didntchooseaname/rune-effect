@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use rune::{SpotlightError, SpotlightItem};
 use rune_effect_js::Data;
 
-use super::{Failure, bytes, number, strings, text};
+use super::{Failure, Inbox, bytes, number, strings, text};
 
 /// `{ id, title, domain, description, keywords, contentType, thumbnail, thumbnailUrl, expires }`,
 /// `thumbnail` as PNG bytes and `expires` in milliseconds since 1970.
@@ -47,4 +48,16 @@ pub(crate) fn remove(spec: &Data) -> Result<(), Failure> {
         None => rune::spotlight_delete_all(),
     };
     removed.map_err(failure)
+}
+
+/// Replaces `domain`'s items with `items`, answering `token` once the index has them.
+pub(crate) fn replace(domain: &str, items: &[Data], token: u32, inbox: &Arc<Inbox>) {
+    let items: Vec<SpotlightItem> = items.iter().map(item).collect();
+    let answer = inbox.clone();
+    let sent = rune::spotlight_replace_domain_then(domain, &items, move |done| {
+        answer.reply(token, done.map(|()| Data::Nil).map_err(failure));
+    });
+    if let Err(e) = sent {
+        inbox.reply(token, Err(failure(e)));
+    }
 }

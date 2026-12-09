@@ -12,6 +12,8 @@ mod rich_text;
 
 #[cfg(feature = "kit")]
 mod chart;
+#[cfg(feature = "media")]
+mod clip;
 #[cfg(feature = "code")]
 mod code;
 #[cfg(feature = "code")]

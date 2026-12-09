@@ -15,7 +15,7 @@ fn items(args: &Data) -> &[Data] {
     }
 }
 
-fn shortcut(item: &Data) -> Option<Shortcut> {
+pub(crate) fn shortcut(item: &Data) -> Option<Shortcut> {
     text(item, "shortcut")?.parse().ok()
 }
 

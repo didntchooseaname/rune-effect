@@ -574,6 +574,16 @@ export const calls = {
   fieldMenuResolve: 47,
   windowAttention: 48,
   relaunch: 49,
+  windowZoom: 50,
+  windowTabs: 51,
+  windowPointer: 52,
+  pickPhotos: 53,
+  userPresence: 54,
+  remoteNotifications: 55,
+  remoteNotificationDone: 56,
+  searchReplace: 57,
+  diagnostics: 58,
+  trayHost: 59,
 } as const
 
 /** Props sent as live values. */

@@ -41,6 +41,10 @@ pub trait Native {
     /// Shows the tray item `id`, or updates it.
     fn tray(&self, id: &str, spec: &Data, inbox: &Arc<Inbox>) -> Result<(), Failure>;
     fn tray_remove(&self, id: &str);
+    /// Whether a tray host shows the item `id` now: `Nil` while the system hasn't said.
+    fn tray_host(&self, _id: &str) -> Result<Data, Failure> {
+        Err(Failure::Unsupported("this platform has no tray".into()))
+    }
     fn notify(&self, spec: &Data) -> Result<(), Failure>;
     fn notify_remove(&self, ids: &[String]);
     /// Answers `token` through `inbox` with `allowed`, `provisional`, `undetermined`, `denied`
@@ -82,33 +86,58 @@ pub trait Native {
     fn search_remove(&self, _spec: &Data) -> Result<(), Failure> {
         Err(Failure::Unsupported("no search index".into()))
     }
+    /// Replaces a domain's items in the search index, answering `token` once the index has them.
+    fn search_replace(&self, _domain: &str, _items: &[Data], token: u32, inbox: &Arc<Inbox>) {
+        inbox.reply(token, Err(Failure::Unsupported("no search index".into())));
+    }
 }
 
 #[derive(Default)]
 pub struct RuneNative {
-    trays: RefCell<HashMap<String, Tray>>,
+    /// Each tray item, and whether a primary click opens its menu.
+    trays: RefCell<HashMap<String, (Tray, bool)>>,
     shortcuts: super::shortcuts::Shared,
     settings: RefCell<HashMap<String, rune::DesktopSettingWatch>>,
 }
 
 static CLICKS: Mutex<Option<Weak<Inbox>>> = Mutex::new(None);
 
-fn tray_items(spec: &Data) -> Vec<TrayItem> {
-    let Some(Data::List(items)) = spec.get("menu") else { return Vec::new() };
-    items
-        .iter()
-        .map(|item| {
-            if flag(item, "separator") == Some(true) {
-                return TrayItem::Separator;
-            }
-            let (id, label) = (text(item, "id").unwrap_or_default(), text(item, "label").unwrap_or_default());
-            let enabled = flag(item, "enabled").unwrap_or(true);
-            match flag(item, "checked") {
-                Some(checked) => TrayItem::check(id, label, checked).enabled(enabled),
-                None => TrayItem::action(id, label).enabled(enabled),
-            }
-        })
-        .collect()
+fn tray_items(list: &[Data]) -> Vec<TrayItem> {
+    list.iter().map(tray_item).collect()
+}
+
+/// `{ id, label, enabled, checked, shortcut }`, `{ separator: true }` or `{ label, items }`.
+fn tray_item(item: &Data) -> TrayItem {
+    if flag(item, "separator") == Some(true) {
+        return TrayItem::Separator;
+    }
+    let label = text(item, "label").unwrap_or_default();
+    let enabled = flag(item, "enabled").unwrap_or(true);
+    if let Some(Data::List(children)) = item.get("items") {
+        return TrayItem::submenu(label, tray_items(children)).enabled(enabled);
+    }
+    // Every item says whether it is checked; only a checked one shows as a check item.
+    let entry = match flag(item, "checked") {
+        Some(true) => TrayItem::check(text(item, "id").unwrap_or_default(), label, true),
+        _ => TrayItem::action(text(item, "id").unwrap_or_default(), label),
+    }
+    .enabled(enabled);
+    match super::menus::shortcut(item) {
+        Some(s) => entry.key_equivalent(s),
+        None => entry,
+    }
+}
+
+/// What the app hears of a tray item's event.
+pub(crate) fn tray_event(key: &str, event: TrayEvent) -> Option<Data> {
+    let tray = ("tray", Data::str(key));
+    Some(match event {
+        TrayEvent::Menu(item) => Data::map([tray, ("type", Data::str("menu")), ("item", Data::str(&item))]),
+        TrayEvent::Activate { .. } => Data::map([tray, ("type", Data::str("activate"))]),
+        TrayEvent::MenuOpened => Data::map([tray, ("type", Data::str("menuopened"))]),
+        TrayEvent::HostChanged(shown) => Data::map([tray, ("type", Data::str("host")), ("shown", Data::Bool(shown))]),
+        _ => return None,
+    })
 }
 
 /// A plain disc, for a tray item the app gave no icon.
@@ -184,30 +213,42 @@ impl Native for RuneNative {
     fn tray(&self, id: &str, spec: &Data, inbox: &Arc<Inbox>) -> Result<(), Failure> {
         let title = text(spec, "title").unwrap_or_default();
         let tooltip = text(spec, "tooltip").unwrap_or(title);
-        if let Some(tray) = self.trays.borrow().get(id) {
-            tray.set_menu(tray_items(spec));
+        let label = text(spec, "accessibilityLabel").unwrap_or_default();
+        let on_primary = flag(spec, "menuOnPrimaryClick").unwrap_or(false);
+        let menu = tray_items(super::list(spec, "menu"));
+        // The primary click's menu is fixed when the item is made: a change makes it again.
+        let kept = self.trays.borrow_mut().remove(id).filter(|(_, primary)| *primary == on_primary);
+        if let Some((tray, primary)) = kept {
+            tray.set_menu(menu);
             tray.set_tooltip(tooltip);
             tray.set_title(title);
-            return tray.set_icon(icon(spec)?).map_err(tray_failure);
+            tray.set_accessibility_label(label);
+            let icon = icon(spec).and_then(|i| tray.set_icon(i).map_err(tray_failure));
+            self.trays.borrow_mut().insert(id.to_owned(), (tray, primary));
+            return icon;
         }
-        let spec = TraySpec::new(id, title, icon(spec)?).tooltip(tooltip).menu(tray_items(spec));
+        let spec = TraySpec::new(id, title, icon(spec)?).tooltip(tooltip).menu(menu).menu_on_primary_click(on_primary);
         let (inbox, key) = (Arc::downgrade(inbox), id.to_owned());
         let tray = Tray::new(spec, move |event| {
             let Some(inbox) = inbox.upgrade() else { return };
-            let tray = ("tray", Data::str(&key));
-            match event {
-                TrayEvent::Menu(item) => inbox.event("tray", Data::map([tray, ("type", Data::str("menu")), ("item", Data::str(&item))])),
-                TrayEvent::Activate { .. } => inbox.event("tray", Data::map([tray, ("type", Data::str("activate"))])),
-                _ => {}
+            if let Some(payload) = tray_event(&key, event) {
+                inbox.event("tray", payload);
             }
         })
         .map_err(tray_failure)?;
-        self.trays.borrow_mut().insert(id.to_owned(), tray);
+        tray.set_accessibility_label(label);
+        self.trays.borrow_mut().insert(id.to_owned(), (tray, on_primary));
         Ok(())
     }
 
     fn tray_remove(&self, id: &str) {
         self.trays.borrow_mut().remove(id);
+    }
+
+    fn tray_host(&self, id: &str) -> Result<Data, Failure> {
+        let trays = self.trays.borrow();
+        let (tray, _) = trays.get(id).ok_or_else(|| Failure::Failed(format!("no tray item `{id}`")))?;
+        Ok(tray.host_shown().map_or(Data::Nil, Data::Bool))
     }
 
     fn notify(&self, spec: &Data) -> Result<(), Failure> {
@@ -231,7 +272,7 @@ impl Native for RuneNative {
         }
         if rune_notify::post(&n) {
             Ok(())
-        } else if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux")) {
+        } else if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")) {
             Err(Failure::Failed("the system did not show the notification".into()))
         } else {
             Err(Failure::Unsupported("this platform has no notifications".into()))
@@ -351,6 +392,10 @@ impl Native for RuneNative {
 
     fn search_remove(&self, spec: &Data) -> Result<(), Failure> {
         super::search::remove(spec)
+    }
+
+    fn search_replace(&self, domain: &str, items: &[Data], token: u32, inbox: &Arc<Inbox>) {
+        super::search::replace(domain, items, token, inbox);
     }
 }
 
