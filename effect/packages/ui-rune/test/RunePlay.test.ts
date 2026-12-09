@@ -278,3 +278,82 @@ layer(TestHost.layer(), { buildPerTest: true })("RunePlay with a modal that take
       yield* play.expect(RuneLocator.label("Name")).toBeFocused()
     }))
 })
+
+const SignupMessage = UiSchema.TaggedEnum({
+  ChangedEmail: { value: Schema.String },
+  PressedSend: {},
+  Reported: { invalid: Schema.Array(Schema.String) },
+  PressedLock: {}
+})
+
+const signup = Rune.ref("signup")
+
+const Signup = Rune.component({
+  name: "Signup",
+  model: Schema.Struct({ email: Schema.String, locked: Schema.Boolean, status: Schema.String }),
+  message: SignupMessage
+}).make({
+  init: () => ({ email: "", locked: false, status: "" }),
+  update: {
+    ChangedEmail: ($, { value }) => $.evolve({ email: value }),
+    PressedSend: ($) =>
+      $.run(RuneCommand.reportValidity(signup, ({ invalid }) =>
+        SignupMessage.Reported({ invalid: invalid.map((i) => `${i.id}: ${i.message}`) }))),
+    Reported: ($, { invalid }) => $.evolve({ status: invalid.length === 0 ? "sent" : invalid.join(" | ") }),
+    PressedLock: ($) => $.evolve({ locked: (locked) => !locked })
+  },
+  view: (h, model) =>
+    h.col.children(
+      h.col.style({ id: "signup", role: "form" }).ref(signup).children(
+        h.input.style({ id: "email", label: "Email", name: "email", required: true, disabled: model.locked })
+          .value(model.email)
+          .on("input", ({ value }) => SignupMessage.ChangedEmail({ value })),
+        h.row.style({ id: "terms", role: "checkbox", label: "Terms", checked: false, required: true, focusable: true }),
+        h.input.style({ id: "code", label: "Code", validationMessage: model.email === "" ? "" : "Enter the code we sent." })
+      ),
+      h.input.style({ id: "outside", required: true, form: "signup" }).value("kept"),
+      h.row.style({ id: "send" }).on("press", SignupMessage.PressedSend()).children(h.text("Send")),
+      h.row.style({ id: "lock" }).on("press", SignupMessage.PressedLock()).children(h.text("Lock")),
+      h.text.style({ id: "status", role: "status" }).children(model.status)
+    )
+})
+
+const email = RuneLocator.label("Email")
+
+layer(TestHost.layer(), { buildPerTest: true })("RunePlay with a form", (it) => {
+  it.effect("reports the controls that fail their constraints and focuses the first", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Signup, {})
+      yield* play.click("Send")
+      yield* play.expect(status).toHaveText(
+        "email: Please fill out this field. | terms: Please check this box if you want to proceed."
+      )
+      yield* play.expect(email).toBeFocused()
+      yield* play.type(email, "ada@example.com")
+      yield* play.click("Send")
+      yield* play.expect(status).toHaveText(
+        "terms: Please check this box if you want to proceed. | code: Enter the code we sent."
+      )
+      yield* play.expect(RuneLocator.id("terms")).toBeFocused()
+      yield* play.expect(RuneLocator.id("code")).toHaveProp("validationMessage", "Enter the code we sent.")
+      assert.deepStrictEqual(play.calls.filter(([name]) => name === "act"), [["act", "email", "focus"], [
+        "act",
+        "terms",
+        "focus"
+      ]])
+    }))
+
+  it.effect("tells an enabled control from a disabled one", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Signup, {})
+      yield* play.expect(email).toBeEnabled()
+      yield* play.expect(email).toBeDisabled(false)
+      yield* play.click("Lock")
+      yield* play.expect(email).toBeDisabled()
+      const enabled = yield* Effect.exit(play.expect(email).toBeEnabled())
+      assert.isTrue(enabled._tag === "Failure")
+      // A disabled control is left out of the check.
+      yield* play.click("Send")
+      yield* play.expect(status).toHaveText("terms: Please check this box if you want to proceed.")
+    }))
+})

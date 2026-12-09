@@ -31,7 +31,7 @@ import * as Locator from "effect/ui/testing/Locator"
 import * as Play from "effect/ui/testing/Play"
 import * as TestHost from "effect/ui/testing/TestHost"
 import type * as View from "effect/ui/View"
-import { formEntries, type FormTree } from "../internal/formData.ts"
+import { formEntries, formInvalid, type FormTree } from "../internal/formData.ts"
 import { observe } from "../internal/heard.ts"
 import type { CallName } from "../internal/protocol.ts"
 import { provideServices } from "../internal/services.ts"
@@ -332,6 +332,8 @@ const hostOf = ({ focus, recorder }: Run): Context.Service.Shape<typeof Rune.Hos
     scrollTo: (node, x, y, smooth) => call("scrollTo", id(node), x, y, smooth),
     scrollToItem: (node, index, align, smooth) => call("scrollToItem", id(node), index, align, smooth),
     formData: (node) => formEntries(testTree, node as unknown as TestHost.TestElement),
+    formInvalid: (node, marked) =>
+      formInvalid(testTree, node as unknown as TestHost.TestElement, marked) as unknown as ReadonlyArray<Rune.FormInvalid>,
     act: (node, act) => {
       call("act", id(node), act._tag)
       if (act._tag === "focus" || act._tag === "focusWhenShown") focus.focus(node as unknown as TestHost.TestElement)

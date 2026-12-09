@@ -7,7 +7,7 @@ import * as Renderer from "effect/ui/Renderer"
 import type * as View from "effect/ui/View"
 import { RuneNode } from "./internal/node.ts"
 import { answer, calls, events as eventIds, liveProps, props as propIds, tags as tagIds } from "./internal/protocol.ts"
-import { formEntries, formProps, type FormTree } from "./internal/formData.ts"
+import { formEntries, formInvalid, formProps, type FormTree, localProps } from "./internal/formData.ts"
 import { type Fanout, type Session, sessionOf } from "./internal/session.ts"
 import { provideServices } from "./internal/services.ts"
 import { installed, type Transport } from "./internal/transport.ts"
@@ -73,6 +73,7 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
       if (value === undefined) delete n.fields?.[name]
       else (n.fields ??= {})[name] = value
     }
+    if (localProps.has(name)) return
     const id = (propIds as Record<string, number>)[name]
     if (id === undefined) transport.propNamed(n.id, name, value)
     else if (liveProps.has(id)) transport.live(n.id, id, value)
@@ -199,6 +200,7 @@ const makeContext = (transport: Transport, window?: { readonly key: string; read
       scrollTo: (node, x, y, smooth) => transport.scrollTo(node.id, x, y, smooth),
       scrollToItem: (node, index, align, smooth) => transport.scrollToItem(node.id, index, align, smooth),
       formData: (node) => formEntries(runeTree, node),
+      formInvalid: (node, marked) => formInvalid(runeTree, node, marked),
       act: (node, act) =>
         transport.act(
           node.id,

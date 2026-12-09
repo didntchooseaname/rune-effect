@@ -142,6 +142,67 @@ export const FormData: Command.Factory<{ readonly ref: Renderer.Ref<any> }, Read
 export const formData = <Msg>(ref: Renderer.Ref<any>, f: (entries: ReadonlyArray<readonly [string, string]>) => Msg) =>
   Command.map(FormData.make({ ref }), f)
 
+/** A control a form check refused: its `id` and `name` when it has them, and why. */
+export interface FormInvalid {
+  readonly id?: string | undefined
+  readonly name?: string | undefined
+  readonly message: string
+}
+
+/** What `reportValidity` answers: the entries the form would submit and the controls it refuses. */
+export interface FormReport {
+  readonly entries: ReadonlyArray<readonly [string, string]>
+  readonly invalid: ReadonlyArray<FormInvalid>
+}
+
+const focusFirst = (host: HostShape, invalid: ReadonlyArray<Rune.FormInvalid>) => {
+  const target = invalid.find((i) => i.target !== undefined)?.target
+  if (target !== undefined) host.act(target, { _tag: "focus", ring: true })
+}
+
+const describe = ({ id, message, name }: Rune.FormInvalid): FormInvalid => ({
+  ...(id === undefined ? {} : { id }),
+  ...(name === undefined ? {} : { name }),
+  message
+})
+
+/**
+ * Checks the form `ref` names as a submit does, as the DOM's `reportValidity`: answers the
+ * entries it would submit and the controls that fail their constraints, in tree order (see
+ * `Rune.Host.formInvalid`), and moves focus, with its ring, to the first of those or to the Tab
+ * stop inside it. Nothing is refused while the form isn't drawn.
+ */
+export const ReportValidity: Command.Factory<{ readonly ref: Renderer.Ref<any> }, FormReport> = Command.make(
+  "RuneCommand.reportValidity",
+  { args: { ref: Renderer.Ref } },
+  ({ ref }) =>
+    Effect.map(
+      withNode(ref, (host, node): FormReport => {
+        const invalid = host.formInvalid(node, false)
+        focusFirst(host, invalid)
+        return { entries: host.formData(node), invalid: invalid.map(describe) }
+      }),
+      Option.getOrElse((): FormReport => ({ entries: [], invalid: [] }))
+    )
+)
+
+export const reportValidity = <Msg>(ref: Renderer.Ref<any>, f: (report: FormReport) => Msg) =>
+  Command.map(ReportValidity.make({ ref }), f)
+
+/**
+ * Focuses, with its ring, the first element of the form `ref` names that is marked `invalid`, in
+ * tree order, inside the form or naming it with `form`. One that can't take focus itself, such
+ * as a radio group, passes it to its checked radio or its first Tab stop; one with nowhere to
+ * take it is skipped. With none, focus stays where it was.
+ */
+export const FocusInvalid: Command.Factory<{ readonly ref: Renderer.Ref<any> }, Component.Noop> = Command.make(
+  "RuneCommand.focusInvalid",
+  { args: { ref: Renderer.Ref } },
+  ({ ref }) => Effect.as(withNode(ref, (host, node) => focusFirst(host, host.formInvalid(node, true))), Component.noop)
+)
+
+export const focusInvalid = (ref: Renderer.Ref<any>) => FocusInvalid.make({ ref })
+
 export const focus = <Msg>(ref: Renderer.Ref<any>, f: (result: Found) => Msg) => Command.map(Focus.make({ ref }), f)
 
 export const blur = () => Blur.make({})
