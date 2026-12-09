@@ -35,11 +35,16 @@ export const contentVoidTags = [
   "rollingText",
   "colorPicker",
   "imagePreview",
-  "thumbnail"
+  "thumbnail",
+  "skeleton",
+  "descriptionList"
 ] as const
 
-/** Content elements that lay out their children: zoomed, in a card, split in two, or previewed. */
-export const contentLayoutTags = ["zoomPan", "card", "splitPane", "previewFrame"] as const
+/**
+ * Content elements that lay out their children: zoomed, in a card, split in two, previewed, or
+ * under a callout's title.
+ */
+export const contentLayoutTags = ["zoomPan", "card", "splitPane", "previewFrame", "callout"] as const
 
 export type ContentVoidTag = typeof contentVoidTags[number]
 export type ContentLayoutTag = typeof contentLayoutTags[number]
@@ -70,7 +75,36 @@ export interface MarkdownStyle extends Style {
     | undefined
   /** Ranges of the source (UTF-16 code units, as `findMarkdown` answers) marked after `highlightText`'s. */
   readonly highlights?: ReadonlyArray<Highlight & { readonly current?: boolean | undefined }> | undefined
+  /** How the source parses; `findMarkdown` takes the same options to find what it draws. */
+  readonly dialect?: MarkdownDialect | undefined
+  /**
+   * The link destinations that draw as links, by prefix (such as `["https:", "mailto:"]`); the
+   * others draw their label as plain text. Every destination is a link without it.
+   */
+  readonly linkTargets?: ReadonlyArray<string> | undefined
+  /** Links found in the text outside code, links and math; a press sends `link` with the target. */
+  readonly textLinks?: ReadonlyArray<TextLinkPattern> | undefined
 }
+
+export interface MarkdownDialect {
+  /** Bare `https://`, `http://` and `www.` URLs are links (on by default). */
+  readonly autolink?: boolean | undefined
+  /** A single line break in a paragraph breaks the line. */
+  readonly hardBreaks?: boolean | undefined
+  /** Raw HTML draws as text instead of being dropped. */
+  readonly htmlAsText?: boolean | undefined
+  /** Inline `$...$` math may be followed by letters, as in `$n$th`. */
+  readonly mathAllowSuffix?: boolean | undefined
+}
+
+export type TextLinkPattern =
+  /** Every occurrence of `text` links to `target`, drawn as `label` when given. */
+  | { readonly text: string; readonly target: string; readonly label?: string | undefined }
+  /**
+   * `prefix` at the start of a word links the word after it to `target` followed by that word:
+   * `{ prefix: "#", target: "issue:" }` links `#42` to `issue:42`.
+   */
+  | { readonly prefix: string; readonly target: string }
 
 export interface ImagePreviewStyle extends Style {
   /** A URL, a file path or the encoded bytes. */
@@ -108,6 +142,37 @@ export interface CodeStyle extends Style {
   readonly softWrap?: boolean | undefined
 }
 
+/** A range of a text in UTF-16 code units, marked in the kit's find colours unless it says. */
+export interface MarkRange extends Highlight {
+  /** Drawn as the current match. */
+  readonly current?: boolean | undefined
+}
+
+/** Every match of a search: ignoring ASCII case, exactly, or as a person expects. */
+export type MarkText =
+  | string
+  | {
+    readonly text: string
+    /** The match drawn as the current one, from 0. */
+    readonly current?: number | undefined
+    readonly case?: "insensitive" | "sensitive" | "folded" | undefined
+    readonly color?: Color | undefined
+    readonly fg?: Color | undefined
+    readonly radius?: number | undefined
+  }
+
+export interface CodeViewStyle extends Omit<CodeStyle, "softWrap"> {
+  /** Wraps long lines; `anywhere` also breaks long words. */
+  readonly softWrap?: boolean | "anywhere" | undefined
+  /** The number of the first line (1 by default). */
+  readonly firstLine?: number | undefined
+  /** Marks the line with this number across the gutter and the code. */
+  readonly activeLine?: number | undefined
+  readonly highlightText?: MarkText | undefined
+  /** Ranges of the source, marked after `highlightText`'s. */
+  readonly highlights?: ReadonlyArray<MarkRange> | undefined
+}
+
 export interface CodeEditorStyle extends CodeStyle {
   readonly value?: string | undefined
   /** `[anchor, focus]` in string indices; set it to move the caret or select. */
@@ -132,6 +197,47 @@ export interface DiffStyle extends Style {
   readonly language?: string | undefined
   /** Old and new side by side, instead of one column. */
   readonly split?: boolean | undefined
+  /** Wraps long lines instead of scrolling sideways. */
+  readonly softWrap?: boolean | undefined
+  /** Every match on the changed files' lines, in their order. */
+  readonly highlightText?: MarkText | undefined
+  /** Ranges of lines: `start` and `end` index the line's text, `file` (0 by default) the files. */
+  readonly highlights?:
+    | ReadonlyArray<MarkRange & { readonly file?: number | undefined; readonly side: "old" | "new"; readonly line: number }>
+    | undefined
+  /** The diff's colours over the kit's. */
+  readonly diffColors?: DiffColors | undefined
+}
+
+export interface DiffColors {
+  /** The viewport, unchanged lines and their gutters. */
+  readonly bg?: Color | undefined
+  readonly text?: Color | undefined
+  readonly muted?: Color | undefined
+  readonly faint?: Color | undefined
+  readonly border?: Color | undefined
+  /** File headers. */
+  readonly header?: Color | undefined
+  readonly hover?: Color | undefined
+  /** Added lines' wash, gutter and changed words: all three, or none. */
+  readonly added?: { readonly line: Color; readonly gutter: Color; readonly word: Color } | undefined
+  readonly addedBar?: Color | undefined
+  readonly addedNumber?: Color | undefined
+  readonly addedCount?: Color | undefined
+  readonly removed?: { readonly line: Color; readonly gutter: Color; readonly word: Color } | undefined
+  readonly removedBar?: Color | undefined
+  readonly removedNumber?: Color | undefined
+  readonly removedCount?: Color | undefined
+  /** Folded unchanged ranges, as a summary row and as a line of buttons. */
+  readonly gap?: Color | undefined
+  readonly separator?: Color | undefined
+  /** The empty half across from a one-sided line, side by side. */
+  readonly empty?: Color | undefined
+  readonly selected?: { readonly line: Color; readonly gutter: Color } | undefined
+  /** Selected code text. */
+  readonly selection?: Color | undefined
+  /** The comment button. */
+  readonly accent?: { readonly bg: Color; readonly icon: Color } | undefined
 }
 
 export interface ChartStyle extends Style {
@@ -156,6 +262,11 @@ export interface LineSeries {
 export interface LineChartStyle extends ChartStyle {
   readonly labels?: ReadonlyArray<string> | undefined
   readonly series?: ReadonlyArray<LineSeries> | undefined
+  /**
+   * The most labels under the plot (they fit its width, up to 12, by default); 0 hides them. Every
+   * label still names its point on hover.
+   */
+  readonly maxLabels?: number | undefined
 }
 
 export interface TableColumn {
@@ -170,6 +281,8 @@ export interface TableColumn {
   readonly sortable?: boolean | undefined
   readonly mono?: boolean | undefined
   readonly muted?: boolean | undefined
+  /** Holds the disclosure chevrons of nested rows (the first column by default). */
+  readonly tree?: boolean | undefined
 }
 
 export interface TableRow {
@@ -177,6 +290,15 @@ export interface TableRow {
   readonly key: string
   /** One per column, in the columns' order. */
   readonly cells: ReadonlyArray<string>
+  /**
+   * How deep the row nests, from 0. With `depth` or `open` on any row the table is a tree grid:
+   * the app lists the rows it shows, in order, and a chevron or an arrow key sends `toggle`.
+   */
+  readonly depth?: number | undefined
+  /** Whether a branch row is open; leave it out for a leaf. */
+  readonly open?: boolean | undefined
+  /** The row's height in points, known before it is drawn (the table's row height by default). */
+  readonly height?: number | undefined
 }
 
 export type SortDirection = "ascending" | "descending"
@@ -245,7 +367,49 @@ export interface VideoStyle extends MediaStyle {
 
 export interface BadgeStyle extends Style {
   readonly text?: string | undefined
-  readonly variant?: "neutral" | "accent" | "subtle" | undefined
+  readonly variant?: "neutral" | "accent" | "subtle" | "warning" | "danger" | "success" | undefined
+  /** The label in the monospace face, for codes, versions and counts. */
+  readonly mono?: boolean | undefined
+  /** An icon before the label, in its colour: SVG markup, or the inner elements of a 24 point square. */
+  readonly icon?: string | undefined
+}
+
+export interface SpinnerStyle extends Style {
+  readonly color?: Color | undefined
+}
+
+export interface LoaderStyle extends SpinnerStyle {
+  /** `false` holds the arc still. */
+  readonly playing?: boolean | undefined
+  /** Frames a second it draws at (the display's rate by default). */
+  readonly fps?: number | undefined
+  /** Seconds a turn takes (0.9 by default). */
+  readonly period?: number | undefined
+}
+
+/** A loading placeholder that pulses with every other one. `w` and `h` size it, `radius` rounds it. */
+export interface SkeletonStyle extends SpinnerStyle {
+  /** A stack of this many text lines, the last one shorter. */
+  readonly lines?: number | undefined
+}
+
+export interface CalloutStyle extends Style {
+  readonly title?: string | undefined
+  readonly description?: string | undefined
+  readonly variant?: "info" | "warning" | "danger" | "success" | "neutral" | undefined
+  /** Its icon instead of the variant's: SVG markup, or `false` for none. */
+  readonly icon?: string | false | undefined
+}
+
+export interface DescriptionItem {
+  readonly label: string
+  readonly value: string
+  /** The value in the monospace face. */
+  readonly mono?: boolean | undefined
+}
+
+export interface DescriptionListStyle extends Style {
+  readonly items?: ReadonlyArray<DescriptionItem> | undefined
 }
 
 export interface KeybindStyle extends Style {
@@ -277,11 +441,22 @@ export interface ColorPickerStyle extends Style {
 export interface SplitPaneStyle extends Style {
   /** The first child's share, from 0 to 1. */
   readonly ratio?: number | undefined
+  /** The least each child takes, in points. */
+  readonly minSizes?: readonly [first: number, second: number] | undefined
+  /** `changes` holds the minimums only on drags and keys, drawing `ratio` as it is. */
+  readonly minApplies?: "layout" | "changes" | undefined
+  /**
+   * Below this span the second child floats over the first, as a drawer at the end; a press
+   * beside it or Escape sends `dismiss`.
+   */
+  readonly overlayBelow?: number | undefined
+  /** The backdrop behind the floating child. */
+  readonly overlayScrim?: Color | undefined
 }
 
 export interface ContentStyleMap {
   readonly markdown: MarkdownStyle
-  readonly code: CodeStyle
+  readonly code: CodeViewStyle
   readonly codeEditor: CodeEditorStyle
   readonly diff: DiffStyle
   readonly mermaid: SourceStyle
@@ -298,8 +473,8 @@ export interface ContentStyleMap {
   readonly audio: MediaStyle
   readonly badge: BadgeStyle
   readonly keybind: KeybindStyle
-  readonly spinner: Style
-  readonly loader: Style
+  readonly spinner: SpinnerStyle
+  readonly loader: LoaderStyle
   readonly progressCircle: ProgressCircleStyle
   readonly rollingText: RollingTextStyle
   readonly card: CardStyle
@@ -308,6 +483,9 @@ export interface ContentStyleMap {
   readonly imagePreview: ImagePreviewStyle
   readonly previewFrame: PreviewFrameStyle
   readonly thumbnail: ThumbnailStyle
+  readonly skeleton: SkeletonStyle
+  readonly callout: CalloutStyle
+  readonly descriptionList: DescriptionListStyle
 }
 
 /** A link was pressed. It opens unless the handler prevents its default. */
@@ -372,6 +550,22 @@ export interface LineRangePayload {
   readonly file?: number | undefined
   readonly start?: LineRef | undefined
   readonly end?: LineRef | undefined
+}
+
+/** A file of a diff was opened or folded from its header. */
+export interface FileTogglePayload {
+  readonly file: number
+  readonly open: boolean
+}
+
+/** A split pane's floating child was dismissed: a press beside it or Escape. */
+export interface OverlayDismissPayload {
+  readonly reason: "overlay"
+}
+
+/** A callout's close button was pressed. */
+export interface CloseDismissPayload {
+  readonly reason: "close"
 }
 
 export interface SortPayload {
@@ -453,7 +647,7 @@ export interface ContentEvents {
     /** Ctrl or Command with Return. */
     readonly submit: ValuePayload
   }
-  readonly diff: { readonly select: LineRangePayload }
+  readonly diff: { readonly select: LineRangePayload; readonly toggle: FileTogglePayload }
   readonly mermaid: { readonly error: ErrorPayload }
   readonly math: MarkdownEvents
   readonly note: {}
@@ -464,6 +658,8 @@ export interface ContentEvents {
     readonly select: KeyedPayload
     /** A row was opened: double-click or Return. */
     readonly submit: ValuePayload
+    /** A nested branch row asked to open or close: its chevron, or an arrow key. */
+    readonly toggle: TreeTogglePayload
   }
   readonly tree: {
     readonly toggle: TreeTogglePayload
@@ -484,8 +680,11 @@ export interface ContentEvents {
   readonly rollingText: {}
   readonly card: {}
   readonly colorPicker: { readonly input: ValuePayload }
-  readonly splitPane: { readonly setvalue: SetValuePayload }
+  readonly splitPane: { readonly setvalue: SetValuePayload; readonly dismiss: OverlayDismissPayload }
   readonly imagePreview: { readonly load: LoadPayload; readonly dismiss: PreviewDismissPayload }
   readonly previewFrame: { readonly dismiss: PreviewDismissPayload; readonly zoom: ZoomPayload }
   readonly thumbnail: { readonly load: ThumbnailLoadPayload; readonly error: ErrorPayload }
+  readonly skeleton: {}
+  readonly callout: { readonly dismiss: CloseDismissPayload }
+  readonly descriptionList: {}
 }

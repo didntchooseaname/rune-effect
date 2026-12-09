@@ -1,34 +1,104 @@
 //! `code` (highlighted, selectable code) and `codeEditor` (rune-kit's `CodeEditor`, controlled:
 //! `value` and `selection` in, `input`, `select` and `submit` out).
 
-use rune::{El, Tx, col, row, text};
-use rune_kit::CodeEditor;
-use rune_kit::syntax::{SyntaxTheme, highlight};
+use rune::{El, TextHighlight, Tx};
+use rune_effect_js::Data;
+use rune_kit::{CodeEditor, CodeView};
 
-use super::props::{flag, flag_or, num, points, str, text as text_prop};
+use super::props::{byte_of, flag, flag_or, num, points, str, text as text_prop};
+use super::search::matches;
 use super::{Build, editor, emit, prevented};
-use crate::protocol::{Event, Prop};
 use crate::HostState;
+use crate::protocol::{Event, Prop};
+use crate::style::values::{color, field, field_num};
 
+/// `code`: rune-kit's read-only `CodeView`, without its card.
 pub(crate) fn view<S: HostState>(b: &Build<S>) -> El {
-    let (n, k) = (b.n, b.kit());
+    let n = b.n;
     let source = text_prop(n, Prop::Source).unwrap_or_default();
-    let language = str(n, Prop::Language);
-    let theme = SyntaxTheme::from_kit(k);
-    let spans = theme.spans(&highlight(language, &source), 0);
-    let font = k.ty.mono;
-    let lines = source.lines().count().max(1);
-    let mut code = text(source).font(font).color(k.c.text_base).spans(spans).selectable(true);
-    let wrap = flag(n, Prop::SoftWrap);
-    code = if wrap { code.wrap() } else { code.single_line() };
-    let mut body = row().items_start().gap(12.0);
-    if flag(n, Prop::LineNumbers) {
-        let numbers = (1..=lines).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
-        body = body.child(text(numbers).font(font).color(k.c.text_weak).align(rune::Align::End).a11y_hidden());
+    let numbers = flag(n, Prop::LineNumbers);
+    let first = num(n, Prop::FirstLine).filter(|l| *l >= 1.0).map_or(1, |l| l as usize);
+    let mut code = CodeView::new(&source)
+        .language_opt(str(n, Prop::Language).map(str::to_owned))
+        .line_numbers(numbers)
+        .first_line(first)
+        .width(points(n, Prop::W))
+        .plain()
+        .padding(0.0, 0.0);
+    let wrap = match n.prop(Prop::SoftWrap) {
+        Some(Data::Str(s)) if &**s == "anywhere" => {
+            code = code.wrap_anywhere(true);
+            true
+        }
+        Some(Data::Bool(true)) => {
+            code = code.wrap(true);
+            true
+        }
+        _ => false,
+    };
+    // Wrapped numbers measure the code's width under its label: one per element.
+    match str(n, Prop::Label) {
+        Some(l) => code = code.label(l.to_owned()),
+        None if wrap && numbers => code = code.label(b.key.clone()),
+        None => {}
     }
-    let body = body.child(code);
-    if wrap { col().child(body) } else { col().scroll_x().child(body) }
+    // The line shown as `activeLine`, counted as the numbers are.
+    if let Some(line) = num(n, Prop::ActiveLine).map(|l| l as usize).filter(|l| *l >= first) {
+        code = code.active_line(Some(line - first));
+    }
+    if let Some(h) = points(n, Prop::H) {
+        code = code.height(h);
+    }
+    if let Some(h) = points(n, Prop::MaxH) {
+        code = code.max_height(h);
+    }
+    let marks = highlights(b, &source);
+    if !marks.is_empty() {
+        code = code.text_highlights(marks);
+    }
+    code.build(b.kit())
 }
+
+/// `highlightText` (every match, the `current`th as the current one) and `highlights` (ranges in
+/// UTF-16 indices), in the kit's find colours unless they say.
+fn highlights<S>(b: &Build<S>, source: &str) -> Vec<TextHighlight> {
+    let find = b.kit().find_highlight_colors();
+    let paint = |mut h: TextHighlight, v: &Data| {
+        if let Some(c) = field(v, "color").and_then(|c| color(b.env, c)) {
+            h.bg = c;
+        }
+        if let Some(c) = field(v, "fg").and_then(|c| color(b.env, c)) {
+            h.fg = Some(c);
+        }
+        if let Some(r) = field_num(v, "radius") {
+            h.radius = r.max(0.0);
+        }
+        h
+    };
+    let mut out = Vec::new();
+    if let Some(v) = b.n.prop(Prop::HighlightText) {
+        let query = v.as_str().or_else(|| field(v, "text").and_then(Data::as_str)).unwrap_or("");
+        let current = field_num(v, "current").filter(|n| *n >= 0.0).map(|n| n as usize);
+        let case = field(v, "case").and_then(Data::as_str);
+        for (i, range) in matches(source, query, case).into_iter().take(MAX_MARKS).enumerate() {
+            out.push(paint(find.highlight(range, current == Some(i)), v));
+        }
+    }
+    if let Some(Data::List(l)) = b.n.prop(Prop::Highlights) {
+        for v in l.iter().take(MAX_MARKS) {
+            let (Some(start), Some(end)) = (field_num(v, "start"), field_num(v, "end")) else { continue };
+            let range = byte_of(source, start.max(0.0) as usize)..byte_of(source, end.max(0.0) as usize);
+            if range.start < range.end {
+                let current = field(v, "current").and_then(Data::as_bool) == Some(true);
+                out.push(paint(find.highlight(range, current), v));
+            }
+        }
+    }
+    out
+}
+
+/// The most marks a code view paints.
+const MAX_MARKS: usize = 4096;
 
 pub(crate) fn editor<S: HostState>(b: &Build<S>) -> El {
     let (ui, id, n) = (b.ui, b.id, b.n);

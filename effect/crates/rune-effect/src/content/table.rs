@@ -2,10 +2,11 @@
 //! the table's selection, sort arrow and column widths.
 
 use std::borrow::Cow;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use rune::{Align, El, Tx};
 use rune_effect_js::Data;
-use rune_kit::{Cell, SortDir, Table, TableColumn, TableState};
+use rune_kit::{Cell, SortDir, Table, TableColumn, TableRowNesting, TableState};
 
 use super::props::{data_text, flag, str};
 use super::{Build, Content, Entry, emit, needs_state};
@@ -17,11 +18,17 @@ struct Column {
     id: String,
     mono: bool,
     muted: bool,
+    tree: bool,
 }
 
 pub(crate) struct Row {
     key: String,
     cells: Vec<String>,
+    /// From 0; with `open`, the table nests its rows.
+    depth: u32,
+    /// Whether a branch row is open; `None` for a leaf.
+    open: Option<bool>,
+    height: Option<f32>,
 }
 
 pub(crate) struct TableEntry {
@@ -29,6 +36,11 @@ pub(crate) struct TableEntry {
     columns: Vec<Column>,
     specs: Vec<TableColumn>,
     rows: Vec<Row>,
+    /// The column holding the disclosure chevrons of nested rows.
+    tree_column: Option<String>,
+    nested: bool,
+    /// A digest of the rows' known heights, when any has one.
+    heights: Option<u64>,
     /// The `sort` and `selectedKey` props last applied.
     sort: Option<Data>,
     selected: Option<Data>,
@@ -59,7 +71,7 @@ fn column(spec: &Data) -> (Column, TableColumn) {
         c = c.sortable();
     }
     let flag = |k: &str| spec.get(k).and_then(Data::as_bool) == Some(true);
-    (Column { id, mono: flag("mono"), muted: flag("muted") }, c)
+    (Column { id, mono: flag("mono"), muted: flag("muted"), tree: flag("tree") }, c)
 }
 
 fn rows(d: Option<&Data>) -> Vec<Row> {
@@ -72,8 +84,26 @@ fn rows(d: Option<&Data>) -> Vec<Row> {
                 Some(Data::List(c)) => c.iter().map(|v| data_text(v).unwrap_or_default()).collect(),
                 _ => Vec::new(),
             },
+            depth: r.get("depth").and_then(Data::as_f32).map_or(0, |d| d.clamp(0.0, 64.0) as u32),
+            open: match r.get("open") {
+                Some(Data::Bool(b)) => Some(*b),
+                _ => None,
+            },
+            height: r.get("height").and_then(Data::as_f32).filter(|h| *h >= 0.0),
         })
         .collect()
+}
+
+/// A digest of the rows' heights, so the table rescans them only when one changes.
+fn heights(rows: &[Row]) -> Option<u64> {
+    if rows.iter().all(|r| r.height.is_none()) {
+        return None;
+    }
+    let mut h = DefaultHasher::new();
+    for r in rows {
+        r.height.map(f32::to_bits).hash(&mut h);
+    }
+    Some(h.finish())
 }
 
 pub(crate) fn sync(content: &mut Content, id: NodeId, n: &Node) {
@@ -83,18 +113,24 @@ pub(crate) fn sync(content: &mut Content, id: NodeId, n: &Node) {
             columns: Vec::new(),
             specs: Vec::new(),
             rows: Vec::new(),
+            tree_column: None,
+            nested: false,
+            heights: None,
             sort: None,
             selected: None,
         }))
     });
     let Entry::Table(t) = entry else { return };
-    let (columns, specs) = match n.prop(Prop::Columns) {
+    let (columns, specs): (Vec<Column>, Vec<TableColumn>) = match n.prop(Prop::Columns) {
         Some(Data::List(l)) => l.iter().map(column).unzip(),
         _ => (Vec::new(), Vec::new()),
     };
+    t.tree_column = columns.iter().find(|c| c.tree).map(|c| c.id.clone());
     t.columns = columns;
     t.specs = specs;
     t.rows = rows(n.prop(Prop::Rows));
+    t.nested = t.rows.iter().any(|r| r.depth > 0 || r.open.is_some());
+    t.heights = heights(&t.rows);
     let sort = n.prop(Prop::Sort).cloned();
     if sort != t.sort {
         match &sort {
@@ -180,5 +216,28 @@ pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {
     for c in entry(b.ui, id).map(|t| t.specs.clone()).unwrap_or_default() {
         table = table.column(c);
     }
+    if let Some(t) = entry(b.ui, id).filter(|t| t.nested) {
+        if let Some(c) = &t.tree_column {
+            table = table.tree_column(c.clone());
+        }
+        table = table.row_nesting(move |s: &S, row| nesting(s.effect_ui(), id, row)).on_toggle(move |s: &mut S, key: &str, open: bool, tx: &mut Tx| {
+            emit(s, id, Event::Toggle, Data::map([("key", Data::str(key)), ("open", Data::Bool(open))]), tx);
+        });
+    }
+    if let Some(version) = entry(b.ui, id).and_then(|t| t.heights) {
+        table = table.virtual_row_heights(move |s: &S, row| height(s.effect_ui(), id, row)).virtual_row_heights_version(version);
+    }
     table.build(s, b.kit())
 }
+
+fn nesting(ui: &EffectUi, id: NodeId, row: usize) -> TableRowNesting {
+    entry(ui, id).and_then(|t| t.rows.get(row)).map_or(TableRowNesting::leaf(0), |r| TableRowNesting::new(r.depth, r.open))
+}
+
+fn height(ui: &EffectUi, id: NodeId, row: usize) -> Option<f32> {
+    entry(ui, id).and_then(|t| t.rows.get(row)).and_then(|r| r.height)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "table_tests.rs"]
+mod tests;

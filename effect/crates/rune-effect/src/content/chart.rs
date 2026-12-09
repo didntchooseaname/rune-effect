@@ -87,5 +87,9 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     if let Some([lo, hi]) = domain {
         chart = chart.range(lo, hi);
     }
+    // 0 hides the labels under the plot; they still name the hovered point.
+    if let Some(max) = num(n, Prop::MaxLabels) {
+        chart = chart.max_x_labels(max as usize);
+    }
     chart.on_hover(move |s: &mut S, at| hover(s, id, at)).build(b.kit())
 }

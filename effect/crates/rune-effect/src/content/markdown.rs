@@ -8,8 +8,9 @@ use std::rc::Rc;
 
 use rune::{El, Image, ImageCache, Tx, Waker};
 use rune_effect_js::Data;
+use rune_kit::markdown::{Dialect, find_with};
 use rune_kit::search::Fold;
-use rune_kit::{Case, Highlight, Markdown, MarkdownStyle, Note};
+use rune_kit::{Case, Highlight, Markdown, MarkdownStyle, Note, TextLink};
 
 use super::props::{byte_of, flag, flag_or, num, text, utf16_of};
 use crate::style::values::{self, field, field_num};
@@ -32,7 +33,7 @@ pub(crate) struct Shared {
     cache: Option<Rc<ImageCache>>,
     images: RefCell<HashMap<NodeId, Rc<RefCell<NodeImages>>>>,
     drawn: RefCell<HashSet<NodeId>>,
-    styles: OnceCell<Box<[MarkdownStyle; 2]>>,
+    styles: OnceCell<Box<[MarkdownStyle; 4]>>,
     #[cfg(feature = "math")]
     math: rune_kit::math::Client,
 }
@@ -49,9 +50,12 @@ impl Shared {
         self.drawn.get_mut().remove(&id);
     }
 
-    pub(crate) fn style(&self, dark: bool) -> &MarkdownStyle {
-        let styles = self.styles.get_or_init(|| Box::new([MarkdownStyle::neutral(false), MarkdownStyle::neutral(true)]));
-        &styles[usize::from(dark)]
+    pub(crate) fn style(&self, dark: bool, contrast: bool) -> &MarkdownStyle {
+        let styles = self.styles.get_or_init(|| {
+            let more = |dark| MarkdownStyle::from_kit(&rune_kit::Kit::neutral(dark).increased_contrast());
+            Box::new([MarkdownStyle::neutral(false), MarkdownStyle::neutral(true), more(false), more(true)])
+        });
+        &styles[usize::from(dark) + 2 * usize::from(contrast)]
     }
 
     /// Markdown nodes to draw again: an image settled, or math finished rendering.
@@ -98,11 +102,21 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     }
     let source = if tag == Tag::Math { format!("$$\n{}\n$$", source.trim()) } else { source };
     let tasks = b.wants(Event::Toggle).then(|| source.clone());
-    let marks = if tag == Tag::Markdown { highlights(b, &source) } else { Vec::new() };
+    let dialect = dialect(n.prop(Prop::Dialect));
+    let marks = if tag == Tag::Markdown { highlights(b, &source, dialect) } else { Vec::new() };
     let mut md = Markdown::new(source)
+        .dialect(dialect)
         .streaming(flag(n, Prop::Streaming))
         .selectable(flag_or(n, Prop::Selectable, true))
         .images(shared.images(id));
+    if let Some(Data::List(l)) = n.prop(Prop::LinkTargets) {
+        let prefixes: Vec<String> = l.iter().filter_map(super::props::data_text).collect();
+        md = md.link_targets(move |url: &str| prefixes.iter().any(|p| url.starts_with(p.as_str())));
+    }
+    let patterns = text_links(n.prop(Prop::TextLinks));
+    if !patterns.is_empty() {
+        md = md.text_links(patterns.clone(), move |run: &str| link_run(run, &patterns));
+    }
     if let Some(fade) = num(n, Prop::Reveal) {
         md = md.reveal(fade);
     }
@@ -123,7 +137,7 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     if !marks.is_empty() {
         md = md.highlights(marks);
     }
-    md.render(shared.style(b.env.dark))
+    md.render(shared.style(b.env.dark, b.env.increased_contrast))
 }
 
 fn case(s: Option<&str>) -> Case {
@@ -136,7 +150,7 @@ fn case(s: Option<&str>) -> Case {
 
 /// `highlightText` (every match, the `current`th as the current one) and `highlights` (ranges of
 /// the source in UTF-16 indices), each reachable by scrolling to `<id>-match-<n>`.
-fn highlights<S>(b: &Build<S>, source: &str) -> Vec<(Vec<Range<usize>>, Highlight)> {
+fn highlights<S>(b: &Build<S>, source: &str, dialect: Dialect) -> Vec<(Vec<Range<usize>>, Highlight)> {
     let mut out: Vec<(Vec<Range<usize>>, Highlight)> = Vec::new();
     let key = |n: usize| format!("{}-match-{n}", b.key);
     let paint = |mut h: Highlight, v: &Data| {
@@ -155,7 +169,7 @@ fn highlights<S>(b: &Build<S>, source: &str) -> Vec<(Vec<Range<usize>>, Highligh
         let query = v.as_str().or_else(|| field(v, "text").and_then(Data::as_str)).unwrap_or("");
         let current = field_num(v, "current").filter(|n| *n >= 0.0).map(|n| n as usize);
         let case = case(field(v, "case").and_then(Data::as_str));
-        for (i, ranges) in rune_kit::markdown::find(source, query, case).into_iter().enumerate() {
+        for (i, ranges) in find_with(source, query, case, dialect).into_iter().enumerate() {
             let h = if current == Some(i) { Highlight::current() } else { Highlight::new() };
             let h = paint(h, v).key(key(out.len()));
             out.push((ranges, h));
@@ -179,7 +193,79 @@ pub(crate) fn find(args: &Data) -> Result<Data, String> {
     let source = args.get("source").and_then(Data::as_str).ok_or("findMarkdown needs a `source`")?;
     let query = args.get("query").and_then(Data::as_str).unwrap_or("");
     let at = |b: usize| Data::Num(utf16_of(source, b) as f64);
-    let matches = rune_kit::markdown::find(source, query, case(args.get("case").and_then(Data::as_str)));
+    let matches = find_with(source, query, case(args.get("case").and_then(Data::as_str)), dialect(args.get("dialect")));
     let each = |ranges: Vec<Range<usize>>| Data::List(ranges.into_iter().map(|r| Data::List(vec![at(r.start), at(r.end)])).collect());
     Ok(Data::List(matches.into_iter().map(each).collect()))
+}
+
+/// `dialect`: how the source parses (autolinks, hard breaks, raw HTML as text, math suffixes).
+fn dialect(v: Option<&Data>) -> Dialect {
+    let d = Dialect::new();
+    let Some(v) = v else { return d };
+    let on = |k: &str, default: bool| field(v, k).and_then(Data::as_bool).unwrap_or(default);
+    d.autolink(on("autolink", true)).hard_breaks(on("hardBreaks", false)).html_as_text(on("htmlAsText", false)).math_allow_suffix(on("mathAllowSuffix", false))
+}
+
+/// A `textLinks` pattern: every occurrence of a text, or a prefix and the word after it.
+#[derive(Clone, Debug, Hash, PartialEq)]
+enum Pattern {
+    Text { text: String, target: String, label: Option<String> },
+    Prefix { prefix: String, target: String },
+}
+
+/// The most `textLinks` patterns a document takes.
+const MAX_PATTERNS: usize = 256;
+
+fn text_links(v: Option<&Data>) -> Vec<Pattern> {
+    let Some(Data::List(l)) = v else { return Vec::new() };
+    let s = |p: &Data, k: &str| field(p, k).and_then(super::props::data_text);
+    l.iter()
+        .take(MAX_PATTERNS)
+        .filter_map(|p| {
+            let target = s(p, "target")?;
+            match (s(p, "text"), s(p, "prefix")) {
+                (Some(text), _) if !text.is_empty() => Some(Pattern::Text { text, target, label: s(p, "label") }),
+                (_, Some(prefix)) if !prefix.is_empty() => Some(Pattern::Prefix { prefix, target }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
+}
+
+/// The links `patterns` find in one run of text. A prefix starts a word and links the word after
+/// it to its target followed by that word (`#` and `issue:` link `#42` to `issue:42`).
+fn link_run(run: &str, patterns: &[Pattern]) -> Vec<TextLink> {
+    let mut out = Vec::new();
+    for p in patterns {
+        match p {
+            Pattern::Text { text, target, label } => {
+                for (at, m) in run.match_indices(text.as_str()) {
+                    let link = TextLink::new(at..at + m.len(), target.clone());
+                    out.push(match label {
+                        Some(l) => link.text(l.clone()),
+                        None => link,
+                    });
+                }
+            }
+            Pattern::Prefix { prefix, target } => {
+                for (at, _) in run.match_indices(prefix.as_str()) {
+                    if run[..at].chars().next_back().is_some_and(word_char) {
+                        continue;
+                    }
+                    let rest = &run[at + prefix.len()..];
+                    let mut word = rest.find(|c: char| !word_char(c)).map_or(rest, |end| &rest[..end]);
+                    // A word ends before trailing hyphens and slashes, as a sentence does.
+                    word = word.trim_end_matches(['-', '/']);
+                    if !word.is_empty() {
+                        out.push(TextLink::new(at..at + prefix.len() + word.len(), format!("{target}{word}")));
+                    }
+                }
+            }
+        }
+    }
+    out
 }

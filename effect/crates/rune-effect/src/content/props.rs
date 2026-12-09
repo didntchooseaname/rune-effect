@@ -26,12 +26,43 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Str(_) | Data::Num(_) => Some(Ok(())),
             _ => bad("a string"),
         },
-        Prop::Streaming | Prop::LineNumbers | Prop::SoftWrap | Prop::Spellcheck | Prop::Split | Prop::Playing | Prop::Muted | Prop::Striped => {
+        Prop::Streaming | Prop::LineNumbers | Prop::Spellcheck | Prop::Split | Prop::Playing | Prop::Muted | Prop::Striped => {
             match v {
                 Data::Bool(_) => Some(Ok(())),
                 _ => bad("a boolean"),
             }
         }
+        Prop::SoftWrap => match v {
+            Data::Bool(_) => Some(Ok(())),
+            Data::Str(s) if &**s == "anywhere" => Some(Ok(())),
+            _ => bad("a boolean or \"anywhere\""),
+        },
+        Prop::MinApplies => match v.as_str() {
+            Some("layout" | "changes") => Some(Ok(())),
+            _ => bad("layout or changes"),
+        },
+        Prop::Icon => match v {
+            Data::Str(_) | Data::Bool(false) => Some(Ok(())),
+            _ => bad("SVG markup, or false"),
+        },
+        Prop::OverlayScrim => match crate::style::values::is_color(v) {
+            true => Some(Ok(())),
+            false => bad("a colour"),
+        },
+        Prop::Dialect => match v {
+            Data::Map(fields)
+                if fields.iter().all(|(k, x)| {
+                    matches!(&**k, "autolink" | "hardBreaks" | "htmlAsText" | "mathAllowSuffix") && matches!(x, Data::Nil | Data::Bool(_))
+                }) =>
+            {
+                Some(Ok(()))
+            }
+            _ => bad("{ autolink, hardBreaks, htmlAsText, mathAllowSuffix }"),
+        },
+        Prop::DiffColors => match v {
+            Data::Map(fields) if fields.iter().all(|(_, x)| matches!(x, Data::Nil | Data::Str(_) | Data::Map(_))) => Some(Ok(())),
+            _ => bad("an object of colours"),
+        },
         Prop::Precision => match v.as_str() {
             Some("exact" | "keyframe") => Some(Ok(())),
             _ => bad("exact or keyframe"),
@@ -42,7 +73,19 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             }
             _ => bad("{ fill, color }"),
         },
-        Prop::Reveal | Prop::TabSize | Prop::Decimals | Prop::Rate | Prop::Time | Prop::MaxSize => match v {
+        Prop::Reveal
+        | Prop::TabSize
+        | Prop::Decimals
+        | Prop::Rate
+        | Prop::Time
+        | Prop::MaxSize
+        | Prop::Fps
+        | Prop::Period
+        | Prop::MaxLabels
+        | Prop::OverlayBelow
+        | Prop::FirstLine
+        | Prop::ActiveLine
+        | Prop::Lines => match v {
             Data::Num(n) if n.is_finite() && *n >= 0.0 => Some(Ok(())),
             _ => bad("a non-negative number"),
         },
@@ -54,7 +97,7 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::List(l) if l.len() == 2 && l.iter().all(|x| matches!(x, Data::Num(n) if *n >= 0.0)) => Some(Ok(())),
             _ => bad("[anchor, focus]"),
         },
-        Prop::Domain | Prop::ContentSize => match v {
+        Prop::Domain | Prop::ContentSize | Prop::MinSizes => match v {
             Data::List(l) if l.len() == 2 && l.iter().all(finite) => Some(Ok(())),
             _ => bad("a pair of numbers"),
         },
@@ -64,17 +107,17 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             }
             _ => bad("[column, \"ascending\" | \"descending\"]"),
         },
-        Prop::Labels | Prop::ExpandedKeys | Prop::Keys | Prop::Swatches => match v {
+        Prop::Labels | Prop::ExpandedKeys | Prop::Keys | Prop::Swatches | Prop::LinkTargets => match v {
             Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_) | Data::Num(_))) => Some(Ok(())),
             _ => bad("a list of strings"),
         },
-        Prop::Bars | Prop::Series | Prop::Columns | Prop::Rows | Prop::Items => match v {
+        Prop::Bars | Prop::Series | Prop::Columns | Prop::Rows | Prop::Items | Prop::TextLinks => match v {
             Data::List(l) if l.iter().all(|x| matches!(x, Data::Map(_))) => Some(Ok(())),
             _ => bad("a list of objects"),
         },
         Prop::Variant => match v.as_str() {
-            Some("neutral" | "accent" | "subtle" | "ghost") => Some(Ok(())),
-            _ => bad("one of neutral, accent, subtle, ghost"),
+            Some("neutral" | "accent" | "subtle" | "ghost" | "info" | "warning" | "danger" | "success") => Some(Ok(())),
+            _ => bad("one of neutral, accent, subtle, ghost, info, warning, danger, success"),
         },
         _ => None,
     }

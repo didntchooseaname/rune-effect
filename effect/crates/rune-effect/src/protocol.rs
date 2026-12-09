@@ -66,6 +66,9 @@ vocabulary! {
         ImagePreview = "imagePreview",
         PreviewFrame = "previewFrame",
         Thumbnail = "thumbnail",
+        Skeleton = "skeleton",
+        Callout = "callout",
+        DescriptionList = "descriptionList",
     }
 }
 
@@ -473,6 +476,21 @@ vocabulary! {
         A11yModal = "a11yModal",
         A11yOmitBounds = "a11yOmitBounds",
         DropText = "dropText",
+        DiffColors = "diffColors",
+        Dialect = "dialect",
+        LinkTargets = "linkTargets",
+        TextLinks = "textLinks",
+        Icon = "icon",
+        Fps = "fps",
+        Period = "period",
+        MaxLabels = "maxLabels",
+        MinSizes = "minSizes",
+        MinApplies = "minApplies",
+        OverlayBelow = "overlayBelow",
+        OverlayScrim = "overlayScrim",
+        FirstLine = "firstLine",
+        ActiveLine = "activeLine",
+        Lines = "lines",
     }
 }
 
