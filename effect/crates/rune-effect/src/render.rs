@@ -83,7 +83,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         _ => {
             let shown = n.children.iter().filter(|&&c| !tree.is_layered(c) && !tree.is_window(c));
             let children = shown.map(|&c| node::<S>(tree, ui, c, env, state)).collect();
-            content::element(&content::Build { ui, state, id, n, env, key: key_of(n, id) }, children)
+            content::element(&content::Build::new(ui, state, id, n, env, key_of(n, id)), children)
         }
     };
     e = style::apply(e, &n.props, env, is_text);

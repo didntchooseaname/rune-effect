@@ -57,6 +57,14 @@ pub struct Env {
     pub increased_contrast: bool,
     pub palette: Palette,
     pub text: TextStyle,
+    /// How large `text` is against Rune's body size: content elements draw their kit's text at it.
+    pub text_scale: f32,
+}
+
+/// How large `text` is against Rune's body size, the size rune-kit's own text starts from.
+pub fn text_scale(text: &TextStyle) -> f32 {
+    let scale = text.size / rune::tok::type_::BODY.size;
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
 
 impl Env {

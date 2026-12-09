@@ -15,6 +15,21 @@ fn badges_take_semantic_variants_icons_and_the_mono_face() {
 }
 
 #[test]
+fn content_follows_the_size_of_the_apps_text() {
+    let body = r#"el(1, "badge", 0, { id: "passed", text: "Passed", variant: "success" }, []);"#;
+    let height = |size: f32| {
+        let mut app = crate::App::new("test", (400.0, 400.0), crate::tests::bundle(body));
+        let text = rune::TextStyle::new(size, 400.0);
+        app.options = crate::Options { clock: crate::ClockMode::Manual, text, ..crate::Options::default() };
+        let mut rt = rune::App::new(crate::spec(app)).headless_runtime((400.0, 400.0), rune::Env::new(false, 1.0));
+        settle(&mut rt);
+        rect(&rt, "passed")[3]
+    };
+    let (body_size, twice) = (height(13.0), height(26.0));
+    assert!(twice > body_size * 1.6, "a badge twice as tall: {body_size} then {twice}");
+}
+
+#[test]
 fn loaders_spinners_and_progress_rings_take_their_new_props() {
     let rt = runtime(
         r#"el(1, "loader", 0, { id: "load", w: 24, playing: false, fps: 30, period: 1.5, color: "accent" }, []);

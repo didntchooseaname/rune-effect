@@ -233,6 +233,7 @@ impl EffectUi {
             increased_contrast: cx.system_increased_contrast(),
             palette: self.options.palette.clone(),
             text: self.options.text,
+            text_scale: style::text_scale(&self.options.text),
         }
     }
 
