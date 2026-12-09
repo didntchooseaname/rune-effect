@@ -7,7 +7,7 @@ import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { textFilter } from "./internal/filter.ts"
 import { moveHighlight, slug } from "./internal/listbox.ts"
 import { MenubarKey, MenubarMessage, wait } from "./internal/menu.ts"
-import { layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
+import { chorded, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
 
 export const MenuItem = Schema.Struct({
   value: Schema.String,
@@ -137,6 +137,8 @@ type Layout = View.PartTarget<"view" | "row" | "col">
 
 const firstEnabled = (items: ReadonlyArray<MenuItem>) => items.find((i) => i.disabled !== true)?.value ?? null
 
+const submenuKey = (key: string) => key === "ArrowRight" || key === "Enter" || key === " "
+
 const filteringOf = (props: MenuProps) => props.query !== undefined
 
 const matcherOf = (props: MenuProps) => {
@@ -260,8 +262,14 @@ export const Menu = Rune.component({
         return props.open && ($.model.trigger === null || $.model.trigger === message.trigger)
           ? close("trigger-press")
           : open("trigger-press", message.trigger)
-      case "KeyedTrigger":
-        return disabled || props.open ? $.model : open("list-navigation", message.trigger)
+      case "KeyedTrigger": {
+        if (disabled) return $.model
+        if (!props.open) return open("list-navigation", message.trigger)
+        // A submenu the pointer opened: the key moves focus into it, which keeps it open.
+        if (!nested || filteringOf(props)) return $.model
+        const first = firstEnabled(visibleOf(props))
+        return highlight(first, "none").evolve({ focus: () => first })
+      }
       case "HoveredTrigger": {
         if (disabled) return $.model
         if (!message.inside) return $.evolve({ pending: () => null }).run(Command.interrupt(WaitBeforeHoverOpen))
@@ -383,9 +391,11 @@ export const Menu = Rune.component({
           hidden: matches !== null && !visible.has(value),
           ...(role === "menuitem" ? {} : { checked: item?.checked === true })
         })
-        const el = (open && !submenuOpen && (model.focus === value || focusFirst === value) ? styled.focused(true) : styled)
+        const focused = (open && !submenuOpen && (model.focus === value || focusFirst === value) ? styled.focused(true) : styled)
           .on("focus", MenuMessage.HighlightedItem({ value, reason: "keyboard" }))
-          .on("hover", (h) => (h.inside && props.highlightItemOnHover !== false ? MenuMessage.HighlightedItem({ value, reason: "pointer" }) : undefined))
+        const el = props.highlightItemOnHover === false
+          ? focused
+          : focused.on("hover", (h) => (h.inside ? MenuMessage.HighlightedItem({ value, reason: "pointer" }) : undefined))
         return off ? el : el.on("press", MenuMessage.PressedItem({ value, kind, close: closeOnClick ?? closes }))
       })
     const itemPart = (part: ReturnType<typeof menuItem>) =>
@@ -410,19 +420,21 @@ export const Menu = Rune.component({
       if (off) return el
       const keys = el.on("press", MenuMessage.PressedTrigger({ trigger: id })).on(
         "keydown",
-        (k) => (k.key === "ArrowDown" || k.key === "ArrowUp" ? MenuMessage.KeyedTrigger({ trigger: id }) : undefined),
+        (k) => (!chorded(k) && (k.key === "ArrowDown" || k.key === "ArrowUp") ? MenuMessage.KeyedTrigger({ trigger: id }) : undefined),
         { preventDefault: true }
       )
       return o.openOnHover === true || props.openOnHover === true || menubar !== undefined
         ? keys.on("hover", (h) => MenuMessage.HoveredTrigger({ trigger: id, inside: h.inside }))
         : keys
     })
+    // Closed, Enter and Space press the trigger as Rune does; open, they move focus into the submenu.
     const submenuTriggerPart = p.part(layout, (b, id: string) =>
       b.style({ id, hasPopup: "menu", expanded: open, ...(open ? { controls: popupId } : {}) })
         .on("press", MenuMessage.PressedTrigger({ trigger: id }))
-        .on("keydown", (k) => (logicalKey(k.key, rtl) === "ArrowRight" ? MenuMessage.KeyedTrigger({ trigger: id }) : undefined), {
-          preventDefault: true
-        })
+        .on("keydown", (k) => {
+          const key = logicalKey(k.key, rtl)
+          return !chorded(k) && (key === "ArrowRight" || (open && submenuKey(key))) ? MenuMessage.KeyedTrigger({ trigger: id }) : undefined
+        }, { preventDefault: true })
         .on("hover", (h) => MenuMessage.HoveredTrigger({ trigger: id, inside: h.inside })))
     const popupPart = p.part(layout, (b, id: string) => {
       const el = b.style({
@@ -439,11 +451,13 @@ export const Menu = Rune.component({
       const back = orientation === "vertical" ? "ArrowLeft" : "ArrowUp"
       // A menu that isn't modal hears Escape in its popup too.
       const keyed = nested
-        ? el.on("keydown", (k) => (logicalKey(k.key, rtl) === back ? MenuMessage.KeyedPopup({ key: k.key }) : undefined), {
+        ? el.on("keydown", (k) => (!chorded(k) && logicalKey(k.key, rtl) === back ? MenuMessage.KeyedPopup({ key: k.key }) : undefined), {
           preventDefault: true
         })
         : !modal
-        ? el.on("keydown", (k) => (k.key === "Escape" ? MenuMessage.Dismissed({ reason: "escape" }) : undefined), { preventDefault: true })
+        ? el.on("keydown", (k) => (!chorded(k) && k.key === "Escape" ? MenuMessage.Dismissed({ reason: "escape" }) : undefined), {
+          preventDefault: true
+        })
         : el
       return context ? dismissal(keyed) : keyed
     })
@@ -475,8 +489,9 @@ export const Menu = Rune.component({
       return disabled ? focused : focused
         .on("input", (e) => MenuMessage.ChangedInput({ value: e.value }))
         .on("keydown", (k) => {
+          if (chorded(k)) return undefined
           if (k.key === "Enter") return pickHighlighted()
-          const key = k.alt || k.ctrl || k.meta || k.shift ? undefined : inputKey(k.key)
+          const key = k.shift ? undefined : inputKey(k.key)
           return key === undefined ? undefined : MenuMessage.PressedInputKey({ key })
         }, { preventDefault: true })
     })

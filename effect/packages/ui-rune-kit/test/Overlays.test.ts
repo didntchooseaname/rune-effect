@@ -1,9 +1,10 @@
-import { describe, expect, it } from "@effect/vitest"
+import { describe, expect, it, layer } from "@effect/vitest"
 import { Rune } from "@effect/ui-rune"
-import { RuneTest } from "@effect/ui-rune/testing"
+import { RuneLocator, RunePlay, RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { UiSchema } from "effect/ui"
+import { TestHost } from "effect/ui/testing"
 import { AlertDialog } from "../src/AlertDialog.ts"
 import { DirectionProvider } from "../src/DirectionProvider.ts"
 import { Drawer, DrawerSnapPoint } from "../src/Drawer.ts"
@@ -72,6 +73,18 @@ describe("AlertDialog", () => {
     }).pipe(Effect.scoped))
 })
 
+layer(TestHost.layer(), { buildPerTest: true })("AlertDialog in a Play", (it) => {
+  it.effect("focuses its initial focus control as it opens and gives focus back to the trigger as it closes", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Confirm, {})
+      yield* play.click(RuneLocator.id("open"))
+      yield* play.expect(RuneLocator.id("cancel")).toBeFocused()
+      yield* play.pressKey(" ")
+      yield* play.expect(RuneLocator.id("reason")).toHaveText("close-press")
+      yield* play.expect(RuneLocator.id("open")).toBeFocused()
+    }))
+})
+
 const TipMessage = UiSchema.TaggedEnum({
   RequestedOpenTooltip: {},
   RequestedCloseTooltip: {},
@@ -80,7 +93,10 @@ const TipMessage = UiSchema.TaggedEnum({
 
 const Tip = Rune.component({
   name: "Tip",
-  props: Schema.Struct({ closeDelay: Schema.optional(Schema.Number) }),
+  props: Schema.Struct({
+    closeDelay: Schema.optional(Schema.Number),
+    keepOpenWhenFocused: Schema.optional(Schema.Boolean)
+  }),
   model: Schema.Struct({ open: Schema.Boolean, requests: Schema.Array(Schema.String), bold: Schema.Number }),
   message: TipMessage
 }).make({
@@ -95,7 +111,7 @@ const Tip = Rune.component({
       props: { direction: "rtl" },
       view: () =>
         Tooltip(h, {
-          props: { open: model.open, describesTrigger: true, side: "inline-start", id: "bold", ...(h.props.closeDelay === undefined ? {} : { closeDelay: h.props.closeDelay }) },
+          props: { open: model.open, describesTrigger: true, side: "inline-start", id: "bold", ...h.props },
           onEmit: { RequestedOpen: () => TipMessage.RequestedOpenTooltip(), RequestedClose: () => TipMessage.RequestedCloseTooltip() },
           view: (tooltip) =>
             h.col.children(
@@ -161,6 +177,84 @@ describe("Tooltip", () => {
       yield* t.emitTo(trigger, "focus")
       expect(t.text("requests")).toBe("open close 0")
     }).pipe(Effect.scoped))
+
+  it.effect("stays open while focus the pointer didn't bring is on the trigger, unless keepOpenWhenFocused is false", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Tip, { closeDelay: 100 })
+      const trigger = t.find("bold-button")!
+      yield* t.emitTo(trigger, "focus")
+      yield* t.emitTo(trigger, "hover", { inside: true })
+      yield* t.emitTo(trigger, "hover", { inside: false })
+      yield* t.emitTo(t.find("bold-positioner")!, "hover", { inside: true })
+      yield* t.emitTo(t.find("bold-positioner")!, "hover", { inside: false })
+      yield* wait(100)
+      expect(t.prop("bold-positioner", "hidden")).toBe(false)
+      yield* t.emitTo(trigger, "blur")
+      expect(t.prop("bold-positioner", "hidden")).toBe(true)
+      expect(t.text("requests")).toBe("open close 0")
+    }).pipe(Effect.scoped))
+
+  it.effect("closes after closeDelay with focus on the trigger when keepOpenWhenFocused is false", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Tip, { closeDelay: 100, keepOpenWhenFocused: false })
+      const trigger = t.find("bold-button")!
+      yield* t.emitTo(trigger, "focus")
+      yield* t.emitTo(trigger, "hover", { inside: true })
+      yield* t.emitTo(trigger, "hover", { inside: false })
+      yield* wait(100)
+      expect(t.prop("bold-positioner", "hidden")).toBe(true)
+      expect(t.text("requests")).toBe("open close 0")
+    }).pipe(Effect.scoped))
+})
+
+const RowMessage = UiSchema.TaggedEnum({
+  RequestedCloseTooltip: {},
+  PressedRow: {}
+})
+
+const Row = Rune.component({
+  name: "Row",
+  props: Schema.Struct({ closeOnClick: Schema.optional(Schema.Boolean) }),
+  model: Schema.Struct({ open: Schema.Boolean, rows: Schema.Number }),
+  message: RowMessage
+}).make({
+  init: () => ({ open: true, rows: 0 }),
+  update: {
+    RequestedCloseTooltip: ($) => $.evolve({ open: () => false }),
+    PressedRow: ($) => $.evolve({ rows: (n) => n + 1 })
+  },
+  view: (h, model) =>
+    Tooltip(h, {
+      props: { open: model.open, id: "row-tip", ...h.props },
+      onEmit: { RequestedOpen: () => undefined, RequestedClose: () => RowMessage.RequestedCloseTooltip() },
+      view: (tooltip) =>
+        h.col.children(
+          h.row.style({ id: "row" }).on("press", RowMessage.PressedRow()).children(
+            tooltip.trigger(h.row.style({ id: "label" })).children(h.text("Bold"))
+          ),
+          tooltip.positioner(h.view.style({ id: "row-positioner" })).children(tooltip.popup(h.view).children(h.text("Bold"))),
+          h.text.style({ id: "rows" }).children(`${model.open} ${model.rows}`)
+        )
+    })
+})
+
+layer(TestHost.layer(), { buildPerTest: true })("Tooltip in a Play", (it) => {
+  it.effect("a press on the trigger closes it and stops there by default", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Row, {})
+      yield* play.hover(RuneLocator.id("label"))
+      yield* play.click(RuneLocator.id("label"))
+      yield* play.expect(RuneLocator.id("rows")).toHaveText("false 0")
+    }))
+
+  it.effect("with closeOnClick false a press on the trigger keeps it open and reaches the row around it", () =>
+    Effect.gen(function*() {
+      const play = yield* RunePlay.make(Row, { closeOnClick: false })
+      yield* play.hover(RuneLocator.id("label"))
+      yield* play.click(RuneLocator.id("label"))
+      yield* play.expect(RuneLocator.id("rows")).toHaveText("true 1")
+      yield* play.expect(RuneLocator.id("row-positioner")).toHaveProp("hidden", false)
+    }))
 })
 
 const HoverMessage = UiSchema.TaggedEnum({

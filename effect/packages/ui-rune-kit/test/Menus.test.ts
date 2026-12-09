@@ -4,12 +4,14 @@ import { RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { UiSchema } from "effect/ui"
+import { answer } from "../../ui-rune/src/internal/protocol.ts"
 import { ContextMenu } from "../src/ContextMenu.ts"
 import { Menu, type MenuEvents } from "../src/Menu.ts"
 import { Drawer } from "../src/Drawer.ts"
 import { Menubar } from "../src/Menubar.ts"
 import { NavigationMenu } from "../src/NavigationMenu.ts"
 import { PreviewCard } from "../src/PreviewCard.ts"
+import { listens } from "./listens.ts"
 
 const Msg = UiSchema.TaggedEnum({
   Open: { menu: Schema.String, open: Schema.Boolean, reason: Schema.String },
@@ -33,7 +35,7 @@ const on = (menu: string) => (e: MenuEvents) =>
 
 const row = (h: Rune.H<any>, id: string) => h.row.style({ id })
 
-const Page = Rune.component({ name: "Page", model: Model, message: Msg }).make({
+const Page = Rune.component({ name: "Page", props: Schema.Struct({ hoverless: Schema.optional(Schema.Boolean) }), model: Model, message: Msg }).make({
   init: () => ({ open: [], wrap: false, log: [] }),
   update: {
     Open: ($, m) =>
@@ -52,6 +54,7 @@ const Page = Rune.component({ name: "Page", model: Model, message: Msg }).make({
         props: {
           open: isOpen("file"),
           id: "file-menu",
+          highlightItemOnHover: h.props.hoverless !== true,
           items: [
             { value: "new", label: "New" },
             { value: "share", label: "Share" },
@@ -392,5 +395,53 @@ describe("NavigationMenu", () => {
         "nav:docs:trigger-press",
         "nav:none:escape-key"
       ])
+    }).pipe(Effect.scoped))
+})
+
+const key = (k: string, chord: object = {}) => ({ key: k, shift: false, ctrl: false, alt: false, meta: false, mod: false, ...chord })
+
+describe("Menu keys and hover", () => {
+  it.effect("listens for hover on items while hover highlights them", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, {})
+      yield* t.press("file")
+      expect(listens(t, "new", "hover")).toBe(true)
+    }).pipe(Effect.scoped))
+
+  it.effect("takes no hover on items with highlightItemOnHover false", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, { hoverless: true })
+      yield* t.press("file")
+      expect(listens(t, "new", "hover")).toBe(false)
+      expect(listens(t, "new", "press")).toBe(true)
+    }).pipe(Effect.scoped))
+
+  it.effect("moves focus into a submenu the pointer opened on ArrowRight, Enter or Space", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, {})
+      yield* t.press("file")
+      yield* t.emitTo(t.find("share")!, "hover", { inside: true })
+      yield* wait(100)
+      expect(t.find("share-popup")).toBeDefined()
+      for (const k of ["Enter", " ", "ArrowRight"]) {
+        yield* t.emitTo(t.find("mail")!, "hover", { inside: true })
+        expect(t.prop("mail", "focused")).not.toBe(true)
+        // Prevented, so Rune's own Return and Space don't press the trigger, which closes it.
+        expect(yield* t.emitTo(t.find("share")!, "keydown", key(k))).toBe(answer.handled | answer.prevented)
+        expect(t.prop("mail", "focused")).toBe(true)
+      }
+      expect(logOf(t)).toEqual(["file:open:trigger-press", "share:open:trigger-hover"])
+    }).pipe(Effect.scoped))
+
+  it.effect("leaves keys held with Alt, Ctrl or Meta to the app", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, {})
+      for (const chord of [{ alt: true }, { ctrl: true }, { meta: true }]) {
+        expect(yield* t.emitTo(t.find("file")!, "keydown", key("ArrowDown", chord))).toBe(0)
+      }
+      yield* t.press("file")
+      expect(yield* t.emitTo(t.find("share")!, "keydown", key("ArrowRight", { alt: true }))).toBe(0)
+      expect(t.find("share-popup")).toBeUndefined()
+      expect(logOf(t)).toEqual(["file:open:trigger-press"])
     }).pipe(Effect.scoped))
 })

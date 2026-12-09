@@ -72,6 +72,7 @@ const AutocompleteMessage = UiSchema.TaggedEnum({
   PressedTrigger: {},
   PressedItem: { value: Schema.String },
   HoveredItem: { value: Schema.String },
+  MovedPointer: { value: Schema.String },
   Dismissed: { reason: Schema.Literals(["escape", "outside"]) },
   Blurred: {},
   PressedClear: {}
@@ -97,22 +98,24 @@ export const makeAutocompleteFilter = (locale?: string | undefined): Autocomplet
 
 /**
  * A text input that suggests completions. The input's text is the value: typing emits
- * `Updated`, and picking a suggestion emits `Updated` with it and closes the list.
+ * `Updated`, and picking a suggestion emits `Updated` with it and closes the list. The pointer
+ * highlights suggestions once it moves over the list.
  */
 export const Autocomplete = Rune.component({
   name: "Autocomplete",
   props: AutocompleteProps,
-  model: Schema.Struct({ highlighted: Schema.NullOr(Schema.String), dismissed: Schema.Boolean }),
+  // `pointer`: the pointer has moved over the list since it opened or the keyboard last moved the highlight.
+  model: Schema.Struct({ highlighted: Schema.NullOr(Schema.String), dismissed: Schema.Boolean, pointer: Schema.Boolean }),
   message: AutocompleteMessage,
   events: AutocompleteEvents
 }).make({
-  init: () => ({ highlighted: null, dismissed: false }),
+  init: () => ({ highlighted: null, dismissed: false, pointer: false }),
   update: ($, message) => {
     const props = $.props
     if (props.disabled === true) return $.model
     const shown = shownItems(props)
-    const highlight = (value: string | null, reason: AutocompleteHighlightReason) => {
-      const next = $.set({ highlighted: value, dismissed: false })
+    const highlight = (value: string | null, reason: AutocompleteHighlightReason, pointer = reason === "pointer" && $.model.pointer) => {
+      const next = $.set({ highlighted: value, dismissed: false, pointer })
       return value === $.model.highlighted
         ? next
         : next.emit(AutocompleteEvents.Highlighted({ value, index: shown.findIndex((i) => i.value === value), reason }))
@@ -120,7 +123,7 @@ export const Autocomplete = Rune.component({
     const pick = (value: string) => {
       const item = props.items.find((i) => i.value === value)
       if (item === undefined || item.disabled === true || props.readOnly === true) return $.model
-      return $.set({ highlighted: null, dismissed: false })
+      return $.set({ highlighted: null, dismissed: false, pointer: false })
         .emit(AutocompleteEvents.Updated({ value: item.value, reason: "item-press" }))
         .emit(AutocompleteEvents.RequestedClose({ reason: "item-press" }))
     }
@@ -145,19 +148,21 @@ export const Autocomplete = Rune.component({
         return target === undefined ? $.model : highlight(target.value, "keyboard")
       },
       PressedTrigger: () => {
-        if ($.model.dismissed) return $.set({ highlighted: $.model.highlighted, dismissed: false })
+        if ($.model.dismissed) return $.evolve({ dismissed: () => false })
+        const reset = $.evolve({ pointer: () => false })
         return props.open
-          ? $.emit(AutocompleteEvents.RequestedClose({ reason: "trigger-press" }))
-          : $.emit(AutocompleteEvents.RequestedOpen({ reason: "trigger-press" }))
+          ? reset.emit(AutocompleteEvents.RequestedClose({ reason: "trigger-press" }))
+          : reset.emit(AutocompleteEvents.RequestedOpen({ reason: "trigger-press" }))
       },
       PressedItem: ({ value }) => pick(value),
-      HoveredItem: ({ value }) => (props.highlightItemOnHover === false ? $.model : highlight(value, "pointer")),
+      HoveredItem: ({ value }) => (props.highlightItemOnHover === false || !$.model.pointer ? $.model : highlight(value, "pointer")),
+      MovedPointer: ({ value }) => (props.highlightItemOnHover === false || $.model.pointer ? $.model : highlight(value, "pointer", true)),
       Dismissed: ({ reason }) =>
         props.open
-          ? $.set({ highlighted: null, dismissed: reason === "outside" })
+          ? $.set({ highlighted: null, dismissed: reason === "outside", pointer: false })
             .emit(AutocompleteEvents.RequestedClose({ reason: reason === "escape" ? "escape-key" : "outside-press" }))
           : $.model,
-      Blurred: () => ($.model.dismissed ? $.set({ highlighted: $.model.highlighted, dismissed: false }) : $.model),
+      Blurred: () => ($.model.dismissed ? $.evolve({ dismissed: () => false }) : $.model),
       PressedClear: () => $.emit(AutocompleteEvents.Updated({ value: "", reason: "clear-press" }))
     })
   },
@@ -176,7 +181,12 @@ export const Autocomplete = Rune.component({
       const it = props.items.find((i) => i.value === value)
       const off = disabled || it?.disabled === true
       const el = b.style({ id: itemId(value), role: "option", selected: value === highlighted, disabled: off, label: it?.label ?? value })
-      return off ? el : el.on("press", AutocompleteMessage.PressedItem({ value })).on("hover", (h) => (h.inside ? AutocompleteMessage.HoveredItem({ value }) : undefined))
+      if (off) return el
+      const pressable = el.on("press", AutocompleteMessage.PressedItem({ value }))
+      if (props.highlightItemOnHover === false) return pressable
+      const hovered = pressable.on("hover", (h) => (h.inside ? AutocompleteMessage.HoveredItem({ value }) : undefined))
+      // Hover highlights only after the pointer moves, not when the list opens or scrolls under it.
+      return model.pointer ? hovered : hovered.on("pointermove", AutocompleteMessage.MovedPointer({ value }))
     })
     const group = p.part(layout, (b, name: string) => b.style({ role: "group", labelledBy: `${listId}-group-${slug(name)}` }))
     const groupLabel = p.part(heading, (b, name: string) => b.style({ id: `${listId}-group-${slug(name)}` }))
