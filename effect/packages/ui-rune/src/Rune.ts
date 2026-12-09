@@ -69,6 +69,8 @@ export type Transition = string
 /**
  * How a change animates: `"instant"`, seconds of a CSS `ease` tween, `"<easing>:<secs>"`
  * (`linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`) or `"spring:<secs>[:<bounce>]"`.
+ * A tween ending in `:proportional` takes its time in proportion to how far it moves; one ending
+ * in `:reduced` keeps its easing under reduced motion instead of landing at once.
  */
 export type Curve = number | "instant" | `${"linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "spring"}:${string}`
 
@@ -579,6 +581,56 @@ export interface Style {
   readonly rowFace?: string | undefined
   /** Rounds each row's height to a whole point, as a browser's virtualizer measures rows. */
   readonly wholeRows?: boolean | undefined
+  /** Where `intersection` measures against, the margin around it and the fractions that report. */
+  readonly intersection?: IntersectionSpec | undefined
+  /** A wheel over it scrolls what is under it, though it takes the pointer. */
+  readonly wheelPassesBelow?: boolean | undefined
+  /** Points an anchored element keeps from the window's (or `anchorBoundary`'s) edges (8 by default). */
+  readonly anchorMargin?: number | undefined
+  /** Degrees its box leans, the top to the right when positive, as CSS `skewX` with the sign turned. */
+  readonly slant?: number | undefined
+  /** Replaces the fill while its hover group is hovered. */
+  readonly hoverGroupFill?: Color | undefined
+  readonly hoverGroupBorder?: Color | undefined
+  /** The curve children leave on (`childExit`). */
+  readonly childExitMotion?: Curve | undefined
+  /** In a caret browsing `selectionGroup`, Tab stops on each selectable text inside. */
+  readonly caretRowStops?: boolean | undefined
+  /** Stays a Tab stop when the system's keyboard navigation leaves out controls (macOS). */
+  readonly tabAlways?: boolean | undefined
+  /** A press focuses it, inside a window that focuses from the keyboard only. */
+  readonly focusOnPress?: boolean | undefined
+  /** On macOS, Ctrl and a primary click is a press with `ctrl`, not a context menu. */
+  readonly controlClickPresses?: boolean | undefined
+  /** Keeps the window's disabled cursor off it while disabled. */
+  readonly noDisabledCursor?: boolean | undefined
+  /** A double-click on a word inside selects the space after it too, as Windows does (`false`: never). */
+  readonly trailingSpaceOnDoubleClick?: boolean | undefined
+  /** Assistive technology sees it as a viewport: what lies outside it keeps no bounds. */
+  readonly a11yClip?: boolean | undefined
+  /** `[offset, min, max]`: the vertical scroll it reports to assistive technology, in points. */
+  readonly a11yScrollY?: readonly [number, number, number] | undefined
+  /** Reports a tab, option or row as selected, without `selected`'s looks. */
+  readonly a11ySelected?: boolean | undefined
+  /** Assistive technology's focus is here, wherever keyboard focus is. */
+  readonly a11yFocused?: boolean | undefined
+  /** Reported as modal, without trapping input as `modal` does. */
+  readonly a11yModal?: boolean | undefined
+  /** Leaves its bounds out of the accessibility tree; what it holds keeps theirs. */
+  readonly a11yOmitBounds?: boolean | undefined
+  /** `drop` also hears text dragged onto it, as `{ paths: [], text }`. */
+  readonly dropText?: boolean | undefined
+}
+
+/**
+ * What `intersection` reports against, as an `IntersectionObserver` takes it: the ancestor with
+ * id `root` (the window when left out), grown by `margin` points (one, or `[top, right, bottom,
+ * left]`), and the visible fractions (0 to 1, 32 at most) whose crossing reports.
+ */
+export interface IntersectionSpec {
+  readonly root?: string | undefined
+  readonly margin?: number | readonly [number, number, number, number] | undefined
+  readonly thresholds?: number | ReadonlyArray<number> | undefined
 }
 
 /** A CSS easing name, or a cubic Bézier `[x1, y1, x2, y2]`. */
@@ -696,6 +748,8 @@ export interface VirtualSpec extends VirtualAxis {
   readonly horizontal?: boolean | undefined
   /** A grid's columns: each row draws the cells of the columns `rows` reports. */
   readonly columns?: VirtualAxis | undefined
+  /** Guesses at item sizes by index, which stand until Rune measures the item. */
+  readonly estimates?: ReadonlyArray<number> | undefined
 }
 
 /**
@@ -731,8 +785,17 @@ export interface TextStyle extends Style {
   readonly mono?: boolean | undefined
   readonly italic?: boolean | undefined
   readonly noWrap?: boolean | undefined
-  /** Cuts it short with "…" at its end, middle or start. */
-  readonly truncate?: boolean | "end" | "middle" | "start" | undefined
+  /**
+   * Cuts it short with "…" at its end, middle or start; `{ tail, ellipsis }` cuts the middle,
+   * keeping `tail` characters at the end, with an ellipsis of its own.
+   */
+  readonly truncate?:
+    | boolean
+    | "end"
+    | "middle"
+    | "start"
+    | { readonly tail: number; readonly ellipsis?: string | undefined }
+    | undefined
   /** One line, faded out at its end when it overflows; a number is the fade's width in em. */
   readonly truncateFade?: boolean | number | undefined
   readonly maxLines?: number | undefined
@@ -783,6 +846,18 @@ export interface TextStyle extends Style {
   readonly selectionStyle?: SelectionStyle | undefined
   /** Lays it out strictly left to right in logical order, ignoring bidirectional reordering. */
   readonly textByteOrder?: boolean | undefined
+  /** Flows it into columns: a count (1 to 16), or `{ count, gap }` with the gap in points (16). */
+  readonly textColumns?: number | { readonly count: number; readonly gap?: number | undefined } | undefined
+  /**
+   * How spans of other sizes share its lines: `relative` (the default) scales their line height
+   * with their size, `absolute` keeps one height on a shared baseline, `font-metrics` takes each
+   * font's own metrics, `top-aligned` sets them against the line's top.
+   */
+  readonly lineHeightMode?: "relative" | "absolute" | "font-metrics" | "top-aligned" | undefined
+  /** Columns a tab advances in monospaced text. */
+  readonly tabSize?: number | undefined
+  readonly doubleUnderline?: Line | undefined
+  readonly doubleStrike?: Line | undefined
 }
 
 export type SelectionStyle =
@@ -818,6 +893,14 @@ export interface SpanStyle extends TextStyle {
   readonly outline?: Color | undefined
   /** Draws its range as one chip, as a field draws a pill: `fill` behind, `color` for the label. */
   readonly pillStyle?: { readonly fill?: Color | undefined; readonly color?: Color | undefined } | undefined
+  /** Points its range rises (negative) or sinks from the baseline, without changing line height. */
+  readonly baselineOffset?: number | undefined
+  /** What assistive technology reads for its range instead of the text. */
+  readonly a11yText?: string | undefined
+  /** Draws its range as bullets, keeping the text for copying and assistive technology. */
+  readonly conceal?: boolean | undefined
+  /** Draws this instead of its range, keeping the text for copying. */
+  readonly replaceWith?: string | undefined
 }
 
 export interface ScrollStyle extends Style {
@@ -826,9 +909,18 @@ export interface ScrollStyle extends Style {
   readonly stickBottom?: boolean | undefined
   /**
    * How far from the bottom counts as far for `farfrombottom`: more than the view's height and
-   * at least `min` points, or the height of the ancestor with id `frame`.
+   * at least `min` points, or the height of the ancestor with id `frame`; `{ gap }` is a fixed
+   * distance from the end, whatever the view's height.
    */
-  readonly farFromBottom?: number | { readonly min: number; readonly frame?: string | undefined } | undefined
+  readonly farFromBottom?:
+    | number
+    | { readonly min: number; readonly frame?: string | undefined }
+    | { readonly gap: number }
+    | undefined
+  /** A plain mouse wheel scrolls a horizontal view along its items. */
+  readonly scrollXWheel?: boolean | undefined
+  /** Keeps the share scrolled through when the view's width changes. */
+  readonly scrollResizeProportion?: boolean | undefined
 }
 
 export interface InputStyle extends TextStyle {
@@ -837,8 +929,16 @@ export interface InputStyle extends TextStyle {
   readonly secure?: boolean | undefined
   /** Shows a secure field's characters, keeping its other protections. */
   readonly revealed?: boolean | undefined
-  /** The most characters it takes. */
-  readonly maxLength?: number | undefined
+  /**
+   * The most characters it takes; `unit: "utf16"` counts UTF-16 code units as the web does, and
+   * `userOnly` limits typing and pasting while values the app sets stay whole.
+   */
+  readonly maxLength?:
+    | number
+    | { readonly max: number; readonly unit?: "chars" | "utf16" | undefined; readonly userOnly?: boolean | undefined }
+    | undefined
+  /** `false` turns off the field's Cut, Copy and Paste menu. */
+  readonly fieldMenu?: boolean | undefined
   /** Underlines misspelled words; the field's menu offers suggestions. */
   readonly spellcheck?: boolean | undefined
   /** The software keyboard it asks for. */
@@ -881,6 +981,10 @@ export interface ImageStyle extends Style {
     readonly rect: readonly [number, number, number, number]
     readonly mode?: "repeat" | "mirror" | "extend" | undefined
   } | undefined
+  /** An animated picture plays (the default) or holds its frame. */
+  readonly playing?: boolean | undefined
+  /** Its playback speed. */
+  readonly rate?: number | undefined
 }
 
 export interface IconStyle extends Style {
@@ -913,6 +1017,8 @@ export interface ShapePiece {
   readonly width?: number | undefined
   readonly cap?: "round" | "butt" | undefined
   readonly rule?: "nonzero" | "evenodd" | undefined
+  /** Fills with hard pixel edges, as SVG's `shape-rendering="crispEdges"`. */
+  readonly crisp?: boolean | undefined
 }
 
 export interface ShapeStyle extends Style {
@@ -940,7 +1046,10 @@ export interface TagStyleMap extends ContentStyleMap {
   readonly window: WindowStyle
 }
 
-export interface PressPayload {}
+export interface PressPayload {
+  /** Whether the press brought the window forward, when Rune can tell (`press` only). */
+  readonly activation?: "ordinary" | "activating" | "unknown" | undefined
+}
 
 export interface HoverPayload {
   readonly inside: boolean
@@ -962,6 +1071,10 @@ export interface KeyPayload {
   readonly repeat: boolean
   /** A text field has focus. */
   readonly editable: boolean
+  /** The physical key, as `KeyboardEvent.code` names it, when the platform says. */
+  readonly code?: string | undefined
+  /** What Rune does with the key unless a handler prevents it: close or minimise the window, a menu item, the window menu. */
+  readonly fallback?: "close" | "minimize" | "menu" | "windowMenu" | "other" | undefined
 }
 
 export interface ValuePayload {
@@ -991,6 +1104,15 @@ export interface DragPayload {
   readonly dy: number
   /** The dragged element lays out right to left, so its start is at its right. */
   readonly rtl: boolean
+  /** The pointer's speed in points per second (a plain `drag`, not a `gesture`). */
+  readonly vx?: number | undefined
+  readonly vy?: number | undefined
+  /** The modifiers held when the drag went down. */
+  readonly shift?: boolean | undefined
+  readonly ctrl?: boolean | undefined
+  readonly alt?: boolean | undefined
+  readonly meta?: boolean | undefined
+  readonly mod?: boolean | undefined
 }
 
 /** A secondary press (right-click, Menu key, Shift+F10) at a window point. */
@@ -1017,11 +1139,16 @@ export interface LoadPayload {
   readonly status: "loaded" | "error"
   readonly width: number
   readonly height: number
+  /** An `image`'s frames: 1 for a still picture. */
+  readonly frames?: number | undefined
+  /** Seconds one loop of an animated `image` lasts. */
+  readonly duration?: number | undefined
 }
 
-/** Files dropped on the element from another app. */
+/** Files dropped on the element from another app, or text on an element with `dropText`. */
 export interface DropPayload {
   readonly paths: ReadonlyArray<string>
+  readonly text?: string | undefined
 }
 
 export interface DropHoverPayload {
@@ -1099,7 +1226,7 @@ export interface WindowPlacement {
 
 /** How a drag out of the app ended. */
 export interface DragOutPayload {
-  readonly outcome: "copied" | "moved" | "linked" | "cancelled"
+  readonly outcome: "copied" | "moved" | "linked" | "notaccepted" | "escaped" | "cancelled"
 }
 
 /** Focus came into the element or what it holds (`inside`), or left them. */
@@ -1144,6 +1271,45 @@ export interface FarFromBottomPayload {
   readonly far: boolean
 }
 
+/** It crossed one of `intersection`'s thresholds: rects in window points. */
+export interface IntersectionPayload {
+  readonly intersecting: boolean
+  /** The share of it that shows, 0 to 1. */
+  readonly ratio: number
+  /** The part of it that shows. */
+  readonly rect: Rect
+  readonly target: Rect
+  readonly root: Rect
+}
+
+/** A wheel or trackpad scroll over it, before any scroll view takes it: preventing its default keeps it from them. */
+export interface WheelPayload {
+  /** Points, positive when the content moves right or down. */
+  readonly dx: number
+  readonly dy: number
+  readonly x: number
+  readonly y: number
+  readonly phase: "began" | "moved" | "ended"
+  /** The system's momentum after the fingers lifted. */
+  readonly momentum: boolean
+  /** A trackpad or other pixel-precise device. */
+  readonly precise: boolean
+  /** A mouse wheel's detent. */
+  readonly notch: boolean
+  readonly touch: boolean
+  /** Wheel detents, when the platform counts them. */
+  readonly ticks?: number | undefined
+  /** The vertical delta before Shift turned it horizontal. */
+  readonly unroutedDy?: number | undefined
+  /** The platform asks to scroll by pages. */
+  readonly page: boolean
+  readonly shift: boolean
+  readonly ctrl: boolean
+  readonly alt: boolean
+  readonly meta: boolean
+  readonly mod: boolean
+}
+
 export interface Events {
   readonly press: PressPayload
   readonly doublepress: PressPayload
@@ -1177,6 +1343,11 @@ export interface Events {
   readonly farfrombottom: FarFromBottomPayload
   /** A row of a vertical `virtual` list finished gliding to its height. */
   readonly growthsettled: PressPayload
+  /** It crossed a threshold of `intersection`. */
+  readonly intersection: IntersectionPayload
+  readonly wheel: WheelPayload
+  /** A key was let go while it has focus; preventing its default keeps it from what is around. */
+  readonly keyup: KeyPayload
 }
 
 export type FieldEvents = Omit<Events, "select"> & {
@@ -1251,6 +1422,13 @@ export type Act =
   | { readonly _tag: "selectText"; readonly start: number; readonly end: number }
   /** Clears the window's text selection. */
   | { readonly _tag: "clearSelection" }
+  /** A `stickBottom` view stops following its end, where it stands, until scrolled back to it. */
+  | { readonly _tag: "releaseStickBottom" }
+  /**
+   * Centres the element in the views at or inside the element with id `within` (any in the
+   * window when left out), unless it already shows whole.
+   */
+  | { readonly _tag: "scrollCenterUnlessVisible"; readonly within?: string | undefined; readonly smooth?: boolean | undefined }
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {

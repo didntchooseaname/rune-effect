@@ -25,6 +25,15 @@ fn acts_parse_their_options() {
     assert!(parse(&tree, 0, "scrollPage", &Data::Num(0.5)).is_err());
     assert_eq!(parse(&tree, 0, "scrollToBottom", &Data::map([("smooth", Data::Bool(true))])), Ok(Act::ScrollToBottom { smooth: true }));
     assert!(parse(&tree, 0, "explode", &Data::Nil).is_err());
+    assert_eq!(parse(&tree, 0, "releaseStickBottom", &Data::Nil), Ok(Act::ReleaseStickBottom));
+    assert_eq!(
+        parse(&tree, 0, "scrollCenterUnlessVisible", &Data::map([("within", Data::str("list")), ("smooth", Data::Bool(true))])),
+        Ok(Act::ScrollCenterUnlessVisible { within: Some("list".into()), smooth: true })
+    );
+    assert_eq!(
+        parse(&tree, 0, "scrollCenterUnlessVisible", &Data::Nil),
+        Ok(Act::ScrollCenterUnlessVisible { within: None, smooth: false })
+    );
 }
 
 #[test]
@@ -56,4 +65,23 @@ fn focus_with_a_ring_reaches_the_element() {
     let button = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("button")).expect("button");
     assert!(button.focused && button.focus_visible);
     assert_eq!(js(&rt, "log.filter((e) => e.event === 'focus').length"), "1");
+}
+
+#[test]
+fn an_element_out_of_view_is_centred_and_one_in_view_stays() {
+    let mut rt = runtime(
+        r#"el(1, "scroll", 0, { id: "list", w: 200, h: 100 }, ["scroll"]);
+        el(2, "view", 1, { id: "first", w: 200, h: 40 }, []);
+        el(3, "view", 1, { w: 200, h: 600 }, []);
+        el(4, "view", 1, { id: "far", w: 200, h: 40 }, []);"#,
+    );
+    act(&mut rt, 2, "scrollCenterUnlessVisible", "{ within: 'list' }");
+    let still = js(&rt, &last("scroll", "y"));
+    assert!(still == "undefined" || still == "0", "the first row already shows: {still}");
+    act(&mut rt, 4, "scrollCenterUnlessVisible", "{}");
+    let y: f32 = js(&rt, &last("scroll", "y")).parse().expect("a number");
+    assert!(y > 500.0, "scrolled to the far row: {y}");
+    // A view that doesn't stick to its end takes it as nothing.
+    act(&mut rt, 1, "releaseStickBottom", "{}");
+    assert_eq!(js(&rt, &last("scroll", "y")), y.to_string());
 }

@@ -49,3 +49,17 @@ fn travel_props_build_and_are_checked() {
     bad(Prop::Lead, Data::List(vec![Data::str("0.3"), Data::str("fast")]));
     bad(Prop::MatchedInPlace, Data::Num(1.0));
 }
+
+#[test]
+fn proportional_and_reduced_curves_and_child_exit_motion_are_checked() {
+    let rt = runtime(
+        r#"el(1, "col", 0, { id: "list", w: 100, childExit: "fade", childExitMotion: "ease-out:0.2:proportional", hoverTransition: "ease:0.15:reduced" }, []);"#,
+    );
+    assert_eq!(info(&rt, "list").rect[2], 100.0);
+    let good = |p: Prop, v: Data| assert_eq!(check(p, &v), Ok(()), "{}", p.name());
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    good(Prop::ChildExitMotion, Data::str("linear:0.3:proportional:reduced"));
+    good(Prop::HoverTransition, Data::str("spring:0.3:0.1:reduced"));
+    bad(Prop::HoverTransition, Data::str("spring:0.3:proportional"));
+    bad(Prop::ChildExitMotion, Data::str("wobble"));
+}

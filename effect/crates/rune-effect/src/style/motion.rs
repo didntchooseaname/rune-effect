@@ -71,6 +71,11 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             None => bad(prop, v, "a transition such as \"fade slide-up:12\""),
         },
         Prop::HoverTransition | Prop::PressTransition => pair(v).map(|_| ()),
+        Prop::ChildExitMotion => values::anim(v).map(|_| ()),
+        Prop::Slant => match v.as_f32() {
+            Some(n) if n.is_finite() && n.abs() < 90.0 => Ok(()),
+            _ => bad(prop, v, "degrees between -90 and 90"),
+        },
         Prop::Spring => match v {
             Data::Str(s) => values::spring(s).map(|_| ()),
             v => bad(prop, v, "a spring such as \"0.35:0.1\" (seconds, bounce)"),
@@ -117,6 +122,11 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
     })
 }
 
+/// Under reduced motion a curve lands at once, unless it asks to keep its easing (`:reduced`).
+fn kept(a: Anim, reduced: bool) -> Anim {
+    if reduced && !a.preserve_reduced_easing { Anim::INSTANT } else { a }
+}
+
 fn channel(e: El, name: &str, anim: Anim) -> El {
     match name {
         "frame" => e.frame_motion(anim),
@@ -151,6 +161,8 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
             Some(_) => e.child_exit(Transition { removal: rune::Effect::IDENTITY, ..Transition::opacity() }),
             None => e,
         },
+        Prop::ChildExitMotion => opt(e, values::anim(v).ok(), |e, a| e.child_exit_motion(kept(a, reduced))),
+        Prop::Slant => opt(e, num, |e, n| e.slant(n.to_radians())),
         Prop::Raise if flag => e.raise(),
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),
         Prop::Rotate => opt(e, num, |e, n| e.rotate(n.to_radians())),
@@ -173,7 +185,7 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::TimeScale => opt(e, num, |e, n| e.time_scale(n)),
         Prop::Motion => match v {
             Data::Map(fields) => fields.iter().fold(e, |e, (k, x)| match values::anim(x) {
-                Ok(a) => channel(e, k, if reduced { Anim::INSTANT } else { a }),
+                Ok(a) => channel(e, k, kept(a, reduced)),
                 Err(_) => e,
             }),
             _ => e,

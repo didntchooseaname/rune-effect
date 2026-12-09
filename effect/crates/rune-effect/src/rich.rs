@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use rune::{Color, Direction, El, Link, LinkPaint, PillStyle, Span, SpanFamily, TextHighlight};
+use rune::{Color, Direction, El, Link, LinkPaint, PillStyle, Span, SpanFamily, TextCase, TextHelp, TextHighlight};
 use rune_effect_js::Data;
 
 use crate::protocol::{Event, Prop, Tag};
@@ -22,6 +22,14 @@ pub(crate) struct Rich {
     features: Vec<(Range<usize>, String)>,
     highlights: Vec<TextHighlight>,
     pills: Vec<(Range<usize>, PillStyle)>,
+    double_underlines: Vec<(usize, usize, Option<Color>)>,
+    double_strikes: Vec<(usize, usize, Option<Color>)>,
+    baselines: Vec<(Range<usize>, f32)>,
+    cases: Vec<(Range<usize>, TextCase)>,
+    spoken: Vec<(Range<usize>, String)>,
+    concealed: Vec<Range<usize>>,
+    replaced: Vec<(Range<usize>, String)>,
+    helps: Vec<TextHelp>,
 }
 
 impl Rich {
@@ -100,6 +108,7 @@ impl Rich {
         if let Some(Data::Str(f)) = n.prop(Prop::Features) {
             self.features.push((range.clone(), f.to_string()));
         }
+        self.project(n, &range);
         let pressable = n.events & Event::Press.bit() != 0;
         let href = n.prop(Prop::Href).and_then(Data::as_str).filter(|h| !h.is_empty());
         if pressable || href.is_some() {
@@ -123,6 +132,30 @@ impl Rich {
                 link = link.pressed(LinkPaint::new().bg(c));
             }
             self.links.push(link);
+        } else if let Some(Data::Str(h)) = n.prop(Prop::Help) {
+            self.helps.push(TextHelp::new(range, h.to_string()));
+        }
+    }
+
+    /// What a span changes of how its range draws or reads without changing the text: its
+    /// baseline, case, what a screen reader says for it, and what it shows instead.
+    fn project(&mut self, n: &Node, range: &Range<usize>) {
+        if let Some(pt) = n.prop(Prop::BaselineOffset).and_then(Data::as_f32).filter(|pt| *pt != 0.0) {
+            self.baselines.push((range.clone(), pt));
+        }
+        match n.prop(Prop::TextCase).and_then(Data::as_str) {
+            Some("upper") => self.cases.push((range.clone(), TextCase::Uppercase)),
+            Some("lower") => self.cases.push((range.clone(), TextCase::Lowercase)),
+            _ => {}
+        }
+        if let Some(Data::Str(t)) = n.prop(Prop::A11yText) {
+            self.spoken.push((range.clone(), t.to_string()));
+        }
+        if n.prop(Prop::Conceal) == Some(&Data::Bool(true)) {
+            self.concealed.push(range.clone());
+        }
+        if let Some(Data::Str(t)) = n.prop(Prop::ReplaceWith) {
+            self.replaced.push((range.clone(), t.to_string()));
         }
     }
 
@@ -146,6 +179,12 @@ impl Rich {
         }
         if let Some(c) = line(Prop::Overline) {
             self.overlines.push((range.start, range.end, c));
+        }
+        if let Some(c) = line(Prop::DoubleUnderline) {
+            self.double_underlines.push((range.start, range.end, c));
+        }
+        if let Some(c) = line(Prop::DoubleStrike) {
+            self.double_strikes.push((range.start, range.end, c));
         }
     }
 
@@ -218,6 +257,30 @@ impl Rich {
         }
         if !self.pills.is_empty() {
             e = e.pills(self.pills);
+        }
+        if !self.double_underlines.is_empty() {
+            e = e.double_underlines(self.double_underlines);
+        }
+        if !self.double_strikes.is_empty() {
+            e = e.double_strikes(self.double_strikes);
+        }
+        for (r, pt) in self.baselines {
+            e = e.span_baseline_offset(r, pt);
+        }
+        if !self.cases.is_empty() {
+            e = e.text_case_ranges(self.cases);
+        }
+        for (r, said) in self.spoken {
+            e = e.a11y_replace(r, said);
+        }
+        if !self.concealed.is_empty() {
+            e = e.conceal(self.concealed);
+        }
+        if !self.replaced.is_empty() {
+            e = e.replace_ranges(self.replaced);
+        }
+        if !self.helps.is_empty() {
+            e = e.text_helps(self.helps);
         }
         e
     }

@@ -1,4 +1,4 @@
-use rune::{Autofill, El, InputMode};
+use rune::{Autofill, BudgetScope, El, InputBudget, InputMode, LengthUnit};
 
 use rune_effect_js::Data;
 use super::{Cx, Step, bad, flag, one_of, opt, values};
@@ -57,13 +57,32 @@ fn autofill(s: &str) -> Option<Autofill> {
     })
 }
 
+/// `maxLength`: a number of characters, or `{ max, unit, userOnly }` where `unit` is `"utf16"`
+/// (as `String.length` counts) and `userOnly` leaves text the app sets uncounted.
+fn budget(v: &Data) -> Option<InputBudget> {
+    let max = v.as_f32().or_else(|| values::field_num(v, "max")).filter(|n| n.is_finite() && *n >= 0.0)? as usize;
+    let unit = match values::field(v, "unit").map(Data::as_str) {
+        None | Some(Some("chars")) => LengthUnit::Chars,
+        Some(Some("utf16")) => LengthUnit::Utf16,
+        _ => return None,
+    };
+    let scope = match values::field(v, "userOnly").and_then(Data::as_bool) {
+        Some(true) => BudgetScope::UserInputOnly,
+        _ => BudgetScope::AllEdits,
+    };
+    Some(InputBudget::new(max, unit, scope))
+}
+
 pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
     let count = |want: &str| match v.as_f32() {
         Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
         _ => bad(prop, v, want),
     };
     Some(match prop {
-        Prop::MaxLength => count("a non-negative number of characters"),
+        Prop::MaxLength => match budget(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "a number of characters, or { max, unit: \"chars\" | \"utf16\", userOnly }"),
+        },
         Prop::MinRows | Prop::MaxRows => count("a number of lines"),
         Prop::InputMode => one_of(prop, v, INPUT_MODES),
         Prop::Autofill => one_of(prop, v, AUTOFILL),
@@ -72,14 +91,17 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "[start, end] in UTF-16 code units"),
         },
         Prop::PlaceholderColor => super::paint::color(prop, v),
-        Prop::Spellcheck | Prop::Revealed | Prop::LineHomeEnd | Prop::RevealCaretOnFocus | Prop::AnimateEditLayout => flag(prop, v),
+        Prop::Spellcheck | Prop::Revealed | Prop::LineHomeEnd | Prop::RevealCaretOnFocus | Prop::AnimateEditLayout | Prop::FieldMenu => {
+            flag(prop, v)
+        }
         _ => return None,
     })
 }
 
 pub(super) fn apply(e: El, _cx: &Cx, prop: Prop, v: &Data) -> Step {
     Step::Done(match prop {
-        Prop::MaxLength => opt(e, v.as_f32().filter(|n| n.is_finite() && *n >= 0.0), |e, n| e.max_len(n as usize)),
+        Prop::MaxLength => opt(e, budget(v), |e, b| e.input_budget(b)),
+        Prop::FieldMenu if v.as_bool() == Some(false) => e.without_field_menu(),
         Prop::Spellcheck => e.spellcheck(v.as_bool().unwrap_or(false)),
         Prop::InputMode => opt(e, v.as_str().and_then(input_mode), |e, m| e.input_mode(m)),
         Prop::Autofill => opt(e, v.as_str().and_then(autofill), |e, a| e.autofill(a)),

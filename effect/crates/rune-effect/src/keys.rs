@@ -1,4 +1,4 @@
-use rune::{Key, KeyEvent};
+use rune::{Key, KeyEvent, KeyFallback, Tx};
 
 use rune_effect_js::Data;
 
@@ -40,6 +40,32 @@ pub fn key_payload(ev: &KeyEvent, repeat: bool, editable: bool) -> Data {
         ("repeat", Data::Bool(repeat)),
         ("editable", Data::Bool(editable)),
     ])
+}
+
+/// `key_payload` and what the handler's `Tx` knows of the key: the physical key as
+/// `KeyboardEvent.code` names it, and the menu or window action Rune runs unless a handler
+/// takes it (`fallback`).
+pub fn key_payload_tx(ev: &KeyEvent, tx: &Tx, editable: bool) -> Data {
+    let mut payload = key_payload(ev, tx.key_repeat(), editable);
+    if let Data::Map(fields) = &mut payload {
+        if let Some(code) = tx.physical_key().and_then(rune::dom_code) {
+            fields.push(("code".into(), Data::str(code)));
+        }
+        if let Some(f) = tx.key_fallback() {
+            fields.push(("fallback".into(), Data::str(fallback(f))));
+        }
+    }
+    payload
+}
+
+fn fallback(f: KeyFallback) -> &'static str {
+    match f {
+        KeyFallback::Close => "close",
+        KeyFallback::Minimize => "minimize",
+        KeyFallback::Menu => "menu",
+        KeyFallback::WindowMenu => "windowMenu",
+        _ => "other",
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
