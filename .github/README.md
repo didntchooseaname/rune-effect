@@ -80,43 +80,46 @@ export const App = Rune.component({ name: "App", model: Schema.Number, message: 
 | `code`, `codeEditor`, `diff` | Highlighted code in 80 languages with search highlights, a controlled code editor, a diff view with highlights and folding |
 | `table`, `tree`, `barChart`, `lineChart` | Sortable tables, expandable trees, charts in theme colours |
 | `richText` | A controlled rich-text editor whose value is HTML |
-| `video`, `audio`, `imageZoom`, `zoomPan` | Playback with seek and time events, zoomable images and canvases |
-| `badge`, `keybind`, `spinner`, `loader`, `progressCircle`, `rollingText`, `card`, `colorPicker`, `splitPane`, `skeleton`, `callout`, `descriptionList` | Rune's own widgets |
+| `video`, `audio`, `imageZoom`, `zoomPan` | Playback from files, URLs or bytes with seek and time events, zoomable images and canvases |
+| `lottie` | Lottie and dotLottie animations with playback, markers and progress |
+| `badge`, `keybind`, `spinner`, `loader`, `progressCircle`, `rollingText`, `card`, `colorPicker`, `splitPane`, `skeleton`, `callout`, `descriptionList`, `ansiLog`, `numberPad`, `wheelPicker` | Rune's own widgets |
 
 Style props, set with `.style({...})` and fully typed:
 
 | Group | Props (examples) |
 | --- | --- |
-| Layout | `w` `h` (points, `"full"`, `"fit"`, `"40%"`), min and max sizes, `grow` `shrink` `aspect`, padding and margin, `gap` `align` `alignSelf` `justify` `center` `wrap`, grids (`gridCols`, `gridPlace`, `gridCell`), `pin`, sticky edges (`stickyTop`, ...), `anchorMargin` |
-| Paint | `fill` `border` `borderWidth` `borderDash` `borderGradient` `radius` `gradient` `shadow` `clip` `outline` `opacity` |
-| Effects | `blur` `backdropBlur` `material` (system materials), WGSL `shader` with `shaderParams` |
-| Text | `color` `size` `weight` `mono` `italic` `maxLines` `truncate` `selectable` `textAlign` `justify` `highlights` `textCase` `textStroke` `textShadow` `textGradient`, `textColumns` `lineHeightMode` `tabSize` `slant` `doubleUnderline` `doubleStrike`, rich `span`s with `underline`, `href`, `baselineOffset`, `conceal` and `replaceWith` |
-| Interaction | `cursor` (every system cursor or a PNG), `hoverFill` `hoverBorder` `hoverGroup` `hoverGroupFill` `hoverDelays`, `gesture`, `intersection`, `wheelPassesBelow`, `dropText` |
-| Fields | `maxLength` `selectAllOnFocus` `returnInsertsNewline` `caretStyle` `lineLayouts` `fieldMenu`, `required` and `invalid` |
+| Layout | `w` `h` (points, `"full"`, `"fit"`, `"40%"`), min and max sizes, `grow` `shrink` `aspect`, padding and margin, `gap` `align` `alignSelf` `justify` `center` `wrap`, grids (`gridCols`, `gridRows`, intrinsic and `minmax` tracks, `gridPlace`, `gridCell`, `gridAutoFlow`, `alignContent`, `justifyItems`, `justifySelf`), baseline alignment, `pin`, sticky edges on both axes (`stickyTop`, `stickyRight`, ...), `anchorMargin`, `scrollSnap` |
+| Paint | `fill` `border` `borderWidth` `borderDash` `borderGradient` `radius` `gradient` `shadow` `shadowOutside` `clip` `clipFadeX` `mask` `outline` `opacity`, stroke caps, joins and dashes on shapes |
+| Effects | `blur` `backdropBlur` (with colour filters) `material` (system materials), `colorFilter` (matrix, grayscale, sepia, saturate, hue, ...) `blendMode` `motionBlur`, WGSL `shader` with `shaderParams` |
+| Transform | `scaleXY` `skew` `transformMatrix` `rotateY` `perspective` `scaleMode`, live `rotateY` |
+| Text | `color` `size` `weight` `mono` `italic` `maxLines` `truncate` `selectable` `textAlign` `justify` `highlights` `textCase` `textStroke` `textShadow` `textGradient`, `textColumns` `lineHeightMode` `tabSize` `slant` `doubleUnderline` `doubleStrike` `textDecoration` (solid, double, dotted, dashed or wavy lines), rich `span`s with `underline`, `href`, `baselineOffset`, `conceal` and `replaceWith` |
+| Interaction | `cursor` (every system cursor or a PNG), `hoverFill` `hoverBorder` `hoverGroup` `hoverGroupFill` `hoverScale` `hoverRadius` `hoverDelays`, `gesture`, `longPressDelay` `longPressDrag` `clickSlop`, `intersection`, `wheelPassesBelow`, `dropText`, `overlayTarget` and `portal` |
+| Fields | `maxLength` `selectAllOnFocus` `returnInsertsNewline` `caretStyle` `lineLayouts` `fieldMenu` `noWrapRanges` `freezeWhileSelected`, `required` and `invalid` |
 | Accessibility | `role` `label` `description` `help` `live` `actions` `checked` `disabled` `selected` `a11yText` `a11yModal` and the rest of Rune's properties |
-| Focus and keys | `tabIndex` `tabAlways` `focusOnPress` `focusRing` `focusWithinRing` `focusReturn` `focusFollows` `keyCapture` |
-| Motion | `layout` `enter` `exit` (`"fade slide-up:12"`) `spring` `loop` `matched` `enterDelay` `hoverTransition` `childExitMotion`, live `translate` `scale` `rotate` `opacity` |
+| Focus and keys | `tabIndex` `tabAlways` `focusOnPress` `focusRing` `focusWithinRing` `focusReturn` `focusFollows` `keyCapture`, keymap scopes with `keyContext` and `keyActions` |
+| Motion | `layout` `enter` `exit` (`"fade slide-up:12"`) `spring` `loop` `matched` `enterDelay` `exitDelay` `hoverTransition` `childExitMotion` `childExitOpacityMotion`, completion tokens (`:done=`), live `translate` `scale` `rotate` `opacity` |
 | Identity | `id`, the key headless tests find an element by |
 
 Colours are palette names that follow light and dark mode (`bg`, `card`, `card-border`, `text`, `text-secondary`, `separator`, `hover`, `press`, `accent`, ...) or `#rrggbb[aa]`.
 
-Events: `press`, `doublepress`, `middlepress`, `hover`, `pointermove`, `focus`, `blur`, `focuswithin`, `keydown`, `keyup`, `wheel`, `intersection`, `contextmenu`, `layout`, `drag`, `drop`, `drophover`, `dragout` and `action` on every element; `input`, `inputpress`, `submit`, `select` and `paste` on fields; `rows` on virtual lists (with the first row's offset); `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays; `link`, `select`, `toggle`, `sort`, `timeupdate`, `ended` and `error` on content; `window` on `window`.
+Events: `press`, `doublepress`, `middlepress`, `hover`, `pointermove`, `focus`, `blur`, `focuswithin`, `keydown`, `keyup`, `wheel`, `longpress`, `pressing`, `touch`, `magnify`, `rotate`, `animcomplete`, `intersection`, `contextmenu`, `layout`, `drag`, `drop`, `drophover`, `dragout` and `action` on every element; `input`, `inputpress`, `submit`, `select` and `paste` on fields; `rows` on virtual lists (with the first row's offset); `scrollsnap` on snapping scrolls; `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays; `link`, `select`, `toggle`, `sort`, `timeupdate`, `ended` and `error` on content; `window` on `window`.
 
-Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `scrollToItem`, `act` (scroll to center or bottom, page, stop scrolling, release a stuck bottom, select text, focus with a ring, ...), `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`, `reportValidity` and `focusInvalid` (form constraints). Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
+Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `scrollToItem`, `act` (scroll to center or bottom, page, stop scrolling, release a stuck bottom, select text, focus with a ring, forward the wheel, scroll to an anchor, ...), `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`, `reportValidity` and `focusInvalid` (form constraints). Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
 
 Desktop services, each a Command or Subscription with typed errors (`Unsupported` where a platform has no equivalent):
 
 | Module | Provides |
 | --- | --- |
-| `RuneWindow` | Open, close, focus and change windows (size, position, full screen, always on top, material, zoom, macOS tabs, focus and cursor options); window events; app badge; pointer warping. `RuneHost.mountWindow` mounts a separate root in its own window |
-| `RuneMenu` | Native popup and context menus, the menu bar, in-window menus on Linux; items carry messages |
-| `RuneTray` | Tray and status items with their menus and submenus, whether the host shows them |
+| `RuneWindow` | Open, close, focus and change windows (size, position, full screen, always on top, material, zoom, macOS tabs, focus and cursor options, opacity and frame on a spring); window events, including when a frame lands; dragging and cursors; app badge; pointer warping. `RuneHost.mountWindow` mounts a separate root in its own window |
+| `RuneMenu` | Native popup and context menus (and when one closes), the menu bar, in-window menus on Linux; items carry messages |
+| `RuneTray` | Tray and status items with their menus and submenus, whether the host shows them, files dropped on them (macOS) |
 | `RuneNotification` | Native notifications with actions and replies, permission |
 | `RuneDialog` | Open, save and folder dialogs with filters, message dialogs, the iOS photo picker |
-| `RuneClipboard` | Text, HTML, images and files |
-| `RuneSystem` | Accent colour, text scale, contrast, languages, displays, power and memory events, keep awake, login item, haptics, app icon, jump lists and Dock menus, desktop settings, opened files and links, macOS Services, remote notifications, diagnostics |
-| `RuneContent` | Media seek, probing and picture in picture, rich-text formatting, zoom, find, spelling, Mermaid SVG, PCM audio in and out, audio clips, audio recording, virtual list anchors |
+| `RuneClipboard` | Text, HTML, images and files; change notifications and revisions |
+| `RuneSystem` | Accent colour, text scale, contrast, languages, displays, power and memory events, keep awake, login item, haptics, app icon, jump lists and Dock menus, desktop settings, opened files and links, macOS Services, remote notifications, diagnostics, the Dock badge, holding the system or display awake, font coverage, EDR headroom |
+| `RuneContent` | Media seek, probing and picture in picture, rich-text formatting, zoom, find, spelling, Mermaid SVG, PCM audio in and out, audio clips, audio recording, two-way voice with echo cancellation (macOS, iOS), image size probing, in-place diff editing, virtual list anchors |
 | `RuneShortcut` | System-wide shortcuts, with press, release and hold |
+| `RuneKeymap` | Keymaps with chords, alternatives and focus or window scopes; actions and their shortcut labels |
 | `RunePrint` | Printing with the native dialog, and PDF export |
 | `RuneCredentials` | The Keychain, Credential Manager or Secret Service, and a user presence check |
 | `RuneSearch` | Spotlight indexing on macOS |
@@ -259,7 +262,7 @@ JavaScript runs only when the app's state changes. What moves every frame stays 
 | --- | --- |
 | Effect runtime in the embedded engine | Works |
 | Host, core elements, events, controlled inputs | Works |
-| Rune's element surface: 44 elements, 421 props, 44 events | Works |
+| Rune's element surface: 48 elements, 481 props, 51 events | Works |
 | Linux desktop | Works |
 | macOS and Windows desktop | Tests pass in CI |
 | Web (wasm) | Works with `bun run web` |
@@ -270,12 +273,12 @@ JavaScript runs only when the app's state changes. What moves every frame stays 
 | Images; scroll, layout, context menu, load and file drop events | Works |
 | Several windows, native menus, tray, notifications, file dialogs, rich clipboard, system state | Works (see `effect/examples/desktop`) |
 | Markdown, math, Mermaid, code, diffs, tables, trees, charts, rich text, spellcheck | Works |
-| Video and audio playback | macOS, Windows and the web; Linux waits on Rune |
+| Video and audio playback | macOS, Windows, Linux (with GStreamer installed) and the web |
 | Audio recording | macOS; other platforms wait on Rune |
 | Component kit, first wave (Button, Toggle, Switch, Checkbox, RadioGroup, Slider, Tabs, Collapsible, Dialog, Popover, Tooltip, Progress, Meter, Separator) | Works |
 | Component kit, second wave (Accordion, ToggleGroup, Toolbar, CheckboxGroup, Field, Fieldset, Form, Input, NumberField, OTPField, Select, Combobox, Autocomplete, Menu, ContextMenu, Menubar, NavigationMenu, Drawer, PreviewCard, Toast, Toaster, ScrollArea, Avatar, VirtualList, VirtualGrid, FileDrop, SortableList) | Works |
 | Component kit, third wave (AlertDialog, NavigationLinks, DirectionProvider, VirtualKeyboard; Calendar, RangeCalendar, DateField, TimeField, DatePicker) | Works |
-| Transition end (`Settled`) events | Waiting on Rune |
+| Animation completion (`animcomplete`) | Works |
 
 ## Staying current
 
