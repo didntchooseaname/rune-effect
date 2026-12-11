@@ -3,7 +3,7 @@ import { Rune } from "@effect/ui-rune"
 import { RuneTest } from "@effect/ui-rune/testing"
 import { Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
-import { Checkbox, Collapsible, Dialog, Progress, RadioGroup, Slider, Switch, Tabs } from "../src/index.ts"
+import { Button, Checkbox, Collapsible, Dialog, Progress, RadioGroup, Slider, Switch, Tabs } from "../src/index.ts"
 
 const SettingsMessage = UiSchema.TaggedEnum({
   ToggledNotifySwitch: { checked: Schema.Boolean },
@@ -100,7 +100,7 @@ const Settings = Rune.component({
         onEmit: { Selected: ({ activationDirection, value }) => SettingsMessage.SelectedTabs({ value, direction: activationDirection }) },
         view: (settingsTabs) =>
           settingsTabs.root(h.col).children(
-            settingsTabs.list(h.row).children(
+            settingsTabs.list(h.row.style({ id: "tabs-list" })).children(
               tabs.map(({ value }) => settingsTabs.tab({ element: h.row, value }).children(h.text(value)))
             ),
             tabs.map(({ value }) =>
@@ -196,6 +196,10 @@ describe("ui-rune-kit", () => {
       yield* t.press("tabs-tab-c")
       expect(t.prop("tabs-tab-c", "disabled")).toBe(true)
       expect(t.text("panel-text")).toBe("panel b")
+      // Focus alone activates nothing: Rune must not press the tab either.
+      expect(t.prop("tabs-list", "focusFollows")).toBe(false)
+      yield* t.emitTo(t.find("tabs-tab-a")!, "focus")
+      expect(t.text("panel-text")).toBe("panel b")
       yield* t.press("tabs-tab-a")
       expect(t.text("reports")).toBe("left 0")
     }).pipe(Effect.scoped))
@@ -232,5 +236,26 @@ describe("ui-rune-kit", () => {
       yield* t.emitTo(t.find("confirm-popup")!, "dismiss", { reason: "outside" })
       expect(t.find("confirm-popup")).toBeUndefined()
       expect(t.text("state")).toContain("false outside-press")
+    }).pipe(Effect.scoped))
+
+  it.effect("lets a button take Return and stay focusable while disabled", () =>
+    Effect.gen(function*() {
+      const Pressed = UiSchema.TaggedEnum({ Pressed: {} })
+      const Buttons = Rune.component({ name: "Buttons", model: Schema.Number, message: Pressed }).make({
+        init: () => 0,
+        update: { Pressed: ($) => $.model + 1 },
+        view: (h) =>
+          h.col.children(
+            Button(h, { element: h.row.style({ id: "send" }), props: { pressOnReturn: true }, onPress: Pressed.Pressed() }),
+            Button(h, { element: h.row.style({ id: "plain" }) }),
+            Button(h, { element: h.row.style({ id: "off" }), props: { disabled: true, focusableWhenDisabled: true, pressOnReturn: true } })
+          )
+      })
+      const t = yield* RuneTest.mount(Buttons, {})
+      expect(t.prop("send", "pressOnReturn")).toBe(true)
+      expect(t.prop("plain", "pressOnReturn")).toBeUndefined()
+      expect(t.prop("off", "pressOnReturn")).toBeUndefined()
+      expect(t.prop("off", "focusable")).toBe(true)
+      expect(t.prop("off", "disabled")).toBe(true)
     }).pipe(Effect.scoped))
 })

@@ -62,6 +62,20 @@ fn tabs_switch_panels_and_the_slider_steps_with_arrow_keys() {
 }
 
 #[test]
+fn arrow_keys_move_between_tabs_and_return_activates_the_focused_one() {
+    let mut rt = runtime();
+    tap(&mut rt, "tabs-tab-audio");
+    rt.focus_by_role("tab", "Audio");
+    settle(&mut rt);
+    key(&mut rt, Key::Right);
+    assert!(find(&rt, "tabs-tab-about").is_some_and(|e| e.focused));
+    assert_eq!(text(&rt, "volume-text").as_deref(), Some("Volume 40"), "focus alone keeps the page");
+    key(&mut rt, Key::Enter);
+    assert!(find(&rt, "volume-text").is_none());
+    assert!(find(&rt, "more-trigger").is_some());
+}
+
+#[test]
 fn the_slider_follows_a_drag_on_its_track() {
     let mut rt = runtime();
     tap(&mut rt, "tabs-tab-audio");
