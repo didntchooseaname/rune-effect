@@ -76,3 +76,84 @@ fn commands_can_get_their_own_process_group() {
         assert_eq!(pgid == pid, group);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn processes_stop_when_their_engine_goes() {
+    use std::time::{Duration, Instant};
+
+    use rune_effect_js::{ClockMode, Engine, EngineOptions};
+
+    let alive = |pid: u32| {
+        // SAFETY: kill(2) with signal 0 only probes.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    };
+    let spawn = |options: &str| format!("__rune_platform.process.spawn({{ stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', {options} }}).pid");
+    let e = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
+    let handle = e.async_handle();
+    let [lone, grouped, done] = e
+        .enter(|ctx| {
+            crate::install(ctx, &handle)?;
+            Ok([
+                ctx.eval::<u32, _>(spawn("command: 'sleep', args: ['30']"))?,
+                ctx.eval::<u32, _>(spawn("command: 'sleep', args: ['30'], group: true"))?,
+                ctx.eval::<u32, _>(spawn("command: 'true'"))?,
+            ])
+        })
+        .unwrap();
+    let start = Instant::now();
+    while alive(done) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alive(lone) && alive(grouped) && !alive(done));
+    drop(e);
+    while (alive(lone) || alive(grouped)) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!alive(lone), "a process outlived its engine");
+    assert!(!alive(grouped), "a process group outlived its engine");
+}
+
+/// Runs this test binary again as a process that starts `sleep 30` and ends with `_exit`, the way
+/// a Rune app quits, then checks the sleep went with it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn processes_end_with_a_process_that_exits_at_once() {
+    use std::time::{Duration, Instant};
+
+    use rune_effect_js::{ClockMode, Engine, EngineOptions};
+
+    const NAME: &str = "process::tests::processes_end_with_a_process_that_exits_at_once";
+    if let Some(out) = std::env::var_os("RUNE_PLATFORM_EXIT_HELPER") {
+        let e = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
+        let handle = e.async_handle();
+        let pid = e
+            .enter(|ctx| {
+                crate::install(ctx, &handle)?;
+                ctx.eval::<u32, _>("__rune_platform.process.spawn({ command: 'sleep', args: ['30'], stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', group: true }).pid")
+            })
+            .unwrap();
+        std::fs::write(out, pid.to_string()).unwrap();
+        // SAFETY: ends this helper process at once, as Rune's fast exit does.
+        unsafe { libc::_exit(0) }
+    }
+    let out = std::env::temp_dir().join(format!("rune-platform-exit-{}", std::process::id()));
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--test-threads=1"])
+        .env("RUNE_PLATFORM_EXIT_HELPER", &out)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pid: u32 = std::fs::read_to_string(&out).unwrap().parse().unwrap();
+    let _ = std::fs::remove_file(&out);
+    let alive = || {
+        // SAFETY: kill(2) with signal 0 only probes.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    };
+    let start = Instant::now();
+    while alive() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!alive(), "a process outlived the process that started it");
+}
