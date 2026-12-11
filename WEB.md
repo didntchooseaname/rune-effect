@@ -137,6 +137,11 @@ let handle = app.handle();           // keep it with the route
 App::new(spec).canvas_id("route-canvas").full_viewport().try_run()?; // after handle.quit()
 ```
 
+### Page lifecycle and unsaved edits
+
+- **Synchronous flush on `pagehide` (`App::on_quit`):** Register `App::on_quit(|state, tx| ...)` to persist drafts synchronously (for example `localStorage` or `navigator.sendBeacon`) when the browser fires `pagehide` (tab close, reload, navigation away, or entering the back/forward cache) or when the app quits programmatically (`Tx::quit` / `AppHandle::quit`). Rune guards against double-firing across a single hide or quit cycle (including `pagehide` + legacy `unload` fallback) and automatically re-arms the hook if the page returns from bfcache (`pageshow` with `persisted === true`). Unlike `App::on_visibility(false)` (which deduplicates when the tab was already backgrounded), `App::on_quit` still runs when a hidden tab is closed.
+- **Opt-in leave-site confirmation (`Tx::set_confirm_leave` / `App::confirm_leave`):** Call `tx.set_confirm_leave(true)` (or seed with `App::confirm_leave(true)`) only while the app holds unsaved edits, and clear it with `tx.set_confirm_leave(false)` once saved. Rune attaches the browser's `beforeunload` listener (`event.preventDefault(); event.returnValue = ""`) strictly while at least one live app or island has `confirm_leave == true`, and detaches it immediately when clean or unmounted so clean tabs preserve full browser bfcache eligibility.
+
 ### Multiple islands on one page
 
 A single Rune app can also draw into several `<canvas>` elements on the same DOM page, sharing
@@ -177,6 +182,27 @@ after `AppHandle::quit`.
 ```js
 const canvas = page.locator('canvas[data-rune-canvas]'); // not `canvas`: strict mode sees two
 await canvas.click();
+```
+
+## Panics on `wasm32` (`runepanic`)
+
+On `wasm32-unknown-unknown` (`panic = "abort"`), `std::panic::catch_unwind` cannot resume
+execution or render an in-canvas fallback UI after a panic traps the WebAssembly instance. During
+startup (`App::run`, `App::try_run`, and `rune::web::mount_island`), Rune installs a
+re-entrancy-guarded panic hook that chains any previously installed `std::panic::set_hook`
+handler, logs the panic and stack trace to `console.error`, latches the web host dead so no
+further frames are scheduled, invokes any registered `App::on_panic` callback when app state is
+not already borrowed on the panicking call stack, marks active canvases with
+`data-rune-panicked="true"` (or `document.documentElement` if no canvas exists yet), and
+dispatches a bubbling, cancelable `runepanic` DOM `CustomEvent` on `canvas[data-rune-canvas]`
+(falling back to `window` before a canvas exists) with `detail: { message, location, phase }`:
+
+```js
+window.addEventListener('runepanic', (event) => {
+  const { message, location, phase } = event.detail;
+  console.error(`Rune panicked in ${phase}${location ? ` at ${location}` : ''}: ${message}`);
+  document.getElementById('reload-banner').hidden = false;
+});
 ```
 
 ## A whole web page
@@ -498,6 +524,10 @@ in-canvas windows and overlays over the main canvas (on both CPU 2D and WebGPU/W
 click-to-focus, draggable title bars, edge resize handles, close buttons, and `WindowHandle`
 placement/close support. It has no native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
 built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
+Browser notifications (`rune-notify`) use the `Notification` API in secure `Window` contexts
+(`permission`, `request_permission`, `post`, `remove`, and `on_click` focusing the window), and
+`rune::taskbar::set_app_badge` calls `navigator.setAppBadge` / `clearAppBadge` where supported
+(returning `AppBadgeError::Unsupported` otherwise).
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
 Full-window apps start on the CPU 2D canvas and hand over to WebGPU/WebGL2 by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU or WebGL2, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).

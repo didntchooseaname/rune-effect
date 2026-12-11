@@ -172,14 +172,34 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     assert.equal(cpu.style.top, '0');
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
 
-    // Pinch-zoom shrinks visualViewport by 1/scale: do not report it as a keyboard inset.
+    // Pinch-zoom (scale > 1.01) appends `scale` as a 4th element so Rust distinguishes pure
+    // pinch-zoom from an open virtual keyboard under accessibility pinch-zoom.
     events.length = 0;
     visualViewport.scale = 2;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.map(e => e.visual), [null]);
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 2]]);
 
-    // Boundary check: scale <= 1.01 reports visual band; scale > 1.01 is ignored as pinch-zoom.
+    // Accessibility 2x pinch-zoom with an open 337px keyboard (height = 362 / 2 = 181) across pans.
     events.length = 0;
+    visualViewport.offsetTop = 0;
+    visualViewport.height = 181;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    visualViewport.offsetTop = 350;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [[0, 181, 699, 2], [350, 531, 699, 2]]);
+
+    // Bottom rubber-band overscroll under 2x pinch-zoom (top + vh > layoutH): keep `top + vh` unclamped
+    // so Rust computes exact `vh * scale = 349.5 * 2 = 699` instead of falsely seeing a keyboard.
+    events.length = 0;
+    visualViewport.offsetTop = 400;
+    visualViewport.height = 349.5;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.deepEqual(events.map(e => e.visual), [[400, 749.5, 699, 2]]);
+
+    // Boundary check: scale <= 1.01 reports 3-element unzoomed band; scale > 1.01 includes scale.
+    events.length = 0;
+    visualViewport.offsetTop = 24;
+    visualViewport.height = 362;
     visualViewport.scale = 1.01;
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
@@ -187,7 +207,7 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     events.length = 0;
     visualViewport.scale = 1.02;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.map(e => e.visual), [null]);
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 1.02]]);
 
     // Unzoomed retraction restores full layout height band.
     events.length = 0;
@@ -1971,13 +1991,13 @@ test('viewport propagates 200% root font-size changes on resize, visualViewport,
     win.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
 
-    // Pinch-zoom to 2x at 320px keeps visual band null (not a keyboard inset) and catches font-size changes.
+    // Pinch-zoom to 2x at 320px reports scale alongside visual band (Rust filters pure pinch-zoom) and catches font-size changes.
     events.length = 0;
     rootStyle.fontSize = '24px';
     visualViewport.scale = 2;
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
-    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [null]);
+    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [[0, 568, 568, 2]]);
 
     // Returning from background tab catches root font-size changes made in browser settings.
     events.length = 0;
@@ -1988,4 +2008,224 @@ test('viewport propagates 200% root font-size changes on resize, visualViewport,
     assert.equal(events.some(e => e.kind === 'visibility' && e.visible === true), true);
 
     dispose();
+});
+
+test('viewport routes pagehide/pageshow and freeze/resume into visibility and unregisters on dispose', async () => {
+    const { doc, win, body } = installDom({ width: 390, height: 844 });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+    events.length = 0;
+
+    // iOS Safari pagehide / Page Lifecycle freeze emit hidden even if document.hidden is still false.
+    doc.hidden = false;
+    doc.hasFocus = () => true;
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    doc.dispatchEvent({ type: 'freeze' });
+    assert.deepEqual(events, [
+        { kind: 'visibility', visible: false, focused: false },
+        { kind: 'visibility', visible: false, focused: false },
+    ]);
+
+    // pageshow and resume emit current visibility and refresh DPR/textScale.
+    events.length = 0;
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    doc.dispatchEvent({ type: 'resume' });
+    assert.deepEqual(events, [
+        { kind: 'visibility', visible: true, focused: true },
+        { kind: 'visibility', visible: true, focused: true },
+    ]);
+
+    events.length = 0;
+    dispose();
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    doc.dispatchEvent({ type: 'freeze' });
+    doc.dispatchEvent({ type: 'resume' });
+    assert.deepEqual(events, []);
+});
+
+test('viewport caches 100lvh via ResizeObserver without reading largest.offsetHeight on visualViewport scroll', async () => {
+    const { doc, win, body, visualViewport, observers } = installDom({ width: 390, height: 844 });
+    const canvas = doc.createElement('canvas');
+    body.append(canvas);
+    const events = [];
+    const dispose = platform.viewport(canvas, msg => events.push(JSON.parse(msg)), false);
+    await Promise.resolve();
+
+    const largest = body.children.find(el => el.style.cssText.includes('100lvh'));
+    assert.ok(largest, 'viewport must mount a 100lvh probe');
+    const largestObs = observers.find(o => o.targets.has(largest));
+    assert.ok(largestObs, 'viewport must observe the 100lvh probe with ResizeObserver');
+
+    let offsetHeightReads = 0;
+    let fakeHeight = 900;
+    Object.defineProperty(largest, 'offsetHeight', {
+        get() { offsetHeightReads++; return fakeHeight; },
+        configurable: true,
+    });
+
+    // ResizeObserver updates the cached 100lvh height from borderBoxSize with zero layout reads.
+    events.length = 0;
+    largestObs.cb([{ borderBoxSize: [{ blockSize: 912 }] }]);
+    assert.equal(offsetHeightReads, 0);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'viewport');
+    assert.equal(events[0].h, 912);
+
+    // Rapid visualViewport scroll/resize events reuse the cached height without reading offsetHeight.
+    events.length = 0;
+    for (let i = 0; i < 5; i++) {
+        visualViewport.offsetTop = i * 10;
+        visualViewport.dispatchEvent({ type: 'scroll' });
+    }
+    assert.equal(offsetHeightReads, 0);
+    assert.equal(events.length, 5);
+    assert.ok(events.every(e => e.kind === 'viewport' && e.h === 912));
+
+    // window resize refreshes 100lvh immediately so split-screen / DevTools shrink never races ResizeObserver.
+    events.length = 0;
+    fakeHeight = 422;
+    win.dispatchEvent({ type: 'resize' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'viewport');
+    assert.equal(events[0].h, 422);
+
+    // Subsequent visualViewport scroll events reuse the refreshed height with zero layout reads.
+    events.length = 0;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events[0].h, 422);
+
+    dispose();
+    assert.equal(largestObs.disconnected, true);
+});
+
+test('installPageLifecycle attaches beforeunload only while confirmLeave is true and preserves bfcache on modern windows', () => {
+    const { win } = installDom();
+    win.onpagehide = null;
+    const handle = platform.installPageLifecycle(() => {}, () => {});
+
+    // Clean tab: neither beforeunload nor unload is attached, preserving full bfcache eligibility.
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 1);
+
+    // Repeating false does not attach beforeunload.
+    platform.setConfirmLeave(handle, false);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+
+    // Marking dirty attaches beforeunload once; dispatching prevents default and sets returnValue = "".
+    platform.setConfirmLeave(handle, true);
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    let prevented = false;
+    const ev = {
+        type: 'beforeunload',
+        returnValue: undefined,
+        preventDefault() { prevented = true; },
+    };
+    win.dispatchEvent(ev);
+    assert.equal(prevented, true);
+    assert.equal(ev.returnValue, '');
+
+    // Clearing dirty detaches beforeunload immediately.
+    platform.setConfirmLeave(handle, false);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    let preventedClean = false;
+    const cleanEv = {
+        type: 'beforeunload',
+        returnValue: undefined,
+        preventDefault() { preventedClean = true; },
+    };
+    win.dispatchEvent(cleanEv);
+    assert.equal(preventedClean, false);
+    assert.equal(cleanEv.returnValue, undefined);
+
+    // Re-arm and dispose: all listeners detach cleanly and later calls are ignored.
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    platform.disposePageLifecycle(handle);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+
+    platform.setConfirmLeave(handle, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+});
+
+test('installPageLifecycle flushes once across pagehide + unload, re-arms on bfcache pageshow, and detaches on dispose', () => {
+    const { win } = installDom();
+    // Omit win.onpagehide to exercise the legacy unload fallback + double-fire guard.
+    let flushes = 0;
+    const pageShows = [];
+    const handle = platform.installPageLifecycle(() => { flushes += 1; }, persisted => pageShows.push(persisted));
+
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 1);
+
+    // pagehide flushes synchronously once; a trailing unload or second pagehide must not double-fire.
+    win.dispatchEvent({ type: 'pagehide', persisted: true });
+    win.dispatchEvent({ type: 'unload' });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushes, 1);
+
+    // Non-bfcache pageshow (persisted: false) does not re-arm flush.
+    win.dispatchEvent({ type: 'pageshow', persisted: false });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushes, 1);
+    assert.deepEqual(pageShows, [false]);
+
+    // bfcache restore (persisted: true) re-arms flush so the next pagehide fires again.
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    assert.deepEqual(pageShows, [false, true]);
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    win.dispatchEvent({ type: 'unload' });
+    assert.equal(flushes, 2);
+
+    // Teardown removes every listener and suppresses any future events.
+    platform.disposePageLifecycle(handle);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('unload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
+    win.dispatchEvent({ type: 'pageshow', persisted: true });
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    win.dispatchEvent({ type: 'unload' });
+    assert.equal(flushes, 2);
+});
+
+test('installPageLifecycle coordinates beforeunload across multiple mounted islands on one window', () => {
+    const { win } = installDom();
+    win.onpagehide = null;
+    let flushesA = 0;
+    let flushesB = 0;
+    const a = platform.installPageLifecycle(() => { flushesA += 1; });
+    const b = platform.installPageLifecycle(() => { flushesB += 1; });
+
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    platform.setConfirmLeave(a, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    platform.setConfirmLeave(b, true);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+
+    // Disposing A keeps beforeunload attached because B is still dirty.
+    platform.disposePageLifecycle(a);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 1);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 1);
+
+    // pagehide flushes only live island B.
+    win.dispatchEvent({ type: 'pagehide', persisted: false });
+    assert.equal(flushesA, 0);
+    assert.equal(flushesB, 1);
+
+    // Disposing B detaches beforeunload and all shared window listeners.
+    platform.disposePageLifecycle(b);
+    assert.equal(win.listeners.get('beforeunload')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pagehide')?.length ?? 0, 0);
+    assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
 });

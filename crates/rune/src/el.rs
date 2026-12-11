@@ -86,23 +86,23 @@ pub use direction::Direction;
 pub(crate) use direction::{DirEffect, DirEvent, Flow, Pin, mirror_anchor, mirror_shadows, mirror_side, mirror_visual, step as step_direction};
 pub use drop::{DropDescription, DropDescriptionKind, DropFeedback, DropInfo, FileDragId};
 pub(crate) use drop::{DropHoverFn, DropSpec};
-pub(crate) use focus::{FocusSpec, ModalSpec, PressFocus};
+pub(crate) use focus::{FocusFollows, FocusSpec, ModalSpec, PressFocus};
 pub(crate) use handlers::ActionFn;
-pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, IntersectionObserver};
+pub(crate) use handler_set::{CustomA11yAction, FarFromBottomBasis, Handlers, HandlersRare, IntersectionObserver};
 pub use grid::{GridRow, grid};
 pub use handlers::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, AnyPressHandler, BoolHandler,
     ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
     FieldMenuPickHandler, GestureArenaHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler,
-    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
+    LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PointerEvent, PointerHandler, PointerKind, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
     SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
     TouchHandler, TxHandler, ValueHandler, VisibleRowsHandler, WheelHandler,
 };
-pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag, merge_chain_flags, take_chain_flags};
+pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]
@@ -120,13 +120,13 @@ pub use pills::{InlineIcon, InlineImage};
 pub use portal::{EscapeBand, OverlayTarget};
 pub(crate) use portal::{ElPortalCold, NodePortalCold, PortalMeta, PortalSlot};
 pub use rare::{ImePurpose, OptionAsAlt};
-pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, RoleTag, VirtualFlat};
+pub(crate) use rare::{ElCold, ElColdSlot, ElColdSlotInner, ElFlags, ElKey, ElRare, RoleTag, VirtualFlat};
 pub use rune_motion::Cycle;
-pub use scroll::{DragAutoScroll, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
+pub use scroll::{DragAutoScroll, OverscrollBehavior, ScrollFade, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop, ScrollSnapType, ScrollSpec};
 pub(crate) use scroll::{AtBottomFn, FadeStyle, ScrollAxes, ScrollEdges, ScrollSnapFn, ScrollSnapSpec, VisibleRowsFn};
 pub(crate) use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
-pub use shader::{ElementShader, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderUniforms};
+pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderUniforms};
 pub(crate) use sticky::{Sticky, StickyEdge};
 pub(crate) use text_spec::{Elide, Extract, InlineAnchor, LinkIds, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextShadow, TextSpec, TextStr, TextStroke};
@@ -137,8 +137,9 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 #[cfg(feature = "test-support")]
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::ScrollAnchor;
+pub use virtual_rows::{GridSection, GridSectionItem};
 pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualColdSlot, VisualFlags};
-pub use visual::{Visual, VisualCold};
+pub use visual::{Visual, VisualCold, VisualRare};
 pub(crate) use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
 
@@ -217,6 +218,8 @@ link_fn_newtype! {
     LinkSecondaryFn(LinkSecondaryHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>;
     /// [`El::on_link_hover`]'s handler.
     LinkHoverFn(LinkHoverHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
+    /// [`El::on_link_focus`]'s handler.
+    LinkFocusFn(LinkFocusHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
 }
 
 /// Default `truncate_fade` edge, in ems.

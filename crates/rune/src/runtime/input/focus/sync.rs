@@ -407,6 +407,7 @@ impl RuntimeCore {
             self.edit.enter_links(&self.tree.nodes[i], false);
         }
         let cb = if moved { self.notify_focus_change(app, old_path.as_deref(), Some(nodes)) } else { None };
+        let link_cb = self.notify_link_focus_change(app, Some(nodes));
         std::mem::swap(&mut self.tree.nodes, nodes);
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
@@ -415,6 +416,11 @@ impl RuntimeCore {
             self.commit.advance_summary_gen(self.tree.nodes_gen(), true);
         }
         if let Some((dirty, cb_shared, mut cb_tx)) = cb {
+            changed |= dirty;
+            if cb_shared { app.notify_state_changed(); }
+            self.finish_focus_tx(app, &mut cb_tx);
+        }
+        if let Some((dirty, cb_shared, mut cb_tx)) = link_cb {
             changed |= dirty;
             if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
@@ -445,10 +451,26 @@ impl RuntimeCore {
     /// selects another item (a shortcut, say), focus in that group moves to it.
     pub(in crate::runtime) fn sync_follows(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some(i) = self.focused_index() else { return false };
-        if self.tree.nodes[i].input.is_some() || self.tree.nodes[i].focus.selected { return false; }
-        let Some(g) = self.focus_group(i).filter(|&g| self.tree.nodes[g].focus.follows) else { return false };
-        let Some(j) = (0..self.tree.nodes.len())
-            .find(|&j| self.tree.nodes[j].focus.selected && self.focus_group(j) == Some(g) && self.can_focus(j)) else { return false };
+        if self.tree.nodes[i].input.is_some()
+            || self.tree.nodes[i].focus.selected
+            || self.tree.nodes[i].focus.follows == crate::el::FocusFollows::Never
+        {
+            return false;
+        }
+        let Some(g) = self
+            .focus_group(i)
+            .filter(|&g| self.tree.nodes[g].focus.follows == crate::el::FocusFollows::Always)
+        else {
+            return false;
+        };
+        let Some(j) = (0..self.tree.nodes.len()).find(|&j| {
+            self.tree.nodes[j].focus.selected
+                && self.tree.nodes[j].focus.follows != crate::el::FocusFollows::Never
+                && self.focus_group(j) == Some(g)
+                && self.can_focus(j)
+        }) else {
+            return false;
+        };
         let path = self.tree.nodes[j].path.clone();
         self.set_focus_notifying(app, Some(path.to_string()), self.kbd.focus.keyboard()).1
     }

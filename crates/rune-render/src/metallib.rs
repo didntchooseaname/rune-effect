@@ -63,7 +63,7 @@ pub fn uber_wgsl_hash(wgsl: &str) -> blake3::Hash {
     blake3::hash(wgsl.as_bytes())
 }
 
-pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let uniform = wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
         has_dynamic_offset: false,
@@ -86,6 +86,8 @@ pub const fn uber_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
         wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
         wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty: uniform, count: None },
         wgpu::BindGroupLayoutEntry { binding: 4, visibility: wgpu::ShaderStages::FRAGMENT, ty: sampler, count: None },
+        // The image atlas's plain `Rgba8Unorm` view (`images_plain`).
+        wgpu::BindGroupLayoutEntry { binding: 6, visibility: wgpu::ShaderStages::FRAGMENT, ty: images, count: None },
     ]
 }
 
@@ -136,13 +138,9 @@ pub const fn layout_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::
     descriptor_hash(entries, vertex, primitive, 1, 0)
 }
 
-/// FNV-1a of every value of the bindings, vertex layout, primitive state, group count and
-/// immediate size that decides what a precompiled uber shader binds. A `const fn`: the build
-/// knows the layout's hash, so a launch compares nothing. Destructured whole, so a field wgpu
-/// adds doesn't compile until it's hashed too.
 #[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
-pub const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::VertexBufferLayout<'_>, primitive: wgpu::PrimitiveState, groups: usize, immediate_size: u32) -> u64 {
-    let mut h = Fnv(0xcbf29ce484222325).word(entries.len() as u64);
+const fn hash_bind_entries(mut h: Fnv, entries: &[wgpu::BindGroupLayoutEntry]) -> Fnv {
+    h = h.word(entries.len() as u64);
     let mut i = 0;
     while i < entries.len() {
         let wgpu::BindGroupLayoutEntry { binding, visibility, ty, count } = entries[i];
@@ -168,6 +166,17 @@ pub const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wg
         };
         i += 1;
     }
+    h
+}
+
+#[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
+const fn hash_vertex_and_primitive(
+    mut h: Fnv,
+    vertex: &wgpu::VertexBufferLayout<'_>,
+    primitive: wgpu::PrimitiveState,
+    groups: usize,
+    immediate_size: u32,
+) -> u64 {
     let wgpu::VertexBufferLayout { array_stride, step_mode, attributes } = *vertex;
     h = h.word(array_stride).word(step_mode as u64).word(attributes.len() as u64);
     let mut i = 0;
@@ -180,6 +189,33 @@ pub const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wg
     h.word(topology as u64).word(match strip_index_format { Some(f) => 1 + f as u64, None => 0 }).word(front_face as u64)
         .word(match cull_mode { Some(f) => 1 + f as u64, None => 0 }).word(unclipped_depth as u64).word(polygon_mode as u64)
         .word(conservative as u64).word(groups as u64).word(immediate_size as u64).0
+}
+
+/// FNV-1a of every value of the bindings, vertex layout, primitive state, group count and
+/// immediate size that decides what a precompiled uber shader binds. A `const fn`: the build
+/// knows the layout's hash, so a launch compares nothing. Destructured whole, so a field wgpu
+/// adds doesn't compile until it's hashed too.
+#[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
+pub const fn descriptor_hash(entries: &[wgpu::BindGroupLayoutEntry], vertex: &wgpu::VertexBufferLayout<'_>, primitive: wgpu::PrimitiveState, groups: usize, immediate_size: u32) -> u64 {
+    hash_vertex_and_primitive(hash_bind_entries(Fnv(0xcbf29ce484222325), entries), vertex, primitive, groups, immediate_size)
+}
+
+/// FNV-1a of a multi-group pipeline layout (all bind groups in order), vertex buffer layout,
+/// primitive state, group count, and immediate size.
+#[cfg(any(any(test, feature = "test-hooks"), target_os = "macos", target_os = "windows"))]
+pub const fn multi_group_descriptor_hash(
+    group_entries: &[&[wgpu::BindGroupLayoutEntry]],
+    vertex: &wgpu::VertexBufferLayout<'_>,
+    primitive: wgpu::PrimitiveState,
+    immediate_size: u32,
+) -> u64 {
+    let mut h = Fnv(0xcbf29ce484222325).word(group_entries.len() as u64);
+    let mut group = 0;
+    while group < group_entries.len() {
+        h = hash_bind_entries(h.word(group as u64), group_entries[group]);
+        group += 1;
+    }
+    hash_vertex_and_primitive(h, vertex, primitive, group_entries.len(), immediate_size)
 }
 
 /// FNV-1a, a word at a time, for constants.

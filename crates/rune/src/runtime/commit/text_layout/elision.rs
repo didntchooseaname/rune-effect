@@ -1,7 +1,13 @@
 //! Text truncation and multi-line clamping (`Elision`, `truncated`, `clamped`).
 
+pub(super) mod bounded;
 mod fitting;
 
+pub(in crate::runtime) use bounded::{
+    layout_clamped_columns_for_measure, layout_clamped_final, layout_clamped_for_measure,
+};
+#[cfg(test)]
+pub(in crate::runtime) use bounded::{clamp_probe_stats, reset_clamp_probe_stats};
 pub(in crate::runtime) use fitting::{clamped, truncated};
 pub(super) use fitting::is_blank_slice;
 
@@ -38,7 +44,7 @@ impl Elision {
 
     /// The drawn byte just past the ellipsis.
     #[inline]
-    pub(in crate::runtime) fn after(self) -> usize { self.head + self.ellipsis_len }
+    pub(crate) fn after(self) -> usize { self.head + self.ellipsis_len }
 
     /// The content byte at drawn byte `i`. Past the ellipsis is the end of what it hides.
     pub(crate) fn content(self, i: usize) -> usize {
@@ -73,6 +79,147 @@ impl Elision {
 
     /// The drawn string's length for content `len` bytes long.
     pub(crate) fn drawn_len(self, len: usize) -> usize { self.drawn(len, true) }
+
+    /// Reconstructs the drawn string (`content[..head] + ellipsis + content[tail..]`) for `spec`.
+    pub(in crate::runtime) fn drawn_text(self, spec: &TextSpec, content: &str) -> String {
+        let ellipsis = self.ellipsis_str(spec);
+        let (head, tail, _, total) = self.drawn_anchors(content, ellipsis);
+        let mut out = String::with_capacity(total);
+        out.push_str(&content[..head]);
+        out.push_str(ellipsis);
+        out.push_str(&content[tail..]);
+        out
+    }
+
+    /// The visible sub-ranges of display byte range `a..b` in drawn (elided) coordinates,
+    /// omitting the ellipsis itself so spellcheck underlines and accessible spelling segments
+    /// stay strictly on visible text and never cover hidden bytes.
+    pub(crate) fn visible_parts(self, a: usize, b: usize) -> [Option<(usize, usize)>; 2] {
+        let (h, t, after) = (self.head, self.tail, self.after());
+        let (a0, b0) = (a.min(h), b.min(h));
+        let head_part = (a0 < b0).then_some((a0, b0));
+        let (a1, b1) = (a.max(t), b.max(t));
+        let tail_part = (a1 < b1).then_some((after + (a1 - t), after + (b1 - t)));
+        [head_part, tail_part]
+    }
+
+    /// Maps a drawn (elided) byte span `start..end` back to unelided content bytes.
+    pub(crate) fn content_span(self, start: usize, end: usize) -> (usize, usize) {
+        let after = self.after();
+        let a = if start < self.head {
+            start
+        } else if start < after {
+            self.head
+        } else {
+            self.tail + (start - after)
+        };
+        let b = if end <= self.head {
+            end
+        } else if end <= after {
+            self.tail
+        } else {
+            self.tail + (end - after)
+        };
+        (a, b.max(a))
+    }
+
+    /// The ellipsis string inserted between `content[..head]` and `content[tail..]`.
+    pub(crate) fn ellipsis_str<'a>(self, spec: &'a TextSpec) -> &'a str {
+        if self.ellipsis_len == 0 {
+            ""
+        } else if self.ascii_ellipsis {
+            Self::ASCII_ELLIPSIS
+        } else if let Some(mt) = spec_middle_options(spec) {
+            mt.ellipsis_str()
+        } else {
+            Self::ELLIPSIS
+        }
+    }
+
+    /// Normalized `(head, tail, after, total)` UTF-8 byte anchors for `content` + `ellipsis`.
+    fn drawn_anchors(self, content: &str, ellipsis: &str) -> (usize, usize, usize, usize) {
+        let head = content.floor_char_boundary(self.head.min(content.len()));
+        let tail = content.ceil_char_boundary(self.tail.min(content.len())).max(head);
+        let after = head + ellipsis.len();
+        let total = after + (content.len() - tail);
+        (head, tail, after, total)
+    }
+
+    /// Byte length of the virtual elided string for `content` + `ellipsis`, in O(1).
+    pub(crate) fn drawn_total_len(self, content: &str, ellipsis: &str) -> usize {
+        self.drawn_anchors(content, ellipsis).3
+    }
+
+    /// Clamps drawn (elided) byte index `i` down to a UTF-8 character boundary in O(1) without
+    /// materializing the full elided string.
+    pub(crate) fn drawn_floor_char_boundary(self, content: &str, ellipsis: &str, i: usize) -> usize {
+        let (head, tail, after, total) = self.drawn_anchors(content, ellipsis);
+        let i = i.min(total);
+        if i <= head {
+            content.floor_char_boundary(i)
+        } else if i < after {
+            head + ellipsis.floor_char_boundary(i - head)
+        } else {
+            after + (content.floor_char_boundary(tail + (i - after)) - tail)
+        }
+    }
+
+    /// Returns the UTF-8 byte at drawn (elided) index `i`, in O(1) without allocating.
+    pub(crate) fn drawn_byte_at(self, content: &str, ellipsis: &str, i: usize) -> Option<u8> {
+        let (head, tail, after, total) = self.drawn_anchors(content, ellipsis);
+        if i >= total {
+            return None;
+        }
+        if i < head {
+            content.as_bytes().get(i).copied()
+        } else if i < after {
+            ellipsis.as_bytes().get(i - head).copied()
+        } else {
+            content.as_bytes().get(tail + (i - after)).copied()
+        }
+    }
+
+    /// Returns drawn (elided) byte slice `range` from `content` + `ellipsis`, borrowing when the
+    /// slice stays inside one segment and allocating only when it crosses the ellipsis.
+    pub(crate) fn drawn_slice<'a>(
+        self,
+        content: &'a str,
+        ellipsis: &'a str,
+        range: std::ops::Range<usize>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let (head, tail, after, total) = self.drawn_anchors(content, ellipsis);
+        if range.start > range.end || range.end > total {
+            return None;
+        }
+        if range.end <= head {
+            return content.get(range).map(std::borrow::Cow::Borrowed);
+        }
+        if range.start >= head && range.end <= after {
+            return ellipsis
+                .get((range.start - head)..(range.end - head))
+                .map(std::borrow::Cow::Borrowed);
+        }
+        if range.start >= after {
+            let s = tail + (range.start - after);
+            let e = tail + (range.end - after);
+            return content.get(s..e).map(std::borrow::Cow::Borrowed);
+        }
+        let mut out = String::with_capacity(range.end - range.start);
+        if range.start < head {
+            out.push_str(content.get(range.start..head)?);
+        }
+        let es = range.start.max(head) - head;
+        let ee = range.end.min(after) - head;
+        if es < ee {
+            out.push_str(ellipsis.get(es..ee)?);
+        }
+        if range.end > after {
+            let ts = tail + range.start.saturating_sub(after);
+            let te = tail + (range.end - after);
+            out.push_str(content.get(ts..te)?);
+        }
+        Some(std::borrow::Cow::Owned(out))
+    }
 
     /// `spans` moved onto the drawn string.
     pub(in crate::runtime) fn spans(self, spans: &[crate::text::Span]) -> Vec<crate::text::Span> {
@@ -259,7 +406,7 @@ pub(super) fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::Middl
         .flatten()
 }
 
-fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: parley::Alignment) -> Option<(u64, u64)> {
+pub(super) fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: parley::Alignment) -> Option<(u64, u64)> {
     if spec.redacted || spec.cold.live.is_some() {
         return None;
     }
@@ -300,9 +447,9 @@ struct CutScratch {
 }
 
 impl CutScratch {
-    fn new(spec: &TextSpec, content_len: usize, ellipsis_len: usize) -> Self {
+    fn new(spec: &TextSpec, cap_hint: usize, ellipsis_len: usize) -> Self {
         Self {
-            text: if spec.redacted { String::new() } else { String::with_capacity(content_len + ellipsis_len) },
+            text: if spec.redacted { String::new() } else { String::with_capacity(cap_hint.min(4096) + ellipsis_len) },
             spans: Vec::new(),
             pills: Vec::new(),
             span_boxes: Vec::new(),
@@ -325,6 +472,7 @@ impl CutScratch {
         align: parley::Alignment,
     ) -> Rc<Layout<Ink>> {
         let content = input.content;
+        bounded::record_clamp_layout_bytes(e.head + ellipsis.len() + (content.len() - e.tail));
         e.spans_into(&spec.spans, &mut self.spans);
         if spec.redacted {
             let s = zeroize::Zeroizing::new([&content[..e.head], ellipsis, &content[e.tail..]].concat());
@@ -350,6 +498,7 @@ impl CutScratch {
 /// Grapheme boundaries in `content[start..end]`, omitting interior offsets of any pill so
 /// truncation and clamping keep or drop every pill (including replaced inline images) whole.
 pub(super) fn cut_bounds(content: &str, start: usize, end: usize, pills: &[crate::text::PillChip]) -> Vec<usize> {
+    bounded::record_cut_bounds_bytes(end - start);
     let slice = &content[start..end];
     if slice.is_ascii() {
         let bytes = slice.as_bytes();

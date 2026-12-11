@@ -49,6 +49,8 @@ mod cache_tests;
 #[cfg(test)]
 mod conic_tests;
 #[cfg(test)]
+mod edge_coverage_tests;
+#[cfg(test)]
 mod effect_fallback_tests;
 #[cfg(test)]
 mod image_stamps_tests;
@@ -57,8 +59,11 @@ mod tests;
 
 pub use drift::{Drift, Pixels, drift, drift_wanted, last_drift};
 pub use fill::{FillReport, attach_text, fill_masks};
-#[cfg(test)]
-pub(crate) use painter::UploadPlan;
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(unused_imports)
+)]
+pub(crate) use scroll::{ScrollBlit, UploadPlan};
 pub use painter::{CpuPainter, Painted};
 
 /// Inline storage for up to `N` atlas pages so steady-frame `Scene::new` performs zero heap
@@ -397,6 +402,7 @@ impl<'a> Scene<'a> {
                 Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
                 Some(Kind::Layer) if i.params[3] == super::LAYER_MOTION_BLUR_PARAM => NeedsGpu::LayerMotionBlur,
                 Some(Kind::Layer) if i.params[3] == super::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
+                Some(Kind::Layer) if i.params[3] == super::LAYER_DROP_SHADOW_PARAM => NeedsGpu::LayerDropShadow,
                 // A general affine, perspective, or non-quarter turn needs the GPU's resampling.
                 Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
@@ -483,6 +489,8 @@ pub enum NeedsGpu {
     LayerMotionBlur,
     /// Progressive blur coupled to a scroll viewport's edge fade (`ScrollFade::blur`).
     ScrollFadeBlur,
+    /// Alpha-cast drop shadow beneath an element (`El::drop_shadow`).
+    LayerDropShadow,
     /// A layer turned as a whole (`Instance::turned`) by anything but a multiple of 90°, or a
     /// turned layer that is cached or plus-lighter.
     TurnedLayer,
@@ -512,6 +520,7 @@ impl NeedsGpu {
             Self::LayerMask => "LayerMask",
             Self::LayerMotionBlur => "LayerMotionBlur",
             Self::ScrollFadeBlur => "ScrollFadeBlur",
+            Self::LayerDropShadow => "LayerDropShadow",
             Self::TurnedLayer => "TurnedLayer",
             Self::BackdropBlur => "BackdropBlur",
             Self::Effect => "Effect",
@@ -549,6 +558,7 @@ impl NeedsGpu {
                 | Self::LayerMask
                 | Self::LayerMotionBlur
                 | Self::ScrollFadeBlur
+                | Self::LayerDropShadow
                 | Self::TurnedLayer
                 | Self::BackdropBlur
                 | Self::Effect
@@ -571,6 +581,7 @@ impl NeedsGpu {
             Self::LayerBlur
                 | Self::LayerMotionBlur
                 | Self::ScrollFadeBlur
+                | Self::LayerDropShadow
                 | Self::TurnedLayer
                 | Self::BackdropBlur
         )
@@ -654,4 +665,38 @@ fn check_target(scene: &Scene<'_>, target: &Target<'_>) -> Result<(), NeedsGpu> 
 
 fn ns(d: std::time::Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Clears `v` and shrinks its allocation to `peak` when capacity exceeds `2 × peak`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+#[inline]
+fn shrink_hysteresis<T>(v: &mut Vec<T>, peak: usize) {
+    v.clear();
+    if v.capacity() > peak.saturating_mul(2) {
+        v.shrink_to(peak);
+    }
+}
+
+/// Shrinks `v` to `v.len()` while preserving live contents when capacity exceeds `2 × len`.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+#[inline]
+fn shrink_live<T>(v: &mut Vec<T>) {
+    if v.capacity() > v.len().saturating_mul(2) {
+        v.shrink_to(v.len());
+    }
+}
+
+/// Clears `v` and releases its backing allocation to zero capacity.
+#[inline]
+fn clear_and_release<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > 0 {
+        v.shrink_to_fit();
+    }
 }

@@ -14,6 +14,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -23,7 +24,7 @@ use crate::app::App;
 use crate::runtime::Waker;
 use crate::windows::{AnyWindowSpec, Display, WindowSpec};
 
-use super::bridge::{self, jni_delete_global_ref};
+use super::bridge::{self, jni_clear_exception, jni_delete_global_ref};
 use super::machine::{State, Surface};
 use super::stack::PageStack;
 use super::surface::AndroidSurface;
@@ -67,6 +68,8 @@ pub(super) struct ViewBridge {
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
+    pub(super) set_exclude_from_capture: jmethodID,
+    pub(super) set_pointer_icon: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
 }
 
@@ -75,6 +78,94 @@ pub(super) struct ViewBridge {
 unsafe impl Send for ViewBridge {}
 // SAFETY: all mutations/destruction are synchronized by the owning `Mutex`.
 unsafe impl Sync for ViewBridge {}
+
+impl ViewBridge {
+    unsafe fn bind(env: *mut JNIEnv, view: jobject) -> Option<Self> {
+        // SAFETY: `env` and `view` are valid JNI handles passed to `nativeInit`/`nativeReattach`.
+        unsafe {
+            let get_class = (**env).GetObjectClass?;
+            let new_global = (**env).NewGlobalRef?;
+            let cls = get_class(env, view);
+            if cls.is_null() {
+                jni_clear_exception(env);
+                return None;
+            }
+            // `method_id` clears each failed lookup's exception before the next lookup runs.
+            let get_method = |name: &CStr, sig: &CStr| bridge::method_id(env, cls, name, sig);
+            let schedule_frame = get_method(c"scheduleFrame", c"()V");
+            let cancel_frame = get_method(c"cancelFrame", c"()V");
+            let schedule_wake_after = get_method(c"scheduleWakeAfter", c"(J)V");
+            let post_wake = get_method(c"postWake", c"()V");
+            let perform_haptic = get_method(c"performHaptic", c"(I)V");
+            let set_ime_state = get_method(c"setImeState", c"(ZZIILjava/lang/String;ZIIII)V");
+            let update_ime_selection = get_method(c"updateImeSelection", c"(IIII)V");
+            let schedule_a11y_wake_after = get_method(c"scheduleA11yWakeAfter", c"(JJ)V");
+            let cancel_a11y_wake = get_method(c"cancelA11yWake", c"()V");
+            let start_document_pick = get_method(
+                c"startDocumentPick",
+                c"(JZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V",
+            );
+            let open_document_fd =
+                get_method(c"openDocumentFd", c"(Ljava/lang/String;Ljava/lang/String;)I");
+            if schedule_frame.is_null()
+                || cancel_frame.is_null()
+                || schedule_wake_after.is_null()
+                || post_wake.is_null()
+                || perform_haptic.is_null()
+                || set_ime_state.is_null()
+                || update_ime_selection.is_null()
+                || schedule_a11y_wake_after.is_null()
+                || cancel_a11y_wake.is_null()
+                || start_document_pick.is_null()
+                || open_document_fd.is_null()
+            {
+                if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
+                return None;
+            }
+            let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
+            let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
+            let update_selection_ui =
+                get_method(c"updateSelectionUi", super::selection_jni::UPDATE_SELECTION_UI_SIG);
+            let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
+            let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
+            let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
+            let start_user_presence =
+                get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
+            let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
+            if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
+            if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
+            if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
+            super::pipeline_cache::capture_cache_dir_from_view(env, view);
+            let global = new_global(env, view);
+            if global.is_null() {
+                jni_clear_exception(env);
+                return None;
+            }
+            let api_level = super::haptics::read_sdk_int(env);
+            Some(Self {
+                obj: global,
+                schedule_frame,
+                cancel_frame,
+                schedule_wake_after,
+                post_wake,
+                perform_haptic,
+                set_ime_state,
+                update_ime_selection,
+                schedule_a11y_wake_after,
+                cancel_a11y_wake,
+                api_level,
+                start_document_pick,
+                start_user_presence,
+                open_document_fd,
+                update_selection_ui,
+                set_surface_translucent,
+                set_exclude_from_capture,
+                set_pointer_icon,
+                target_refresh_hz,
+            })
+        }
+    }
+}
 
 pub(super) struct Host {
     state: State,
@@ -85,6 +176,8 @@ pub(super) struct Host {
     surface: Option<AndroidSurface>,
     perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
+    exclude_from_capture: bool,
+    pointer_icon: i32,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -109,6 +202,8 @@ impl Host {
             surface: None,
             perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
+            exclude_from_capture: false,
+            pointer_icon: super::touch::POINTER_ICON_ARROW,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -128,6 +223,28 @@ impl Host {
         }
     }
 
+    /// Returns `true` when `view_obj` is null (synthetic internal wake) or refers to the exact
+    /// `RuneView` currently bound to `self.bridge`. Filters late callbacks from a detached view.
+    pub(super) fn matches_view(&self, env: *mut JNIEnv, view_obj: jobject) -> bool {
+        if view_obj.is_null() {
+            return true;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(view) = guard.as_ref() else {
+            return false;
+        };
+        if env.is_null() || view.obj.is_null() {
+            return false;
+        }
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`, `view.obj` is a live global ref under
+        // `guard`, and `view_obj` is a valid JNI ref for the active native call.
+        unsafe {
+            (**env)
+                .IsSameObject
+                .is_some_and(|same| same(env, view.obj, view_obj) != jni_sys::JNI_FALSE)
+        }
+    }
+
     /// Returns a pending `RuneView.setSurfaceTranslucent(boolean)` call when the top page's
     /// transparency differs from what was last pushed to `RuneView`. Call the returned JNI method
     /// only after releasing the `HOST` borrow, because `SurfaceHolder.setFormat` can invoke
@@ -140,15 +257,79 @@ impl Host {
         if want == self.surface_translucent {
             return None;
         }
-        self.surface_translucent = want;
         let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
         let view = guard.as_ref()?;
         if view.set_surface_translucent.is_null() {
             return None;
         }
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
-        unsafe { bridge::LocalRef::promote(env, view.obj) }
-            .map(|obj| (obj, view.set_surface_translucent, want))
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        self.surface_translucent = want;
+        Some((obj, view.set_surface_translucent, want))
+    }
+
+    /// Returns a pending `RuneView.setPointerIconType(int)` call when the top page's cursor maps
+    /// to a different Android `PointerIcon` type than what was last pushed to `RuneView`.
+    pub(super) fn take_pointer_icon_sync(
+        &mut self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, i32)> {
+        let want = super::touch::cursor_to_android_pointer_icon(self.stack.top_cursor());
+        if want == self.pointer_icon {
+            return None;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_pointer_icon.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        self.pointer_icon = want;
+        Some((obj, view.set_pointer_icon, want))
+    }
+
+    /// Detaches the GPU swapchain, `ANativeWindow`, link target, and `ViewBridge` global ref
+    /// while keeping `PageStack`, `Runtime`s, and the GPU device parked across an Activity
+    /// configuration change.
+    pub(super) fn take_bridge_for_detach(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        self.perf_hint.on_suspend();
+        if let Some(surface) = &mut self.surface {
+            surface.detach_surface();
+        }
+        let drained = self.stack.take_haptics();
+        drop(drained);
+        self.release_native_window();
+        self.surface_translucent = false;
+        self.exclude_from_capture = false;
+        self.pointer_icon = super::touch::POINTER_ICON_ARROW;
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+        unsafe { bridge::clear_link_target(env) };
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Returns a pending `RuneView.setExcludeFromCapture(boolean)` call when the combined capture
+    /// exclusion state of visible pages differs from what was last confirmed on `RuneView`. Call
+    /// [`apply_exclude_from_capture`] only after releasing the `HOST` borrow, because toggling
+    /// `SurfaceView.setSecure` on an attached surface can synchronously invoke surface callbacks
+    /// on the UI thread, and `self.exclude_from_capture` is latched only after Kotlin returns
+    /// without throwing.
+    pub(super) fn take_exclude_from_capture_sync(
+        &self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
+        let want = self.stack.exclude_from_capture();
+        if want == self.exclude_from_capture {
+            return None;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_exclude_from_capture.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        Some((obj, view.set_exclude_from_capture, want))
     }
 
     fn release_native_window(&mut self) {
@@ -198,9 +379,40 @@ thread_local! {
     static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
 }
 
+/// Invokes `RuneView.setExcludeFromCapture(boolean)` outside the `HOST` borrow and latches
+/// `host.exclude_from_capture = exclude` only when Kotlin returns without throwing and the same
+/// attached `RuneView` is still bound.
+unsafe fn apply_exclude_from_capture(
+    env: *mut JNIEnv,
+    sync: (bridge::LocalRef, jmethodID, bool),
+) {
+    let (obj, method, exclude) = sync;
+    // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, `method` is
+    // `RuneView.setExcludeFromCapture(Z)V`, and `HOST` is not borrowed.
+    let applied = unsafe { bridge::set_exclude_from_capture(env, obj.obj(), method, exclude) };
+    if applied {
+        HOST.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let Some(host) = borrow.as_mut() else {
+                return;
+            };
+            if !host.state.detached && host.matches_view(env, obj.obj()) {
+                host.exclude_from_capture = exclude;
+            }
+        });
+    }
+}
+
 #[cfg(feature = "accessibility")]
 pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
-    HOST.with(|slot| slot.borrow_mut().as_mut().map(f))
+    HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow.as_mut()?;
+        if host.state.is_inactive() {
+            return None;
+        }
+        Some(f(host))
+    })
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {

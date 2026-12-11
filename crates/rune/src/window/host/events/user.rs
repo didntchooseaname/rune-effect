@@ -52,7 +52,7 @@ impl Host {
                 }
                 crate::window::host::gpu_loss::LatchedWakeAction::NonGpuShell => match event {
                     WakeEvent::Focus(_) => self.focus(event_loop),
-                    WakeEvent::Flash(_, on) => self.flash(on),
+                    WakeEvent::Flash(_, attention) => self.flash(attention),
                     WakeEvent::Position(_, position) => self.set_position(event_loop, position),
                     WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
                     WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -152,7 +152,7 @@ impl Host {
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),
-            WakeEvent::Flash(_, on) => self.flash(on),
+            WakeEvent::Flash(_, attention) => self.flash(attention),
             WakeEvent::Position(_, position) => self.set_position(event_loop, position),
             WakeEvent::LogicalPosition(_, position) => self.set_logical_position(event_loop, position),
             WakeEvent::OuterFrame(_, position, size) => self.set_outer_frame(event_loop, position, size),
@@ -192,6 +192,9 @@ impl Host {
                 let Some(outcome) = self.win.as_mut().map(|w| {
                     let outcome = w.native.slot.came_back(ticket);
                     outcome.apply_quiet_timer(&mut w.timer_frame);
+                    if matches!(outcome, crate::window::win32::slot::CameBack::Ready) {
+                        let _ = w.note_settle_pace_compositor_feedback();
+                    }
                     outcome
                 }) else {
                     return;
@@ -233,7 +236,7 @@ impl Host {
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             WakeEvent::InspectSocket => {}
-            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange | WakeEvent::MemoryWarning => {}
         }
     }
 

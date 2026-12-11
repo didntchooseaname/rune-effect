@@ -6,6 +6,10 @@ use crate::app::WindowRequests;
 use crate::el::Shell;
 #[cfg(target_os = "android")]
 use crate::frame::clock::FrameClock;
+#[cfg(target_os = "android")]
+use crate::platform::android::surface::AndroidSurface;
+#[cfg(target_os = "android")]
+use crate::platform::embed::EmbedFrame;
 use crate::runtime::{Env, HostRuntime, Waker, shared_runtime_for_spec};
 use crate::tooling::runtime_for_configured;
 
@@ -130,7 +134,12 @@ impl<S: 'static> TypedPage<S> {
         }
         core.set_system_accent(env.accent);
         core.set_system_reduced_transparency(env.reduced_transparency);
+        core.set_system_reduced_motion(env.reduced_motion);
+        core.set_system_increased_contrast(env.increased_contrast);
         core.set_system_text_scale(env.text_scale);
+        if let Some(langs) = env.languages.as_deref() {
+            core.sync_os_languages_with(|| langs.to_vec());
+        }
         if self.compositor.is_some() {
             core.track_marks = true;
         }
@@ -161,7 +170,12 @@ impl<S: 'static> TypedPage<S> {
             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
             core.set_system_accent(env.accent);
             core.set_system_reduced_transparency(env.reduced_transparency);
+            core.set_system_reduced_motion(env.reduced_motion);
+            core.set_system_increased_contrast(env.increased_contrast);
             core.set_system_text_scale(env.text_scale);
+            if let Some(langs) = env.languages.as_deref() {
+                core.sync_os_languages_with(|| langs.to_vec());
+            }
         }
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }
@@ -345,6 +359,87 @@ impl<S: 'static> TypedPage<S> {
         rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
     }
 
+    pub(in super::super) fn trim_memory_inner(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: crate::platform::android::memory::TrimMemoryAction,
+    ) -> bool {
+        let Some(rt) = &mut self.rt else {
+            return false;
+        };
+        let all = action.release_all();
+        {
+            let core = rt.core_mut();
+            match action {
+                crate::platform::android::memory::TrimMemoryAction::Soft => {
+                    core.trim_unused();
+                    #[cfg(target_os = "android")]
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
+                        renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+                    }
+                }
+                crate::platform::android::memory::TrimMemoryAction::Rest
+                | crate::platform::android::memory::TrimMemoryAction::UiHidden
+                | crate::platform::android::memory::TrimMemoryAction::Pressure => {
+                    if all {
+                        core.drop_images();
+                        if !core.live_visible() {
+                            core.drop_hidden_masks();
+                        }
+                    }
+                    core.rest();
+                    #[cfg(target_os = "android")]
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
+                        let released_damage = renderer.give_back(
+                            all,
+                            &mut core.text.atlas.resident_caches,
+                            &core.images,
+                        );
+                        if all {
+                            self.damage.reset();
+                            if let Some(gpu) = gpu
+                                && !gpu.is_lost()
+                            {
+                                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                            }
+                            renderer.trim_uploads();
+                        } else if released_damage
+                            && let Some(gpu) = gpu
+                            && !gpu.is_lost()
+                        {
+                            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                        }
+                    } else if all {
+                        self.damage.reset();
+                    }
+                }
+            }
+        }
+        let mut stale = false;
+        let mut invoked_hook = false;
+        if action.invoke_on_rest()
+            && let Some(on_rest) = self.on_rest
+        {
+            invoked_hook = true;
+            stale |= rt.update_if(|s, tx| on_rest(s, tx));
+        }
+        if action.invoke_memory_warning()
+            && let Some(on_memory_warning) = self.on_memory_warning
+        {
+            invoked_hook = true;
+            stale |= rt.update_if(|s, tx| on_memory_warning(s, tx));
+        }
+        if invoked_hook {
+            #[cfg(target_os = "android")]
+            self.clipboard.flush_core(rt.core_mut());
+            #[cfg(not(target_os = "android"))]
+            crate::clipboard::flush_memory(rt.core_mut());
+        }
+        stale || rt.core().stale()
+    }
+
     pub(in super::super) fn take_shell_action_inner(&mut self) -> PageShellAction {
         let Some(rt) = &mut self.rt else {
             return PageShellAction::None;
@@ -357,5 +452,76 @@ impl<S: 'static> TypedPage<S> {
             _ if user_close => PageShellAction::UserCloseRequest,
             _ => PageShellAction::None,
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(in super::super) fn drop_renderer_inner(&mut self) {
+        if let Some(c) = self.compositor.as_mut() {
+            c.release_gpu();
+        }
+        self.renderer = None;
+        self.damage.reset();
+        self.renderer_generation = 0;
+        self.renderer_gpu_generation = 0;
+        if let Some(rt) = self.rt.as_mut() {
+            let core = rt.core_mut();
+            core.invalidate_text_atlas();
+            core.images.invalidate();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(in super::super) fn draw_inner(
+        &mut self,
+        surface: &mut AndroidSurface,
+        env: StackEnv,
+        wake: &Waker,
+        target: Option<crate::time::Instant>,
+    ) -> Result<EmbedFrame, String> {
+        self.ensure_runtime_inner(env, wake);
+        let Some(rt) = &mut self.rt else {
+            return Ok(EmbedFrame::default());
+        };
+        let effective_transparent =
+            surface.sync_transparent(self.transparent, rt.core().srgb_blend());
+        rt.core_mut().transparent = effective_transparent;
+        let clock = self
+            .clock
+            .get_or_insert_with(|| FrameClock::new(crate::time::now()));
+        let generation = surface.generation();
+        let gpu_generation = surface.gpu_generation();
+        if self.renderer.is_none() || self.renderer_gpu_generation != gpu_generation {
+            if self.renderer.is_some() {
+                if let Some(c) = self.compositor.as_mut() {
+                    c.release_gpu();
+                }
+                self.renderer = None;
+                let core = rt.core_mut();
+                core.invalidate_text_atlas();
+                core.images.invalidate();
+            }
+            let renderer = surface.new_renderer(rt.core_mut())?;
+            self.renderer = Some(renderer);
+            self.damage.reset();
+            self.renderer_generation = generation;
+            self.renderer_gpu_generation = gpu_generation;
+        } else if self.renderer_generation != generation {
+            if let Some(renderer) = &mut self.renderer {
+                surface.sync_renderer(renderer, rt.core_mut());
+            }
+            self.damage.reset();
+            self.renderer_generation = generation;
+        }
+        let _ = self.clipboard.receive_core(rt.core_mut());
+        let renderer = self.renderer.as_mut().expect("renderer initialized above");
+        let damage = &mut self.damage;
+        let outcome = rt.with_runtime_mut(|rt| {
+            surface.draw_page(renderer, damage, clock, &mut self.compositor, rt, target)
+        });
+        self.clipboard.flush_core(rt.core_mut());
+        if outcome.drew {
+            self.notify_ready_after_draw();
+        }
+        Ok(outcome)
     }
 }

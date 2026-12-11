@@ -2130,7 +2130,7 @@ test('takeTouchTimestamp captures PointerEvent.timeStamp in FIFO order, expands 
     }
 });
 
-test('scheduleTouchHoldConfirm uses background postTask, re-yields up to 2 turns on isInputPending, and cancels cleanly', async () => {
+test('scheduleTouchHoldConfirm uses user-visible postTask, re-yields up to 2 turns on isInputPending, and cancels cleanly', async () => {
     const { events, h } = setup();
     const origScheduler = globalThis.scheduler;
     const origNav = globalThis.navigator;
@@ -2172,7 +2172,7 @@ test('scheduleTouchHoldConfirm uses background postTask, re-yields up to 2 turns
         pendingChecks = 5;
         bridge.scheduleTouchHoldConfirm(h, 42);
         assert.equal(tasks.length, 1);
-        assert.equal(tasks[0].opts.priority, 'background');
+        assert.equal(tasks[0].opts.priority, 'user-visible');
         tasks[0].run();
         assert.equal(events.length, 0);
         assert.equal(tasks.length, 2);
@@ -2344,7 +2344,7 @@ test('keydown forwards BrowserBack and BrowserForward and prevents default only 
     }
 });
 
-test('scheduleTouchHoldConfirm waits two animation frames before confirming so pointerup delivered after raf1 cancels the hold', () => {
+test('scheduleTouchHoldConfirm waits two animation frames plus user-visible task so post-stall pointerup after raf1 cancels the hold', () => {
     const { events, h } = setup();
     const origRAF = globalThis.requestAnimationFrame;
     const origCAF = globalThis.cancelAnimationFrame;
@@ -2394,12 +2394,12 @@ test('scheduleTouchHoldConfirm waits two animation frames before confirming so p
     try {
         // Reproduce the measured Chromium post-stall order:
         // 1. Stale rAF schedules confirmation.
-        // 2. Background tasks + raf1 + post-raf1 tasks all run with isInputPending() === false.
+        // 2. Tasks + raf1 + post-raf1 tasks all run with isInputPending() === false.
         // 3. Waiting pointerup arrives AFTER raf1 and calls cancelTouchHoldConfirm(h).
         // 4. raf2 + trailing tasks run: touch_hold_confirm must NOT have fired.
         bridge.scheduleTouchHoldConfirm(h, 99);
         flushTasks();
-        assert.deepEqual(events, [], 'must not confirm on a background task before raf1');
+        assert.deepEqual(events, [], 'must not confirm before raf1');
         flushOneRaf(); // raf1 (overdue post-stall frame)
         flushTasks();
         assert.deepEqual(events, [], 'must not confirm after only raf1 before fresh post-stall raf2');
@@ -2411,12 +2411,14 @@ test('scheduleTouchHoldConfirm waits two animation frames before confirming so p
         flushTasks();
         assert.deepEqual(events, []);
 
-        // Genuine hold (no pointerup): confirms after raf1 -> raf2 -> background task.
+        // Genuine hold (no pointerup): confirms after raf1 -> raf2 -> user-visible task.
         bridge.scheduleTouchHoldConfirm(h, 100);
         flushOneRaf(); // raf1
         assert.deepEqual(events, []);
         flushOneRaf(); // raf2
-        assert.deepEqual(events, [], 'must wait for trailing background task after raf2');
+        assert.equal(tasks.length, 1);
+        assert.equal(tasks[0].opts.priority, 'user-visible');
+        assert.deepEqual(events, [], 'must wait for trailing user-visible task after raf2');
         flushTasks();
         assert.deepEqual(events, [{ kind: 'touch_hold_confirm', attempt: 100 }]);
         assert.equal(rafs.size, 0);
@@ -3322,6 +3324,96 @@ test('syncVisualViewport shifts covered focused fields above the keyboard withou
             bridge.syncCaret(ctx.h, 24, 520, 2, 24);
             bridge.syncVisualViewport(ctx.h, 0, 362, 699);
             assert.equal(ctx.canvas.style.transform || '', '');
+        } finally {
+            bridge.destroy(ctx.h);
+        }
+    }
+});
+
+test('syncVisualViewport with appHandlesKeyboard keeps translateY=0 across offsetTop and resets window.scrollY drift safely', () => {
+    const { doc, win, body, canvas, h } = setup({ coarsePointer: true });
+    const cpu = doc.createElement('canvas');
+    cpu.setAttribute('data-rune-cpu', '');
+    body.insertBefore(cpu, canvas);
+    const scrollCalls = [];
+    let nestedScroll = false;
+    win.scrollY = 0;
+    win.scrollTo = (x, y) => {
+        scrollCalls.push([x, y]);
+        // Simulate a browser dispatching a synchronous scroll event while scrollY is still non-zero:
+        // the re-entrancy guard must prevent a scroll-event loop.
+        if (nestedScroll) {
+            win.dispatchEvent({ type: 'scroll' });
+        }
+        win.scrollY = y;
+    };
+    try {
+        // Focus bottom field covered by keyboard.
+        bridge.sync(h, 'composer', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        bridge.syncCaret(h, 24, 520, 2, 24);
+
+        // Legacy mode (appHandlesKeyboard = false) shifts canvas upward and ignores window scroll.
+        win.scrollY = 44;
+        win.dispatchEvent({ type: 'scroll' });
+        bridge.syncVisualViewport(h, 0, 362, 699, false);
+        assert.equal(h.keyboardShiftY, 198);
+        assert.equal(canvas.style.transform, 'translate3d(0, -198px, 0)');
+        assert.equal(scrollCalls.length, 0);
+
+        // Switching to appHandlesKeyboard = true clears upward keyboardShiftY immediately,
+        // keeps translateY = 0, and resets iOS accessory-bar window.scrollY drift.
+        bridge.syncVisualViewport(h, 0, 362, 699, true);
+        assert.equal(h.keyboardShiftY, 0);
+        assert.equal(canvas.style.transform, '');
+        assert.equal(cpu.style.transform, '');
+        assert.equal(h.a11y.style.transform, '');
+        assert.equal(h.textarea.style.top, '520px');
+        assert.deepEqual(scrollCalls, [[0, 0]]);
+        assert.equal(win.scrollY, 0);
+
+        // Sub-pixel scrollY noise (<= 0.5px) is ignored by the deadband.
+        scrollCalls.length = 0;
+        win.scrollY = 0.4;
+        win.dispatchEvent({ type: 'scroll' });
+        bridge.syncVisualViewport(h, 0, 362, 699, true);
+        assert.deepEqual(scrollCalls, []);
+
+        // Scroll-only Safari drift (window scroll event without visualViewport resize) resets via
+        // window.scrollTo(0, 0), and synchronous nested scroll events do not loop.
+        nestedScroll = true;
+        win.scrollY = 24;
+        win.dispatchEvent({ type: 'scroll' });
+        assert.deepEqual(scrollCalls, [[0, 0]]);
+        assert.equal(win.scrollY, 0);
+        nestedScroll = false;
+
+        // Even with Safari visualViewport.offsetTop = 24, appHandlesKeyboard keeps translateY = 0
+        // so the canvas stays 1:1 with Cx::visible_viewport(), Cx::keyboard_inset(), and El::anchored.
+        bridge.syncVisualViewport(h, 24, 386, 699, true);
+        assert.equal(h.keyboardShiftY, 0);
+        assert.equal(canvas.style.transform, '');
+        assert.equal(cpu.style.transform, '');
+        assert.equal(h.a11y.style.transform, '');
+        assert.equal(h.textarea.style.top, '520px');
+    } finally {
+        bridge.destroy(h);
+        cpu.remove();
+    }
+
+    // Embedded and page modes never reset window.scrollY or overwrite canvas transform.
+    for (const opts of [{ embedded: true }, { page: true }]) {
+        const ctx = setup(opts);
+        const calls = [];
+        ctx.win.scrollY = 120;
+        ctx.win.scrollTo = (x, y) => calls.push([x, y]);
+        try {
+            bridge.sync(ctx.h, 'f', 'abc', 0, 3, 3, false);
+            bridge.syncCaret(ctx.h, 24, 520, 2, 24);
+            bridge.syncVisualViewport(ctx.h, 24, 386, 699, true);
+            ctx.win.dispatchEvent({ type: 'scroll' });
+            assert.equal(ctx.canvas.style.transform || '', '');
+            assert.deepEqual(calls, []);
         } finally {
             bridge.destroy(ctx.h);
         }
@@ -4530,6 +4622,115 @@ test('syncA11y and focusA11y mirror, patch, and clear aria-current on mirror nod
     }
 });
 
+test('syncA11y and focusA11y mirror, update, and clear aria-sort, aria-keyshortcuts, aria-rowspan, and aria-colspan', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'div', o: 'table', p: '#0/tbl', r: [0, 0, 400, 120], rc: 4, cc: 4 },
+            { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', a: 0, r: [0, 0, 120, 24], t: 'Name', so: 'ascending', ks: 'Ctrl+S' },
+            { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', a: 0, r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1, rs: 2, cs: 3 },
+            { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/plain', a: 0, r: [160, 24, 80, 24], t: 'Total', ri: 1, ci: 4 },
+            { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save', ks: 'Ctrl+S' },
+        ]));
+        const hdr = h.a11yNodes.get('div:#0/tbl/hdr');
+        const merged = h.a11yNodes.get('div:#0/tbl/merged');
+        const plain = h.a11yNodes.get('div:#0/tbl/plain');
+        const save = h.a11yNodes.get('button:#0/save');
+        assert.equal(hdr.getAttribute('aria-sort'), 'ascending');
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(merged.getAttribute('aria-rowspan'), '2');
+        assert.equal(merged.getAttribute('aria-colspan'), '3');
+        assert.equal(save.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(plain.getAttribute('aria-sort'), null);
+        assert.equal(plain.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(plain.getAttribute('aria-rowspan'), null);
+        assert.equal(plain.getAttribute('aria-colspan'), null);
+
+        // Incremental patch updates all four attributes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', r: [0, 0, 120, 24], t: 'Name', so: 'descending', ks: 'Meta+S' },
+                { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1, rs: 3, cs: 4 },
+                { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save', ks: 'Meta+S' },
+            ],
+        }));
+        assert.equal(hdr.getAttribute('aria-sort'), 'descending');
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), 'Meta+S');
+        assert.equal(merged.getAttribute('aria-rowspan'), '3');
+        assert.equal(merged.getAttribute('aria-colspan'), '4');
+        assert.equal(save.getAttribute('aria-keyshortcuts'), 'Meta+S');
+
+        // Incremental patch omitting all four removes their DOM attributes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', o: 'columnheader', p: '#0/tbl/hdr', r: [0, 0, 120, 24], t: 'Name' },
+                { k: 'group', g: 'div', o: 'cell', p: '#0/tbl/merged', r: [0, 24, 160, 48], t: 'Wages', ri: 1, ci: 1 },
+                { k: 'button', p: '#0/save', r: [0, 80, 80, 28], t: 'Save' },
+            ],
+        }));
+        assert.equal(hdr.getAttribute('aria-sort'), null);
+        assert.equal(hdr.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(merged.getAttribute('aria-rowspan'), null);
+        assert.equal(merged.getAttribute('aria-colspan'), null);
+        assert.equal(save.getAttribute('aria-keyshortcuts'), null);
+
+        // Focus proxy mirrors, updates, and clears all four attributes.
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name', so: 'ascending', ks: 'Ctrl+S', rs: 2, cs: 3 }));
+        let proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), 'ascending');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Ctrl+S');
+        assert.equal(proxy.getAttribute('aria-rowspan'), '2');
+        assert.equal(proxy.getAttribute('aria-colspan'), '3');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name', so: 'descending', ks: 'Meta+S', rs: 3, cs: 4 }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), 'descending');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Meta+S');
+        assert.equal(proxy.getAttribute('aria-rowspan'), '3');
+        assert.equal(proxy.getAttribute('aria-colspan'), '4');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'columnheader', t: 'Name' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-sort'), null);
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(proxy.getAttribute('aria-rowspan'), null);
+        assert.equal(proxy.getAttribute('aria-colspan'), null);
+
+        // Focused text input mirrors and clears aria-keyshortcuts, including when transitioning
+        // to an active descendant without a shortcut (or with its own proxy shortcut).
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search', ks: 'Control+K' }));
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Control+K');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'First result', f: 'Search', fac: 'list' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('role'), 'option');
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Command', ks: 'Meta+K' }));
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), 'Meta+K');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Run', f: 'Command', ks: 'Enter' }));
+        proxy = h.focusProxies[h.focusTurn];
+        assert.equal(proxy.getAttribute('aria-keyshortcuts'), 'Enter');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+
+        h.field = h.input;
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Filter', ks: 'Control+F' }));
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), 'Control+F');
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Match', f: 'Filter' }));
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.focusProxies[h.focusTurn].getAttribute('aria-keyshortcuts'), null);
+        h.field = h.textarea;
+
+        bridge.focusA11y(h, '');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null);
+        assert.equal(h.input.getAttribute('aria-keyshortcuts'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('syncA11y renders custom accessibility actions as non-tabbable buttons that dispatch a11y_custom', () => {
     const { h, events: sent } = setup({ page: true });
     try {
@@ -5070,6 +5271,106 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
         } finally {
             URL.createObjectURL = origCreateObj;
             URL.revokeObjectURL = origRevokeObj;
+            h.send = origSend;
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('readPickedFileRange slices Blob without reading the whole file', async () => {
+    const { doc, events, h } = setup();
+    try {
+        let clickedInput = null;
+        const origCreate = doc.createElement;
+        doc.createElement = tag => {
+            const node = origCreate.call(doc, tag);
+            node.click = () => { clickedInput = node; };
+            return node;
+        };
+        const payload = new Uint8Array(64);
+        for (let i = 0; i < payload.length; i++) payload[i] = i;
+        const slices = [];
+        const makeRangeFile = (name) => ({
+            name,
+            size: payload.length,
+            async arrayBuffer() {
+                throw new Error('whole-file arrayBuffer() must not be called by readPickedFileRange');
+            },
+            slice(start, end) {
+                slices.push([start, end]);
+                const sub = payload.slice(start, end);
+                return { async arrayBuffer() { return sub.buffer; } };
+            },
+        });
+
+        let claimedIds = [];
+        const origSend = h.send;
+        h.send = (ev, after) => {
+            events.push(ev);
+            if (ev.files) {
+                for (const f of ev.files) {
+                    assert.equal(bridge.claimPickedFile(f.id), true);
+                    claimedIds.push(f.id);
+                }
+            }
+            after?.();
+        };
+        try {
+            bridge.openFilePicker(h, 19, 'open', false, '[]', '');
+            clickedInput.files = [makeRangeFile('large.bin')];
+            clickedInput.dispatchEvent({ type: 'change' });
+            const id = claimedIds[0];
+
+            // Offset 0, mid-file, extending past EOF, at/past EOF, and len == 0.
+            assert.deepEqual(await bridge.readPickedFileRange(id, 0, 5), payload.slice(0, 5));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 10, 20), payload.slice(10, 20));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 58, 128), payload.slice(58, 64));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 64, 80), new Uint8Array(0));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 200, 220), new Uint8Array(0));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 10, 10), new Uint8Array(0));
+
+            // Sequential multi-chunk streaming reproduces the entire file.
+            const assembled = [];
+            for (let off = 0; ; ) {
+                const chunk = await bridge.readPickedFileRange(id, off, off + 13);
+                if (!chunk.length) break;
+                assembled.push(...chunk);
+                off += chunk.length;
+            }
+            assert.deepEqual(new Uint8Array(assembled), payload);
+            assert.ok(slices.length > 0, 'readPickedFileRange should use Blob.slice');
+
+            // Invalid / unsafe integer bounds throw RangeError.
+            await assert.rejects(() => bridge.readPickedFileRange(id, -1, 5), RangeError);
+            await assert.rejects(() => bridge.readPickedFileRange(id, 10, 5), RangeError);
+            await assert.rejects(() => bridge.readPickedFileRange(id, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER + 4), RangeError);
+
+            bridge.releasePickedFile(id);
+            assert.equal(await bridge.readPickedFileRange(id, 0, 4), undefined);
+
+            // FSA save handle slices via getFile().slice(start, end).
+            globalThis.showSaveFilePicker = async () => ({
+                name: 'fsa.bin',
+                async getFile() { return makeRangeFile('fsa.bin'); },
+            });
+            try {
+                claimedIds = [];
+                bridge.openFilePicker(h, 20, 'save', false, '[]', 'fsa.bin');
+                await new Promise(r => setTimeout(r, 0));
+                assert.deepEqual(await bridge.readPickedFileRange(claimedIds[0], 4, 12), payload.slice(4, 12));
+                bridge.releasePickedFile(claimedIds[0]);
+            } finally {
+                delete globalThis.showSaveFilePicker;
+            }
+
+            // Fallback download-only save handle rejects ranged reads as write-only.
+            claimedIds = [];
+            bridge.openFilePicker(h, 201, 'save', false, '[]', 'dl.bin');
+            await Promise.resolve();
+            await assert.rejects(() => bridge.readPickedFileRange(claimedIds[0], 0, 4), /write-only/);
+            bridge.releasePickedFile(claimedIds[0]);
+        } finally {
             h.send = origSend;
         }
     } finally {
@@ -8275,5 +8576,166 @@ test('announceA11y exposes polite status and assertive alert live regions and dr
         bridge.destroy(h);
         if (origRafDesc) Object.defineProperty(globalThis, 'requestAnimationFrame', origRafDesc);
         else delete globalThis.requestAnimationFrame;
+    }
+});
+
+test('syncMods skips getModifierState on touch while preserving basic modifier flags and existing lock bits', () => {
+    const { h, win, canvas, events } = setup();
+    try {
+        // Seed CapsLock via a non-touch keyboard event first.
+        win.dispatchEvent({
+            type: 'keydown',
+            target: canvas,
+            key: 'CapsLock',
+            shiftKey: false,
+            ctrlKey: false,
+            altKey: false,
+            metaKey: false,
+            getModifierState: name => name === 'CapsLock',
+        });
+        events.length = 0;
+
+        // Touch events update the 4 cheap boolean modifier flags (e.g. Shift+Tap on iPad keyboard)
+        // and preserve CapsLock, while never calling the 5 expensive getModifierState lookups.
+        let touchModCalls = 0;
+        for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout']) {
+            win.dispatchEvent({
+                type,
+                target: canvas,
+                pointerType: 'touch',
+                pointerId: 5,
+                shiftKey: true,
+                ctrlKey: false,
+                altKey: false,
+                metaKey: true,
+                getModifierState: () => { touchModCalls++; return false; },
+            });
+        }
+        assert.equal(touchModCalls, 0, 'touch pointer events must skip 5x getModifierState in syncMods');
+        const touchMods = events.filter(e => e.kind === 'mods');
+        assert.equal(touchMods.length, 1, 'identical repeat touch modifier flags must dedupe');
+        assert.equal(touchMods[0].shift, true);
+        assert.equal(touchMods[0].meta, true);
+        assert.equal(touchMods[0].capsLock, true, 'touch events must preserve existing lock bits');
+
+        events.length = 0;
+        let mouseModCalls = 0;
+        win.dispatchEvent({
+            type: 'pointerdown',
+            target: canvas,
+            pointerType: 'mouse',
+            pointerId: 1,
+            shiftKey: false,
+            ctrlKey: true,
+            altKey: false,
+            metaKey: false,
+            getModifierState: name => { mouseModCalls++; return name === 'NumLock'; },
+        });
+        assert.equal(mouseModCalls, 5);
+        const mouseMods = events.filter(e => e.kind === 'mods');
+        assert.equal(mouseMods.length, 1);
+        assert.equal(mouseMods[0].ctrl, true);
+        assert.equal(mouseMods[0].capsLock, false);
+        assert.equal(mouseMods[0].numLock, true);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('touch telemetry Float64Array ring buffer preserves interleaved multi-touch FIFO order across wraparound', () => {
+    const { win, canvas, h } = setup();
+    const origPerf = globalThis.performance;
+    Object.defineProperty(globalThis, 'performance', {
+        value: { now: () => 5000 },
+        configurable: true,
+    });
+    const out = new Float64Array(10);
+    try {
+        // Advance touchHead to 60 so subsequent pushes straddle the 64-entry wrap boundary (60..63, 0..3).
+        for (let i = 1; i <= 60; i++) {
+            win.dispatchEvent({ type: 'pointermove', target: canvas, pointerType: 'touch', pointerId: 99, button: -1, timeStamp: i });
+            assert.equal(bridge.takeTouchTimestamp(h, 99), i);
+        }
+        assert.equal(h.touchHead, 60);
+        assert.equal(h.touchLen, 0);
+
+        const samples = [
+            [11, 100, 0.1, 10, 11],
+            [22, 110, 0.2, 20, 21],
+            [11, 120, 0.3, 12, 13],
+            [22, 130, 0.4, 22, 23], // slot 63 (wrap edge)
+            [11, 140, 0.5, 14, 15], // slot 0 (wrapped)
+            [22, 150, 0.6, 24, 25], // slot 1
+            [11, 160, 0.7, 16, 17], // slot 2
+            [22, 170, 0.8, 26, 27], // slot 3
+        ];
+        for (const [id, ts, pressure, width, height] of samples) {
+            win.dispatchEvent({
+                type: 'pointermove',
+                target: canvas,
+                pointerType: 'touch',
+                pointerId: id,
+                button: -1,
+                pressure,
+                width,
+                height,
+                timeStamp: ts,
+            });
+        }
+
+        // Pop every pointer-22 sample from the middle across the 63 -> 0 wrap boundary first.
+        for (const [ts, pressure, width, height] of [
+            [110, 0.2, 20, 21],
+            [130, 0.4, 22, 23],
+            [150, 0.6, 24, 25],
+            [170, 0.8, 26, 27],
+        ]) {
+            assert.equal(bridge.takeTouchTelemetry(h, 22, out), ts);
+            assert.equal(out[0], 1);
+            assert.equal(out[1], 22);
+            assert.equal(out[2], pressure);
+            assert.equal(out[6], width);
+            assert.equal(out[7], height);
+        }
+        assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, 22, out)));
+        assert.ok(Number.isNaN(out[0]));
+
+        // All four pointer-11 samples shifted across the wrap boundary must remain intact in FIFO order.
+        for (const [ts, pressure, width, height] of [
+            [100, 0.1, 10, 11],
+            [120, 0.3, 12, 13],
+            [140, 0.5, 14, 15],
+            [160, 0.7, 16, 17],
+        ]) {
+            assert.equal(bridge.takeTouchTelemetry(h, 11, out), ts);
+            assert.equal(out[0], 1);
+            assert.equal(out[1], 11);
+            assert.equal(out[2], pressure);
+            assert.equal(out[6], width);
+            assert.equal(out[7], height);
+        }
+        assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, 11, out)));
+        assert.equal(h.touchLen, 0);
+
+        // Coalesced moves also preserve FIFO order while wrapped.
+        win.dispatchEvent({
+            type: 'pointermove',
+            target: canvas,
+            pointerType: 'touch',
+            pointerId: 33,
+            button: -1,
+            timeStamp: 230,
+            getCoalescedEvents: () => [
+                { pressure: 0.35, width: 13, height: 15, timeStamp: 215 },
+                { pressure: 0.45, width: 14, height: 16, timeStamp: 225 },
+            ],
+        });
+        assert.equal(bridge.takeTouchTelemetry(h, 33, out), 215);
+        assert.equal(out[2], 0.35);
+        assert.equal(bridge.takeTouchTelemetry(h, 33, out), 225);
+        assert.equal(out[2], 0.45);
+    } finally {
+        Object.defineProperty(globalThis, 'performance', { value: origPerf, configurable: true });
+        bridge.destroy(h);
     }
 });

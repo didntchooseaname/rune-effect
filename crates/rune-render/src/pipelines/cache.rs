@@ -448,7 +448,6 @@ impl DevicePipelineCache {
 
     /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_modules(&self) {
         let mut dropped_shaders = Vec::new();
         let mut dropped_modules = Vec::new();
@@ -457,10 +456,11 @@ impl DevicePipelineCache {
             for (_, sh) in s.lcd_shaders.entries.drain(..) { dropped_shaders.push(sh); }
             for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { dropped_shaders.push(sh); } }
             for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } }
-            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(m) = b.module.take() { dropped_modules.push(m); } }
+            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } b.shaders_precompiled = false; }
             if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(m) = s.csd_corners_shader.take() { dropped_modules.push(m); }
         });
         drop((dropped_shaders, dropped_modules));

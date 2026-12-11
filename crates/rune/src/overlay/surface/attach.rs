@@ -104,6 +104,7 @@ impl OverlayCore {
             self.gpu = None;
             self.renderer = None;
             app.release_compositor_gpu();
+            super::clear_detached_render_tier(app.rt_mut());
         }
         // The overlay's own device was already the best for its surface, translucent or not; a
         // device shared from another overlay must composite this one's translucent pixels.
@@ -132,6 +133,7 @@ impl OverlayCore {
             frame_callback_paced,
             wide_color: self.wide_color,
             wide_color_blend: self.wide_color_blend,
+            wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             frame_latency: backing.window().map_or_else(
                 || crate::window::frame_latency(self.frame_latency),
@@ -236,6 +238,7 @@ impl OverlayCore {
                                 self.gpu = None;
                                 self.renderer = None;
                                 app.release_compositor_gpu();
+                                super::clear_detached_render_tier(app.rt_mut());
                             }
                             self.fail(app, err.message);
                             return None;
@@ -248,6 +251,7 @@ impl OverlayCore {
                         self.gpu = None;
                         self.renderer = None;
                         app.release_compositor_gpu();
+                        super::clear_detached_render_tier(app.rt_mut());
                         if pool_holds {
                             *self.gpu_pool.borrow_mut() = Weak::default();
                         }
@@ -283,6 +287,7 @@ impl OverlayCore {
                     self.gpu = None;
                     self.renderer = None;
                     app.release_compositor_gpu();
+                    super::clear_detached_render_tier(app.rt_mut());
                 }
                 let made = Gpu::for_surface_setup_with_latch(
                     self.terminal_loss.latch(),
@@ -349,7 +354,7 @@ impl OverlayCore {
         // other straight-alpha surfaces get the conversion pass.
         let alpha = crate::window::alpha_pass(&gpu, true, &config, target_format);
         rt.transparent = true;
-        rt.set_renderer_kind(crate::RendererKind::Gpu);
+        super::apply_attached_gpu_renderer(rt, &info);
         rt.set_viewport(self.at.size, scale);
         let os_drag = match &backing {
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

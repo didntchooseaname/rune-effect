@@ -163,11 +163,12 @@ pub(in crate::runtime::paint) struct DotCyclePaint<'a> {
     pub(in crate::runtime::paint) cover: Option<(f32, [f32; 2])>,
 }
 
-/// Samples one dot's opacity factor in `0.0..=1.0` at `clock` (or its frozen pose under reduced motion).
+/// Samples one dot's opacity factor in `0.0..=1.0` at `clock`, or its frozen pose when `held`
+/// ([`crate::DotCycle::held`]: reduced motion, and the cycle isn't essential).
 #[inline]
-pub(in crate::runtime::paint) fn sample_dot_opacity(dot: &crate::DotCycleDot, clock: f64, reduced_motion: bool) -> f32 {
+pub(in crate::runtime::paint) fn sample_dot_opacity(dot: &crate::DotCycleDot, clock: f64, held: bool) -> f32 {
     match dot.cycle {
-        Some(c) if !reduced_motion => c.sample(clock).clamp(0.0, 1.0),
+        Some(c) if !held => c.sample(clock).clamp(0.0, 1.0),
         Some(c) => c.still.clamp(0.0, 1.0),
         None => dot.still.clamp(0.0, 1.0),
     }
@@ -184,8 +185,9 @@ pub(in crate::runtime::paint) fn resample_dot_slice(
     clock: f64,
     reduced_motion: bool,
 ) {
+    let held = spec.held(reduced_motion);
     for (inst, dot) in slice.iter_mut().zip(spec.dots.iter()) {
-        let v = sample_dot_opacity(dot, clock, reduced_motion);
+        let v = sample_dot_opacity(dot, clock, held);
         let dot_o = scale * v;
         let base = blend::flat_base(color, srgb, color.a * dot_o < 1.0);
         inst.fill = base.map(|c| c * dot_o);
@@ -325,10 +327,11 @@ fn emit_gpu_dots(
     let (ux, uy) = (rect_px[2] / spec.view, rect_px[3] / spec.view);
     let ur = ux.min(uy);
     let start = out.len();
+    let held = spec.held(reduced_motion);
     for dot in spec.dots {
         let (dw, dh) = (dot.size * ux, dot.size * uy);
         if !(dw > 0.0 && dh > 0.0) { continue; }
-        let dot_o = opacity_scale * sample_dot_opacity(dot, clock, reduced_motion);
+        let dot_o = opacity_scale * sample_dot_opacity(dot, clock, held);
         let fill = blend::flat_base(ink, srgb, ink.a * dot_o < 1.0).map(|c| c * dot_o);
         if fill[3] <= 0.0005 { continue; }
         let dx = if mirror_x { (spec.view - dot.x - dot.size) * ux } else { dot.x * ux };
@@ -363,15 +366,23 @@ fn instance_overlaps_rect(q: &Instance, vis: [f32; 4]) -> bool {
     b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
 }
 
-fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances: &[Instance], surfaces: &[crate::native_surface::SurfaceDraw]) -> bool {
+fn candidate_overlapped(cand: &CaDotCandidate, after_instance: usize, instances: &[Instance], surfaces: &[crate::render::PaintSurfaceDraw]) -> bool {
     let vis = cand.visible_edges;
     if instances[after_instance..].iter().any(|q| instance_overlaps_rect(q, vis)) { return true; }
-    surfaces.iter().any(|s| {
-        s.before_instance as usize >= after_instance && {
-            let b = intersect([s.rect[0], s.rect[1], s.rect[0] + s.rect[2], s.rect[1] + s.rect[3]], s.clip);
-            b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
-        }
-    })
+    #[cfg(feature = "media")]
+    {
+        surfaces.iter().any(|s| {
+            s.before_instance as usize >= after_instance && {
+                let b = intersect([s.rect[0], s.rect[1], s.rect[0] + s.rect[2], s.rect[1] + s.rect[3]], s.clip);
+                b[2] > vis[0] && b[0] < vis[2] && b[3] > vis[1] && b[1] < vis[3]
+            }
+        })
+    }
+    #[cfg(not(feature = "media"))]
+    {
+        let _ = surfaces;
+        false
+    }
 }
 
 fn shift_slot_kind(kind: &mut SlotKind, at: usize, delta: usize) {
@@ -408,7 +419,7 @@ impl CyclePaint {
 
 impl RuntimeCore {
     fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f32>>) {
-        if !wakes || self.reduced_motion || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
+        if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.had_painted_loop = true;
         if let Some(dt) = spec.frame_interval() {
             let dt32 = dt as f32;
@@ -431,7 +442,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[p.i];
         let (node_id, continuous, mirror_x) = (n.id, n.vis_flags.continuous_corners(), n.flow() == crate::el::Flow::Rtl);
         let node_time_scale = self.scene.store().node_time_scale(node_id);
-        let wakes = !self.reduced_motion && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
+        let wakes = !spec.held(self.reduced_motion) && p.loop_vis && p.base_opacity >= 1.0 / 255.0 && spec.has_animated_dots();
         let visible_edges = intersect(p.r, intersect(p.content_clip, p.vp));
         let vis_non_empty = visible_edges[2] > visible_edges[0] && visible_edges[3] > visible_edges[1];
         let no_filter = p.pcold.brightness == 1.0 && n.vis.brightness == 1.0
@@ -443,7 +454,7 @@ impl RuntimeCore {
         let own_mask_or_fold = self.paint.row_mask_at(p.i) >= 0.0
             || self.scene.presented(node_id).is_some_and(|pr| !pr.mask.is_none());
         let fade_origin = p.pcold.paint_fade_origin;
-        let ca_base_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !self.reduced_motion
+        let ca_base_eligible = self.paint.native_dot_cycles && !self.paint.is_snapshot() && !spec.held(self.reduced_motion)
             && self.frame.live.visible() && self.time_scale > 0.0 && node_time_scale > 0.0 && self.paint.srgb_blend
             && !self.paint.is_capturing_retained() && !self.paint.has_manual_retained_layers() && self.motion.flying.is_empty() && self.motion.flights().is_empty()
             && !self.subtree_exiting(p.i) && self.modal_member(p.i)
@@ -666,13 +677,16 @@ impl RuntimeCore {
                         self.track_marks.then_some(cand.mark),
                     );
                 }
+                #[cfg(feature = "media")]
                 for s in &mut self.surfaces { if s.before_instance as usize >= at { s.before_instance += count as u32; } }
                 for es in &mut self.paint.element_shaders { if es.layer_instance as usize >= at { es.layer_instance += count as u32; } }
                 for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
                 for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
                 for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
+                for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
                 for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
+                self.paint.shift_selection_rect_indices_from(at, count);
                 self.paint.keep.off_once = true;
                 self.paint.keep.recording = false;
                 self.paint.keep.dot_cycles.clear();

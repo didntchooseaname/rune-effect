@@ -113,9 +113,9 @@ impl hit::HitState {
 }
 
 impl requests::ScrollTables {
-    pub(super) fn rest(&mut self) {
+    pub(super) fn rest(&mut self, idle_rest: bool) {
         shrink_vec(&mut self.stuck, 32);
-        shrink_vec(&mut self.sticky_frame, 32);
+        self.sticky_frame.rest(32, idle_rest);
         shrink_vec(&mut self.sticky_bands, 32);
         shrink_map(&mut self.fold_sections, 16);
         shrink_map(&mut self.scrolls, 16);
@@ -202,7 +202,7 @@ impl RuntimeCore {
     /// Drops in-flight text flights, cached glyph and icon masks, outline records, cached glyph
     /// runs and cached text quads when a hidden non-prewarmed overlay gives its GPU surface back.
     /// The next visible frame places what it draws again.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drop_hidden_masks(&mut self) {
         self.paint.fast.invalidate_idle();
         self.motion.clear_flights();
@@ -251,9 +251,9 @@ impl RuntimeCore {
         let live_nodes = self.tree.nodes.len();
         let live_inst = self.instances.len();
         let live_hits = (self.hit.hits.len(), self.hit.wheel_hits.len());
-        shrink_vec(&mut self.instances, live_inst.max(128));
+        paint_keep::shrink_live_vec(&mut self.instances, 64, idle_rest);
         if self.track_marks && !self.marks.is_empty() {
-            shrink_vec(&mut self.marks, live_inst.max(128));
+            paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
         } else {
             if !self.marks.is_empty() {
                 self.paint.keep.invalidate();
@@ -267,11 +267,12 @@ impl RuntimeCore {
         if let Some(scope) = self.kbd.modal_scope.as_mut() {
             scope.rest();
         }
-        self.scroll.rest();
+        self.scroll.rest(idle_rest);
         if idle_rest {
             paint::shape::clear_stroke_cache();
         }
-        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, idle_rest, &self.tree);
+        let live_sticky_frames = self.scroll.sticky_frame.frames_len();
+        self.paint.rest(live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, &self.tree);
         self.paint.sync_paint_gauge(self.instances.capacity(), self.marks.capacity());
         self.pointer.rest();
         self.edit.rest();
@@ -315,7 +316,7 @@ impl RuntimeCore {
     /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
     /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
     /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
         // references from prior commits drop their strong counts on this pass; if zero view
@@ -323,12 +324,22 @@ impl RuntimeCore {
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(drop_spare, !self.commit.memo.is_empty());
-        let now_s = self.now_clock();
-        self.commit.trim_unused(now_s);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now_s = self.now_clock();
+            self.commit.trim_unused(now_s);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.commit.retained.trim_unused();
+            self.commit.layout.trim_in_place(false);
+            self.commit.sync_layout_gauge();
+        }
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
+        #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
         self.host.companion.trim_unused(self.commit.commits);

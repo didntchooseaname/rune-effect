@@ -19,9 +19,11 @@ pub(crate) struct PendingIsland {
     pub(super) size: (f32, f32),
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
+    pub(super) srgb_blend: bool,
     pub(super) click_through_empty: bool,
     pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
+    pub(super) confirm_leave: bool,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
@@ -81,9 +83,11 @@ pub(crate) fn pending_from_app<S: 'static>(
     let size = app.spec.size;
     let fit_height = app.fit_content_height;
     let transparent = app.window_options.transparent;
+    let srgb_blend = app.runtime.srgb_blend;
     let click_through_empty = app.click_through_empty;
     let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
+    let confirm_leave = app.confirm_leave;
     let gpu_loss_policy = app.gpu_loss_policy;
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
@@ -115,9 +119,11 @@ pub(crate) fn pending_from_app<S: 'static>(
         size,
         fit_height,
         transparent,
+        srgb_blend,
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        confirm_leave,
         gpu_loss_policy,
         font_urls,
         late_font_urls,
@@ -148,6 +154,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
+    let srgb_blend = defaults.srgb_blend;
     let click_through_empty = island.click_through_empty;
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
@@ -179,9 +186,11 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         size,
         fit_height,
         transparent,
+        srgb_blend,
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        confirm_leave: false,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),
@@ -210,7 +219,7 @@ pub fn mount_island<S: 'static>(
     canvas_id: impl Into<String>,
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
-    console_error_panic_hook::set_once();
+    super::super::panic_hook::install();
     super::super::segmenter::install();
     let canvas_id = canvas_id.into();
     IslandRegistry::validate_canvas_id(&canvas_id)?;

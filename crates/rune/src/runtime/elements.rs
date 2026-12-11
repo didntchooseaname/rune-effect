@@ -5,11 +5,13 @@ use super::*;
 pub(crate) mod inspect;
 mod occluders;
 mod queries;
+mod role_query;
 pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
 pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
 pub use queries::ClickError;
+pub use role_query::RoleQueryError;
 
 /// Resolved typography of a text element ([`ElementInfo::text_style`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +51,8 @@ pub struct ElementInfo {
     pub test_id: Option<String>,
     pub role: &'static str,
     pub label: Option<String>,
+    /// Computed accessible name matching AccessKit (`None` for secure subtrees).
+    pub accessible_name: Option<String>,
     /// What a text element shows (none for a secure field). An element of role `"text"` drawn
     /// from several texts, such as rune-kit's `RollingText`, gives its label.
     pub text: Option<String>,
@@ -138,6 +142,12 @@ pub struct ElementInfo {
     /// On the focused text field, unless secure: its selection's anchor and focus, UTF-8 bytes
     /// of its text (equal for a caret).
     pub edit_range: Option<[usize; 2]>,
+    /// On the focused text field, unless secure: active IME composition byte range `[start, end]`
+    /// inside the field's display text (`None` when not composing).
+    pub preedit_range: Option<[usize; 2]>,
+    /// Horizontal scroll offset in logical points of a focused single-line text field (`0.0`
+    /// when un-scrolled, blurred, secure, or not a single-line field).
+    pub single_line_scroll: f32,
     /// Dragging it starts an OS drag ([`El::drag_out`]).
     pub drag_out: bool,
     /// Its tooltip and accessibility help ([`El::help`]).
@@ -313,8 +323,9 @@ impl RuntimeCore {
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || paint_pose_springing(store, id)
-            || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)));
+            || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
+        let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
         let mut elements: Vec<_> = self.tree.nodes
             .iter()
             .enumerate()
@@ -346,7 +357,7 @@ impl RuntimeCore {
                     let parent_clip_top = self.screen_clip_of_parent(n.parent())[1];
                     let parent_paint_top = n.parent()
                         .and_then(|p| self.paint.inh_scratch.get(p))
-                        .map_or(parent_clip_top, |h| h.paint_clip[1].max(parent_clip_top));
+                        .map_or(parent_clip_top, |h| self.paint.inh_paint_clip_of(h)[1].max(parent_clip_top));
                     if self.motion.launches().source_top(n.id).is_some_and(|st| st * s >= parent_paint_top - 1.0) {
                         clip[1] = clip[1].max(parent_paint_top);
                     }
@@ -465,7 +476,7 @@ impl RuntimeCore {
                     trace_name: n.trace_name,
                     trace_namespace: n.trace_namespace,
                     loop_phase: self.motion.loop_track(n.id).map(|l| {
-                        if self.reduced_motion && !l.is_finite() { 0.0 }
+                        if l.held(self.reduced_motion) && !l.is_finite() { 0.0 }
                         else { l.phase(self.scene.store().node_time(n.id)) }
                     }),
                     focusable: self.can_focus(i),
@@ -480,6 +491,7 @@ impl RuntimeCore {
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role(),
                     label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
+                    accessible_name: crate::a11y::node::accessible_name(sem_view, i, &rels),
                     text: match &n.text() {
                         Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
@@ -539,6 +551,12 @@ impl RuntimeCore {
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
                     edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
+                        let (p, _) = inp.edit.preedit()?;
+                        let start = inp.edit.display_preedit_start();
+                        Some([start, start + p.len()])
+                    }),
+                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && inp.edit.focused && !inp.edit.is_secure()).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
                     drag_out: n.handlers.drag_out.is_some(),
                     help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                     description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
@@ -568,14 +586,14 @@ impl RuntimeCore {
                 trace_namespace: None,
                 loop_phase: None,
                 focusable: false, focused: false, focus_visible: false, inert: true, disabled: false, exiting: false, flying: true,
-                key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
+                key: Some(path.clone()), test_id: None, path, role: "text", label: None, accessible_name: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, effective_fill: None, border_color: None, text_color: None, text_style: None,
                 inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
-                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
+                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, preedit_range: None, single_line_scroll: 0.0, drag_out: false,
                 help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, stuck_xy: [0.0; 2], material_fallback: false,
             });
         }
@@ -689,9 +707,9 @@ impl RuntimeCore {
             if la != 1.0 { color = color.alpha(color.a * la); }
             crate::el::Shadow { color, ..sh }
         }).collect();
-        for &(slot, sh) in self.motion.retreating_shadows_of(n.id) {
-            let color = self.color(n.id, P_SHADOWS[slot as usize], sh.color);
-            if color.a > 0.0 { shadows.push(crate::el::Shadow { color, ..sh }); }
+        for &rs in self.motion.retreating_shadows_of(n.id) {
+            let color = self.color(n.id, P_SHADOWS[rs.slot as usize], rs.shadow.color);
+            if color.a > 0.0 { shadows.push(crate::el::Shadow { color, ..rs.shadow }); }
         }
         let stuck_k = self.stuck_shadow_alpha(i);
         if stuck_k > 0.0 && let Some(sticky) = &n.sticky {
@@ -746,7 +764,7 @@ impl RuntimeCore {
             || anchor_ancestors(&self.tree.nodes, i).any(|p| {
                 let id = self.tree.nodes[p].id;
                 paint_pose_springing(store, id)
-                    || (!self.reduced_motion && self.motion.loop_active(id, store.node_time(id)))
+                    || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion)
             });
         Some(Pose {
             rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),

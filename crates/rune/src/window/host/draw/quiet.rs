@@ -7,13 +7,19 @@ use super::*;
 /// A loop-only step for the frame presented at `at` (`Runtime::loop_step`): the instances it
 /// wrote and the seconds it stepped, or why it takes an ordinary frame. The frame clock takes
 /// the step only when the runtime does.
+///
+/// Bracketed in [`crate::frame::profile::Phase::Paint`] so `FrameDecision::LoopOnly` instance
+/// patching attributes to `FrameStage::Paint` instead of uninstrumented `FrameStage::Runtime`.
 pub(super) fn loop_step(
     clock: &mut FrameClock,
     rt: &mut RuntimeCore,
     at: Instant,
 ) -> Result<(Vec<u32>, f64), &'static str> {
     let dt = at.saturating_duration_since(clock.last()).as_secs_f64();
-    let patched = rt.loop_step(dt)?;
+    let patched = {
+        let _paint = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint);
+        rt.loop_step(dt)?
+    };
     clock.frame_step(at, true);
     rt.frame.set_frame_target(at);
     Ok((patched, dt))
@@ -187,7 +193,9 @@ impl WindowFrame<'_> {
                         && !self.host.app.compositor_animating()
                         && !self.host.app.compositor_draws_own()
                         && !window_frame_pending
-                        && !frame_moving,
+                        && !frame_moving
+                        && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
+                            && crate::window::is_wide_color_config(&l.config)),
                     renderer.srgb_blend(),
                 )
             } else {
@@ -307,7 +315,7 @@ impl WindowFrame<'_> {
         if l.has_pending_surface_resize() {
             return false;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if l.native.video_layers.needs_frame() {
             return false;
         }
@@ -331,6 +339,8 @@ impl WindowFrame<'_> {
             && !rt.paint.has_compositor_markers()
             && !rt.has_uncomposited_retained_frame()
             && renderer.srgb_blend() == rt.srgb_blend()
+            && !(self.host.wide_color_depth != rt.wide_color_depth()
+                && crate::window::is_wide_color_config(&l.config))
             && l.presented
                 .as_ref()
                 .is_some_and(|p| p.unchanged_tick_surface(rt, &l.config, surface))
@@ -340,13 +350,25 @@ impl WindowFrame<'_> {
         let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
         let menu_scheme = self.host.effective_menu_scheme();
+        #[cfg(target_os = "windows")]
+        let defer_win32_ime = !self.host.ime_waits && !self.host.app.rt().has_secure_focus();
+        #[cfg(not(target_os = "windows"))]
+        let defer_win32_ime = false;
+        #[cfg(target_os = "windows")]
+        {
+            self.state.win32_ime = if defer_win32_ime {
+                reacquire::DeferredIme::Pending
+            } else {
+                reacquire::DeferredIme::None
+            };
+        }
         let Some(l) = self.host.win.as_mut() else { return };
         sync_platform_core(
             l,
             self.host.app.rt_mut(),
             &mut self.host.secure_input,
             &mut self.host.ime,
-            self.host.ime_waits,
+            self.host.ime_waits || defer_win32_ime,
             &self.host.clipboard,
             menu_scheme,
         );
@@ -394,23 +416,7 @@ impl WindowFrame<'_> {
             UnchangedPacing::KeepActive {
                 request_immediate_redraw,
             } => {
-                #[cfg(target_os = "macos")]
-                {
-                    if !crate::platform::display_link::DisplayLink::start_slot(
-                        &mut l.native.pacing,
-                        &l.window,
-                    ) {
-                        l.backoff_step(BackoffEvent::At(now + TIMER_FRAME));
-                    }
-                    if request_immediate_redraw {
-                        l.request_redraw();
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = request_immediate_redraw;
-                    l.request_redraw();
-                }
+                self.schedule_quiet_keep_active(now, request_immediate_redraw);
                 true
             }
             UnchangedPacing::CoastToIdle => {
@@ -443,6 +449,8 @@ impl WindowFrame<'_> {
         }
         self.state.frame_scope.end();
         self.host.frame_reports.unchanged(self.state.target);
+        #[cfg(target_os = "windows")]
+        self.flush_deferred_win32_ime();
     }
 
     pub(super) fn prepare_quiet_draw(&mut self) {

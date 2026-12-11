@@ -88,7 +88,7 @@ pub(super) async fn try_webgpu(
     let adapter = instance.request_adapter(&super::web_math::adapter_options(None))
         .await.map_err(|e| e.to_string())?;
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features);
+    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
     let required_limits = Gpu::webgpu_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune web"), required_features,
@@ -133,7 +133,7 @@ pub(super) async fn try_webgl2(
     super::web_math::gpu_recovery::check_adapter(&adapter.get_info(), reject_software)?;
     super::yield_turn().await;
     if quitting.load(Ordering::Acquire) { return Err("app quit".into()); }
-    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features);
+    let (required_features, experimental_features) = crate::gpu::experimental::resolve(adapter.features(), features | wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
     let required_limits = Gpu::webgl2_required_limits_for(&adapter.limits(), required_features);
     let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("rune web"), required_features,
@@ -536,8 +536,12 @@ pub(super) fn prepare_gpu_frame(
         side.damage.reset();
         (false, None, Some("retained pose arm"))
     } else {
+        // A spliced versioned shape keeps its indices, so it goes through `Damage::plan`, which diffs
+        // the full list and unions old and new bounds; the CPU still skips view, commit, layout, paint.
         let cycle_ok = tick
             && in_place
+            && !rt.cycle_shape_spliced()
+            && side.renderer.core.held_instances(paint, rt.instances.len()).is_some()
             && side.damage.can_patch_loop(side.renderer.last_instances(), &rt.instances, &slots, size, rt.clear_color(), swap, atlas, fade_stops).is_ok();
         let armed_cycle = cycle_ok
             && side.renderer.arm_cycle(
@@ -563,7 +567,7 @@ pub(super) fn prepare_gpu_frame(
             }).collect();
             (Some(rects), None)
         } else {
-            let skip_prefix = side.renderer.damage_skip_prefix(rt.upload_prefix_proof(tick), &rt.instances);
+            let skip_prefix = side.renderer.damage_skip_prefix(rt.upload_prefix_proof(false), &rt.instances);
             match side.damage.plan_with_prefix(side.renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, in_place, skip_prefix) {
                 crate::window::damage::Plan::All(why) => {
                     let reason = if images_changed {

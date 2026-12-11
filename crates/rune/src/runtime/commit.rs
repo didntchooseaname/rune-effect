@@ -15,7 +15,7 @@ macro_rules! measurement {
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
             chrome: $core.host.titlebar.insets.zoomed($core.host.zoom.k),
             safe_area: $core.safe_area(),
-            keyboard_inset: $core.keyboard_inset(), keyboard_cues: $core.kbd.access_keys.show_cues(),
+            keyboard_inset: $core.keyboard_inset(), keyboard_inset_read: $core.host.keyboard_inset_read.clone(), keyboard_cues: $core.kbd.access_keys.show_cues(),
             popup_fallback_open: $core.host.popup_fallback_open.clone(),
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),
@@ -26,6 +26,7 @@ macro_rules! measurement {
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
+            render_tier: $core.host.render_tier,
             caption: $core.host.titlebar.caption,
             caption_dark: $core.caption_dark(),
             server_resize_edges: $core.host.titlebar.server_resize_edges,
@@ -147,7 +148,7 @@ pub(crate) struct CommitState {
     /// The last view's `Cx::foreground` and `Cx::focus_ring`, for rows built after it and the
     /// rings painted until the next.
     pub(crate) defaults: cx::ViewDefaults,
-    reuse: relayout::Reuse,
+    pub(in crate::runtime) reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
@@ -513,10 +514,20 @@ impl RuntimeCore {
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
-        if self.apply_zoom(measured.zoom) {
+        // Mark the commit as a relayout so layout springs snap immediately to the new
+        // `window / zoom` space (matching a window resize), without affecting commits where
+        // zoom did not change.
+        let zoom_tx;
+        let tx = if self.apply_zoom(measured.zoom) {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
-            measured = self.measure_commit(app, tx);
-        }
+            let mut ztx = tx.clone();
+            ztx.relayout = true;
+            zoom_tx = ztx;
+            measured = self.measure_commit(app, &zoom_tx);
+            &zoom_tx
+        } else {
+            tx
+        };
         self.kbd.focus_before_commit = self.kbd.focus.owned();
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
@@ -534,7 +545,11 @@ impl RuntimeCore {
                 pruned = true;
                 if !self.take_unfroze_dirty() { break; }
             }
-            let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            let follow_tx = if focus_follow_up {
+                Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() }
+            } else {
+                Tx { preserve_scroll_slack: true, ..Tx::default() }
+            };
             self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
             let next_measured = self.measure_commit(app, &follow_tx);
@@ -591,8 +606,12 @@ impl RuntimeCore {
         if self.settled && !tx.commit.lands() {
             let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
             self.commit_for(app, &settled_tx, CommitWhy::VIRTUAL);
-        } else {
+        } else if tx.preserve_scroll_slack {
             self.commit_for(app, tx, CommitWhy::VIRTUAL);
+        } else {
+            let mut virtual_tx = tx.clone();
+            virtual_tx.preserve_scroll_slack = true;
+            self.commit_for(app, &virtual_tx, CommitWhy::VIRTUAL);
         }
     }
 

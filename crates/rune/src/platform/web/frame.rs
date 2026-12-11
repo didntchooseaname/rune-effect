@@ -45,6 +45,9 @@ impl Running {
         super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
+        if let Some(&confirm) = rt.host.confirm_leave.take_change() {
+            self.lifecycle.set_confirm_leave(confirm);
+        }
         rt.host.window_opacity = None;
         if !self.embedded && !self.input.click_through.is_enabled()
             && let Some(title) = rt.host.window_title.take_change()
@@ -196,6 +199,7 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn step_runtime(&mut self) -> StepInfo {
+        let _phase = super::panic_hook::enter_phase(crate::PanicPhase::View);
         let _runtime = StageGuard::enter(FrameStage::Runtime);
         self.r.frame_reports.latch_input();
         let now = Instant::now();
@@ -230,7 +234,8 @@ impl FrameHost for WebFrameHost<'_> {
         } else {
             let compositing = self.r.app.compositor_animating(); self.r.app.clock_advance(&mut self.r.clock, now, compositing)
         };
-        let animating = animating || self.r.in_canvas.step(dt);
+        let in_canvas_animating = self.r.in_canvas.step(dt);
+        let animating = animating || in_canvas_animating;
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }
 
@@ -683,6 +688,7 @@ impl Browser {
     /// Draws a frame through the shared [`host_step::run`] frame sequencer: the runtime steps,
     /// then the CPU paints it, the GPU draws it, or both while handing over.
     pub(super) fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if super::panic_hook::is_panicked() { event_loop.exit(); return; }
         self.resize_redraw.step(web_math::ResizeRedrawEvent::Drawing);
         if self.lost_device(event_loop) { return; }
         if self.terminal.failed() { return; }
@@ -717,7 +723,7 @@ impl Browser {
         if handover_completed {
             self.arm_lose_gpu_harness();
         }
-        if self.start == Start::CpuFirst {
+        if self.start.is_cpu_first() {
             if let Some(at) = cpu_needs_gpu_at {
                 self.on_cpu_needs_gpu(at);
             } else if let Some(at) = first_presented_at {

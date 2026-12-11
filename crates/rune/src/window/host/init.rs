@@ -45,6 +45,7 @@ impl HostWaker {
         standard_menus: bool,
         extract_startup_token: bool,
     ) -> (Self, WindowHandle, usize, Rc<RefCell<Weak<Gpu>>>, bool) {
+        #[cfg(feature = "media")]
         crate::video::enable_playback();
         cx.overlays.append(overlays);
         let native_handle = handle.unwrap_or_else(|| WindowHandle::new(key));
@@ -92,6 +93,7 @@ pub(super) struct HostInit {
     pub(super) frame_latency: Option<u32>,
     pub(super) wide_color: bool,
     pub(super) wide_color_blend: crate::WideColorBlend,
+    pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) vsync: bool,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
@@ -201,6 +203,7 @@ impl Host {
         let frame_latency = app.frame_latency;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
+        let wide_color_depth = app.wide_color_depth;
         let vsync = app.vsync;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
@@ -217,8 +220,8 @@ impl Host {
         let flash_wait = app.flash_wait;
         let transient = std::mem::take(&mut app.transient);
         let (open_inactive, open_as, chrome, titlebar, resize_edges) = (app.open_inactive, app.open_as, app.chrome, app.titlebar, app.resize_edges);
-        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_active_trim, on_reopen, on_power, on_clipboard_change, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
-            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_active_trim, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
+        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_reopen, on_power, on_clipboard_change, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
+            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_memory_warning, app.on_active_trim, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
@@ -275,6 +278,7 @@ impl Host {
             (spec, rt, shared)
         };
         rt.core_mut().set_window_key(Some(&key));
+        rt.core_mut().set_wide_color_depth(wide_color_depth);
         rt.core_mut().set_resize_edges_config(resize_edges, options.borderless);
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         if let Some(attach) = attach_playground {
@@ -304,7 +308,7 @@ impl Host {
         // while keeping the inherited copy installed on SharedState.
         let turn_scope = rt.take_turn_scope();
         let typed = Box::new(TypedWindowApp {
-            rt, shared, shared_waker: prepared.waker.clone(), shared_defaults: Some(shared_defaults), comp, on_frame_drawn, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: prepared.waker.clone(), shared_defaults: Some(shared_defaults), comp, on_frame_drawn, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -330,6 +334,7 @@ impl Host {
             frame_latency,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             vsync,
             native_handle,
             hooks,
@@ -403,6 +408,7 @@ impl Host {
             frame_latency,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             vsync,
             native_handle,
             hooks,
@@ -590,6 +596,7 @@ impl Host {
             frame_latency,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             vsync,
             applied_theme: None,
             native_handle,

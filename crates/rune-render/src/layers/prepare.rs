@@ -30,6 +30,7 @@ impl Renderer {
         if !self.layers.pending_masks.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_masks.sort_unstable_by_key(|m| m.layer_instance); }
         if !self.layers.pending_motion_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_motion_blurs.sort_unstable_by_key(|m| m.layer_instance); }
         if !self.layers.pending_scroll_fade_blurs.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_scroll_fade_blurs.sort_unstable_by_key(|m| m.layer_instance); }
+        if !self.layers.pending_drop_shadows.is_sorted_by_key(|m| m.layer_instance) { self.layers.pending_drop_shadows.sort_unstable_by_key(|m| m.layer_instance); }
         if use_scoped {
             #[cfg(any(test, feature = "test-hooks"))]
             { self.layers.scoped_scans += 1; }
@@ -70,6 +71,8 @@ impl Renderer {
             // No layers to plan: what closed at the last frame's end is all this frame keeps or
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.scroll_fade_blur.release_targets();
+            self.layers.drop_shadow.release_targets();
+            self.layers.release_blur_pool();
             self.layers.trim_retained(0);
         } else {
             let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
@@ -93,12 +96,22 @@ impl Renderer {
                 max_dim,
                 self.max_texture_dim,
             );
+            // Release shared blur scratch before committing new targets when no layer blurs this
+            // frame so peak texture residency never holds stale scratch alongside new targets.
+            let has_render_blur = self.layers.plan.iter().enumerate().any(|(i, l)| {
+                l.blur > 0.0
+                    && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
+            });
+            if !has_render_blur {
+                self.layers.release_blur_pool();
+            }
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
             self.prepare_scroll_fade_blurs(device, &staging, instances);
+            self.prepare_drop_shadows(device, &staging, instances);
             self.commit_tiled_layers(device, &staging, instances, tiled_plan, spare_cap);
             self.layers.drop_tiled_for_monolithic(spare_cap);
             self.layers.trim_combined_retained();
@@ -122,23 +135,78 @@ impl Renderer {
             let keep = layers.top_scopes.len().max(32);
             if layers.top_scopes.capacity() > keep * 4 { layers.top_scopes.shrink_to(keep); }
         }
-        // Rebind child composites to their nearest materialized parent (opaque scopes flatten).
+        // Rebind child composites to their nearest materialized parent (opaque scopes flatten),
+        // and attach per-layer `Globals` buffers for layers overriding `ScrollFade::stops`.
         let slab_gen = self.layers.slabs.generation();
+        let byte_source = self.uploads.srgb.is_some_and(|(_, bs, _)| bs);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let plain_enabled = !self.uploads.disable_plain_image_view
+            && crate::pipelines::descriptors::supports_plain_image_view(device);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let plain_enabled = crate::pipelines::descriptors::supports_plain_image_view(device);
         for index in 0..self.layers.plan.len() {
             if self.layers.targets[index].is_none() { continue; }
             let parent = self.layer_target(self.layers.plan[index].parent);
-            let t = self.layers.targets[index].as_ref().unwrap();
+            let l_stops = self.layers.plan[index].fade_stops;
             let parent_key = parent.map(|p| {
                 let pt = self.layers.targets[p].as_ref().unwrap();
                 (pt.identity, pt.slab_slot.index())
             });
-            if t.composite_parent == parent_key && (parent_key.is_none() || t.composite_slab_gen == slab_gen) { continue; }
+            if let Some(stops) = l_stops {
+                let globals = Globals {
+                    viewport: [self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
+                    pad: [plain_enabled as u8 as f32, 0.0],
+                    flags: [self.srgb_blend as u8 as f32, byte_source as u8 as f32, stops[0], stops[1]],
+                };
+                let words: [u32; 8] = bytemuck::cast(globals);
+                let t = self.layers.targets[index].as_mut().unwrap();
+                match &mut t.composite_globals {
+                    Some((buf, cached)) => {
+                        if *cached != words {
+                            staging.write_buffer(buf, 0, bytemuck::bytes_of(&globals));
+                            *cached = words;
+                        }
+                    }
+                    None => {
+                        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("layer fade globals"),
+                            size: std::mem::size_of::<Globals>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        staging.write_buffer(&buf, 0, bytemuck::bytes_of(&globals));
+                        t.composite_globals = Some((buf, words));
+                        t.composite_globals_state = CompositeGlobalsState::Stale;
+                    }
+                }
+            }
+            let want_state = if l_stops.is_some() {
+                CompositeGlobalsState::Custom
+            } else {
+                CompositeGlobalsState::Main
+            };
+            let t = self.layers.targets[index].as_ref().unwrap();
+            if t.composite_parent == parent_key
+                && (parent_key.is_none() || t.composite_slab_gen == slab_gen)
+                && t.composite_globals_state == want_state
+            {
+                continue;
+            }
             let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
-            let composite = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, parent_proj);
+            let globals_buf = if l_stops.is_some() {
+                t.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
+            } else {
+                &self.globals
+            };
+            let composite = slab::bind_group(device, &self.bind_layout, globals_buf, self.uber.outlines(), &self.atlas, &t.texture, &self.image_sampler, parent_proj);
             let t = self.layers.targets[index].as_mut().unwrap();
             t.composite = composite;
             t.composite_parent = parent_key;
             t.composite_slab_gen = slab_gen;
+            t.composite_globals_state = want_state;
+            if l_stops.is_none() {
+                t.composite_globals = None;
+            }
         }
         if !self.layers.tiled.active.is_empty() {
             self.rebind_tiled_composites(device);
@@ -150,6 +218,7 @@ impl Renderer {
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
         }
+        #[cfg(feature = "media")]
         if self.layers.plan.iter().any(|l| l.blend == Blend::PlusLighter) && let Some(s) = &mut self.surfaces {
             s.add_plus_lighter(device, layer_fmt);
         }
@@ -164,6 +233,7 @@ impl Renderer {
         self.layers.record_pages(instances);
         self.layers.record_hazards(instances, shader_waiting_isolation);
         self.refresh_layer_bindings(device);
+        #[cfg(feature = "media")]
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
         self.layers.plan_guard = if had_unclosed || self.layers.plan.is_empty() {
             None
@@ -225,6 +295,53 @@ impl Renderer {
     fn paint_layers(&mut self, device: &wgpu::Device, staging: &rune_staging::Staging) {
         let stamp = self.layers.frame_stamp;
         let ctx = self.descriptor_ctx(staging);
+        let mut blur_primary: Option<([f32; 2], [u32; 2])> = None;
+        let mut blur_work: Option<([f32; 2], [u32; 2])> = None;
+        for index in 0..self.layers.plan.len() {
+            let l = self.layers.plan[index];
+            if l.blur <= 0.0 {
+                continue;
+            }
+            let Disposition::Render { rect, .. } = self.layers.planner.dispositions[index] else {
+                continue;
+            };
+            let Some(t) = self.layers.targets[index].as_ref() else {
+                continue;
+            };
+            if t.skip_render {
+                continue;
+            }
+            let size = [rect[2], rect[3]];
+            let sigma = l.blur.clamp(0.001, layer_blur::MAX_SIGMA);
+            let reduced = layer_blur::reduced_extent(size, sigma);
+            let cap = [t.texture.width(), t.texture.height()];
+            blur_primary = Some(match blur_primary {
+                Some((n, c)) => (
+                    [n[0].max(reduced[0]), n[1].max(reduced[1])],
+                    [c[0].max(cap[0]), c[1].max(cap[1])],
+                ),
+                None => (reduced, cap),
+            });
+            if reduced != size {
+                blur_work = Some(match blur_work {
+                    Some((n, c)) => (
+                        [n[0].max(reduced[0]), n[1].max(reduced[1])],
+                        [c[0].max(cap[0]), c[1].max(cap[1])],
+                    ),
+                    None => (reduced, cap),
+                });
+            }
+        }
+        if let Some((primary_need, primary_cap)) = blur_primary {
+            let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
+            let (allocs, invalidated) = self.layers.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work);
+            self.layers.allocations += u64::from(allocs);
+            if invalidated {
+                self.layers.clear_stale_blur_pool_bindings();
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.layers.watch_peak();
+        }
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             match self.layers.planner.dispositions[index] {
@@ -251,18 +368,29 @@ impl Renderer {
                             self.layers.allocations += 1;
                         }
                         let draw = &self.layers.pending_shaders[shader_idx];
-                        t.shader.as_mut().unwrap().prepare(staging, draw, draw.spec.content_hash(), rect, self.srgb_blend);
+                        t.shader.as_mut().unwrap().prepare(
+                            device,
+                            cache,
+                            staging,
+                            draw,
+                            shader_idx,
+                            draw.spec.content_hash(),
+                            rect,
+                            self.srgb_blend,
+                            &self.images,
+                            &self.layers.page_bindings,
+                        );
                     }
                     if !skip_render {
                         if l.blur > 0.0 {
                             let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
+                            let pool = &self.layers.blur_pool;
                             if t.blur.is_none() {
-                                t.blur = Some(pipeline.scratch(device, &t.texture, [rect[2], rect[3]], l.blur));
-                                self.layers.allocations += 1;
+                                t.blur = Some(pipeline.scratch(device, &t.texture, pool));
                             }
-                            self.layers.allocations += u64::from(t.blur.as_mut().unwrap().prepare(
-                                device, pipeline, staging, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
-                            ));
+                            t.blur.as_mut().unwrap().prepare(
+                                device, pipeline, staging, pool, [rect[2], rect[3]], l.blur, l.blend == Blend::PlusLighter,
+                            );
                         }
                         self.layers.slabs.write_projection_cached(slot, rect, ctx, &mut self.layers.descriptor_commit);
                     }
@@ -373,10 +501,10 @@ impl Renderer {
                     }
                 }
                 let l = &mut self.layers.plan[i];
-                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.blend_mode = BlendMode::Normal;
+                l.shader = None; l.mask = None; l.motion_blur = None; l.motion_blur_reach = [0.0; 2]; l.scroll_fade_blur = None; l.drop_shadow = None; l.drop_shadow_reach = [0.0; 4]; l.blend_mode = BlendMode::Normal;
             }
         }
-        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); }
+        if isolate { self.ensure_blend_mode_pipelines(device); self.ensure_affine_layer_pipelines(device, add && plus_lighter); self.ensure_mask_layer_pipelines(device, add && plus_lighter); self.ensure_motion_blur_layer_pipelines(device, add && plus_lighter); self.ensure_scroll_fade_blur_pipelines(device, add && plus_lighter); self.ensure_drop_shadow_layer_pipelines(device, add && plus_lighter); }
         (isolate, shader_waiting_isolation)
     }
 }

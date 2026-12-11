@@ -805,26 +805,36 @@ export function viewport(canvas, callback, embedded) {
     const largest = document.createElement('div');
     largest.style.cssText = 'position:fixed;top:0;left:0;width:0;height:100lvh;visibility:hidden;pointer-events:none';
     document.body.append(largest);
+    // Cached `100lvh` height refreshed by ResizeObserver so visualViewport scroll/resize events
+    // never force a synchronous layout via `largest.offsetHeight`.
+    let largestHeight = largest.offsetHeight || 0;
     // Full-window canvases keep their layout-viewport CSS box (`position:fixed;inset:0;width:100%;height:100%`)
     // instead of shrinking to `window.visualViewport`: iOS Safari and Chrome on Android (since
     // Chrome 108's default `interactive-widget=resizes-visual`) resize only the visual viewport
     // when the virtual keyboard opens. Leaving the canvas at the layout viewport prevents squash
-    // distortion and spurious relayouts; instead report the unzoomed visual viewport's vertical
-    // band so Rune can scroll or shift only the focused field into view.
+    // distortion and spurious relayouts; instead report the visual viewport's vertical band
+    // (plus `scale` when pinch-zoomed past 1.01) so Rune preserves `keyboard_inset` detection
+    // under accessibility pinch-zoom without mistaking pure pinch-zoom for a keyboard.
     const readViewport = () => {
         const s = getComputedStyle(probe);
         const layoutH = Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
         const v = window.visualViewport;
-        const zoomed = v && typeof v.scale === 'number' && v.scale > 1.01;
+        const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
         let visual = null;
-        if (!embedded && v && !zoomed && layoutH > 0) {
+        if (!embedded && v && layoutH > 0) {
             const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
             const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
-            const bottom = Math.min(layoutH, top + vh);
-            if (bottom > top) visual = [top, bottom, layoutH];
+            if (scale > 1.01) {
+                // Report unclamped `top + vh` so `(bottom - top) * scale == vh * scale` stays exact
+                // even during iOS bottom rubber-band overscroll where `top + vh > layoutH`.
+                visual = [top, top + vh, layoutH, scale];
+            } else {
+                const bottom = Math.min(layoutH, top + vh);
+                if (bottom > top) visual = [top, bottom, layoutH];
+            }
         }
         return {
-            h: largest.offsetHeight || innerHeight,
+            h: largestHeight || innerHeight,
             insets: embedded ? [0, 0, 0, 0] : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(parseFloat),
             visual,
         };
@@ -837,6 +847,11 @@ export function viewport(canvas, callback, embedded) {
         textScale();
         if (disposed) return;
         callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
+    };
+    const onWindowResize = () => {
+        if (disposed) return;
+        largestHeight = largest.offsetHeight || 0;
+        update();
     };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const reduced = () => callback(JSON.stringify({ kind: 'motion', reduced: motion.matches }));
@@ -889,16 +904,18 @@ export function viewport(canvas, callback, embedded) {
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
     const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
-    const visibility = () => {
+    const emitVisibility = (visible, focused = document.hasFocus()) => {
         if (disposed) return;
-        if (!document.hidden) {
+        if (visible) {
             checkDpr();
             if (disposed) return;
             textScale();
         }
         if (disposed) return;
-        callback(JSON.stringify({ kind: 'visibility', visible: !document.hidden, focused: document.hasFocus() }));
+        callback(JSON.stringify({ kind: 'visibility', visible, focused }));
     };
+    const visibility = () => emitVisibility(!document.hidden);
+    const hidePage = () => emitVisibility(false, false);
     const readDpr = () => {
         const dpr = window.devicePixelRatio;
         return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
@@ -939,12 +956,30 @@ export function viewport(canvas, callback, embedded) {
     watchDpr(lastDpr);
     window.visualViewport?.addEventListener('resize', update);
     window.visualViewport?.addEventListener('scroll', update);
-    window.addEventListener('resize', update);
+    window.addEventListener('resize', onWindowResize);
     // The safe area can change with no resize (Safari settles nv() after a rotation's resize;
     // a Home Screen app's status bar): the probe's padding is the insets, so its border box follows
     // them (its content box is always empty, which is what an observer watches by default).
     const insets = new ResizeObserver(update);
     insets.observe(probe, { box: 'border-box' });
+    const largestObserver = new ResizeObserver((entries) => {
+        if (disposed) return;
+        let next = largestHeight;
+        const entry = entries && entries[entries.length - 1];
+        const box = entry?.borderBoxSize;
+        const blockSize = Array.isArray(box) ? box[0]?.blockSize : box?.blockSize;
+        if (typeof blockSize === 'number' && Number.isFinite(blockSize) && blockSize > 0) {
+            next = Math.round(blockSize);
+        } else if (typeof entry?.contentRect?.height === 'number' && Number.isFinite(entry.contentRect.height) && entry.contentRect.height > 0) {
+            next = Math.round(entry.contentRect.height);
+        } else {
+            next = largest.offsetHeight || 0;
+        }
+        if (next === largestHeight) return;
+        largestHeight = next;
+        update();
+    });
+    largestObserver.observe(largest, { box: 'border-box' });
     const textScaleObserver = new ResizeObserver(textScale);
     textScaleObserver.observe(textScaleProbe, { box: 'border-box' });
     let dprObserver = null;
@@ -967,6 +1002,10 @@ export function viewport(canvas, callback, embedded) {
     window.addEventListener('blur', focus);
     window.addEventListener('languagechange', languageChange);
     document.addEventListener('visibilitychange', visibility);
+    document.addEventListener('freeze', hidePage);
+    document.addEventListener('resume', visibility);
+    window.addEventListener('pagehide', hidePage);
+    window.addEventListener('pageshow', visibility);
     // Mount is called while Rust is installing the shell; enter it once after installation with a
     // single snapshot instead of six separate callbacks.
     queueMicrotask(() => {
@@ -995,8 +1034,9 @@ export function viewport(canvas, callback, embedded) {
         dprObserver = null;
         window.visualViewport?.removeEventListener('resize', update);
         window.visualViewport?.removeEventListener('scroll', update);
-        window.removeEventListener('resize', update);
+        window.removeEventListener('resize', onWindowResize);
         insets.disconnect();
+        largestObserver.disconnect();
         textScaleObserver.disconnect();
         motion.removeEventListener('change', reduced);
         transparency.removeEventListener('change', reducedTransparency);
@@ -1008,6 +1048,10 @@ export function viewport(canvas, callback, embedded) {
         window.removeEventListener('blur', focus);
         window.removeEventListener('languagechange', languageChange);
         document.removeEventListener('visibilitychange', visibility);
+        document.removeEventListener('freeze', hidePage);
+        document.removeEventListener('resume', visibility);
+        window.removeEventListener('pagehide', hidePage);
+        window.removeEventListener('pageshow', visibility);
         probe.remove();
         largest.remove();
         textScaleProbe.remove();
@@ -1222,4 +1266,169 @@ export function printRgbaPages(dims, buffers, css, title) {
     const lang = /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/.test(rawLang) ? rawLang : 'en';
     const html = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><title>${title}</title><style data-rune-print>${css}</style></head><body>${pagesHtml}</body></html>`;
     return printHtml(html);
+}
+
+const pageLifecyclesByWindow = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+function getWindowLifecycleState(win) {
+    if (!win || typeof win.addEventListener !== 'function') return null;
+    let state = pageLifecyclesByWindow?.get(win) ?? null;
+    if (state) return state;
+    state = {
+        win,
+        entries: new Set(),
+        beforeUnloadListener: null,
+        pageHideListener: null,
+        unloadListener: null,
+        pageShowListener: null,
+    };
+    pageLifecyclesByWindow?.set(win, state);
+    return state;
+}
+
+function syncWindowBeforeUnload(state) {
+    if (!state) return;
+    const { win } = state;
+    let anyDirty = false;
+    for (const entry of state.entries) {
+        if (!entry.disposed && entry.confirmLeave) {
+            anyDirty = true;
+            break;
+        }
+    }
+    if (anyDirty && !state.beforeUnloadListener) {
+        state.beforeUnloadListener = (event) => {
+            if (!event) return;
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            try { event.returnValue = ''; } catch {}
+        };
+        try {
+            win.addEventListener('beforeunload', state.beforeUnloadListener);
+        } catch {
+            state.beforeUnloadListener = null;
+        }
+    } else if (!anyDirty && state.beforeUnloadListener) {
+        try {
+            win.removeEventListener('beforeunload', state.beforeUnloadListener);
+        } catch {}
+        state.beforeUnloadListener = null;
+    }
+}
+
+function attachWindowLifecycleListeners(state) {
+    const { win } = state;
+    if (!state.pageHideListener) {
+        state.pageHideListener = () => {
+            for (const entry of [...state.entries]) {
+                if (entry.disposed || entry.flushed) continue;
+                entry.flushed = true;
+                try { entry.onPageHide?.(); } catch {}
+            }
+        };
+        try {
+            win.addEventListener('pagehide', state.pageHideListener);
+        } catch {
+            state.pageHideListener = null;
+        }
+    }
+    // Only attach `unload` as a fallback when `pagehide` is not advertised on `window`:
+    // attaching `unload` in modern browsers disqualifies the page from bfcache.
+    if (!state.unloadListener && !('onpagehide' in win)) {
+        state.unloadListener = () => {
+            for (const entry of [...state.entries]) {
+                if (entry.disposed || entry.flushed) continue;
+                entry.flushed = true;
+                try { entry.onPageHide?.(); } catch {}
+            }
+        };
+        try {
+            win.addEventListener('unload', state.unloadListener);
+        } catch {
+            state.unloadListener = null;
+        }
+    }
+    if (!state.pageShowListener) {
+        state.pageShowListener = (event) => {
+            const persisted = Boolean(event?.persisted);
+            for (const entry of [...state.entries]) {
+                if (entry.disposed) continue;
+                if (persisted) entry.flushed = false;
+                try { entry.onPageShow?.(persisted); } catch {}
+            }
+        };
+        try {
+            win.addEventListener('pageshow', state.pageShowListener);
+        } catch {
+            state.pageShowListener = null;
+        }
+    }
+}
+
+function detachWindowLifecycleListenersIfEmpty(state) {
+    if (!state || state.entries.size > 0) return;
+    const { win } = state;
+    if (typeof win.removeEventListener === 'function') {
+        if (state.beforeUnloadListener) {
+            try { win.removeEventListener('beforeunload', state.beforeUnloadListener); } catch {}
+        }
+        if (state.pageHideListener) {
+            try { win.removeEventListener('pagehide', state.pageHideListener); } catch {}
+        }
+        if (state.unloadListener) {
+            try { win.removeEventListener('unload', state.unloadListener); } catch {}
+        }
+        if (state.pageShowListener) {
+            try { win.removeEventListener('pageshow', state.pageShowListener); } catch {}
+        }
+    }
+    state.beforeUnloadListener = null;
+    state.pageHideListener = null;
+    state.unloadListener = null;
+    state.pageShowListener = null;
+    pageLifecyclesByWindow?.delete(win);
+}
+
+// Registers `pagehide` flush, bfcache `pageshow` re-arming, and an opt-in `beforeunload`
+// dirty-state guard for one Rune web app or island. `beforeunload` is only attached while at
+// least one live handle has `confirmLeave === true`, preserving browser bfcache eligibility for
+// clean tabs.
+export function installPageLifecycle(onPageHide, onPageShow) {
+    const win = globalThis.window;
+    const state = getWindowLifecycleState(win);
+    if (!state) {
+        return { state: null, onPageHide: null, onPageShow: null, confirmLeave: false, flushed: false, disposed: true };
+    }
+    const entry = {
+        state,
+        onPageHide: typeof onPageHide === 'function' ? onPageHide : null,
+        onPageShow: typeof onPageShow === 'function' ? onPageShow : null,
+        confirmLeave: false,
+        flushed: false,
+        disposed: false,
+    };
+    state.entries.add(entry);
+    attachWindowLifecycleListeners(state);
+    return entry;
+}
+
+export function setConfirmLeave(handle, enabled) {
+    if (!handle || handle.disposed || !handle.state) return;
+    const next = Boolean(enabled);
+    if (handle.confirmLeave === next) return;
+    handle.confirmLeave = next;
+    syncWindowBeforeUnload(handle.state);
+}
+
+export function disposePageLifecycle(handle) {
+    if (!handle || handle.disposed) return;
+    handle.disposed = true;
+    handle.confirmLeave = false;
+    handle.onPageHide = null;
+    handle.onPageShow = null;
+    const state = handle.state;
+    handle.state = null;
+    if (!state) return;
+    state.entries.delete(handle);
+    syncWindowBeforeUnload(state);
+    detachWindowLifecycleListenersIfEmpty(state);
 }

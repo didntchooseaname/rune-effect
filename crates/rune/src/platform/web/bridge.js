@@ -1,5 +1,9 @@
 // Browser text services and semantic DOM accessibility mirror.
 const coarse = () => matchMedia('(pointer: coarse)').matches;
+const MAX_TOUCH_TIMESTAMPS = 64;
+const TOUCH_RING_MASK = MAX_TOUCH_TIMESTAMPS - 1;
+// 10 W3C Pointer Events Level 3 telemetry lanes + raw pointerId + timeStamp.
+const TOUCH_SAMPLE_STRIDE = 12;
 export function isMac() { return /Mac|iP/.test(globalThis.navigator?.platform ?? ''); }
 
 // Encodes `navigator.userAgentData.platform`, `navigator.platform`, `navigator.userAgent`, and
@@ -436,11 +440,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         fullScreen: false,
-        touchTimestamps: [], pointerMoveTelemetry: [], lastPointerTelemetry: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
+        touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, touchHoldConfirm: null, activeTouchId: null, a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
-        visualViewport: null, keyboardShiftY: 0, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
+        visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
@@ -474,15 +478,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
     const syncMods = event => {
-        const bits = (event.shiftKey ? 1 : 0)
+        const basic = (event.shiftKey ? 1 : 0)
             | (event.ctrlKey ? 2 : 0)
             | (event.altKey ? 4 : 0)
-            | (event.metaKey ? 8 : 0)
-            | (modState(event, 'CapsLock') ? 16 : 0)
-            | (modState(event, 'NumLock') ? 32 : 0)
-            | (modState(event, 'ScrollLock') ? 64 : 0)
-            | (modState(event, 'AltGraph') ? 128 : 0)
-            | (modState(event, 'Hyper') ? 256 : 0);
+            | (event.metaKey ? 8 : 0);
+        const lockBits = event.pointerType === 'touch'
+            ? (h.modBits & ~15)
+            : (modState(event, 'CapsLock') ? 16 : 0)
+                | (modState(event, 'NumLock') ? 32 : 0)
+                | (modState(event, 'ScrollLock') ? 64 : 0)
+                | (modState(event, 'AltGraph') ? 128 : 0)
+                | (modState(event, 'Hyper') ? 256 : 0);
+        const bits = basic | lockBits;
         if (bits === h.modBits) return;
         h.modBits = bits;
         send({
@@ -501,17 +508,25 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     // Capture hardware PointerEvent.timeStamp before winit's canvas listeners drop it, so Rune
     // gets real event times for pan velocity, fling hold, and long-press delay compensation
     // without patching vendored winit.
-    const MAX_TOUCH_TIMESTAMPS = 64;
-    const packPointerTelemetry = (item, fallback) => {
+    const writePointerTelemetry = (buf, off, item, fallback) => {
         const pt = item.pointerType || fallback.pointerType || 'mouse';
         const kind = pt === 'touch' ? 1 : pt === 'pen' ? 2 : 0;
         const rawId = typeof item.pointerId === 'number' ? item.pointerId : fallback.pointerId;
         const id = typeof rawId === 'number' && Number.isFinite(rawId) && rawId >= 0 ? rawId : 0;
         if (kind === 0) {
-            return [0, id, Number.NaN, 0, 0, 0, Number.NaN, Number.NaN, Number.NaN, 0];
+            buf[off] = 0;
+            buf[off + 1] = id;
+            buf[off + 2] = Number.NaN;
+            buf[off + 3] = 0;
+            buf[off + 4] = 0;
+            buf[off + 5] = 0;
+            buf[off + 6] = Number.NaN;
+            buf[off + 7] = Number.NaN;
+            buf[off + 8] = Number.NaN;
+            buf[off + 9] = 0;
+            return;
         }
         const rawP = typeof item.pressure === 'number' ? item.pressure : fallback.pressure;
-        const pressure = typeof rawP === 'number' && Number.isFinite(rawP) ? rawP : Number.NaN;
         const rawTx = typeof item.tiltX === 'number' ? item.tiltX : fallback.tiltX;
         const rawTy = typeof item.tiltY === 'number' ? item.tiltY : fallback.tiltY;
         const rawTw = typeof item.twist === 'number' ? item.twist : fallback.twist;
@@ -522,19 +537,36 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const btns = typeof item.buttons === 'number' ? item.buttons : (typeof fallback.buttons === 'number' ? fallback.buttons : 0);
         const eraser = btn === 5 || (btns & 32) !== 0;
         const barrel = kind === 2 && (btn === 2 || (btns & 2) !== 0);
-        const flags = (eraser ? 1 : 0) | (barrel ? 2 : 0);
-        return [
-            kind,
-            id,
-            pressure,
-            typeof rawTx === 'number' && Number.isFinite(rawTx) ? rawTx : 0,
-            typeof rawTy === 'number' && Number.isFinite(rawTy) ? rawTy : 0,
-            typeof rawTw === 'number' && Number.isFinite(rawTw) ? rawTw : 0,
-            typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : Number.NaN,
-            typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : Number.NaN,
-            kind === 2 && typeof rawTp === 'number' && Number.isFinite(rawTp) && rawTp !== 0 ? rawTp : Number.NaN,
-            flags,
-        ];
+        buf[off] = kind;
+        buf[off + 1] = id;
+        buf[off + 2] = typeof rawP === 'number' && Number.isFinite(rawP) ? rawP : Number.NaN;
+        buf[off + 3] = typeof rawTx === 'number' && Number.isFinite(rawTx) ? rawTx : 0;
+        buf[off + 4] = typeof rawTy === 'number' && Number.isFinite(rawTy) ? rawTy : 0;
+        buf[off + 5] = typeof rawTw === 'number' && Number.isFinite(rawTw) ? rawTw : 0;
+        buf[off + 6] = typeof rawW === 'number' && Number.isFinite(rawW) && rawW > 0 ? rawW : Number.NaN;
+        buf[off + 7] = typeof rawH === 'number' && Number.isFinite(rawH) && rawH > 0 ? rawH : Number.NaN;
+        buf[off + 8] = kind === 2 && typeof rawTp === 'number' && Number.isFinite(rawTp) && rawTp !== 0 ? rawTp : Number.NaN;
+        buf[off + 9] = (eraser ? 1 : 0) | (barrel ? 2 : 0);
+    };
+    const packPointerTelemetry = (item, fallback) => {
+        const out = new Array(10);
+        writePointerTelemetry(out, 0, item, fallback);
+        return out;
+    };
+    const pushTouchSample = (item, fallback) => {
+        let slot;
+        if (h.touchLen < MAX_TOUCH_TIMESTAMPS) {
+            slot = (h.touchHead + h.touchLen) & TOUCH_RING_MASK;
+            h.touchLen++;
+        } else {
+            slot = h.touchHead;
+            h.touchHead = (h.touchHead + 1) & TOUCH_RING_MASK;
+        }
+        const base = slot * TOUCH_SAMPLE_STRIDE;
+        const ring = h.touchRing;
+        writePointerTelemetry(ring, base, item, fallback);
+        ring[base + 10] = typeof fallback.pointerId === 'number' ? fallback.pointerId : Number.NaN;
+        ring[base + 11] = typeof item.timeStamp === 'number' ? item.timeStamp : Number.NaN;
     };
     const recordTouchTimestamp = (isMove, event) => {
         if (event.target !== canvas) return;
@@ -557,10 +589,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // winit routes chorded pointermove (button !== -1) as a button press, not a touch move.
         if (isMove && typeof event.button === 'number' && event.button !== -1) return;
         const coalesced = isMove && typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
-        const items = coalesced && coalesced.length > 0 ? coalesced : [event];
-        for (const item of items) {
-            h.touchTimestamps.push({ id: event.pointerId, ts: item.timeStamp, tel: packPointerTelemetry(item, event) });
-            if (h.touchTimestamps.length > MAX_TOUCH_TIMESTAMPS) h.touchTimestamps.shift();
+        if (coalesced && coalesced.length > 0) {
+            for (let i = 0; i < coalesced.length; i++) {
+                pushTouchSample(coalesced[i], event);
+            }
+        } else {
+            pushTouchSample(event, event);
         }
     };
     const clearPointerEndTimer = pid => {
@@ -1416,6 +1450,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.canvasObserver.observe(canvas);
         }
         syncEmbeddedMirrorBox(h);
+    }
+    if (!embedded && !page) {
+        listen(window, 'scroll', () => {
+            if (!h.disposed) resetAppScrollDrift(h);
+        }, { passive: true });
     }
     if (page) {
         const scrolled = () => {
@@ -2807,9 +2846,10 @@ export function syncDropClaimed(h, claimed) {
 
 // Vertical CSS shift (px, >= 0) to lift a focused field into the visible part of `visualViewport`
 // when the on-screen keyboard shrinks only the visual viewport (iOS Safari, Android Chrome default
-// `resizes-visual`) and no enclosing Rune scroll container could bring the caret above it.
+// `resizes-visual`) and the app does not manage keyboard layout itself via `Cx::keyboard_inset`
+// or `Cx::visible_viewport`.
 function keyboardShift(h) {
-    if (h.embedded || h.page || (!h.key && !h.appIme) || !h.caret || !h.visualViewport) return 0;
+    if (h.embedded || h.page || h.appHandlesKeyboard || (!h.key && !h.appIme) || !h.caret || !h.visualViewport) return 0;
     const { top: visTop, bottom: visBottom, layoutH } = h.visualViewport;
     const coveredBottom = Math.max(0, layoutH - visBottom);
     if (coveredBottom <= 1) return 0;
@@ -2822,8 +2862,26 @@ function keyboardShift(h) {
     return Math.min(need, maxKeepTop, coveredBottom);
 }
 
+// Corrects iOS Safari document `window.scrollY` drift when a full-window app manages its own
+// keyboard layout (`appHandlesKeyboard`), guarded by a sub-pixel deadband and re-entrancy lock.
+function resetAppScrollDrift(h) {
+    if (!h.appHandlesKeyboard || h.embedded || h.page || h.disposed || h.resettingScroll) return;
+    if (h.pressedPointers.size > 0) return;
+    const win = globalThis.window;
+    if (!win || typeof win.scrollTo !== 'function') return;
+    const sy = win.scrollY;
+    if (!Number.isFinite(sy) || Math.abs(sy) <= 0.5) return;
+    h.resettingScroll = true;
+    try {
+        win.scrollTo(0, 0);
+    } finally {
+        h.resettingScroll = false;
+    }
+}
+
 function applyKeyboardShift(h) {
     if (h.pressedPointers.size > 0) return;
+    resetAppScrollDrift(h);
     const shift = keyboardShift(h);
     const prev = h.keyboardShiftY || 0;
     if (Math.abs(shift - prev) < 0.5) return;
@@ -2856,9 +2914,13 @@ function visualViewportBox() {
 }
 
 // Updates the unzoomed visual viewport vertical band `[top, bottom]` within `layoutH` (CSS px)
-// so a focused field covered by the on-screen keyboard is shifted into view without resizing the
-// canvas. Passing `layoutH <= 0` or `bottom <= top` clears any active shift.
-export function syncVisualViewport(h, top, bottom, layoutH) {
+// and whether the app consumes `Cx::keyboard_inset` / `Cx::visible_viewport`. Legacy apps without
+// `appHandlesKeyboard` shift covered fields upward; apps handling keyboard layout keep
+// `keyboardShiftY = 0` (matching `Cx::visible_viewport` / `Cx::keyboard_inset` / `El::anchored`
+// in one 1:1 coordinate frame) while resetting iOS `window.scrollY` drift.
+// Passing `layoutH <= 0` or `bottom <= top` clears any active shift.
+export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard = false) {
+    h.appHandlesKeyboard = !!appHandlesKeyboard;
     h.visualViewport = layoutH > 0 && bottom > top ? { top, bottom, layoutH } : null;
     applyKeyboardShift(h);
     if (h.key && h.domFocused && !isFieldFocused(h)) h.scheduleReconcile?.();
@@ -3540,8 +3602,10 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-multiline', item.ml ? 'true' : undefined],
         ['aria-readonly', item.ro ? 'true' : undefined],
         ['aria-invalid', item.inv ? 'true' : undefined],
+        ['aria-sort', item.so || undefined],
         ['aria-roledescription', item.rd],
         ['aria-placeholder', item.ph],
+        ['aria-keyshortcuts', item.ks || undefined],
         ['aria-haspopup', item.hp],
         ['aria-orientation', item.or],
         ['aria-autocomplete', item.ac],
@@ -3552,6 +3616,8 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-colcount', item.cc !== undefined ? String(item.cc) : undefined],
         ['aria-rowindex', item.ri !== undefined ? String(item.ri) : undefined],
         ['aria-colindex', item.ci !== undefined ? String(item.ci) : undefined],
+        ['aria-rowspan', item.rs !== undefined ? String(item.rs) : undefined],
+        ['aria-colspan', item.cs !== undefined ? String(item.cs) : undefined],
         ['aria-posinset', item.n ? String(item.n[0]) : undefined],
         ['aria-setsize', item.n ? String(item.n[1] ?? -1) : undefined],
     ];
@@ -3883,6 +3949,7 @@ function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
         ['aria-placeholder', f?.ph || undefined],
         ['aria-autocomplete', f?.ac || undefined],
         ['aria-current', f?.cu || undefined],
+        ['aria-keyshortcuts', f?.ks || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
         [testIdAttr, f?.ti || undefined],
     ];
@@ -3951,6 +4018,7 @@ export function focusA11y(h, json) {
     }
     syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
     syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
+    activeText.removeAttribute('aria-keyshortcuts');
     if (f.f) activeText.setAttribute('aria-label', f.f);
     if (f.fti) {
         if (activeText.getAttribute(h.testIdAttr) !== f.fti) activeText.setAttribute(h.testIdAttr, f.fti);
@@ -3977,7 +4045,9 @@ export function focusA11y(h, json) {
     if (f.rq) el.setAttribute('aria-required', 'true');
     if (f.ml) el.setAttribute('aria-multiline', 'true');
     if (f.inv) el.setAttribute('aria-invalid', 'true');
+    if (f.so) el.setAttribute('aria-sort', f.so);
     if (f.ph) el.setAttribute('aria-placeholder', f.ph);
+    if (f.ks) el.setAttribute('aria-keyshortcuts', f.ks);
     if (f.hp) el.setAttribute('aria-haspopup', f.hp);
     if (f.or) el.setAttribute('aria-orientation', f.or);
     if (f.ac) el.setAttribute('aria-autocomplete', f.ac);
@@ -3988,6 +4058,8 @@ export function focusA11y(h, json) {
     if (f.cc !== undefined) el.setAttribute('aria-colcount', String(f.cc));
     if (f.ri !== undefined) el.setAttribute('aria-rowindex', String(f.ri));
     if (f.ci !== undefined) el.setAttribute('aria-colindex', String(f.ci));
+    if (f.rs !== undefined) el.setAttribute('aria-rowspan', String(f.rs));
+    if (f.cs !== undefined) el.setAttribute('aria-colspan', String(f.cs));
     if (f.ro) el.setAttribute('aria-readonly', 'true');
     if (f.sel) {
         el.setAttribute('data-rune-selection', JSON.stringify(f.sel));
@@ -4059,15 +4131,37 @@ export function takeTouchTimestamp(h, id) {
 // Pops the oldest captured touch sample for `id`, writing its 10-lane W3C Pointer Events Level 3
 // telemetry vector into `out` (when provided) and returning the clamped timestamp (or NaN).
 export function takeTouchTelemetry(h, id, out) {
-    const idx = h.touchTimestamps.findIndex(entry => entry.id === id);
-    if (idx < 0) {
+    const len = h.touchLen;
+    const ring = h.touchRing;
+    let match = -1;
+    for (let k = 0; k < len; k++) {
+        const slot = (h.touchHead + k) & TOUCH_RING_MASK;
+        if (ring[slot * TOUCH_SAMPLE_STRIDE + 10] === id) {
+            match = k;
+            break;
+        }
+    }
+    if (match < 0) {
         writeTelemetryOut(null, out);
         return Number.NaN;
     }
-    const [entry] = h.touchTimestamps.splice(idx, 1);
-    writeTelemetryOut(entry.tel || null, out);
-    const ts = entry.ts;
-    if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return Number.NaN;
+    const slot = (h.touchHead + match) & TOUCH_RING_MASK;
+    const base = slot * TOUCH_SAMPLE_STRIDE;
+    if (out && out.length >= 10) {
+        for (let i = 0; i < 10; i++) out[i] = ring[base + i];
+    }
+    const ts = ring[base + 11];
+    if (match === 0) {
+        h.touchHead = (h.touchHead + 1) & TOUCH_RING_MASK;
+    } else {
+        for (let k = match; k + 1 < len; k++) {
+            const dst = ((h.touchHead + k) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
+            const src = ((h.touchHead + k + 1) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
+            ring.copyWithin(dst, src, src + TOUCH_SAMPLE_STRIDE);
+        }
+    }
+    h.touchLen = len - 1;
+    if (!Number.isFinite(ts) || ts <= 0) return Number.NaN;
     const now = performance.now();
     return Number.isFinite(now) && now > 0 ? Math.min(ts, now) : ts;
 }
@@ -4098,12 +4192,12 @@ export function cancelTouchHoldConfirm(h) {
     if (pending.timer) clearTimeout(pending.timer);
 }
 
-// Waits two animation frames and a trailing low-priority macrotask (re-yielding up to 2 turns if
+// Waits two animation frames and a trailing user-visible macrotask (re-yielding up to 2 turns if
 // input is pending) before confirming a due touch hold. After a main-thread stall, the first rAF
 // commits any overdue frame from the stall (flushing compositor/browser acks), the second rAF
 // runs on a fresh post-stall BeginMainFrame after rAF-aligned touchmove and discrete pointerup
-// delivery, and the trailing task lets any remaining input drain (~33 ms on 60 Hz, ~17 ms on
-// 120 Hz for an unstalled hold).
+// delivery so stalled taps never mis-fire as long presses on Chromium, and `user-visible` priority
+// avoids `background` scheduler throttling once both frames have cleared.
 export function scheduleTouchHoldConfirm(h, attempt) {
     cancelTouchHoldConfirm(h);
     if (h.disposed) return;
@@ -4127,7 +4221,7 @@ export function scheduleTouchHoldConfirm(h, attempt) {
         if (typeof globalThis.scheduler?.postTask === 'function') {
             const controller = typeof AbortController === 'function' ? new AbortController() : null;
             token.controller = controller;
-            const opts = controller ? { priority: 'background', signal: controller.signal } : { priority: 'background' };
+            const opts = controller ? { priority: 'user-visible', signal: controller.signal } : { priority: 'user-visible' };
             Promise.resolve(globalThis.scheduler.postTask(run, opts)).catch(() => {});
         } else {
             token.timer = setTimeout(run, 0);
@@ -4810,6 +4904,30 @@ export async function readPickedFile(id) {
     throw new Error("this browser file handle is write-only");
 }
 
+export async function readPickedFileRange(id, start, end) {
+    const entry = pickedFiles.get(id);
+    if (!entry) return undefined;
+    let file;
+    if (entry.kind === "read" && entry.file) {
+        file = entry.file;
+    } else if (entry.kind === "save-fsa" && entry.handle) {
+        file = await entry.handle.getFile();
+    } else {
+        throw new Error("this browser file handle is write-only");
+    }
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+        throw new RangeError("byte range must use non-negative safe integers with start <= end");
+    }
+    if (start === end) {
+        return new Uint8Array(0);
+    }
+    if (typeof file.size === "number" && start >= file.size) {
+        return new Uint8Array(0);
+    }
+    const slice = file.slice(start, end);
+    return new Uint8Array(await slice.arrayBuffer());
+}
+
 export async function writePickedFile(id, bytes) {
     const entry = pickedFiles.get(id);
     if (!entry) throw new Error("browser file handle is no longer available");
@@ -4866,7 +4984,8 @@ export function destroy(h) {
     disarmMenu(h);
     h.pendingLinkDrag = null;
     h.a11yTouchId = null;
-    h.touchTimestamps.length = 0;
+    h.touchHead = 0;
+    h.touchLen = 0;
     h.pointerMoveTelemetry.length = 0;
     h.lastPointerTelemetry = null;
     h.activeTouchId = null;

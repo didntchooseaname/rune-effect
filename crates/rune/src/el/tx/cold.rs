@@ -242,6 +242,8 @@ tx_cold_fields! {
         later {
             /// `Tx::set_srgb_blend`.
             srgb_blend: Option<bool>,
+            /// `Tx::set_wide_color_depth`.
+            wide_color_depth: Option<crate::WideColorDepth>,
             /// `Tx::set_animated_images_paused`.
             animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.
@@ -276,6 +278,8 @@ tx_cold_fields! {
             represented_file: Option<Option<std::path::PathBuf>>,
             /// `Tx::set_document_edited`.
             document_edited: Option<bool>,
+            /// `Tx::set_confirm_leave`: opts in or out of the web `beforeunload` dirty guard.
+            confirm_leave: Option<bool>,
             font_families: Option<(String, String)>,
             /// `Tx::set_emoji_family`: `Some(Some(name))` sets, `Some(None)` clears to system fallback.
             emoji_family: Option<Option<String>>,
@@ -344,6 +348,9 @@ tx_cold_fields! {
             drop_desc_set: Option<Option<crate::el::DropDescription>>,
             /// `Tx::drag_repeat_after`.
             drag_repeat_after: Option<std::time::Duration>,
+            /// `Tx::defer_hover_enter`: re-arms a delayed `on_hover_change(true)` enter while
+            /// the pointer stays inside the element.
+            defer_hover_enter: Option<std::time::Duration>,
             /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
             /// consumed immediately after the `on_wheel` handler returns.
             wheel_route: Option<crate::input::canvas_input::WheelRoute>,

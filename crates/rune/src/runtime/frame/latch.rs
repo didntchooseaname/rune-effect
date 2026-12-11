@@ -57,6 +57,7 @@ impl RuntimeCore {
                 || cold.window_frame.is_some()
                 || cold.window_opacity.is_some()
                 || cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend())
+                || cold.wide_color_depth.is_some_and(|d| d != self.paint.wide_color_depth())
                 || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused())
                 || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing())
                 || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease())
@@ -381,6 +382,7 @@ impl RuntimeCore {
         let script_updates = tx.take_cold(|cold| &mut cold.script_fallback_updates);
         for (tag, fam) in script_updates { self.set_script_fallback(tag, fam.as_deref()); }
         if let Some(srgb) = tx.take_cold(|cold| &mut cold.srgb_blend) { self.set_srgb_blend(srgb); }
+        if let Some(depth) = tx.take_cold(|cold| &mut cold.wide_color_depth) { self.set_wide_color_depth(depth); }
         if let Some(paused) = tx.take_cold(|cold| &mut cold.animated_images_paused) { self.set_animated_images_paused(paused); }
         if let Some(on) = tx.take_cold(|cold| &mut cold.wheel_glide) { self.set_wheel_glide(on); }
         if let Some(curve) = tx.take_cold(|cold| &mut cold.wheel_curve) { self.set_wheel_curve(curve); }
@@ -412,6 +414,7 @@ impl RuntimeCore {
 
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
+        if let Some(confirm) = tx.take_cold(|cold| &mut cold.confirm_leave) { self.host.confirm_leave.set(confirm); }
         let announcements = tx.take_cold(|cold| &mut cold.announcements);
         if !announcements.is_empty() {
             let a11y_active = self.host.a11y().is_some();

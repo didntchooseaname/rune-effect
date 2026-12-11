@@ -37,8 +37,13 @@ pub(crate) mod layer_shell;
 pub(crate) mod layer_shell_machine;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) mod linux_color_scheme;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod memory_pressure;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/attention.rs"]
+pub(crate) mod macos_attention;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/background.rs"]
 pub(crate) mod macos_background;
@@ -99,6 +104,9 @@ pub(crate) mod win32_layered;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/maximize_no_activate_tests.rs"]
 mod win32_maximize_no_activate_tests;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/paint_wake.rs"]
+pub(crate) mod win32_paint_wake;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/popup"]
 pub(crate) mod win32_popup {

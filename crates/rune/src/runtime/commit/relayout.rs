@@ -53,6 +53,9 @@ pub(in crate::runtime) struct Reuse {
     /// Authored unclamped styles of `anchored_fit` overlays clamped on the last commit, keyed by
     /// node index; empty when no overlay was clamped.
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport,
+    /// preserved for static web export and subsequent `Relayout` passes.
+    pub(in crate::runtime) root_authored_height: Option<Dimension>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_remount_solve: bool,
     #[cfg(test)]
@@ -63,16 +66,30 @@ impl CommitState {
     /// Native accessibility activity last observed by a view that called `Cx::a11y_active`.
     #[inline]
     pub(crate) fn a11y_view(&self) -> Option<bool> { self.reuse.a11y_view }
+
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport.
+    #[inline]
+    pub(in crate::runtime) fn root_authored_height(&self) -> Option<Dimension> { self.reuse.root_authored_height }
 }
 
 impl Reuse {
     /// Records what the commit just applied was built with.
-    pub(in crate::runtime) fn built(&mut self, scale: f32, window_size: (f32, f32), srgb: bool, above_fit_styles: Vec<(usize, CompactStyle)>) {
+    pub(in crate::runtime) fn built(
+        &mut self,
+        scale: f32,
+        window_size: (f32, f32),
+        srgb: bool,
+        above_fit_styles: Vec<(usize, CompactStyle)>,
+        root_authored_height: Option<Dimension>,
+    ) {
         self.scale = scale;
         self.window_size = window_size;
         self.srgb = Some(srgb);
         self.read_moved = false;
         self.above_fit_styles = above_fit_styles;
+        if root_authored_height.is_some() {
+            self.root_authored_height = root_authored_height;
+        }
     }
 }
 
@@ -175,23 +192,42 @@ impl RuntimeCore {
         self.commit_kind_with_blocker(tx).0
     }
 
-    fn remount_has_spine_motion(&self) -> bool {
-        if self.scene.store().active_len() == 0 { return false; }
-        if self.commit.virtuals.len() != 1 { return true; }
-        let Some(v) = self.commit.virtuals.values().next() else { return false };
-        let Some(&scroll_idx) = self.tree.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.tree.node_index.get(id)) else {
-            return true;
-        };
-        let (mut cur, mut steps) = (Some(scroll_idx), 0usize);
-        while let Some(idx) = cur {
-            let Some(n) = self.tree.nodes.get(idx) else { return true };
-            if self.scene.store().is_node_animating(n.id) { return true; }
-            steps += 1;
-            if steps > self.tree.nodes.len() { return true; }
-            cur = n.parent();
+    fn remount_spine_motion_scrolls(&self) -> Vec<NodeId> {
+        if self.scene.store().active_len() == 0 {
+            return Vec::new();
         }
-        false
+        let mut animating = Vec::new();
+        for v in self.commit.virtuals.values() {
+            let Some(&scroll_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
+            let Some(&scroll_idx) = self.tree.node_index.get(&scroll_id) else { continue };
+            let (mut cur, mut steps) = (Some(scroll_idx), 0usize);
+            while let Some(idx) = cur {
+                let Some(n) = self.tree.nodes.get(idx) else {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                };
+                if self.scene.store().is_node_animating(n.id) {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                }
+                steps += 1;
+                if steps > self.tree.nodes.len() {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                }
+                cur = n.parent();
+            }
+        }
+        animating
     }
+
+
 
     fn with_view_scopes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
@@ -226,8 +262,9 @@ impl RuntimeCore {
             // when the new layout moves them.
             let selection = self.selection_by_path();
             let prev_above_fit = self.commit.reuse.above_fit_styles.clone();
+            let prev_root_height = self.commit.reuse.root_authored_height;
             let (m, text) = self.reused_measurement(app, false);
-            return match m.relayout(text, &prev_above_fit, tx) {
+            return match m.relayout(text, &prev_above_fit, prev_root_height, tx) {
                 Some(measured) => Measured { selection, ..measured },
                 None => { self.refresh_layout_seen(); self.measure(app, tx) }
             };
@@ -243,7 +280,7 @@ impl RuntimeCore {
                         || this.edit.app_ime_owner.is_some(),
                     has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
                     has_above_fit_styles: !this.commit.reuse.above_fit_styles.is_empty(),
-                    has_spine_motion: this.remount_has_spine_motion(),
+                    spine_motion_scrolls: this.remount_spine_motion_scrolls(),
                     #[cfg(test)]
                     force_full_solve: this.commit.reuse.force_full_remount_solve,
                     #[cfg(test)]
@@ -391,32 +428,66 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
         return;
     }
     let is_input = n.input.is_some();
+    let clamped_wrap = !is_input && spec.max_lines > 0 && spec.wrap && !spec.truncate && !spec.truncate_fade;
     if !is_input && !live && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
         let cols = spec.cold.text_columns;
         let break_w = Some(if w == 0.0 { 0.0 } else { w * scale + super::text_layout::FIT_SLACK * cols.count() as f32 });
         let col_w_px = crate::text::ColumnLayout::column_width_for(break_w, cols, scale);
-        let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec));
-        let mut elided = None;
         let col_w_unslacked = crate::text::ColumnLayout::column_width_for(Some(w * scale), cols, scale).unwrap_or(0.0);
-        if let Some((cut, e)) = clamped(text, spec, spec.content_str(), scale, col_w_unslacked, &layout) {
-            (layout, elided) = (cut, Some(e));
-        }
+        let (layout, elided) = if spec.max_lines > 0 {
+            super::text_layout::layout_clamped_final(
+                text,
+                spec,
+                spec.content_str(),
+                scale,
+                col_w_unslacked,
+                col_w_px,
+                line_alignment(spec),
+                false,
+            )
+        } else {
+            (text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec)), None)
+        };
         let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
             .then(|| { let ins = tables.node_inset(n); (n.local.h - ins[1] - ins[3]).max(0.0) * scale });
         let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(layout, cols, scale, Some(w * scale), col_h));
         return finish_text_layout(n, Some(TextLayout::Columns(col_layout)), elided, text.text_epoch());
     }
-    if !live && text.has_measurer() && spec.spans.is_empty() {
-        let input = spec.as_text_input_with(n.input.as_deref(), scale);
+    if !live && text.has_measurer() && spec.spans.is_empty() && !n.has_unmasked_secret() {
         let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
         let pw = super::text_layout::plain_wrap(spec);
-        if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
-            let content = spec.display_str(n.input.as_deref());
-            let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
-            return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+        if clamped_wrap {
+            let content = spec.content_str();
+            if let Some((custom, probe_end)) = super::text_layout::try_layout_custom_clamped_probe(text, spec, content, tw, pw, line_alignment(spec), scale) {
+                let (custom, elided) = match super::text_layout::clamped_custom_with_limit(text, spec, content, w, scale, &custom, probe_end) {
+                    Some((cut, e)) => (cut, Some(e)),
+                    None => (custom, None),
+                };
+                return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+            }
+        } else {
+            let input = spec.as_text_input_with(n.input.as_deref(), scale);
+            if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
+                let content = spec.display_str(n.input.as_deref());
+                let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
+                return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+            }
         }
     }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
+    if clamped_wrap {
+        let (layout, elided) = super::text_layout::layout_clamped_final(
+            text,
+            spec,
+            spec.content_str(),
+            scale,
+            w * scale,
+            wrap,
+            line_alignment(spec),
+            live,
+        );
+        return finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
+    }
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
