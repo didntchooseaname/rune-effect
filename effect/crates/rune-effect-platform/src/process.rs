@@ -1,6 +1,7 @@
 use std::io;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rune_effect_js::rquickjs::{self, Ctx, Exception, Function, Object};
 use rune_effect_js::{AsyncHandle, Completer, Data, host_fn};
@@ -159,8 +160,24 @@ pub(crate) fn exit_data(status: ExitStatus) -> Data {
 }
 
 #[cfg(unix)]
-fn watch(mut child: Child, exit: Completer) -> Result<(), String> {
-    spawn_thread("wait", move || exit.settle(child.wait().map(exit_data).map_err(|e| io_error(&e))))
+fn watch(mut child: Child, exit: Completer, running: Running) -> Result<(), String> {
+    spawn_thread("wait", move || {
+        let pid = child.id();
+        // Waits without reaping, so the pid can't be reused before it leaves `running`.
+        // SAFETY: waitid(2) writes into a zeroed siginfo_t that outlives the call.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        while unsafe { libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOWAIT) } != 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        forget(&running, pid);
+        exit.settle(child.wait().map(exit_data).map_err(|e| io_error(&e)));
+    })
+}
+
+fn forget(running: &Running, pid: u32) {
+    running.lock().unwrap_or_else(PoisonError::into_inner).retain(|&(p, _)| p != pid);
 }
 
 /// Sends `signal` to the process, or to its process group. Signal `"0"` only probes.
@@ -195,7 +212,7 @@ mod children {
 }
 
 #[cfg(not(unix))]
-fn watch(child: Child, exit: Completer) -> Result<(), String> {
+fn watch(child: Child, exit: Completer, running: Running) -> Result<(), String> {
     let pid = child.id();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(child));
     children::all().lock().unwrap().insert(pid, shared.clone());
@@ -208,6 +225,7 @@ fn watch(child: Child, exit: Completer) -> Result<(), String> {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
+        forget(&running, pid);
         children::all().lock().unwrap().remove(&pid);
         exit.settle(outcome);
     })
@@ -223,6 +241,24 @@ fn kill(pid: u32, signal: &str, _group: bool) -> Result<(), String> {
     }
 }
 
+type Running = Arc<Mutex<Vec<(u32, bool)>>>;
+
+/// The processes an engine started that have not exited. It goes with the engine's `spawn`
+/// native and stops what is left: the scopes that would have killed them never close once the
+/// engine is gone (a reload, a closed window, the end of a test).
+#[derive(Default)]
+struct Owned(Running);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // Held while signalling: a child that exits now stays a zombie, its pid not reusable.
+        let running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for &(pid, group) in running.iter() {
+            let _ = kill(pid, "SIGTERM", group);
+        }
+    }
+}
+
 pub(crate) fn install<'js>(
     ctx: &Ctx<'js>,
     handle: &AsyncHandle,
@@ -230,6 +266,7 @@ pub(crate) fn install<'js>(
 ) -> rquickjs::Result<Object<'js>> {
     let o = Object::new(ctx.clone())?;
     let (h, s) = (handle.clone(), streams.clone());
+    let owned = Owned::default();
     // spawn(spec) -> { pid, stdin?, stdout?, stderr?, exit: Promise<{ code } | { signal }> }
     o.set(
         "spawn",
@@ -257,7 +294,8 @@ pub(crate) fn install<'js>(
                     }
                 }
                 let (promise, exit) = h.promise(&ctx)?;
-                watch(child, exit).map_err(|e| fail(&ctx, e))?;
+                owned.0.lock().unwrap_or_else(PoisonError::into_inner).push((child.id(), spec.group));
+                watch(child, exit, owned.0.clone()).map_err(|e| fail(&ctx, e))?;
                 out.set("exit", promise)?;
                 Ok(out.into_value())
             }),

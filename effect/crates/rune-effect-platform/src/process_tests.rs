@@ -76,3 +76,40 @@ fn commands_can_get_their_own_process_group() {
         assert_eq!(pgid == pid, group);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn processes_stop_when_their_engine_goes() {
+    use std::time::{Duration, Instant};
+
+    use rune_effect_js::{ClockMode, Engine, EngineOptions};
+
+    let alive = |pid: u32| {
+        // SAFETY: kill(2) with signal 0 only probes.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    };
+    let spawn = |options: &str| format!("__rune_platform.process.spawn({{ stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', {options} }}).pid");
+    let e = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
+    let handle = e.async_handle();
+    let [lone, grouped, done] = e
+        .enter(|ctx| {
+            crate::install(ctx, &handle)?;
+            Ok([
+                ctx.eval::<u32, _>(spawn("command: 'sleep', args: ['30']"))?,
+                ctx.eval::<u32, _>(spawn("command: 'sleep', args: ['30'], group: true"))?,
+                ctx.eval::<u32, _>(spawn("command: 'true'"))?,
+            ])
+        })
+        .unwrap();
+    let start = Instant::now();
+    while alive(done) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(alive(lone) && alive(grouped) && !alive(done));
+    drop(e);
+    while (alive(lone) || alive(grouped)) && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!alive(lone), "a process outlived its engine");
+    assert!(!alive(grouped), "a process group outlived its engine");
+}
