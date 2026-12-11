@@ -365,7 +365,7 @@ fn credentials_go_to_the_store_and_come_back() {
     let read = until(&mut rt, "answers[1]");
     assert!(read.contains(r#""account":"me""#) && read.contains(r#""text":"s3cret""#), "{read}");
     eval(&mut rt, &format!(r#"ask("credentialDelete", {{ {service} }})"#));
-    assert_eq!(until(&mut rt, "answers[2]"), "credentialDelete:{}");
+    assert_eq!(until(&mut rt, "answers[2]"), r#"credentialDelete:{"ok":true}"#, "it held one");
     eval(&mut rt, &format!(r#"ask("credentialRead", {{ {service} }})"#));
     assert_eq!(until(&mut rt, "answers[3]"), "credentialRead:{}", "nothing is left");
 }
@@ -564,7 +564,7 @@ fn a_save_dialog_says_which_format_was_chosen() {
 fn runtime_diagnostics_reach_the_app_while_it_listens() {
     use rune::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem};
     let emit = |message: &str| {
-        rune::diagnostic::emit(DiagnosticSubsystem::Surface, DiagnosticSeverity::Degraded, DiagnosticCode::GpuSurfaceReplaceRetry, None, message);
+        rune::diagnostic::emit(DiagnosticSubsystem::Gpu, DiagnosticSeverity::Degraded, DiagnosticCode::GpuSurfaceReplaceRetry, None, message);
     };
     let (mut rt, _) = runtime("");
     eval(&mut rt, r#"ask("diagnostics", { on: true })"#);
