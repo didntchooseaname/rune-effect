@@ -616,6 +616,14 @@ export const calls = {
   searchReplace: 57,
   diagnostics: 58,
   trayHost: 59,
+  clipboardWatch: 60,
+  clipboardRevision: 61,
+  appBadge: 62,
+  windowDrag: 63,
+  windowCursor: 64,
+  keepSystemAwake: 65,
+  fontCoverage: 66,
+  edrHeadroom: 67,
 } as const
 
 /** Props sent as live values. */

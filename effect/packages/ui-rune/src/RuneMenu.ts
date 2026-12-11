@@ -119,6 +119,13 @@ export interface PopupRequest {
 export const onPopupRequest = <Msg>(handler: View.Handler<Msg, PopupRequest>): Subscription.Subscription<Msg> =>
   listen<PopupRequest, Msg>("@effect/ui-rune/popup-request", [], "popupmenu", { handler }, { claim: true })
 
+/**
+ * Rune closed the popup menu the app claimed before the app answered: the window lost focus,
+ * its anchor went away, or a newer menu took its place. Take the drawn menu down.
+ */
+export const onPopupClosed = <Msg>(handler: View.Handler<Msg, {}>): Subscription.Subscription<Msg> =>
+  listen<{}, Msg>("@effect/ui-rune/popup-closed", [], "popupmenuclosed", { handler })
+
 /** Answers a popup request with the picked item's id, or `null` when dismissed. */
 export const resolvePopup = (id: string | null) =>
   ResolvePopup.make({ id }).pipe(Command.match({ onSuccess: () => Component.noop, onFailure: () => Component.noop }))

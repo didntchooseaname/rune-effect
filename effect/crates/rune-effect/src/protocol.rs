@@ -652,6 +652,14 @@ vocabulary! {
         SearchReplace = "searchReplace",
         Diagnostics = "diagnostics",
         TrayHost = "trayHost",
+        ClipboardWatch = "clipboardWatch",
+        ClipboardRevision = "clipboardRevision",
+        AppBadge = "appBadge",
+        WindowDrag = "windowDrag",
+        WindowCursor = "windowCursor",
+        KeepSystemAwake = "keepSystemAwake",
+        FontCoverage = "fontCoverage",
+        EdrHeadroom = "edrHeadroom",
     }
 }
 
