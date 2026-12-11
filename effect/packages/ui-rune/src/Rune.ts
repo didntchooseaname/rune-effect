@@ -94,8 +94,105 @@ export interface Ring {
   readonly radius?: number | undefined
 }
 
-/** A grid column: points, `"<n>fr"` (a share of the width) or `{ min, share }`. */
-export type GridTrack = number | `${number}fr` | { readonly min?: number | undefined; readonly share?: number | undefined }
+/** A bound of a `minmax` grid track: points or what its content needs. */
+export type GridTrackBound = number | "auto" | "min-content" | "max-content"
+
+/**
+ * A grid column or row: points, `"<n>fr"` (a share of the room left, free to shrink below its
+ * content), `"auto"`, `"min-content"`, `"max-content"`, `{ min, share }`, `{ fitContent: points }`
+ * (CSS `fit-content()`) or `{ minmax: [min, max] }` (CSS `minmax()`; a `"<n>fr"` max keeps what
+ * its content needs).
+ */
+export type GridTrack =
+  | number
+  | `${number}fr`
+  | "auto"
+  | "min-content"
+  | "max-content"
+  | { readonly min?: number | undefined; readonly share?: number | undefined }
+  | { readonly fitContent: number }
+  | { readonly minmax: readonly [GridTrackBound, GridTrackBound | `${number}fr`] }
+
+/**
+ * One step of a `colorFilter`, as CSS's filter functions: an amount (1 is the full effect for
+ * `grayscale`, `sepia` and `invert`, and leaves the colour as it is for `saturate`, `contrast`,
+ * `brightness` and `opacity`), `hueRotate` in degrees, `luminanceToAlpha`, or a 4 by 5 `matrix`
+ * row by row (20 numbers, as SVG's `feColorMatrix`).
+ */
+export type ColorFilter =
+  | { readonly grayscale: number }
+  | { readonly sepia: number }
+  | { readonly invert: number }
+  | { readonly saturate: number }
+  | { readonly contrast: number }
+  | { readonly brightness: number }
+  | { readonly opacity: number }
+  | { readonly hueRotate: number }
+  | { readonly luminanceToAlpha: true }
+  | { readonly matrix: ReadonlyArray<number> }
+
+/** How an element composites over what is under it (CSS `mix-blend-mode`). */
+export type BlendMode =
+  | "normal"
+  | "plus-lighter"
+  | "multiply"
+  | "screen"
+  | "darken"
+  | "lighten"
+  | "dst-over"
+  | "src-atop"
+  | "dst-out"
+  | "xor"
+
+/**
+ * An alpha mask over the element and what it holds: a linear gradient of up to 16 `stops` (alphas
+ * spread evenly, or `[position, alpha]`) at `angle` degrees (CSS's convention, 180 by default: top
+ * to bottom), or `fadeX: [start, end]` / `fadeY: [top, bottom]` fading that share of its size at
+ * each edge.
+ */
+export type Mask =
+  | { readonly stops: ReadonlyArray<number | readonly [number, number]>; readonly angle?: number | undefined }
+  | { readonly fadeX: readonly [number, number] }
+  | { readonly fadeY: readonly [number, number] }
+
+/**
+ * Smears the element and what it holds along a motion, as a camera's open shutter does. `"auto"`
+ * follows the element's own animated frame, offset, rotation and scale. Otherwise `x`, `y` (points),
+ * `angle` (degrees, clockwise) and `scale` (a fraction of its size) are how far it moves while the
+ * shutter is open (`kind: "shutter"`, the default) or per second (`"velocity"`, over a 180 degree
+ * shutter at 60 frames a second unless `shutterAngle` and `frameDt` say otherwise); `"auto"` with
+ * them adds to the animated motion. `maxRadius` caps the smear in points, `smooth` softens its
+ * ends, `tracks` turns following the animated motion on or off.
+ */
+export type MotionBlur =
+  | "auto"
+  | {
+    readonly kind?: "shutter" | "velocity" | "auto" | undefined
+    readonly x?: number | undefined
+    readonly y?: number | undefined
+    readonly angle?: number | undefined
+    readonly scale?: number | undefined
+    readonly frameDt?: number | undefined
+    readonly shutterAngle?: number | undefined
+    readonly maxRadius?: number | undefined
+    readonly smooth?: boolean | undefined
+    readonly tracks?: boolean | undefined
+  }
+
+/**
+ * A styled line under, over or through text (CSS `text-decoration`). `start` and `end` are UTF-16
+ * offsets into the element's (or the span's) own text, all of it by default; `thickness` and
+ * `offset` (positive moves it down) are in points.
+ */
+export interface TextDecoration {
+  readonly line: "underline" | "overline" | "line-through"
+  readonly style?: "solid" | "double" | "dotted" | "dashed" | "wavy" | undefined
+  readonly color?: Color | undefined
+  readonly thickness?: number | undefined
+  readonly offset?: number | undefined
+  readonly start?: number | undefined
+  readonly end?: number | undefined
+}
 
 /** A platform material behind the element (blur, tint and saturation of what is under it). */
 export type Material =
@@ -123,6 +220,7 @@ export interface Motion {
   readonly blur?: Curve | undefined
   readonly brightness?: Curve | undefined
   readonly matched?: Curve | undefined
+  readonly rotateY?: Curve | undefined
 }
 
 export interface Style {
@@ -153,8 +251,9 @@ export interface Style {
   readonly gap?: number | undefined
   readonly rowGap?: number | undefined
   readonly colGap?: number | undefined
-  readonly align?: "start" | "center" | "end" | "stretch" | undefined
-  readonly alignSelf?: "auto" | "start" | "center" | "end" | "stretch" | undefined
+  /** `baseline` lines children up on their first text baseline. */
+  readonly align?: "start" | "center" | "end" | "stretch" | "baseline" | undefined
+  readonly alignSelf?: "auto" | "start" | "center" | "end" | "stretch" | "baseline" | undefined
   readonly justify?: "start" | "center" | "end" | "between" | "around" | "evenly" | undefined
   readonly center?: boolean | undefined
   /** Centres children on the cross axis only. */
@@ -171,6 +270,55 @@ export interface Style {
   readonly autoFitCols?: number | undefined
   /** As `autoFitCols`, keeping empty trailing columns (`auto-fill`). */
   readonly autoFillCols?: number | undefined
+  /** The rows of a grid (CSS `grid-template-rows`); rows past them are as tall as they need. */
+  readonly gridRows?: ReadonlyArray<GridTrack> | undefined
+  /** Rows at least this tall, as many as fit (`repeat(auto-fit, minmax(h, 1fr))`). */
+  readonly autoFitRows?: number | undefined
+  /** As `autoFitRows`, keeping empty trailing rows (`auto-fill`). */
+  readonly autoFillRows?: number | undefined
+  /** This many rows sharing the height equally. */
+  readonly equalRows?: number | undefined
+  /** How a grid's (or wrapped row's) lines share the room left on the cross axis (CSS `align-content`). */
+  readonly alignContent?:
+    | "normal"
+    | "start"
+    | "end"
+    | "flex-start"
+    | "flex-end"
+    | "center"
+    | "stretch"
+    | "between"
+    | "evenly"
+    | "around"
+    | undefined
+  /** How a grid's children sit inside their cells along the row (CSS `justify-items`). */
+  readonly justifyItems?:
+    | "normal"
+    | "start"
+    | "end"
+    | "flex-start"
+    | "flex-end"
+    | "self-start"
+    | "self-end"
+    | "center"
+    | "baseline"
+    | "stretch"
+    | undefined
+  /** This grid child's own `justifyItems`. */
+  readonly justifySelf?:
+    | "auto"
+    | "start"
+    | "end"
+    | "flex-start"
+    | "flex-end"
+    | "self-start"
+    | "self-end"
+    | "center"
+    | "baseline"
+    | "stretch"
+    | undefined
+  /** How a grid places children without `gridPlace` (CSS `grid-auto-flow`); `dense` fills earlier holes. */
+  readonly gridAutoFlow?: "row" | "column" | "row-dense" | "column-dense" | undefined
   /** `[column, row]` or `[column, columns, row, rows]` in a `gridCols` grid, 0-based. */
   readonly gridPlace?: readonly [number, number] | readonly [number, number, number, number] | undefined
   /** The column of a `cols` row this child sits in; children in one cell overlap. */
@@ -183,6 +331,8 @@ export interface Style {
   readonly stickyTop?: number | undefined
   readonly stickyBottom?: number | undefined
   readonly stickyLeft?: number | undefined
+  /** Sticks this far from the right of a sideways scroll view; with `stickyTop` it sticks on both axes. */
+  readonly stickyRight?: number | undefined
   /** A top sticky element that shows this many points of itself while stuck. */
   readonly stickyShowing?: number | undefined
   readonly stuckShadow?: Shadow | ReadonlyArray<Shadow> | undefined
@@ -222,10 +372,17 @@ export interface Style {
   readonly continuousCorners?: boolean | undefined
   /** A live value, as `translate`. */
   readonly opacity?: number | undefined
-  /** Clips to the element, to a radius, or to `[top-left, top-right, bottom-right, bottom-left]` radii. */
-  readonly clip?: boolean | number | readonly [number, number, number, number] | undefined
+  /**
+   * Clips to the element, to a radius, or to `[top-left, top-right, bottom-right, bottom-left]`
+   * radii; `"x"` or `"y"` clips one axis only, so what it holds still spills over the other.
+   */
+  readonly clip?: boolean | number | "x" | "y" | readonly [number, number, number, number] | undefined
   /** `[left, top, right, bottom]`: what it holds fades out over these widths at its edges. */
   readonly clipFade?: readonly [number, number, number, number] | undefined
+  /** Clips the x axis only, fading what it holds over this width (or `[left, right]`) at its sides. */
+  readonly clipFadeX?: number | readonly [number, number] | undefined
+  /** As `clipFadeX`, on a straight ramp. */
+  readonly clipFadeXLinear?: number | readonly [number, number] | undefined
   /** `[x, y, inner, outer]` circles cut out of it, soft between the radii. */
   readonly cutouts?: ReadonlyArray<readonly [number, number, number, number]> | undefined
   /** Painted over the fill: linear at `angle`, radial with `radial`, conic from `conic` degrees. */
@@ -241,10 +398,28 @@ export interface Style {
   readonly cy?: number | undefined
   /** One shadow or several, the first on top as in CSS. */
   readonly shadow?: Shadow | ReadonlyArray<Shadow> | undefined
+  /** Draws the shadow only outside the element, so a translucent fill doesn't show it through. */
+  readonly shadowOutside?: boolean | undefined
   /** Gaussian blur of what it draws, in points. */
   readonly blur?: number | undefined
-  /** Blurs what is behind it, in points. */
-  readonly backdropBlur?: number | undefined
+  /**
+   * Blurs what is behind it, in points, or `{ blur, colorFilter }` to filter the blurred backdrop
+   * too (a vibrant glass with `{ saturate: 1.8 }`, say).
+   */
+  readonly backdropBlur?:
+    | number
+    | { readonly blur: number; readonly colorFilter?: ColorFilter | ReadonlyArray<ColorFilter> | undefined }
+    | undefined
+  /** Filters the colours of what it draws, one step or several in order (CSS `filter`). */
+  readonly colorFilter?: ColorFilter | ReadonlyArray<ColorFilter> | undefined
+  readonly blendMode?: BlendMode | undefined
+  readonly mask?: Mask | undefined
+  readonly motionBlur?: MotionBlur | undefined
+  /**
+   * `[x, y]` points, or `[x, y, degrees, scale]`, the element smears over one open shutter. A live
+   * value, as `translate`; `motionBlur` sets its shutter.
+   */
+  readonly liveMotionBlur?: readonly [number, number] | readonly [number, number, number, number] | undefined
   readonly material?: Material | undefined
   readonly brightness?: number | undefined
   /** Fades each thing it draws on its own, without a layer (static disabled looks). */
@@ -256,6 +431,8 @@ export interface Style {
   /** Keeps what it draws in a layer of its own. */
   readonly cache?: boolean | undefined
   readonly pixelSnap?: boolean | undefined
+  /** `false` lets an offset land between device pixels, for children that move against each other. */
+  readonly pixelSnapOffset?: boolean | undefined
   /** Draws a one-point line half as tall, as a device-pixel hairline. */
   readonly hairline?: boolean | undefined
   /**
@@ -276,6 +453,14 @@ export interface Style {
   readonly hoverBrightness?: number | undefined
   readonly pressBrightness?: number | undefined
   readonly pressOffset?: readonly [number, number] | undefined
+  /** Scales it while hovered. */
+  readonly hoverScale?: number | undefined
+  /** Scales it while its hover group is hovered. */
+  readonly hoverGroupScale?: number | undefined
+  /** Its corner radius while hovered. */
+  readonly hoverRadius?: number | undefined
+  /** Its corner radius while its hover group is hovered. */
+  readonly hoverGroupRadius?: number | undefined
   /** Text and icons inside draw in this colour while pressed. */
   readonly pressColor?: Color | undefined
   /** Hovering this element hovers the hover looks inside it; a name shares the hover across elements. */
@@ -307,6 +492,25 @@ export interface Style {
   readonly scale?: number | undefined
   /** Degrees. A live value, as `translate`. */
   readonly rotate?: number | undefined
+  /** `[x, y]` factors (negative mirrors), about `origin`. */
+  readonly scaleXY?: readonly [number, number] | undefined
+  /** Degrees along x, or `[x, y]`, about `origin`. */
+  readonly skew?: number | readonly [number, number] | undefined
+  /** `[a, b, c, d, tx, ty]`, as CSS `matrix()`, about `origin`. */
+  readonly transformMatrix?: readonly [number, number, number, number, number, number] | undefined
+  /** Turns it about its vertical axis, in degrees, seen from `perspective`. */
+  readonly rotateY?: number | undefined
+  /** `rotateY` as a live value, as `translate`. */
+  readonly liveRotateY?: number | undefined
+  /** How far away a `rotateY` turn is seen from, in points. */
+  readonly perspective?: number | undefined
+  /**
+   * `"screen-units"` keeps strokes and text at their screen size while `scale` (or a live scale)
+   * changes, as `nonScalingStrokes` and `screenText` together do.
+   */
+  readonly scaleMode?: "layer" | "screen-units" | undefined
+  readonly nonScalingStrokes?: boolean | undefined
+  readonly screenText?: boolean | undefined
   /**
    * Moves the element `[x, y]` points from where it is laid out, without moving its siblings.
    * Like `opacity`, `scale`, `rotate`, `wFrac` and `hFrac`, it is a live value: once the
@@ -380,7 +584,11 @@ export interface Style {
    * first strong character of its text. Unset, it takes its parent's.
    */
   readonly dir?: "ltr" | "rtl" | "auto" | undefined
-  /** Kept with its state but not drawn: it takes no room, no input and no focus, nor does what it holds. */
+  /**
+   * Kept mounted but not drawn, as CSS `display: none`: it takes no room, no input and no focus,
+   * nor does what it holds, while its scroll offsets and fields' text and selection wait for it
+   * to show again.
+   */
   readonly hidden?: boolean | undefined
   /** The control a `modal` element focuses when it opens, such as a dialog's Cancel. */
   readonly autofocus?: boolean | undefined
@@ -696,8 +904,17 @@ export interface ScrollFade {
   readonly endOnly?: boolean | undefined
   /** The top fade starts under the header stuck there. */
   readonly belowSticky?: boolean | undefined
+  /** Also blurs what scrolls under the fade, up to this many points at the edge. */
+  readonly blur?: number | undefined
   /** The bottom (or right) edge's own fade. */
-  readonly end?: { readonly width: number; readonly fullAt?: number | undefined; readonly linear?: boolean | undefined } | undefined
+  readonly end?:
+    | {
+      readonly width: number
+      readonly fullAt?: number | undefined
+      readonly linear?: boolean | undefined
+      readonly blur?: number | undefined
+    }
+    | undefined
 }
 
 /** A native window's options: a `window` element's `window` style, or `RuneWindow.update`. */
@@ -756,6 +973,23 @@ export interface WindowOptions {
   readonly noFocusRescue?: boolean | undefined
   /** The cursor over disabled controls. */
   readonly disabledCursor?: CursorName | null | undefined
+  /**
+   * The whole window's opacity, 0 to 1, moving on `spring` (macOS, Windows). At 0 clicks pass
+   * through it. Linux, phones and the web ignore it.
+   */
+  readonly opacity?: number | undefined
+  /**
+   * Moves and sizes the content, in desktop points, on `spring`; the move ends with a
+   * `framelanded` window event. macOS animates it; Windows and Linux land it at once, and on
+   * Wayland the compositor keeps the position.
+   */
+  readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
+  /**
+   * What `opacity` and `frame` changes move on: `"<seconds>"` or `"<seconds>:<bounce>"` (bounce
+   * from -1 to 1), or `"instant"`. Rune's default spring without it; Reduce Motion lands them at
+   * once.
+   */
+  readonly spring?: string | undefined
 }
 
 export interface WindowStyle extends Style {
@@ -895,6 +1129,8 @@ export interface TextStyle extends Style {
   readonly tabSize?: number | undefined
   readonly doubleUnderline?: Line | undefined
   readonly doubleStrike?: Line | undefined
+  /** Dotted, dashed, wavy or double lines, with their own colour, thickness and offset. */
+  readonly textDecoration?: TextDecoration | ReadonlyArray<TextDecoration> | undefined
 }
 
 export type SelectionStyle =
@@ -1076,7 +1312,15 @@ export interface ShapePiece {
   readonly fill?: Color | undefined
   readonly stroke?: Color | undefined
   readonly width?: number | undefined
-  readonly cap?: "round" | "butt" | undefined
+  readonly cap?: "round" | "butt" | "square" | undefined
+  /** How the stroke turns its corners (round by default). */
+  readonly join?: "round" | "miter" | "bevel" | undefined
+  /** How far a miter corner may reach, in stroke widths, before it is beveled (4 by default). */
+  readonly miterLimit?: number | undefined
+  /** `[on, off, ...]` lengths of a dashed stroke, up to 32, as SVG's `stroke-dasharray`. */
+  readonly dash?: ReadonlyArray<number> | undefined
+  /** How far into the dash pattern the stroke starts. */
+  readonly dashOffset?: number | undefined
   readonly rule?: "nonzero" | "evenodd" | undefined
   /** Fills with hard pixel edges, as SVG's `shape-rendering="crispEdges"`. */
   readonly crisp?: boolean | undefined
@@ -1276,6 +1520,18 @@ export type WindowEventPayload =
     | { readonly type: "close" }
     /** The main window went off screen (minimised, hidden, covered whole) or came back. */
     | { readonly type: "visibility"; readonly visible: boolean }
+    /**
+     * A `frame` the app asked for landed, where the system put it; `superseded` when a newer
+     * one took its place first.
+     */
+    | {
+      readonly type: "framelanded"
+      readonly x: number
+      readonly y: number
+      readonly width: number
+      readonly height: number
+      readonly superseded: boolean
+    }
   )
 
 /** Where a window is: its top-left and content size in points, on a display of `scale`. */

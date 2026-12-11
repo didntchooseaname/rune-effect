@@ -26,6 +26,14 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
             _ => bad(prop, v, "a non-negative factor"),
         },
+        Prop::HoverScale | Prop::HoverGroupScale => match v.as_f32() {
+            Some(n) if n.is_finite() && n > 0.0 => Ok(()),
+            _ => bad(prop, v, "a positive scale"),
+        },
+        Prop::HoverRadius | Prop::HoverGroupRadius => match v.as_f32() {
+            Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
+            _ => bad(prop, v, "a corner radius in points"),
+        },
         Prop::PressOffset => match values::nums::<2>(v) {
             Some(_) => Ok(()),
             None => bad(prop, v, "[x, y]"),
@@ -70,6 +78,10 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::HoverBrightness => opt(e, num, |e, n| e.hover_brightness(n)),
         Prop::PressBrightness => opt(e, num, |e, n| e.press_brightness(n)),
         Prop::PressOffset => opt(e, values::nums::<2>(v), |e, [x, y]| e.press_offset(x, y)),
+        Prop::HoverScale => opt(e, num, |e, n| e.hover_scale(n)),
+        Prop::HoverGroupScale => opt(e, num, |e, n| e.group_scale(n)),
+        Prop::HoverRadius => opt(e, num, |e, n| e.hover_radius(n)),
+        Prop::HoverGroupRadius => opt(e, num, |e, n| e.group_radius(n)),
         Prop::HoverGroup => match v {
             Data::Bool(true) => e.hover_group(),
             Data::Str(s) => e.hover_group_shared(&**s),

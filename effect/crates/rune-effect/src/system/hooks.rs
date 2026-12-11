@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{
-    AppHandle, ColorScheme, FieldMenuRequest, LaunchArgs, PopupMenuRequest, PowerEvent, QuitResponse, ServiceInput, Shortcut,
-    ShortcutError, ShortcutId, ShortcutPhase, Tx, WindowHandle,
+    AppHandle, ColorScheme, FieldMenuRequest, FrameLanded, LaunchArgs, PopupMenuRequest, PowerEvent, QuitResponse, ServiceInput,
+    Shortcut, ShortcutError, ShortcutId, ShortcutPhase, Tx, WindowHandle,
 };
 use rune_effect_js::Data;
 
@@ -115,6 +115,7 @@ pub fn install<S: HostState>(app: rune::App<S>, in_window_menus: bool) -> rune::
     .on_close_request(windows::close_request::<S>)
     .on_quit_request(quit_request::<S>)
     .on_placement(windows::placement::<S>)
+    .on_frame_landed(frame_landed::<S>)
     .on_power(power::<S>)
     .on_remote_notification_token(remote::token::<S>)
     .on_remote_notification(remote::notification::<S>)
@@ -150,6 +151,21 @@ pub(crate) fn service(message: &str, input: &ServiceInput) -> Data {
         ("image", input.image.as_deref().map_or(Data::Nil, |b| Data::Bytes(b.into()))),
         ("userData", maybe(&input.user_data)),
     ])
+}
+
+/// A frame the app asked for (`frame`, a resize, centering) landed, or a newer one took its place.
+pub(crate) fn frame_landed<S: HostState>(s: &mut S, landed: FrameLanded, tx: &mut Tx) {
+    let [x, y, width, height] = landed.frame.map(|v| Data::Num(v.into()));
+    let superseded = Data::Bool(landed.superseded);
+    let payload = Data::map([
+        ("type", Data::str("framelanded")),
+        ("x", x),
+        ("y", y),
+        ("width", width),
+        ("height", height),
+        ("superseded", superseded),
+    ]);
+    s.effect_ui_mut().window_event(payload, tx);
 }
 
 fn visibility<S: HostState>(s: &mut S, visible: bool, tx: &mut Tx) {
@@ -216,15 +232,19 @@ fn quit_request<S: HostState>(s: &mut S, tx: &mut Tx) -> QuitResponse {
 }
 
 /// A popup menu Rune leaves to the app: the app draws it and answers with `popupResolve`, or
-/// it closes at once when nothing takes it.
+/// it closes at once when nothing takes it. One Rune closes first comes as `popupmenuclosed`.
 fn popup_request<S: HostState>(s: &mut S, request: PopupMenuRequest, tx: &mut Tx) {
     let point = request.point();
     let Data::Map(mut fields) = menus::describe(request.menu()) else { return };
     fields.push(("x".into(), Data::Num(point.x.into())));
     fields.push(("y".into(), Data::Num(point.y.into())));
-    let taken = s.effect_ui_mut().emit("popupmenu", Data::Map(fields), tx) & answer::PREVENTED != 0;
+    let ui = s.effect_ui_mut();
+    let taken = ui.emit("popupmenu", Data::Map(fields), tx) & answer::PREVENTED != 0;
     if !taken {
         tx.resolve_popup_menu(None);
+    } else if request.is_open() {
+        // Kept to tell the app when Rune closes it (blur, its anchor gone, a newer menu).
+        ui.system.drawn_popup = Some(request);
     }
 }
 
