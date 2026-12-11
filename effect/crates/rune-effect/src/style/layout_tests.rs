@@ -173,8 +173,10 @@ fn a_hidden_element_takes_no_room_until_it_shows_again() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     settle(&mut rt);
-    assert_eq!(rect(&rt, "last")[1], first[1] + 40.0, "shown again, it takes its room back");
-    assert_eq!(rect(&rt, "gone")[3], 30.0);
+    // Showing it again animates, so read the layout target, not the presented rect.
+    let laid = |key: &str| info(&rt, key).target;
+    assert_eq!(laid("last")[1], laid("first")[1] + 40.0, "shown again, it takes its room back");
+    assert_eq!(laid("gone")[3], 30.0);
 }
 
 #[test]
