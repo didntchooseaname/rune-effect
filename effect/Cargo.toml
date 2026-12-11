@@ -55,7 +55,3 @@ naga = { path = "../vendor/naga" }
 winit = { path = "../vendor/winit" }
 sctk-adwaita = { path = "../vendor/sctk-adwaita" }
 parley_engine = { path = "../vendor/parley_engine" }
-accesskit_windows = { path = "../vendor/accesskit_windows" }
-accesskit_atspi_common = { path = "../vendor/accesskit_atspi_common" }
-accesskit_unix = { path = "../vendor/accesskit_unix" }
-accesskit_macos = { path = "../vendor/accesskit_macos" }
