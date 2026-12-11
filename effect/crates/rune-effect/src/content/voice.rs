@@ -73,7 +73,7 @@ fn push(slot: &mut VoiceSlot, args: &Data) -> Result<Data, String> {
     if !bytes.len().is_multiple_of(frame_bytes(slot)) {
         return Err("the bytes must be whole frames of f32 samples".into());
     }
-    let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let frames = match slot.speaker.push(&samples) {
         Ok(n) => n,
         Err(VoicePushError::Full) => 0,
