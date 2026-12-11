@@ -85,6 +85,25 @@ fn command(spec: &Spec) -> Command {
     }
     #[cfg(not(unix))]
     let _ = spec.group;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id();
+        // A Rune app ends with `_exit`, past every destructor: the kernel stops the child then.
+        // It fires when the spawning thread ends, which is the engine's.
+        // SAFETY: prctl(2) and getppid(2) are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     cmd
 }
 
