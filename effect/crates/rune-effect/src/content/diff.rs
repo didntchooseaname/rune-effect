@@ -1,13 +1,13 @@
 //! `diff`: rune-kit's diff view, from `before` and `after` texts or a unified `patch`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use rune::{El, KeyEvent, TextHighlight, Tx};
 use rune_effect_js::Data;
 use rune_kit::FindHighlightColors;
-use rune_kit::diff::{DiffLook, DiffMode, DiffState, DiffView, FileDiff, LineRange, LineRef, Side, parse};
+use rune_kit::diff::{DiffEdit, DiffLook, DiffMode, DiffOptions, DiffState, DiffView, FileDiff, LineRange, LineRef, Side, parse};
 use rune_kit::syntax::Highlighter;
 
 use super::props::{byte_of, flag, str};
@@ -235,9 +235,67 @@ fn range_payload(range: Option<LineRange>) -> Data {
     }
 }
 
+/// `markedLines`: whole lines marked on one side, such as those with comments.
+fn marked_lines(v: Option<&Data>) -> HashSet<(usize, Side, u32)> {
+    let Some(Data::List(l)) = v else { return HashSet::new() };
+    l.iter()
+        .take(MAX_MARKS)
+        .filter_map(|v| {
+            let side = if field(v, "side").and_then(Data::as_str) == Some("old") { Side::Old } else { Side::New };
+            let file = field_num(v, "file").map_or(0, |f| f.max(0.0) as usize);
+            Some((file, side, field_num(v, "line")?.max(0.0) as u32))
+        })
+        .collect()
+}
+
+/// `RuneContent.editDiff`: `{ action: "start", file, line }` makes a file's new side editable in
+/// place with the caret on that 1-based line; `stop` keeps what was typed, `cancel` reverts it.
+/// Answers the text being edited (before stopping), or nothing.
+pub(crate) fn edit(ui: &mut EffectUi, id: NodeId, args: &Data) -> Result<Data, String> {
+    if !matches!(ui.content.entries.get(&id), Some(Entry::Diff(_))) {
+        return Err("editDiff needs a diff".into());
+    }
+    let st = state_mut(ui, id);
+    match args.get("action").and_then(Data::as_str) {
+        Some("start") => {
+            let file = field_num(args, "file").map_or(0, |f| f.max(0.0) as usize);
+            let line = field_num(args, "line").map_or(1, |l| l.max(1.0) as u32);
+            if !st.start_edit(file, line, DiffOptions::new()) {
+                return Err(format!("file {file} can't be edited: it needs both whole texts and a new side"));
+            }
+            Ok(edit_text(st))
+        }
+        Some("stop") => {
+            let was = edit_text(st);
+            st.stop_edit();
+            Ok(was)
+        }
+        Some("cancel") => {
+            st.cancel_edit();
+            Ok(Data::Nil)
+        }
+        _ => Err("editDiff's action is start, stop or cancel".into()),
+    }
+}
+
+fn edit_text(st: &DiffState) -> Data {
+    st.edit_text().map_or(Data::Nil, |t| Data::str(&t))
+}
+
+fn edit_phase(ev: DiffEdit) -> Option<&'static str> {
+    Some(match ev {
+        DiffEdit::Started => "started",
+        DiffEdit::Changed => "changed",
+        DiffEdit::Left => "left",
+        DiffEdit::Escape => "stopped",
+        _ => return None,
+    })
+}
+
 pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {
     let Some(s) = b.state else { return needs_state(b) };
     let id = b.id;
+    let cursor = flag(b.n, Prop::LineCursor);
     let mut view = DiffView::new(move |s: &S| state(s.effect_ui(), id), move |s: &mut S| state_mut(s.effect_ui_mut(), id))
         .key(b.key.clone())
         .on_select(move |s: &mut S, range: Option<LineRange>, tx: &mut Tx| {
@@ -251,13 +309,47 @@ pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {
             emit(s, id, Event::Toggle, Data::map([("file", Data::Num(file as f64)), ("open", Data::Bool(open))]), tx);
         });
     }
+    let lines = marked_lines(b.n.prop(Prop::MarkedLines));
+    if !lines.is_empty() {
+        view = view.marked_line(move |_: &S, file: usize, side: Side, line: u32| lines.contains(&(file, side, line)));
+    }
+    view = view.focusable(cursor);
+    if b.wants(Event::Submit) {
+        view = view.on_comment(move |s: &mut S, range: LineRange, tx: &mut Tx| {
+            emit(s, id, Event::Submit, range_payload(Some(range)), tx);
+        });
+    }
+    if b.wants(Event::Rows) {
+        view = view.on_visible_rows(move |s: &mut S, rows: Range<usize>| {
+            let ui = s.effect_ui();
+            let length = Data::Num(state(ui, id).row_count() as f64);
+            let payload = Data::map([("start", Data::Num(rows.start as f64)), ("end", Data::Num(rows.end as f64)), ("length", length)]);
+            ui.content.report(id, Event::Rows, payload);
+            false
+        });
+    }
+    if b.wants(Event::Input) {
+        view = view.on_edit(move |s: &mut S, file: usize, ev: DiffEdit, tx: &mut Tx| {
+            let Some(phase) = edit_phase(ev) else { return };
+            let ui = s.effect_ui_mut();
+            let text = edit_text(state(ui, id));
+            // With a handler Escape no longer stops editing by itself.
+            if ev == DiffEdit::Escape {
+                state_mut(ui, id).stop_edit();
+            }
+            emit(s, id, Event::Input, Data::map([("file", Data::Num(file as f64)), ("phase", Data::str(phase)), ("text", text)]), tx);
+        });
+    }
     if matches!(b.ui.content.entries.get(&id), Some(Entry::Diff(d)) if !d.marks.is_empty()) {
         let (find, env) = (b.kit().find_highlight_colors(), b.env.clone());
         view = view.text_highlights(move |s: &S, file: usize, at: LineRef| marks_at(s.effect_ui(), id, file, at, &find, &env));
     }
-    view.build(s, b.kit())
-        // j and k step hunks, ] and [ files, Escape clears the selection.
-        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| state_mut(s.effect_ui_mut(), id).key(ev, tx))
+    let el = view.build(s, b.kit());
+    if cursor {
+        return el;
+    }
+    // j and k step hunks, ] and [ files, Escape clears the selection.
+    el.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| state_mut(s.effect_ui_mut(), id).key(ev, tx))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

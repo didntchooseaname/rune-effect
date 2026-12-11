@@ -1,6 +1,9 @@
 use std::ops::Range;
 
-use rune::{Color, Direction, El, Link, LinkPaint, PillStyle, Span, SpanFamily, TextCase, TextHelp, TextHighlight};
+use rune::{
+    Color, DecorationLine, DecorationStyle, Direction, El, Link, LinkPaint, PillStyle, Span, SpanFamily, TextCase, TextDecoration, TextHelp,
+    TextHighlight,
+};
 use rune_effect_js::Data;
 
 use crate::protocol::{Event, Prop, Tag};
@@ -30,6 +33,7 @@ pub(crate) struct Rich {
     concealed: Vec<Range<usize>>,
     replaced: Vec<(Range<usize>, String)>,
     helps: Vec<TextHelp>,
+    decorations: Vec<TextDecoration>,
 }
 
 impl Rich {
@@ -186,6 +190,10 @@ impl Rich {
         if let Some(c) = line(Prop::DoubleStrike) {
             self.double_strikes.push((range.start, range.end, c));
         }
+        if let Some(v) = n.prop(Prop::TextDecoration) {
+            let own = &self.text[range.clone()];
+            self.decorations.extend(decorations(v, own, range.start, env));
+        }
     }
 
     /// `highlights` (UTF-16 ranges) and `highlightText` (every match, ignoring ASCII case).
@@ -282,7 +290,48 @@ impl Rich {
         if !self.helps.is_empty() {
             e = e.text_helps(self.helps);
         }
+        if !self.decorations.is_empty() {
+            e = e.text_decorations(self.decorations);
+        }
         e
+    }
+}
+
+/// `textDecoration` over `text`, which starts at byte `base` of what is drawn: one line or a list.
+/// `start` and `end` are UTF-16 offsets into `text` and default to all of it.
+pub(crate) fn decorations(v: &Data, text: &str, base: usize, env: &Env) -> Vec<TextDecoration> {
+    let one = |v: &Data| -> Option<TextDecoration> {
+        let line = match values::field(v, "line").and_then(Data::as_str)? {
+            "underline" => DecorationLine::Underline,
+            "overline" => DecorationLine::Overline,
+            "line-through" => DecorationLine::Strikethrough,
+            _ => return None,
+        };
+        let style = match values::field(v, "style").and_then(Data::as_str) {
+            None | Some("solid") => DecorationStyle::Solid,
+            Some("double") => DecorationStyle::Double,
+            Some("dotted") => DecorationStyle::Dotted,
+            Some("dashed") => DecorationStyle::Dashed,
+            Some("wavy") => DecorationStyle::Wavy,
+            Some(_) => return None,
+        };
+        let at = |k: &str, or: usize| values::field_num(v, k).map_or(or, |i| values::utf16_to_byte(text, i.max(0.0) as usize));
+        let (a, b) = (at("start", 0), at("end", text.len()));
+        let mut d = TextDecoration::new(base + a..base + b.max(a), line).style(style);
+        if let Some(c) = values::field(v, "color").and_then(|c| values::color(env, c)) {
+            d = d.color(c);
+        }
+        if let Some(t) = values::field_num(v, "thickness") {
+            d = d.thickness(t);
+        }
+        if let Some(o) = values::field_num(v, "offset") {
+            d = d.offset(o);
+        }
+        Some(d)
+    };
+    match v {
+        Data::List(l) => l.iter().filter_map(one).collect(),
+        v => one(v).into_iter().collect(),
     }
 }
 

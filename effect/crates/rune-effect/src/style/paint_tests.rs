@@ -124,3 +124,31 @@ fn hover_group_variants_build_and_are_checked() {
     bad(Prop::GroupTransition, Data::str("sometimes"));
     bad(Prop::HoverGroupPointer, Data::Num(1.0));
 }
+
+#[test]
+fn axis_clips_outside_shadows_and_hover_shapes_build_and_are_checked() {
+    let rt = runtime(
+        r##"el(1, "col", 0, { gap: 4 }, []);
+        el(2, "view", 1, { id: "across", w: 60, h: 20, clip: "x" }, []);
+        el(3, "view", 1, { id: "faded", w: 60, h: 20, clipFadeX: [8, 16] }, []);
+        el(4, "view", 1, { id: "ramp", w: 60, h: 20, clipFadeXLinear: 12 }, []);
+        el(5, "view", 1, { id: "lifted", w: 60, h: 20, fill: "#ffffff80", shadow: { y: 4, blur: 12 }, shadowOutside: true }, []);
+        el(6, "view", 1, { id: "chip", w: 60, h: 20, radius: 4, hoverScale: 1.05, hoverRadius: 10, hoverGroup: true }, ["hover"]);
+        el(7, "view", 6, { id: "dot", w: 10, h: 10, hoverGroupScale: 1.2, hoverGroupRadius: 5 }, []);"##,
+    );
+    for key in ["across", "faded", "ramp"] {
+        assert!(info(&rt, key).clips, "{key} clips");
+    }
+    assert_eq!(info(&rt, "lifted").rect[2], 60.0);
+    assert_eq!(info(&rt, "dot").rect[2], 10.0);
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    let good = |p: Prop, v: Data| assert_eq!(check(p, &v), Ok(()), "{}", p.name());
+    good(Prop::Clip, Data::str("y"));
+    bad(Prop::Clip, Data::str("z"));
+    good(Prop::ClipFadeX, Data::Num(6.0));
+    bad(Prop::ClipFadeX, Data::List(vec![Data::Num(6.0); 4]));
+    bad(Prop::ShadowOutside, Data::str("yes"));
+    bad(Prop::HoverScale, Data::Num(0.0));
+    bad(Prop::HoverRadius, Data::Num(-2.0));
+    good(Prop::HoverGroupRadius, Data::Num(0.0));
+}

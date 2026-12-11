@@ -161,6 +161,12 @@ struct Seen {
     reduced_motion: bool,
     /// Points a software keyboard covers at the bottom of the window.
     keyboard: f32,
+    /// The part of the window the keyboard leaves visible, `[x, y, width, height]`.
+    visible: [f32; 4],
+    /// The window's size before a keyboard shrank it (layout-resizing mobile browsers).
+    unoccluded: (f32, f32),
+    /// Whether the keyboard shrinks the window instead of covering it.
+    resizes: bool,
 }
 
 impl HostState for EffectUi {
@@ -280,10 +286,29 @@ impl EffectUi {
         {
             w();
         }
+        // The read reruns this view when Rune closes a popup menu the app draws.
+        if self.system.drawn_popup.as_ref().is_some_and(|r| !r.is_open())
+            && let Some(w) = &self.waker
+        {
+            w();
+        }
         self.system.windows.view_flags(system::windows::MAIN).ask(cx);
         let root_key = self.bridge.tree.borrow().get(tree::ROOT).map(|n| key_of(n, tree::ROOT)).unwrap_or_default();
         let size = cx.layout_size(&root_key).unwrap_or([0.0, 0.0]);
-        self.observe(Seen { size, dark: env.dark, reduced_motion: env.reduced_motion, keyboard: cx.keyboard_inset() });
+        if self.system.edr.observe(cx)
+            && let Some(w) = &self.waker
+        {
+            w();
+        }
+        self.observe(Seen {
+            size,
+            dark: env.dark,
+            reduced_motion: env.reduced_motion,
+            keyboard: cx.keyboard_inset(),
+            visible: cx.visible_viewport(),
+            unoccluded: cx.unoccluded_viewport_size(),
+            resizes: cx.keyboard_resizes_viewport(),
+        });
         render::root::<S>(self, &env, state)
     }
 
@@ -309,9 +334,21 @@ impl EffectUi {
         if before.is_none_or(|b| b.reduced_motion != now.reduced_motion) {
             queue("reducedmotion", Data::map([("reduce", Data::Bool(now.reduced_motion))]));
         }
-        if before.is_none_or(|b| b.keyboard != now.keyboard || b.size != now.size) {
+        let viewport = |b: Seen| (b.keyboard, b.size, b.visible, b.unoccluded, b.resizes);
+        if before.is_none_or(|b| viewport(b) != viewport(now)) {
             let [w, h] = now.size;
-            let payload = [("inset", Data::Num(now.keyboard.into())), ("width", Data::Num(w.into())), ("height", Data::Num(h.into()))];
+            let [vx, vy, vw, vh] = now.visible.map(|v| Data::Num(v.into()));
+            let visible = Data::map([("x", vx), ("y", vy), ("width", vw), ("height", vh)]);
+            let (uw, uh) = now.unoccluded;
+            let payload = [
+                ("inset", Data::Num(now.keyboard.into())),
+                ("width", Data::Num(w.into())),
+                ("height", Data::Num(h.into())),
+                ("visible", visible),
+                ("unoccludedWidth", Data::Num(uw.into())),
+                ("unoccludedHeight", Data::Num(uh.into())),
+                ("resizesViewport", Data::Bool(now.resizes)),
+            ];
             queue("keyboard", Data::map(payload));
         }
         if let Some(w) = &self.waker {
@@ -358,6 +395,9 @@ impl EffectUi {
             }
             if let Some(info) = self.system.state.take_change() {
                 self.emit("system", info, tx);
+            }
+            if let Some(edr) = self.system.edr.take_change() {
+                self.emit("edrheadroom", edr, tx);
             }
         }
         self.poll_system(tx);

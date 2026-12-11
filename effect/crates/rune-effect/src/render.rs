@@ -65,10 +65,6 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
         Kind::Text(t) => return rune::text(t.as_str()).font(env.text).color(env.text_color()),
         Kind::Element(tag) => *tag,
     };
-    // Kept in the mirror with its state, but not drawn: it takes no room, input or focus.
-    if n.prop(Prop::Hidden) == Some(&Data::Bool(true)) {
-        return rune::el().key(key_of(n, id));
-    }
     let is_text = matches!(tag, Tag::Text | Tag::Span | Tag::Input | Tag::Textarea | Tag::RichText);
     let mut e = match tag {
         Tag::View | Tag::Col | Tag::Window => col(),
@@ -129,10 +125,13 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     {
         ui.placements.borrow_mut().observe(id, side, align);
     }
+    // Kept mounted with its scroll offsets and fields, but taking no room. Set last, so no
+    // builder that sets how it lays out (a grid, say) shows it again.
+    let hidden = n.prop(Prop::Hidden) == Some(&Data::Bool(true));
     if tag == Tag::Textarea {
-        return inputs::grow(e.key(key.clone()), n, &key);
+        return inputs::grow(e.key(key.clone()), n, &key).hidden(hidden);
     }
-    e.key(key)
+    e.key(key).hidden(hidden)
 }
 
 /// A `text` (or a lone `span`) with what its spans mark; a span with `href` or a `press`

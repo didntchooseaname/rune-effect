@@ -1,5 +1,6 @@
 //! Host calls `RuneContent` makes (`__rune.content(op, node, args)`): seeking media, formatting
-//! rich text, carets, spelling, search, zoom, diagrams as SVG, recording, audio streams and clips.
+//! rich text, carets, spelling, search, zoom, diagrams as SVG, recording, audio streams and clips,
+//! and image headers.
 
 use rune::Tx;
 use rune_effect_js::Data;
@@ -28,6 +29,9 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
             Ok(id) => return read_anchor(ui, id, done, tx),
             Err(e) => Err(e),
         },
+        "probeImage" => return probe_image(&args, done),
+        #[cfg(feature = "code")]
+        "editDiff" => node(id).and_then(|id| super::diff::edit(ui, id, &args)),
         #[cfg(feature = "markdown")]
         "findMarkdown" => super::markdown::find(&args),
         #[cfg(feature = "mermaid")]
@@ -41,7 +45,7 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
         #[cfg(feature = "media")]
         "recordStart" | "recordStop" | "recordCancel" | "recordStatus" => return super::recording::run(&mut ui.content, &op, &args, done),
         #[cfg(feature = "media")]
-        "audioOpen" | "audioInputOpen" | "audioClipOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
+        "audioOpen" | "audioInputOpen" | "audioClipOpen" | "voiceOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
             return super::pcm::run(&mut ui.content.pcm, &op, &args, done);
         }
         #[cfg(feature = "kit")]
@@ -66,9 +70,43 @@ fn read_anchor(ui: &EffectUi, id: NodeId, done: Completer, tx: &mut Tx) {
     });
 }
 
+/// The most of a file `probeImage` reads: headers and their metadata sit at its start.
+const PROBE_BYTES: u64 = 4 << 20;
+
+/// `RuneContent.probeImage`: the pixel size of `{ bytes }` or the file at `{ path }` from its
+/// header, without decoding it; upright as well when the header says how it is turned.
+fn probe_image(args: &Data, done: Completer) {
+    let bytes = match args.get("bytes") {
+        Some(Data::Bytes(b)) => Some(b.clone()),
+        _ => None,
+    };
+    let path = args.get("path").and_then(Data::as_str).map(str::to_owned);
+    blocking(done, move || {
+        let bytes: std::sync::Arc<[u8]> = match (bytes, path) {
+            (Some(b), _) => b,
+            (None, Some(path)) => {
+                use std::io::Read;
+                let mut head = Vec::new();
+                std::fs::File::open(&path).and_then(|f| f.take(PROBE_BYTES).read_to_end(&mut head)).map_err(|e| format!("{path}: {e}"))?;
+                head.into()
+            }
+            (None, None) => return Err("probeImage needs `bytes` or a `path`".into()),
+        };
+        let info = rune::probe_raster(&bytes, rune::ImageLimits::new()).map_err(|e| e.to_string())?;
+        let [w, h] = info.encoded_size;
+        let [uw, uh] = info.upright_size.unwrap_or(info.encoded_size);
+        Ok(Data::map([
+            ("width", Data::Num(w.into())),
+            ("height", Data::Num(h.into())),
+            ("uprightWidth", Data::Num(uw.into())),
+            ("uprightHeight", Data::Num(uh.into())),
+            ("orientationKnown", Data::Bool(info.upright_size.is_some())),
+        ]))
+    });
+}
+
 /// Runs `job` off the UI thread natively (it may read files); on the web there is no thread to
 /// move it to and nothing it does blocks.
-#[cfg_attr(not(any(feature = "spell", feature = "media")), allow(dead_code))]
 pub(crate) fn blocking(done: Completer, job: impl FnOnce() -> Result<Data, String> + Send + 'static) {
     #[cfg(not(target_arch = "wasm32"))]
     rune_effect_js::spawn_blocking(move || done.settle(job()));

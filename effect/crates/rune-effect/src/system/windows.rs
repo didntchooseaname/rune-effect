@@ -3,8 +3,8 @@ use std::collections::HashMap;
 
 use rune::machine::Effects;
 use rune::{
-    CloseResponse, ColorScheme, Cursor, Cx, El, MacTabbingMode, MacWindowOptions, SharedWindowSpec, Tx,
-    WindowBackdrop, WindowHandle, WindowPlacement,
+    CloseResponse, ColorScheme, Cursor, Cx, El, MacTabbingMode, MacWindowOptions, ResizeEdge, SharedWindowSpec, Spring,
+    Tx, WindowBackdrop, WindowHandle, WindowPlacement,
 };
 use rune_effect_js::Data;
 
@@ -44,6 +44,11 @@ pub(crate) struct Spec {
     /// The frame's top-left and size, title bar and borders included.
     outer_frame: Option<(f64, f64, f32, f32)>,
     animated_paused: bool,
+    opacity: Option<f32>,
+    /// The content frame `[x, y, width, height]` it moves and resizes to on `spring`.
+    frame: Option<[f32; 4]>,
+    /// What opacity and frame changes move on; `None` lands them at once.
+    spring: Option<Spring>,
     view: ViewFlags,
 }
 
@@ -99,6 +104,16 @@ fn frame(f: &Data) -> Option<(f64, f64, f32, f32)> {
     Some((number(f, "x")?, number(f, "y")?, w, h))
 }
 
+/// `"instant"`, or `"<secs>[:<bounce>]"`; Rune's default spring without one.
+fn spring(v: Option<&Data>) -> Result<Option<Spring>, String> {
+    match v {
+        None | Some(Data::Nil) => Ok(Some(rune::tok::motion::DEFAULT)),
+        Some(Data::Str(s)) if &**s == "instant" => Ok(None),
+        Some(Data::Str(s)) => crate::style::values::spring(s).map(Some),
+        Some(other) => Err(format!("`window.spring` can't be {}", other.kind())),
+    }
+}
+
 fn scheme(s: Option<&str>) -> Option<ColorScheme> {
     Some(match s? {
         "system" => ColorScheme::System,
@@ -134,6 +149,9 @@ pub(crate) fn parse(v: &Data) -> Spec {
         tabbing_mode: tabbing_mode(text(v, "tabbingMode")),
         outer_frame: v.get("outerFrame").and_then(frame),
         animated_paused: flag(v, "pauseAnimatedImages").unwrap_or(false),
+        opacity: number(v, "opacity").map(|o| o as f32),
+        frame: v.get("frame").and_then(frame).map(|(x, y, w, h)| [x as f32, y as f32, w, h]),
+        spring: spring(v.get("spring")).unwrap_or(Some(rune::tok::motion::DEFAULT)),
         view: ViewFlags {
             keyboard_focus_only: flag(v, "keyboardFocusOnly").unwrap_or(false),
             no_focus_rescue: flag(v, "noFocusRescue").unwrap_or(false),
@@ -166,7 +184,12 @@ pub(crate) fn check(v: &Data) -> Result<(), String> {
             "disabledCursor" => v.as_str().and_then(crate::style::cursor).is_some(),
             "representedFile" | "tabbingIdentifier" => matches!(v, Data::Str(_)),
             "tabbingMode" => tabbing_mode(v.as_str()).is_some(),
-            "outerFrame" => frame(v).is_some(),
+            "outerFrame" | "frame" => frame(v).is_some(),
+            "opacity" => matches!(v, Data::Num(n) if n.is_finite()),
+            "spring" => {
+                spring(Some(v))?;
+                true
+            }
             "aspectRatio" => matches!(v, Data::List(l) if l.len() == 2 && l.iter().all(|n| n.as_f32().is_some_and(|n| n > 0.0))),
             "backdrop" => backdrop(v.as_str()).is_some(),
             "colorScheme" => scheme(v.as_str()).is_some(),
@@ -208,6 +231,12 @@ pub(crate) enum Op {
     OuterFrame(f64, f64, f32, f32),
     Zoom,
     AnimatedImagesPaused(bool),
+    Opacity(f32, Option<Spring>),
+    Frame([f32; 4], Option<Spring>),
+    /// The window follows the pointer until the button comes up, moving it or, from an edge,
+    /// resizing it.
+    Drag(Option<ResizeEdge>),
+    Cursor(Option<Cursor>),
     KeyboardFocusOnly(bool),
     NoFocusRescue(bool),
     DisabledCursor(Option<Cursor>),
@@ -234,6 +263,8 @@ fn diff(from: &Spec, to: &Spec) -> Vec<Op> {
         (from.transparent != to.transparent).then_some(Op::Transparent(to.transparent)),
         to.outer_frame.filter(|f| Some(*f) != from.outer_frame).map(|(x, y, w, h)| Op::OuterFrame(x, y, w, h)),
         (from.animated_paused != to.animated_paused).then_some(Op::AnimatedImagesPaused(to.animated_paused)),
+        to.opacity.filter(|o| Some(*o) != from.opacity).map(|o| Op::Opacity(o, to.spring)),
+        to.frame.filter(|f| Some(*f) != from.frame).map(|f| Op::Frame(f, to.spring)),
         (from.view.keyboard_focus_only != to.view.keyboard_focus_only).then_some(Op::KeyboardFocusOnly(to.view.keyboard_focus_only)),
         (from.view.no_focus_rescue != to.view.no_focus_rescue).then_some(Op::NoFocusRescue(to.view.no_focus_rescue)),
         (from.view.disabled_cursor != to.view.disabled_cursor).then_some(Op::DisabledCursor(to.view.disabled_cursor)),
@@ -295,6 +326,8 @@ pub(crate) fn patch(args: &Data) -> Vec<Op> {
     if let Some((x, y, w, h)) = spec.outer_frame {
         ops.push(Op::OuterFrame(x, y, w, h));
     }
+    ops.extend(spec.opacity.map(|o| Op::Opacity(o, spec.spring)));
+    ops.extend(spec.frame.map(|f| Op::Frame(f, spec.spring)));
     ops
 }
 
@@ -366,6 +399,10 @@ impl Windows {
         std::mem::take(&mut self.restyled)
     }
 
+    pub(crate) fn restyle(&mut self) {
+        self.restyled = true;
+    }
+
     fn set_view(&mut self, key: &str, set: impl FnOnce(&mut ViewFlags)) {
         let flags = self.views.entry(key.to_owned()).or_default();
         let before = *flags;
@@ -420,6 +457,8 @@ impl Windows {
                 (Some(h), Op::Transparent(on)) => h.set_transparent(on),
                 (Some(h), Op::OuterFrame(x, y, w, hh)) => h.set_outer_frame((x, y), (w, hh)),
                 (Some(h), Op::Zoom) => h.zoom(),
+                (Some(h), Op::Opacity(o, spring)) => h.set_opacity(o, spring),
+                (Some(h), Op::Frame(f, spring)) => h.set_frame(f, spring),
                 (_, Op::KeyboardFocusOnly(on)) => self.set_view(key, |v| v.keyboard_focus_only = on),
                 (_, Op::NoFocusRescue(on)) => self.set_view(key, |v| v.no_focus_rescue = on),
                 (_, Op::DisabledCursor(cursor)) => self.set_view(key, |v| v.disabled_cursor = cursor),
@@ -521,6 +560,8 @@ pub(crate) fn sync(ui: &mut EffectUi, tx: &mut Tx) {
         .filter_map(|(on, op)| on.then_some(op))
         .collect();
         first.extend(spec.outer_frame.map(|(x, y, w, h)| Op::OuterFrame(x, y, w, h)));
+        first.extend(spec.opacity.map(|o| Op::Opacity(o, None)));
+        first.extend(spec.frame.map(|f| Op::Frame(f, None)));
         w.entries.push(Entry { node, key: key.clone(), spec, state: State::Open { handle } });
         if !first.is_empty() {
             w.queue(&key, first);
@@ -554,6 +595,12 @@ pub(crate) fn apply(ui: &mut EffectUi, tx: &mut Tx) {
             Op::DocumentEdited(on) => tx.set_document_edited(on),
             Op::Transparent(on) => tx.set_window_transparent(on),
             Op::AnimatedImagesPaused(paused) => tx.set_animated_images_paused(paused),
+            // Without a handle (a headless run) they move on this change's own spring.
+            Op::Opacity(o, _) => tx.set_window_opacity(o),
+            Op::Frame(f, _) => tx.set_window_frame(f),
+            Op::Drag(None) => tx.drag_window(),
+            Op::Drag(Some(edge)) => tx.drag_resize_window(edge),
+            Op::Cursor(cursor) => tx.set_cursor(cursor),
             // `queue` keeps these for the window's view.
             Op::KeyboardFocusOnly(_) | Op::NoFocusRescue(_) | Op::DisabledCursor(_) => {}
             // Only a handle can do these; the main window has none in a headless run.
@@ -613,7 +660,8 @@ pub(crate) fn open<S: HostState>(tx: &mut Tx, key: &str, spec: &Spec) -> WindowH
         .on_focus(on_focus::<S>)
         .on_close_request(close_request::<S>)
         .on_close(on_close::<S>)
-        .on_placement(placement::<S>);
+        .on_placement(placement::<S>)
+        .on_frame_landed(super::hooks::frame_landed::<S>);
     let window = match spec.position {
         Some(p) => window.logical_position(p),
         None => window.centered(),

@@ -157,6 +157,7 @@ pub(crate) struct System {
     pub(crate) windows: windows::Windows,
     pub(crate) dialogs: dialogs::Dialogs,
     pub(crate) state: state::Seen,
+    pub(crate) edr: state::Edr,
     /// Calls a platform answers later, by token.
     pending: HashMap<u32, Completer>,
     next: u32,
@@ -166,6 +167,12 @@ pub(crate) struct System {
     pushes: remote::Pushes,
     /// Held while the app listens to Rune's diagnostics.
     diagnostics: Option<rune::DiagnosticGuard>,
+    /// Held while the app listens to clipboard changes.
+    clipboard_watch: Option<rune::ClipboardSubscription>,
+    /// Sleep holds by the id the app gave them.
+    awake: HashMap<String, rune::KeepAwakeGuard>,
+    /// The popup menu the app took to draw, until it answers or Rune closes it.
+    pub(crate) drawn_popup: Option<rune::PopupMenuRequest>,
 }
 
 impl System {
@@ -179,12 +186,16 @@ impl System {
             windows: windows::Windows::default(),
             dialogs: dialogs::Dialogs::default(),
             state: state::Seen::default(),
+            edr: state::Edr::default(),
             pending: HashMap::new(),
             next: 0,
             events: Vec::new(),
             attach: None,
             pushes: remote::Pushes::default(),
             diagnostics: None,
+            clipboard_watch: None,
+            awake: HashMap::new(),
+            drawn_popup: None,
         }
     }
 
@@ -233,7 +244,9 @@ impl EffectUi {
             | Op::WindowAttention
             | Op::WindowZoom
             | Op::WindowTabs
-            | Op::WindowPointer => window_calls::call(self, op, &args, done, tx),
+            | Op::WindowPointer
+            | Op::WindowDrag
+            | Op::WindowCursor => window_calls::call(self, op, &args, done, tx),
             Op::KeepAwake => {
                 let ops = vec![windows::Op::KeepAwake(flag(&args, "on").unwrap_or(false))];
                 self.system.windows.queue(text(&args, "window").unwrap_or(windows::MAIN), ops);
@@ -246,6 +259,7 @@ impl EffectUi {
                 (Some(_), Err(f)) => fail(done, f),
             },
             Op::PopupResolve => {
+                self.system.drawn_popup = None;
                 tx.resolve_popup_menu(text(&args, "id"));
                 ok(done, Data::Nil);
             }
@@ -303,6 +317,12 @@ impl EffectUi {
                     None => fail(done, Failure::Failed("`clipboardReadFormat` needs a `mime`".into())),
                 },
             },
+            Op::ClipboardWatch => {
+                let on = flag(&args, "on").unwrap_or(false);
+                self.system.clipboard_watch = on.then(|| clipboard::watch(&self.system.inbox));
+                ok(done, Data::Nil);
+            }
+            Op::ClipboardRevision => ok(done, clipboard::revision()),
             Op::ClipboardClearSecret => {
                 tx.clear_secret_clipboard();
                 ok(done, Data::Nil);
@@ -369,6 +389,18 @@ impl EffectUi {
             Op::Print | Op::PrintPdf => settle(done, printing::call(op, &args)),
             Op::Haptic => settle(done, desktop::haptic(&args, tx)),
             Op::DockIcon => settle(done, desktop::dock_icon(&args)),
+            Op::AppBadge => settle(done, desktop::app_badge(&args)),
+            Op::KeepSystemAwake => settle(done, desktop::keep_awake(&mut self.system.awake, &args)),
+            Op::EdrHeadroom => {
+                self.system.edr.listen(flag(&args, "on").unwrap_or(false));
+                // The views run again to read it.
+                self.system.windows.restyle();
+                ok(done, Data::Nil);
+            }
+            Op::FontCoverage => {
+                let token = self.system.token(done);
+                desktop::font_coverage(&args, token, &self.system.inbox);
+            }
             Op::AppScheme => settle(done, desktop::app_scheme(&args)),
             Op::Relaunch => {
                 tx.relaunch();
@@ -398,6 +430,9 @@ impl EffectUi {
     /// Delivers what platform callbacks left in the inbox and the events that waited for a
     /// listener.
     pub(crate) fn poll_system(&mut self, tx: &mut Tx) {
+        if self.system.drawn_popup.take_if(|r| !r.is_open()).is_some() {
+            self.system.event("popupmenuclosed", Data::Map(Vec::new()));
+        }
         for note in self.system.inbox.take() {
             match note {
                 Note::Event(event, payload) => self.system.events.push((event, payload)),
@@ -423,3 +458,6 @@ impl EffectUi {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod desktop_tests;

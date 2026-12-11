@@ -94,3 +94,38 @@ fn utf16_highlight_offsets_land_on_characters() {
     };
     assert_eq!(rich.as_deref(), Some("\u{1f600}ab"));
 }
+
+#[test]
+fn decorations_cover_their_own_text_in_utf16_offsets() {
+    use rune::{DecorationLine, DecorationStyle};
+    use rune_effect_js::Data;
+    let env = crate::style::Env {
+        dark: false,
+        reduced_motion: false,
+        increased_contrast: false,
+        palette: crate::style::default_palette(),
+        text: rune::tok::type_::BODY,
+        text_scale: 1.0,
+    };
+    let wavy = Data::map([("line", Data::str("underline")), ("style", Data::str("wavy")), ("start", Data::Num(2.0))]);
+    let through = Data::map([("line", Data::str("line-through")), ("color", Data::str("accent")), ("thickness", Data::Num(2.0))]);
+    let got = super::decorations(&Data::List(vec![wavy, through]), "\u{1f600}ab", 10, &env);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].range(), 14..16, "after the two UTF-16 units of the emoji, past the 10 bytes before");
+    assert_eq!((got[0].decoration_line(), got[0].decoration_style()), (DecorationLine::Underline, DecorationStyle::Wavy));
+    assert_eq!(got[1].range(), 10..16);
+    assert_eq!(got[1].decoration_color(), env.color("accent"));
+    let rt = runtime(&format!(
+        r##"{TXT}el(1, "text", 0, {{ id: "line", w: 300, textDecoration: {{ line: "overline", style: "dotted" }} }}, []);
+        txt(2, 1, "Spelled ");
+        el(3, "span", 1, {{ textDecoration: [{{ line: "underline", style: "wavy", color: "#ff0000" }}] }}, []);
+        txt(4, 3, "wrnog");
+        el(5, "input", 0, {{ id: "field", w: 200, value: "draft", textDecoration: {{ line: "underline", style: "dashed", end: 3 }} }}, []);"##
+    ));
+    assert_eq!(info(&rt, "line").text.as_deref(), Some("Spelled wrnog"));
+    assert_eq!(info(&rt, "field").rect[2], 200.0);
+    let bad = |v: Data| assert!(crate::style::check(crate::protocol::Prop::TextDecoration, &v).is_err(), "took {v:?}");
+    bad(Data::map([("style", Data::str("wavy"))]));
+    bad(Data::map([("line", Data::str("strike"))]));
+    bad(Data::map([("line", Data::str("underline")), ("weight", Data::Num(2.0))]));
+}

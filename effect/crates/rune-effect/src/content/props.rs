@@ -22,11 +22,22 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::Text
         | Prop::Title
         | Prop::Description
-        | Prop::ZoomLevel => match v {
+        | Prop::ZoomLevel
+        | Prop::Marker => match v {
             Data::Str(_) | Data::Num(_) => Some(Ok(())),
             _ => bad("a string"),
         },
-        Prop::Streaming | Prop::LineNumbers | Prop::Spellcheck | Prop::Split | Prop::Playing | Prop::Muted | Prop::Striped => {
+        Prop::Streaming
+        | Prop::LineNumbers
+        | Prop::Spellcheck
+        | Prop::Split
+        | Prop::Playing
+        | Prop::Muted
+        | Prop::Striped
+        | Prop::StreamingMotion
+        | Prop::ShortcutKeycaps
+        | Prop::LineCursor
+        | Prop::RouteToFocus => {
             match v {
                 Data::Bool(_) => Some(Ok(())),
                 _ => bad("a boolean"),
@@ -36,6 +47,24 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Bool(_) => Some(Ok(())),
             Data::Str(s) if &**s == "anywhere" => Some(Ok(())),
             _ => bad("a boolean or \"anywhere\""),
+        },
+        Prop::RevealUnit => match v.as_str() {
+            Some("word" | "grapheme") => Some(Ok(())),
+            _ => bad("word or grapheme"),
+        },
+        Prop::LinkPills => match v {
+            Data::List(l) if l.iter().all(|x| matches!(x.get("prefix"), Some(Data::Str(_)))) => Some(Ok(())),
+            _ => bad("a list of { prefix, fill, color, ring, ringWidth, radius, image }"),
+        },
+        Prop::MarkedLines => match v {
+            Data::List(l) if l.iter().all(|x| matches!(x.get("line"), Some(Data::Num(_)))) => Some(Ok(())),
+            _ => bad("a list of { file, side, line }"),
+        },
+        Prop::Folds => match v {
+            Data::List(l) if l.iter().all(|x| matches!((x.get("start"), x.get("end")), (Some(Data::Num(_)), Some(Data::Num(_))))) => {
+                Some(Ok(()))
+            }
+            _ => bad("a list of { start, end, collapsed }"),
         },
         Prop::MinApplies => match v.as_str() {
             Some("layout" | "changes") => Some(Ok(())),

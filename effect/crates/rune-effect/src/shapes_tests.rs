@@ -63,3 +63,22 @@ fn crisp_pieces_fill_without_antialiasing() {
     assert_eq!(info(&rt, "bars").rect[2..], [40.0, 40.0]);
     assert!(check(Prop::Paths, &Data::List(vec![Data::map([("rect", Data::List(vec![Data::Num(0.0); 4])), ("crisp", Data::str("yes"))])])).is_err());
 }
+
+#[test]
+fn strokes_take_square_caps_joins_and_dashes() {
+    let rt = runtime(
+        r##"el(1, "shape", 0, { id: "dashed", w: 60, h: 40, paths: [
+          { d: "M0 20 H60", stroke: "accent", width: 2, cap: "square", dash: [6, 3], dashOffset: 1 },
+          { points: [[0, 0], [30, 30], [60, 0]], stroke: "text", width: 3, join: "miter", miterLimit: 8 },
+          { rect: [2, 2, 20, 10], stroke: "separator", width: 1, join: "bevel", dash: [2] }
+        ] }, []);"##,
+    );
+    assert_eq!(info(&rt, "dashed").rect[2..], [60.0, 40.0]);
+    let piece = |fields: Vec<(&'static str, Data)>| Data::List(vec![Data::map(fields)]);
+    let d = || ("d", Data::str("M0 0 L4 4"));
+    assert_eq!(check(Prop::Paths, &piece(vec![d(), ("join", Data::str("round")), ("dash", Data::List(vec![Data::Num(1.0); 32]))])), Ok(()));
+    assert!(check(Prop::Paths, &piece(vec![d(), ("join", Data::str("sharp"))])).is_err());
+    assert!(check(Prop::Paths, &piece(vec![d(), ("dash", Data::List(vec![Data::Num(-1.0)]))])).is_err());
+    assert!(check(Prop::Paths, &piece(vec![d(), ("dash", Data::List(vec![Data::Num(1.0); 33]))])).is_err());
+    assert!(check(Prop::Paths, &piece(vec![d(), ("miterLimit", Data::Num(0.5))])).is_err());
+}

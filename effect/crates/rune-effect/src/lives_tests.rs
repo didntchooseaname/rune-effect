@@ -38,3 +38,19 @@ fn a_gesture_shares_the_translate_a_view_sets() {
     lives.forget(3);
     assert!(!lives.has(3, Prop::Translate));
 }
+
+#[test]
+fn a_turn_about_y_takes_degrees_and_a_smear_two_or_four_numbers() {
+    let mut lives = Lives::default();
+    assert_eq!(lives.set(4, Prop::LiveRotateY, &Data::Num(90.0)), Ok(Change::Bound));
+    assert_eq!(lives.get(4, Prop::LiveRotateY), Some(Data::Num(90.0)));
+    let smear = Data::List(vec![Data::Num(12.0), Data::Num(0.0)]);
+    assert_eq!(lives.set(4, Prop::LiveMotionBlur, &smear), Ok(Change::Bound));
+    let full = Data::List([12.0, 0.0, 0.0, 0.0].map(Data::Num).to_vec());
+    assert_eq!(lives.get(4, Prop::LiveMotionBlur), Some(full));
+    let turning = Data::List([0.0, 0.0, 90.0, 0.25].map(Data::Num).to_vec());
+    assert_eq!(lives.set(4, Prop::LiveMotionBlur, &turning), Ok(Change::Moved));
+    assert_eq!(lives.get(4, Prop::LiveMotionBlur), Some(turning));
+    assert!(lives.set(4, Prop::LiveMotionBlur, &Data::List(vec![Data::Num(1.0); 3])).is_err());
+    assert!(lives.set(4, Prop::LiveRotateY, &Data::str("90")).is_err());
+}

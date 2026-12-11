@@ -1,7 +1,8 @@
 //! The window calls: `windowUpdate`, `windowFocus`, `windowClose`, `windowMinimize`,
-//! `windowInfo`, `badge`, `windowAttention`, `windowZoom`, `windowTabs` and `windowPointer`.
+//! `windowInfo`, `badge`, `windowAttention`, `windowZoom`, `windowTabs`, `windowPointer`,
+//! `windowDrag` and `windowCursor`.
 
-use rune::Tx;
+use rune::{ResizeEdge, Tx};
 use rune_effect_js::Data;
 
 use super::windows::{MAIN, Op, Windows, patch, placement_data};
@@ -52,6 +53,19 @@ pub(crate) fn call(ui: &mut EffectUi, op: CallOp, args: &Data, done: Completer, 
         }
         CallOp::WindowAttention => vec![Op::Attention(flag(args, "on").unwrap_or(true))],
         CallOp::WindowZoom => vec![Op::Zoom],
+        // The system takes the drag only while the button that started it is down.
+        CallOp::WindowDrag => match text(args, "edge").map(edge) {
+            None => vec![Op::Drag(None)],
+            Some(Some(edge)) => vec![Op::Drag(Some(edge))],
+            Some(None) => return fail(done, Failure::Failed("`edge` is a side or a corner, such as `southEast`".into())),
+        },
+        CallOp::WindowCursor => match text(args, "cursor") {
+            None => vec![Op::Cursor(None)],
+            Some(name) => match crate::style::cursor(name) {
+                Some(cursor) => vec![Op::Cursor(Some(cursor))],
+                None => return fail(done, Failure::Failed(format!("no cursor `{name}`"))),
+            },
+        },
         CallOp::WindowTabs => return settle(done, tabs(w, &key, args)),
         CallOp::WindowPointer => return settle(done, pointer(w, &key, args)),
         _ => return ok(done, info(w, &key)),
@@ -100,4 +114,18 @@ fn pointer(w: &Windows, key: &str, args: &Data) -> Result<Data, Failure> {
     };
     let handle = w.handle(key).ok_or_else(|| Failure::Unsupported("this window has no native window".into()))?;
     handle.set_pointer_position((x, y)).map(|()| Data::Nil).map_err(Failure::Unsupported)
+}
+
+fn edge(name: &str) -> Option<ResizeEdge> {
+    Some(match name {
+        "north" => ResizeEdge::North,
+        "south" => ResizeEdge::South,
+        "east" => ResizeEdge::East,
+        "west" => ResizeEdge::West,
+        "northEast" => ResizeEdge::NorthEast,
+        "northWest" => ResizeEdge::NorthWest,
+        "southEast" => ResizeEdge::SouthEast,
+        "southWest" => ResizeEdge::SouthWest,
+        _ => return None,
+    })
 }

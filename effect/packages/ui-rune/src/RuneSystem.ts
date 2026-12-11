@@ -1,3 +1,4 @@
+import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Command from "effect/ui/Command"
 import * as Component from "effect/ui/Component"
@@ -157,6 +158,21 @@ export class RegisterRemoteNotifications extends Command.Service<RegisterRemoteN
   "RuneSystem.registerRemoteNotifications",
   { error: ServiceError }
 ) {}
+export class SetAppBadge extends Command.Service<SetAppBadge>()("RuneSystem.setAppBadge", {
+  args: { count: Schema.NullOr(Schema.Number) },
+  error: ServiceError
+}) {}
+export const AwakeScope = Schema.Literals(["system", "display"])
+export type AwakeScope = typeof AwakeScope.Type
+export class KeepSystemAwake extends Command.Service<KeepSystemAwake>()("RuneSystem.keepSystemAwake", {
+  args: { id: Schema.String, on: Schema.Boolean, scope: AwakeScope, reason: Schema.String },
+  error: ServiceError
+}) {}
+export class FontCoverage extends Command.Service<FontCoverage>()("RuneSystem.fontCoverage", {
+  args: { family: Schema.String, text: Schema.String },
+  success: Schema.Option(Schema.Number),
+  error: ServiceError
+}) {}
 export const FetchResult = Schema.Literals(["newData", "noData", "failed"])
 export type FetchResult = typeof FetchResult.Type
 export class FinishRemoteNotification extends Command.Service<FinishRemoteNotification>()(
@@ -179,6 +195,9 @@ declare module "effect/ui/Command" {
     readonly RuneSystemRelaunch: Relaunch
     readonly RuneSystemRegisterRemoteNotifications: RegisterRemoteNotifications
     readonly RuneSystemFinishRemoteNotification: FinishRemoteNotification
+    readonly RuneSystemSetAppBadge: SetAppBadge
+    readonly RuneSystemKeepSystemAwake: KeepSystemAwake
+    readonly RuneSystemFontCoverage: FontCoverage
   }
 }
 
@@ -202,6 +221,9 @@ register(SetColorScheme, "appScheme")
 register(Relaunch, "relaunch")
 register(RegisterRemoteNotifications, "remoteNotifications")
 register(FinishRemoteNotification, "remoteNotificationDone")
+register(SetAppBadge, "appBadge")
+register(KeepSystemAwake, "keepSystemAwake")
+register(FontCoverage, "fontCoverage", (ok) => Option.fromNullishOr(ok))
 
 /** The system settings now. `onSystem` hears them change. */
 export const info = <B, C>(handlers: Handlers<SystemInfo, B, C>) => Info.make().pipe(Command.match(handle(handlers)))
@@ -268,6 +290,40 @@ export const setDockIcon = <B = Component.Noop, C = Component.Noop>(visible: boo
  */
 export const setColorScheme = <B = Component.Noop, C = Component.Noop>(scheme: ColorScheme, handlers?: Handlers<void, B, C>) =>
   SetColorScheme.make({ scheme }).pipe(Command.match(handle(handlers)))
+
+/**
+ * One badge for the whole app over the windows' own (`RuneWindow.setBadge`): the Dock's on macOS,
+ * the icon's on iOS, shown with or without a window. 0 hides it; `null` gives the windows'
+ * counts back. `Unsupported` elsewhere.
+ */
+export const setAppBadge = <B = Component.Noop, C = Component.Noop>(count: number | null, handlers?: Handlers<void, B, C>) =>
+  SetAppBadge.make({ count }).pipe(Command.match(handle(handlers)))
+
+/**
+ * Keeps the computer (`system`, the default) or the screen too (`display`) awake until the same
+ * `id` lets go, with or without a window showing: for a download, an export, a call. `reason` is
+ * what the system lists it under. macOS, Windows and Linux (through the session's inhibitor);
+ * `Unsupported` where the system offers none.
+ */
+export const keepSystemAwake = <B = Component.Noop, C = Component.Noop>(
+  id: string,
+  on: boolean,
+  options?: {
+    readonly scope?: AwakeScope | undefined
+    readonly reason?: string | undefined
+  } & Partial<Handlers<void, B, C>>
+) =>
+  KeepSystemAwake.make({ id, on, scope: options?.scope ?? "system", reason: options?.reason ?? "Working" }).pipe(
+    Command.match(handle(options?.onSuccess && options.onFailure ? (options as Handlers<void, B, C>) : undefined))
+  )
+
+/**
+ * How many characters of `text` the installed font `family` draws itself, without falling back
+ * to another font; `None` when the family isn't installed. For a picker that hides fonts
+ * that can't show a language or a symbol.
+ */
+export const fontCoverage = <B, C>(family: string, text: string, handlers: Handlers<Option.Option<number>, B, C>) =>
+  FontCoverage.make({ family, text }).pipe(Command.match(handle(handlers)))
 
 /** Quits, then starts the app again with the same arguments (after an update, say). */
 export const relaunch = <B = Component.Noop, C = Component.Noop>(handlers?: Handlers<void, B, C>) =>
@@ -447,4 +503,31 @@ export const onDiagnostic = <Msg>(handler: View.Handler<Msg, Diagnostic>): Subsc
       void host.call("diagnostics", { on: true })
     },
     stop: (host) => diagnostics.release("diagnostics", () => void host.call("diagnostics", { on: false }))
+  })
+
+/**
+ * The display's extended dynamic range headroom, in multiples of SDR white: what it shows now,
+ * what it can reach, and what it holds in a reference mode. A display without HDR reports 1.
+ */
+export interface EdrHeadroom {
+  readonly current: number
+  readonly potential: number
+  readonly reference?: number | undefined
+}
+
+const edr = holder()
+
+/**
+ * The main window's display headroom now and each time it moves (an XDR ramp, a brightness
+ * change, the window moving to another display). Rune watches the display only while a
+ * Subscription runs. macOS reports it live; elsewhere it comes from the display's HDR info.
+ */
+export const onEdrHeadroom = <Msg>(handler: View.Handler<Msg, EdrHeadroom>): Subscription.Subscription<Msg> =>
+  listen<EdrHeadroom, Msg>("@effect/ui-rune/edr-headroom", [], "edrheadroom", { handler }, {
+    start: (host) => {
+      edr.hold("edr")
+      void host.call("edrHeadroom", { on: true })
+    },
+    stop: (host) => edr.release("edr", () => void host.call("edrHeadroom", { on: false })),
+    replay: true
   })

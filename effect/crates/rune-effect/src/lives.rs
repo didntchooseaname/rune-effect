@@ -10,6 +10,16 @@ use crate::tree::NodeId;
 enum Slot {
     One(Live<f32>),
     Two(Live<[f32; 2]>),
+    Four(Live<[f32; 4]>),
+}
+
+/// How many numbers a live prop carries.
+fn width(prop: Prop) -> usize {
+    match prop {
+        Prop::Translate => 2,
+        Prop::LiveMotionBlur => 4,
+        _ => 1,
+    }
 }
 
 /// What setting a live prop asks of the mirror.
@@ -30,20 +40,33 @@ pub(crate) struct Lives {
     slots: HashMap<NodeId, Vec<(Prop, Slot)>>,
 }
 
-fn value_of(prop: Prop, v: &Data) -> Result<Option<[f32; 2]>, String> {
+fn value_of(prop: Prop, v: &Data) -> Result<Option<[f32; 4]>, String> {
     let finite = |n: f64| (n.is_finite()).then_some(n as f32);
+    let one = |n: f32| [n, 0.0, 0.0, 0.0];
     match (prop, v) {
         (_, Data::Nil) => Ok(None),
         (Prop::Translate, Data::List(l)) if l.len() == 2 => match (l[0].as_f32(), l[1].as_f32()) {
-            (Some(x), Some(y)) => Ok(Some([x, y])),
+            (Some(x), Some(y)) => Ok(Some([x, y, 0.0, 0.0])),
             _ => Err("`translate` must be [x, y]".into()),
         },
         (Prop::Translate, _) => Err(format!("`translate` must be [x, y], got {}", v.kind())),
-        (Prop::Rotate, Data::Num(n)) => finite(*n).map(|n| Some([n.to_radians(), 0.0])).ok_or_else(|| "`rotate` must be finite".into()),
-        (Prop::Scale | Prop::WFrac | Prop::HFrac, Data::Num(n)) if *n >= 0.0 => {
-            finite(*n).map(|n| Some([n, 0.0])).ok_or_else(|| format!("`{}` must be finite", prop.name()))
+        // `[dx, dy]` or `[dx, dy, degrees, scale]` over one open shutter.
+        (Prop::LiveMotionBlur, Data::List(l)) if l.len() == 2 || l.len() == 4 => {
+            let n: Vec<f32> = l.iter().filter_map(Data::as_f32).filter(|n| n.is_finite()).collect();
+            match n.as_slice() {
+                [x, y] => Ok(Some([*x, *y, 0.0, 0.0])),
+                [x, y, a, k] => Ok(Some([*x, *y, a.to_radians(), *k])),
+                _ => Err("`liveMotionBlur` must be finite numbers".into()),
+            }
         }
-        (Prop::Opacity, Data::Num(n)) => finite(*n).map(|n| Some([n.clamp(0.0, 1.0), 0.0])).ok_or_else(|| "`opacity` must be finite".into()),
+        (Prop::LiveMotionBlur, _) => Err(format!("`liveMotionBlur` must be [dx, dy] or [dx, dy, angle, scale], got {}", v.kind())),
+        (Prop::Rotate | Prop::LiveRotateY, Data::Num(n)) => {
+            finite(*n).map(|n| Some(one(n.to_radians()))).ok_or_else(|| format!("`{}` must be finite", prop.name()))
+        }
+        (Prop::Scale | Prop::WFrac | Prop::HFrac, Data::Num(n)) if *n >= 0.0 => {
+            finite(*n).map(|n| Some(one(n))).ok_or_else(|| format!("`{}` must be finite", prop.name()))
+        }
+        (Prop::Opacity, Data::Num(n)) => finite(*n).map(|n| Some(one(n.clamp(0.0, 1.0)))).ok_or_else(|| "`opacity` must be finite".into()),
         _ => Err(format!("`{}` must be a non-negative number, got {}", prop.name(), v.kind())),
     }
 }
@@ -62,15 +85,22 @@ impl Lives {
             }
             return Ok(Change::Removed);
         };
-        match at.map(|i| &slots[i].1) {
-            Some(Slot::One(l)) => Ok(if l.set(value[0]) { Change::Moved } else { Change::Same }),
-            Some(Slot::Two(l)) => Ok(if l.set(value) { Change::Moved } else { Change::Same }),
+        let [a, b, ..] = value;
+        let moved = match at.map(|i| &slots[i].1) {
+            Some(Slot::One(l)) => l.set(a),
+            Some(Slot::Two(l)) => l.set([a, b]),
+            Some(Slot::Four(l)) => l.set(value),
             None => {
-                let slot = if prop == Prop::Translate { Slot::Two(Live::new(value)) } else { Slot::One(Live::new(value[0])) };
+                let slot = match width(prop) {
+                    2 => Slot::Two(Live::new([a, b])),
+                    4 => Slot::Four(Live::new(value)),
+                    _ => Slot::One(Live::new(a)),
+                };
                 slots.push((prop, slot));
-                Ok(Change::Bound)
+                return Ok(Change::Bound);
             }
-        }
+        };
+        Ok(if moved { Change::Moved } else { Change::Same })
     }
 
     /// The translate of node `id`, which a native gesture moves; bound on first use.
@@ -92,10 +122,15 @@ impl Lives {
     #[cfg(test)]
     pub(crate) fn get(&self, id: NodeId, prop: Prop) -> Option<Data> {
         let (_, slot) = self.slots.get(&id)?.iter().find(|(p, _)| *p == prop)?;
+        let list = |n: &[f32]| Data::List(n.iter().map(|n| Data::Num(f64::from(*n))).collect());
         Some(match slot {
-            Slot::One(l) if prop == Prop::Rotate => Data::Num(f64::from(l.get().to_degrees())),
+            Slot::One(l) if matches!(prop, Prop::Rotate | Prop::LiveRotateY) => Data::Num(f64::from(l.get().to_degrees())),
             Slot::One(l) => Data::Num(f64::from(l.get())),
-            Slot::Two(l) => Data::List(l.get().iter().map(|n| Data::Num(f64::from(*n))).collect()),
+            Slot::Two(l) => list(&l.get()),
+            Slot::Four(l) => {
+                let [x, y, a, k] = l.get();
+                list(&[x, y, a.to_degrees(), k])
+            }
         })
     }
 
@@ -113,6 +148,8 @@ impl Lives {
                 (Prop::Opacity, Slot::One(l)) => e.live_opacity(l),
                 (Prop::Scale, Slot::One(l)) => e.live_scale(l),
                 (Prop::Rotate, Slot::One(l)) => e.live_rotation(l),
+                (Prop::LiveRotateY, Slot::One(l)) => e.live_rotate_y(l),
+                (Prop::LiveMotionBlur, Slot::Four(l)) => e.live_motion_blur_affine(l),
                 (Prop::WFrac, Slot::One(l)) => {
                     let e = if has_origin { e } else { e.origin(0.0, 0.5) };
                     e.live_w_frac(l)

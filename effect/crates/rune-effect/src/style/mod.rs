@@ -7,8 +7,10 @@ use crate::protocol::Prop;
 
 mod a11y;
 mod effects;
+mod filters;
 mod focus;
 pub(crate) mod gestures;
+mod grid;
 mod input;
 mod interaction;
 mod layout;
@@ -17,6 +19,7 @@ mod paint;
 mod sequence;
 pub(crate) mod snap;
 mod text;
+mod transform;
 pub(crate) mod values;
 
 pub use a11y::role;
@@ -121,6 +124,9 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         .or_else(|| layout::check(prop, v))
         .or_else(|| paint::check(prop, v))
         .or_else(|| effects::check(prop, v))
+        .or_else(|| filters::check(prop, v))
+        .or_else(|| transform::check(prop, v))
+        .or_else(|| grid::check(prop, v))
         .or_else(|| interaction::check(prop, v))
         .or_else(|| text::check(prop, v))
         .or_else(|| input::check(prop, v))
@@ -228,6 +234,9 @@ fn apply_one(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> El {
         |e| layout::apply(e, &mut p.layout, cx, prop, v),
         |e| paint::apply(e, &mut p.paint, cx, prop, v),
         |e| effects::apply(e, &mut p.effects, cx, prop, v),
+        |e| filters::apply(e, prop, v),
+        |e| transform::apply(e, prop, v),
+        |e| grid::apply(e, prop, v),
         |e| interaction::apply(e, cx, prop, v),
         |e| a11y::apply(e, &mut p.a11y, cx, prop, v),
         |e| focus::apply(e, cx, prop, v),

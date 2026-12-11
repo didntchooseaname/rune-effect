@@ -69,6 +69,10 @@ vocabulary! {
         Skeleton = "skeleton",
         Callout = "callout",
         DescriptionList = "descriptionList",
+        Lottie = "lottie",
+        AnsiLog = "ansiLog",
+        NumberPad = "numberPad",
+        WheelPicker = "wheelPicker",
     }
 }
 
@@ -495,6 +499,47 @@ vocabulary! {
         ReturnInsertsNewline = "returnInsertsNewline",
         CaretStyle = "caretStyle",
         LineLayouts = "lineLayouts",
+        ColorFilter = "colorFilter",
+        BlendMode = "blendMode",
+        ScaleXY = "scaleXY",
+        Skew = "skew",
+        TransformMatrix = "transformMatrix",
+        RotateY = "rotateY",
+        Perspective = "perspective",
+        LiveRotateY = "liveRotateY",
+        MotionBlur = "motionBlur",
+        LiveMotionBlur = "liveMotionBlur",
+        Mask = "mask",
+        ClipFadeX = "clipFadeX",
+        ClipFadeXLinear = "clipFadeXLinear",
+        ShadowOutside = "shadowOutside",
+        HoverScale = "hoverScale",
+        HoverGroupScale = "hoverGroupScale",
+        HoverRadius = "hoverRadius",
+        HoverGroupRadius = "hoverGroupRadius",
+        ScaleMode = "scaleMode",
+        NonScalingStrokes = "nonScalingStrokes",
+        ScreenText = "screenText",
+        TextDecoration = "textDecoration",
+        AlignContent = "alignContent",
+        JustifyItems = "justifyItems",
+        JustifySelf = "justifySelf",
+        GridAutoFlow = "gridAutoFlow",
+        GridRows = "gridRows",
+        AutoFitRows = "autoFitRows",
+        AutoFillRows = "autoFillRows",
+        EqualRows = "equalRows",
+        StickyRight = "stickyRight",
+        PixelSnapOffset = "pixelSnapOffset",
+        Marker = "marker",
+        StreamingMotion = "streamingMotion",
+        RevealUnit = "revealUnit",
+        ShortcutKeycaps = "shortcutKeycaps",
+        LinkPills = "linkPills",
+        MarkedLines = "markedLines",
+        LineCursor = "lineCursor",
+        Folds = "folds",
+        RouteToFocus = "routeToFocus",
         LongPressDelay = "longPressDelay",
         LongPressDrag = "longPressDrag",
         ClickSlop = "clickSlop",
@@ -520,7 +565,7 @@ vocabulary! {
 impl Prop {
     /// Props that only move a value: the host sends them as live values, which change what
     /// the frame draws without a rebuild.
-    pub const LIVE: &'static [Prop] = &[Prop::Translate, Prop::Opacity, Prop::Scale, Prop::Rotate, Prop::WFrac, Prop::HFrac];
+    pub const LIVE: &'static [Prop] = &[Prop::Translate, Prop::Opacity, Prop::Scale, Prop::Rotate, Prop::WFrac, Prop::HFrac, Prop::LiveRotateY, Prop::LiveMotionBlur];
 
     pub fn is_live(self) -> bool {
         Self::LIVE.contains(&self)
@@ -646,6 +691,14 @@ vocabulary! {
         SearchReplace = "searchReplace",
         Diagnostics = "diagnostics",
         TrayHost = "trayHost",
+        ClipboardWatch = "clipboardWatch",
+        ClipboardRevision = "clipboardRevision",
+        AppBadge = "appBadge",
+        WindowDrag = "windowDrag",
+        WindowCursor = "windowCursor",
+        KeepSystemAwake = "keepSystemAwake",
+        FontCoverage = "fontCoverage",
+        EdrHeadroom = "edrHeadroom",
         Keymap = "keymap",
         KeymapDispatch = "keymapDispatch",
     }

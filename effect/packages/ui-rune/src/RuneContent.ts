@@ -89,6 +89,66 @@ export const ProbeMedia: Command.Factory<{ readonly src: string }, Outcome<Media
 /** The length, size and tracks of the file or URL `src` (macOS, Windows; fails elsewhere). */
 export const probeMedia = <Msg>(src: string, f: (info: Outcome<MediaInfo>) => Msg) => Command.map(ProbeMedia.make({ src }), f)
 
+/** A picture's size, read from its header without decoding its pixels. */
+export interface ImageInfo {
+  /** As stored. */
+  readonly width: number
+  readonly height: number
+  /** As drawn, once its orientation is applied (as stored when `orientationKnown` is false). */
+  readonly uprightWidth: number
+  readonly uprightHeight: number
+  /** The header says how it is turned; otherwise only decoding it can tell (WebP, AVIF, ICO). */
+  readonly orientationKnown: boolean
+}
+
+/** A picture to probe: its bytes, or a file path. */
+export type ImageSource = { readonly bytes: Uint8Array } | { readonly path: string }
+
+export const ProbeImage: Command.Factory<{ readonly source: ImageSource }, Outcome<ImageInfo>> = Command.make(
+  "RuneContent.probeImage",
+  { args: { source: Schema.Union([Schema.Struct({ bytes: Schema.Uint8Array }), Schema.Struct({ path: Schema.String })]) } },
+  ({ source }) => call<ImageInfo>("probeImage", undefined, source)
+)
+
+/**
+ * The size of a PNG, JPEG, WebP, GIF, BMP, ICO, AVIF or JPEG XL picture from its header, to lay
+ * out its place before it loads. Fails for anything else (SVG included), or a header past the
+ * image limits.
+ */
+export const probeImage = <Msg>(source: ImageSource, f: (info: Outcome<ImageInfo>) => Msg) =>
+  Command.map(ProbeImage.make({ source }), f)
+
+const DiffEditAction = Schema.Union([
+  Schema.TaggedStruct("start", { file: Schema.Number, line: Schema.Number }),
+  Schema.TaggedStruct("stop", {}),
+  Schema.TaggedStruct("cancel", {})
+])
+
+export type DiffEditAction = typeof DiffEditAction.Type
+
+export const EditDiff: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly action: DiffEditAction },
+  Outcome<string | null>
+> = Command.make(
+  "RuneContent.editDiff",
+  { args: { ref: Renderer.Ref, action: DiffEditAction } },
+  ({ action, ref }) =>
+    call<string | null>(
+      "editDiff",
+      ref,
+      action._tag === "start" ? { action: "start", file: action.file, line: action.line } : { action: action._tag }
+    )
+)
+
+/**
+ * Edits a file of the `diff` element `ref` in place: `start` makes the file's new side (index
+ * `file`, from `before` and `after` or a patch with both whole texts) editable with the caret on
+ * its 1-based `line`, `stop` keeps what was typed, `cancel` reverts it. The diff follows each
+ * keystroke and sends `input`. Answers the text being edited, before `stop` ends it.
+ */
+export const editDiff = <Msg>(ref: Renderer.Ref<any>, action: DiffEditAction, f: (text: Outcome<string | null>) => Msg) =>
+  Command.map(EditDiff.make({ ref, action }), f)
+
 export type FormatAction =
   | "bold"
   | "italic"
@@ -600,7 +660,7 @@ export const controlAudio = <Msg>(
   f: (status: Outcome<AudioOutputStatus>) => Msg
 ) => Command.map(ControlAudio.make({ handle, action: control.action, volume: control.volume, muted: control.muted }), f)
 
-export type AnyAudioStatus = AudioOutputStatus | AudioInputStatus | AudioClipStatus
+export type AnyAudioStatus = AudioOutputStatus | AudioInputStatus | AudioClipStatus | VoiceStatus
 
 export const AudioStatus: Command.Factory<{ readonly handle: number }, Outcome<AnyAudioStatus>> = Command.make(
   "RuneContent.audioStatus",
@@ -711,3 +771,78 @@ export const CloseAudio: Command.Factory<{ readonly handle: number }, Found> = C
 
 /** Stops a stream and lets its device go. */
 export const closeAudio = <Msg>(handle: number, f: (result: Found) => Msg) => Command.map(CloseAudio.make({ handle }), f)
+
+export interface VoiceOptions {
+  /** 48000 Hz by default. */
+  readonly sampleRate?: number | undefined
+  /** 1 by default. */
+  readonly channels?: number | undefined
+  /** On by default: the microphone doesn't hear what the speaker plays. */
+  readonly echoCancellation?: boolean | undefined
+  /** Starts with the microphone sending silence. */
+  readonly muted?: boolean | undefined
+  /** Milliseconds each way keeps (500 ms of microphone and 2 s of speaker by default). */
+  readonly bufferMs?: number | undefined
+  /** A session on stand-in devices that hear and play nothing: for tests, and other platforms. */
+  readonly silent?: boolean | undefined
+}
+
+export type VoiceEvent =
+  | "started"
+  | "stopped"
+  | "deviceChanged"
+  | "interrupted"
+  | "interruptionEnded"
+  | "mediaServerReset"
+  | "failed"
+  | "unknown"
+
+export interface VoiceStatus {
+  readonly state: "stopped" | "starting" | "running" | "rebuilding" | "interrupted" | "failed" | "unknown"
+  readonly error?: string | undefined
+  readonly muted: boolean
+  readonly echoCancellation: boolean
+  /** Microphone samples waiting to be read, and dropped because nothing read them in time. */
+  readonly available: number
+  readonly dropped: number
+  /** Speaker frames queued and not yet played, and frames played so far. */
+  readonly queued: number
+  readonly played: number
+  /** Bytes the next push can take. */
+  readonly free: number
+  /** What happened since the last status. */
+  readonly events: ReadonlyArray<VoiceEvent>
+}
+
+export const OpenVoice: Command.Factory<{ readonly options: unknown }, Outcome<AudioStream>> = Command.make(
+  "RuneContent.openVoice",
+  { args: { options: Schema.Unknown } },
+  ({ options }) => call<AudioStream>("voiceOpen", undefined, options as object)
+)
+
+/**
+ * Opens echo-cancelled two-way audio, for calls and voice assistants, and starts it: `pushAudio`
+ * queues `f32` samples on its speaker, `readAudio` takes what the microphone heard without the
+ * speaker's sound, `controlVoice` starts, stops or mutes it, `closeAudio` ends it. macOS and iOS;
+ * elsewhere it fails unless `silent`.
+ */
+export const openVoice = <Msg>(options: VoiceOptions, f: (stream: Outcome<AudioStream>) => Msg) =>
+  Command.map(OpenVoice.make({ options }), f)
+
+export interface VoiceControl {
+  /** `clear` drops what the speaker still had queued, when the person talks over it. */
+  readonly action?: "start" | "stop" | "clear" | undefined
+  readonly muted?: boolean | undefined
+  readonly echoCancellation?: boolean | undefined
+}
+
+export const ControlVoice: Command.Factory<{ readonly handle: number; readonly control: unknown }, Outcome<VoiceStatus>> =
+  Command.make(
+    "RuneContent.controlVoice",
+    { args: { handle: Schema.Number, control: Schema.Unknown } },
+    ({ control, handle }) => call<VoiceStatus>("audioControl", undefined, { ...(control as object), handle })
+  )
+
+/** Starts, stops or mutes a voice session, or drops its queued speech; answers the status after. */
+export const controlVoice = <Msg>(handle: number, control: VoiceControl, f: (status: Outcome<VoiceStatus>) => Msg) =>
+  Command.map(ControlVoice.make({ handle, control }), f)
