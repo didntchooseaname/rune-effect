@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUNE_ALLOW_NO_GPU: "1"
+  RUST_BACKTRACE: "1"
 
 jobs:
   desktop:
