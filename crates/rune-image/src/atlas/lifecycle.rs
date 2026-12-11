@@ -1,0 +1,375 @@
+//! [`ImageAtlas`] frame lifecycle: end-of-frame and at-rest eviction, the periodic soft trim,
+//! animation-start bookkeeping and the slot/byte/page bounds.
+
+use std::collections::HashSet;
+
+use super::{
+    IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS, IMAGE_PAGE_START_ROWS,
+    ImageAtlas, ImagePage, PAGE0_UNSHOWN_GRACE_FRAMES, RelocatedSlot,
+};
+
+impl ImageAtlas {
+    /// Forgets dropped images everywhere, unshown slots on shelf page 0 past
+    /// `PAGE0_UNSHOWN_GRACE_FRAMES`, images on untouched pages above page 0, and oldest
+    /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
+    /// freeing their shelf spans and emptying pages left with zero slots.
+    pub fn end_frame(&mut self) {
+        let frame = self.frame;
+        self.frame = self.frame.saturating_add(1);
+        if !self.deferred_prev_frame.is_empty() {
+            for (page, x, y, w) in self.deferred_prev_frame.drain(..) {
+                if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
+            }
+        }
+        let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
+        let Self { pages, slots, .. } = self;
+        slots.retain(pages, |_, s, pages| {
+            let keep = s.touched
+                || (s.live.strong_count() > 0
+                    && if s.page == 0 {
+                        first_kept && frame.saturating_sub(s.last_frame) < PAGE0_UNSHOWN_GRACE_FRAMES
+                    } else {
+                        pages[s.page].touched
+                    });
+            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
+            keep
+        });
+        self.enforce_bounds();
+        self.retain_starts();
+        for slot in self.slots.values_mut() {
+            slot.shown = std::mem::take(&mut slot.touched);
+        }
+        let deferred = self.deferred_pages();
+        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            page.shown = std::mem::take(&mut page.touched);
+            if page.live_slots == 0 && !held(i) {
+                page.empty();
+            }
+        }
+        let keep = self.pages.iter().enumerate()
+            .rposition(|(i, page)| page.live_slots > 0 || held(i))
+            .map_or(0, |i| i + 1);
+        self.pages.truncate(keep);
+        if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
+            && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
+        {
+            for slot in self.slots.values_mut() {
+                if slot.page >= IMAGE_ATLAS_MAX_PAGES { slot.relocate = true; }
+            }
+        }
+        std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
+        self.sync_gauge();
+        #[cfg(test)]
+        self.slots.check_live_slots(&self.pages);
+    }
+
+    /// A window at rest (`window::rest`): forgets the images no element showed in the last
+    /// frame (or whose handles were dropped), the first page's included, compacts sparse shelf
+    /// pages when doing so reduces their power-of-two row height, shrinks shelf pages to their
+    /// remaining rows, and frees the CPU copy of every page left empty.
+    pub fn rest(&mut self) {
+        self.rest_with_moves();
+    }
+
+    /// Like [`Self::rest`], also returning every live slot relocated by at-rest shelf compaction so
+    /// callers can remap already-built image instances in place before the next `build()`.
+    #[doc(hidden)]
+    pub fn rest_with_moves(&mut self) -> Vec<RelocatedSlot> {
+        for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
+            if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
+        }
+        let Self { pages, slots, .. } = self;
+        slots.retain(pages, |_, s, pages| {
+            let keep = s.shown && s.live.strong_count() > 0;
+            if !keep { pages[s.page].free_rect(s.x, s.y, s.w); }
+            keep
+        });
+        self.retain_starts();
+        let moved = self.compact_shelf_pages_at_rest();
+        if !moved.is_empty() {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
+        for page in &mut self.pages {
+            if page.live_slots == 0 {
+                page.empty();
+            } else {
+                page.shrink_to_fit_rows();
+            }
+        }
+        let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
+        self.pages.truncate(keep);
+        self.shrink_sparse_tables();
+        self.sync_gauge();
+        #[cfg(test)]
+        self.slots.check_live_slots(&self.pages);
+        moved
+    }
+
+    /// Compacts shelf pages at rest when moving live slots above empty or fragmented shelves allows
+    /// shrinking to a strictly smaller power-of-two height. Prefers vertical band compaction when
+    /// it already achieves the minimum power-of-two height (leaving untouched upper bands in
+    /// place), and falls back to deterministic height-sorted shelf repacking when coalescing
+    /// fragmented bands achieves a smaller height.
+    fn compact_shelf_pages_at_rest(&mut self) -> Vec<RelocatedSlot> {
+        let mut candidates = Vec::new();
+        for (i, page) in self.pages.iter().enumerate() {
+            if page.is_shelf() && page.live_slots > 0 && page.height > IMAGE_PAGE_START_ROWS {
+                let cur_target = page.target_rows();
+                if cur_target > IMAGE_PAGE_START_ROWS {
+                    candidates.push((i, cur_target));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut stats: Vec<(u64, u32)> = vec![(0, 0); self.pages.len()];
+        let mut is_cand = vec![false; self.pages.len()];
+        for &(i, _) in &candidates {
+            is_cand[i] = true;
+        }
+        for slot in self.slots.values() {
+            if is_cand.get(slot.page).copied().unwrap_or(false) {
+                let (area, max_h) = &mut stats[slot.page];
+                *area = area.saturating_add(slot.area());
+                *max_h = (*max_h).max(slot.h);
+            }
+        }
+
+        let mut moved = Vec::new();
+        for (page_idx, cur_target) in candidates {
+            let page_w = self.pages[page_idx].width;
+            if page_w == 0 {
+                continue;
+            }
+            let (live_area, max_h) = stats[page_idx];
+            if max_h == 0 || live_area == 0 {
+                continue;
+            }
+            let band_target = ImagePage::rounded_rows(self.pages[page_idx].shelves.live_rows());
+            let min_rows = max_h.max(live_area.div_ceil(u64::from(page_w)) as u32);
+            let min_target = ImagePage::rounded_rows(min_rows);
+
+            if min_target < band_target
+                && min_target < cur_target
+                && self.try_repack_shelf_page(page_idx, band_target.min(cur_target), &mut moved)
+            {
+                continue;
+            }
+            if band_target < cur_target {
+                self.compact_shelf_page_bands(page_idx, &mut moved);
+            }
+        }
+        moved
+    }
+
+    fn compact_shelf_page_bands(&mut self, page_idx: usize, moved: &mut Vec<RelocatedSlot>) {
+        let shifts = self.pages[page_idx].shelves.compact_bands();
+        if shifts.is_empty() {
+            return;
+        }
+        self.pages[page_idx].shift_cpu_bands(&shifts);
+        self.pages[page_idx].shift_pending_bands(&shifts);
+        for slot in self.slots.values_mut() {
+            if slot.page == page_idx
+                && let Ok(idx) = shifts.binary_search_by_key(&slot.y, |&(old_y, _, _)| old_y)
+            {
+                let old = [slot.x, slot.y, slot.w, slot.h];
+                let new_y = shifts[idx].1;
+                slot.y = new_y;
+                if page_idx < IMAGE_ATLAS_MAX_PAGES {
+                    slot.relocate = false;
+                }
+                moved.push(RelocatedSlot {
+                    page: page_idx,
+                    old,
+                    new: [slot.x, new_y, slot.w, slot.h],
+                });
+            }
+        }
+    }
+
+    fn try_repack_shelf_page(
+        &mut self,
+        page_idx: usize,
+        beat_target: u32,
+        moved: &mut Vec<RelocatedSlot>,
+    ) -> bool {
+        let mut page_slots: Vec<(crate::slots::SlotKey, [u32; 4])> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.page == page_idx)
+            .map(|(&k, s)| (k, [s.x, s.y, s.w, s.h]))
+            .collect();
+        if page_slots.is_empty() {
+            return false;
+        }
+        page_slots.sort_unstable_by_key(|&(key, [x, y, w, h])| {
+            (std::cmp::Reverse(h), std::cmp::Reverse(w), y, x, key)
+        });
+        let mut fresh = crate::shelf::Shelves::default();
+        let mut placed: Vec<(crate::slots::SlotKey, [u32; 4], [u32; 4])> =
+            Vec::with_capacity(page_slots.len());
+        for &(key, old @ [_, _, w, h]) in &page_slots {
+            let Some((nx, ny)) = fresh.alloc_shelf(w, h) else {
+                return false;
+            };
+            placed.push((key, old, [nx, ny, w, h]));
+        }
+        let new_target = ImagePage::rounded_rows(fresh.used_rows());
+        if new_target >= beat_target {
+            return false;
+        }
+        let placements: Vec<([u32; 4], [u32; 4])> =
+            placed.iter().map(|&(_, old, new)| (old, new)).collect();
+        let page = &mut self.pages[page_idx];
+        page.repack_cpu_slots(new_target, &placements);
+        page.remap_pending(&placements);
+        page.shelves = fresh;
+        for (key, old, new) in placed {
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.x = new[0];
+                slot.y = new[1];
+                if page_idx < IMAGE_ATLAS_MAX_PAGES {
+                    slot.relocate = false;
+                }
+            }
+            if old != new {
+                moved.push(RelocatedSlot { page: page_idx, old, new });
+            }
+        }
+        true
+    }
+
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): evicts
+    /// unshown slots, empties pages left with zero live slots and no deferred rects, shrinks
+    /// shelf pages immediately when `>= 4×` oversized or after 2 consecutive sparse trims when
+    /// `>= 2×` oversized, flags sparse high-`y` slots on shelf pages (`>= 128` rows) for
+    /// next-frame downward relocation, forgets orphaned animation starts without calling
+    /// `StreamMotion::trim` on shared decoders, and shrinks sparse table capacities.
+    ///
+    /// Unlike [`Self::rest`], keeps currently `shown` slots intact (even if a transient `Pixels`
+    /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
+    /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
+    pub fn trim_unused(&mut self) {
+        let mut unrecoverable: Vec<bool> = Vec::new();
+        let Self { pages, slots, .. } = self;
+        slots.retain(pages, |_, s, pages| {
+            let keep = s.shown || s.touched;
+            if !keep {
+                pages[s.page].free_rect(s.x, s.y, s.w);
+            } else if s.live.strong_count() == 0 {
+                if unrecoverable.is_empty() {
+                    unrecoverable.resize(pages.len(), false);
+                }
+                if let Some(flag) = unrecoverable.get_mut(s.page) {
+                    *flag = true;
+                }
+            }
+            keep
+        });
+        if !self.starts.is_empty() {
+            let starts = &self.starts;
+            let held: HashSet<u64> = self.slots.iter()
+                .map(|(&(id, _), _)| id)
+                .filter(|id| starts.contains_key(id))
+                .collect();
+            self.starts.retain(|id, _| held.contains(id));
+        }
+        let deferred = self.all_deferred_pages();
+        let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
+        let has_dropped_owner = |i: usize| unrecoverable.get(i).copied().unwrap_or(false);
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            if page.live_slots == 0 && !held(i) {
+                page.empty();
+            } else if !held(i) && !(page.data().is_empty() && (has_dropped_owner(i) || page.has_pending_patch())) {
+                page.shrink_if_oversized();
+            }
+        }
+        let keep = self.pages.iter().enumerate()
+            .rposition(|(i, page)| page.live_slots > 0 || held(i))
+            .map_or(0, |i| i + 1);
+        self.pages.truncate(keep);
+        self.flag_sparse_high_slots(&deferred);
+        self.shrink_sparse_tables();
+        self.sync_gauge();
+        #[cfg(test)]
+        self.slots.check_live_slots(&self.pages);
+    }
+
+    /// Per page, whether either deferred-free list still references a rect on it.
+    fn all_deferred_pages(&self) -> Vec<bool> {
+        if self.deferred_this_frame.is_empty() && self.deferred_prev_frame.is_empty() {
+            return Vec::new();
+        }
+        let mut deferred = vec![false; self.pages.len()];
+        for &(p, ..) in self.deferred_this_frame.iter().chain(&self.deferred_prev_frame) {
+            if let Some(d) = deferred.get_mut(p) { *d = true; }
+        }
+        deferred
+    }
+
+    /// Forgets the animation start (trimming its stream) of every image left without a slot.
+    fn retain_starts(&mut self) {
+        if self.starts.is_empty() { return; }
+        let starts = &self.starts;
+        let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let live_streams: HashSet<u64> = self.starts.iter()
+            .filter(|(id, _)| held.contains(id))
+            .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
+            .collect();
+        self.starts.retain(|id, track| {
+            let keep = held.contains(id);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let shared = track.stream.as_ref().is_some_and(|(sid, _)| live_streams.contains(sid));
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let shared = false;
+            if !keep && !shared { track.trim(); }
+            keep
+        });
+    }
+
+    /// Per page, whether a rect replaced mid-frame still holds it until the frame finishes drawing.
+    /// Empty, without allocating, when no rect was replaced (every frame that resizes nothing).
+    fn deferred_pages(&self) -> Vec<bool> {
+        if self.deferred_this_frame.is_empty() { return Vec::new(); }
+        let mut deferred = vec![false; self.pages.len()];
+        for &(p, ..) in &self.deferred_this_frame {
+            if let Some(d) = deferred.get_mut(p) { *d = true; }
+        }
+        deferred
+    }
+
+    fn enforce_bounds(&mut self) {
+        // Emptying a page is the only change here to the page bytes and active count, so both
+        // are tracked as slots go instead of summed over every page per eviction.
+        let (mut bytes, mut active) = (self.total_bytes(), self.active_pages());
+        let over = |slots: usize, bytes: usize, active: usize| {
+            slots > IMAGE_ATLAS_MAX_SLOTS || bytes > IMAGE_ATLAS_MAX_BYTES || active > IMAGE_ATLAS_MAX_PAGES
+        };
+        if !over(self.slots.len(), bytes, active) { return; }
+        let mut evictable: Vec<((u64, usize), u64)> = self.slots.iter()
+            .filter(|(_, s)| !s.touched)
+            .map(|(&k, s)| (k, s.last_frame))
+            .collect();
+        evictable.sort_unstable_by_key(|&(k, last)| (last, k));
+        let deferred = self.deferred_pages();
+        for (key, _) in evictable {
+            if !over(self.slots.len(), bytes, active) { break; }
+            if let Some(s) = self.slots.remove(&mut self.pages, &key) {
+                let page = &mut self.pages[s.page];
+                page.free_rect(s.x, s.y, s.w);
+                if !deferred.get(s.page).copied().unwrap_or(false) && page.live_slots == 0 {
+                    bytes -= page.pixel_bytes();
+                    active -= usize::from(page.is_active());
+                    page.empty();
+                }
+            }
+        }
+        if self.total_bytes() > IMAGE_ATLAS_MAX_BYTES {
+            for page in &mut self.pages { page.shrink_to_fit_rows(); }
+        }
+    }
+}

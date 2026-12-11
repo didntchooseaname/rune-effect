@@ -11,7 +11,7 @@ foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-imag
   `hello`, `kit-gallery`, `overlay`, `video-tiles`, `live-values`, `shapes`, `web-hello`).
 - **Companion docs:** [`rune-kit`](../rune-kit/README.md) (themable components),
   [`rune-cli`](../rune-cli/README.md) (`rune new`, `rune dev`, `rune check`),
-  [`WEB.md`](../../WEB.md), and [`ANDROID.md`](../../ANDROID.md).
+  [`REACT.md`](../../REACT.md) (migrating from React), [`WEB.md`](../../WEB.md), and [`ANDROID.md`](../../ANDROID.md).
 
 ![dark](../../demo/settings-dark.png)
 
@@ -31,15 +31,12 @@ sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "<rev>" }
 ```
 
-Patch `winit` and `sctk-adwaita` together (Rune's `winit` calls
-`AdwaitaFrame::content_corner_radius`), and patch `accesskit_atspi_common` and `accesskit_unix`
-together on Linux so AT-SPI advertises and serves `TableCell`.
+Patch `winit` and `sctk-adwaita` together: Rune's `winit` calls
+`AdwaitaFrame::content_corner_radius`. Rune's other forks — the AccessKit adapters
+(`rune-accesskit-*`) and `tiny-skia-path` — are path dependencies inside the Rune checkout, so no
+patch entry is needed for them (an old workspace listing `accesskit_*` must remove those entries when bumping, or Cargo will fail to match the renamed packages).
 
 ### From a mirror or without network
 
@@ -102,7 +99,7 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
   `row()`, `col()`, `el()`, and `text()`. Explicit `.key(..)` strings preserve retained identity
   across commits; scope app keys (or use `"parent/child"` paths) so they don't collide with
   component internals.
-- **Queued handlers:** `.on_press(|s: &mut S| ..)`, `.on_press_tx(|s, tx| ..)`, and
+- **Queued handlers:** `.on_press(|s: &mut S| ..)`, `.on_press(|s: &mut S, tx: &mut Tx| ..)`, and
   `.on_drag(|s, drag, tx| ..)` queue mutations between frames with `&mut S`, then re-run `view`
   and retarget spring tracks. Pointer hover and press states retarget tracks directly without
   re-running `view`.
@@ -121,18 +118,20 @@ libraries are linked (clipboard then uses `wl-clipboard-rs` over Wayland data-co
 
 ### Derived data and reactive regions
 
-Keep a `Derived<T>` on the window state to cache a pure computation. It owns one `Rc<T>`
-and records the same `Tracked` reads as `region`. A hit checks those versions and returns
-the same `Rc`, without calling the closure; its dependencies still reach enclosing regions
-and other derived computations. The cache also works in polls and event handlers.
+Keep a `Selector<T>` on the window state to cache a pure computation (either `Selector::new()`
+for ad-hoc call-site closures with optional keys, or `Selector::computed(...)` for owned
+pull-validated selectors with early cutoff). It owns one `Rc<T>` and records the same `Tracked`
+reads as `region`. A hit checks those versions and returns the same `Rc`, without calling the
+closure; its output revision reaches enclosing regions and outer selectors. The cache also
+works in polls and event handlers.
 
 ```rust
-use rune::{Cx, Derived, El, Tracked, region, text};
+use rune::{Cx, El, Selector, Tracked, region, text};
 
 #[derive(Default)]
 struct State {
     names: Tracked<Vec<String>>,
-    joined: Derived<String>,
+    joined: Selector<String>,
 }
 
 fn view(s: &State, _: &mut Cx<State>) -> El {

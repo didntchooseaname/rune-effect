@@ -87,6 +87,7 @@ pub(crate) struct ElCold {
     pub(crate) live: Vec<crate::live::Bound>,
     pub(crate) above: Option<Anchor>,
     pub(crate) above_boundary: Option<String>,
+    pub(crate) portal: Option<Box<crate::el::ElPortalCold>>,
     pub(crate) span_y_of: Option<Rc<str>>,
     pub(crate) motion: Option<Spring>,
     pub(crate) frame_motion: Option<Box<Anim>>,
@@ -104,6 +105,7 @@ pub(crate) struct ElCold {
     pub(crate) window_resize: Option<crate::ResizeEdge>,
     pub(crate) transition: Option<Box<Transition>>,
     pub(crate) transition_motion: Option<Box<(Anim, Anim)>>,
+    pub(crate) transition_opacity_motion: Option<Box<(Anim, Anim)>>,
     /// `El::enter_in_instant`: play this element's entrance transition in a `Tx::instant` commit.
     pub(crate) enter_in_instant: bool,
     pub(crate) matched: Option<Rc<str>>,
@@ -113,6 +115,11 @@ pub(crate) struct ElCold {
     /// `El::wheel_scrolls`: the viewport a wheel over this element scrolls, in place of what it
     /// starts on.
     pub(crate) wheel_scrolls: Option<Box<str>>,
+    /// `El::stick_bottom_stop_at`: `(target_key, top_offset)` guard that detaches `stick_bottom`
+    /// before clamping to the bottom pushes `target_key` above `viewport.top + top_offset`.
+    pub(crate) stick_bottom_stop: Option<(Rc<str>, f32)>,
+    /// Cold CSS Scroll Snap viewport and/or child configuration (`El::scroll_snap_*`, `scroll_padding*`).
+    pub(crate) scroll_snap: Option<Box<crate::el::ScrollSnapSpec>>,
     /// `El::bind_path`: runs during flattening once this element's full tree path is known.
     #[allow(clippy::type_complexity)]
     pub(crate) on_path: Option<Rc<dyn Fn(&str, &mut crate::el::PathBind)>>,
@@ -148,8 +155,16 @@ pub(crate) struct ElCold {
     pub(crate) virtual_sticky_headers: Option<Rc<[usize]>>,
     /// [`El::virtual_items`](crate::El::virtual_items): app-windowed keyed item source.
     pub(crate) virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
+    /// [`El::retained`](crate::El::retained): opt-in keyed retained reactive boundary.
+    pub(crate) retained: Option<Rc<crate::memo::retained::RetainedSpec>>,
+    /// [`El::retained_layer`](crate::El::retained_layer): opt-in independently presented 2D layer.
+    pub(crate) retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
+    /// Memo attachment preserved when `cold_mut()` materializes `ElCold` on a memo placeholder.
+    pub(crate) memo: Option<crate::memo::BuiltRc>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
-    pub(crate) expanded_memo: Option<Rc<crate::memo::Built>>,
+    pub(crate) expanded_memo: Option<crate::memo::BuiltRc>,
+    /// Preserved public `memo` / `region` `(path, version)` identity when `El::expand_memo` runs.
+    pub(crate) memo_identity: Option<(Rc<str>, u64)>,
     /// Per-list flattened-slice reuse tag for a `virtual_rows` list inside a kept `region`.
     pub(crate) virtual_flat: VirtualFlat,
     pub(crate) glide: Option<crate::growth::FoldGlide>,
@@ -173,6 +188,7 @@ pub(crate) struct ElCold {
     /// `El::help_open`: the tooltip shows whatever the pointer does.
     pub(crate) help_open: bool,
     pub(crate) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
+    pub(crate) native_view: Option<crate::NativeView>,
     /// `El::aspect_fit`'s width over height; 0 when unset.
     pub(crate) aspect_fit: f32,
     /// Outside disc: logical ascent, descent and line height; resolved with this commit's scale.
@@ -188,6 +204,10 @@ pub(crate) struct ElCold {
     /// trailing spaces or tabs on Windows, `Some(true)` restores the platform rule under an
     /// ancestor's `false`; `None` inherits.
     pub(crate) trailing_space_on_double_click: Option<bool>,
+    /// `El::freeze_while_selected`: `Some(true)` pins selectable read-only text in this subtree
+    /// to a snapshot while armed, dragging, or holding a non-empty selection; `Some(false)` opts
+    /// a descendant back out; `None` inherits.
+    pub(crate) freeze_while_selected: Option<bool>,
     #[cfg(debug_assertions)]
     pub(crate) scroll_source: Option<&'static std::panic::Location<'static>>,
     #[cfg(debug_assertions)]
@@ -211,6 +231,7 @@ impl Empty for ElCold {
         live: Vec::new(),
         above: None,
         above_boundary: None,
+        portal: None,
         span_y_of: None,
         motion: None,
         frame_motion: None,
@@ -223,12 +244,15 @@ impl Empty for ElCold {
         window_resize: None,
         transition: None,
         transition_motion: None,
+        transition_opacity_motion: None,
         enter_in_instant: false,
         matched: None,
         matched_motion: None,
         scroll: None,
         scroll_axes: ScrollAxes::Y,
         wheel_scrolls: None,
+        stick_bottom_stop: None,
+        scroll_snap: None,
         on_path: None,
         sticky: None,
         scroll_edges: ScrollEdges { fade: 0.0, fade_style: crate::el::FadeStyle::SMOOTH, margin: 0.0, anchor: false, no_anchor: false, resize_proportion: false, x_wheel: false, drag_auto_scroll: None },
@@ -248,7 +272,11 @@ impl Empty for ElCold {
         virtual_row_set_pos: None,
         virtual_sticky_headers: None,
         virtual_items: None,
+        retained: None,
+        retained_layer: None,
+        memo: None,
         expanded_memo: None,
+        memo_identity: None,
         virtual_flat: VirtualFlat::None,
         glide: None,
         input: None,
@@ -263,12 +291,14 @@ impl Empty for ElCold {
         help_anchor: None,
         help_open: false,
         material: None,
+        native_view: None,
         aspect_fit: 0.0,
         list_disc: None,
         a11y: A11y::EMPTY,
         data: Vec::new(),
         selection_enabled: None,
         trailing_space_on_double_click: None,
+        freeze_while_selected: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
         #[cfg(debug_assertions)]
@@ -280,17 +310,203 @@ impl Empty for ElCold {
     };
 }
 
-/// An element's optional sibling key (`El::key`), carrying its caller source location in debug
-/// builds within the same three-word inline footprint (`24` bytes on 64-bit, `12` bytes on 32-bit)
-/// so `size_of::<El>() == 192` in both debug and release without allocating `ElCold`.
+/// Backing storage behind [`ElColdSlot`], unifying `Cold<ElCold>` and `Option<Rc<Built>>` into
+/// one 8-byte slot on [`El`](crate::El) with a single `Rc` allocation for both cold elements and
+/// cached `memo` / `region` / `cached` placeholders (attaching via one `Rc::clone` with zero heap
+/// allocations on steady memo hits).
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum ElColdSlotInner {
+    Cold(ElCold),
+    Memo(crate::memo::Built),
+}
+
+#[inline]
+fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
+    if Rc::get_mut(rc).is_none() {
+        let ElColdSlotInner::Cold(c) = rc.as_ref() else {
+            unreachable!("make_cold_mut called on Memo");
+        };
+        *rc = Rc::new(ElColdSlotInner::Cold(c.clone()));
+    }
+    match Rc::get_mut(rc) {
+        Some(ElColdSlotInner::Cold(c)) => c,
+        _ => unreachable!("make_cold_mut called on Memo"),
+    }
+}
+
+/// 8-byte cold + memo slot on [`El`](crate::El).
+#[derive(Clone, Default)]
+pub(crate) struct ElColdSlot(pub(crate) Option<Rc<ElColdSlotInner>>);
+
+impl ElColdSlot {
+    pub(crate) const NONE: Self = Self(None);
+
+    #[inline(always)]
+    pub(crate) fn get_cold_only(&self) -> Option<&ElCold> {
+        match self.0.as_deref()? {
+            ElColdSlotInner::Cold(c) => Some(c),
+            ElColdSlotInner::Memo(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&ElCold> {
+        match self.0.as_deref()? {
+            ElColdSlotInner::Cold(c) => Some(c),
+            ElColdSlotInner::Memo(b) => {
+                debug_assert!(
+                    !matches!(b.root.cold.0.as_deref(), Some(ElColdSlotInner::Memo(_))),
+                    "Built::root.cold must never hold a nested Memo slot"
+                );
+                b.root.cold.get_cold_only()
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.get().is_none()
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_ref(&self) -> Option<&crate::memo::Built> {
+        match self.0.as_deref()? {
+            ElColdSlotInner::Memo(b) => Some(b),
+            ElColdSlotInner::Cold(c) => c.memo.as_deref(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_memo(&self) -> bool {
+        self.memo_ref().is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_clone(&self) -> Option<crate::memo::BuiltRc> {
+        let rc = self.0.as_ref()?;
+        match rc.as_ref() {
+            ElColdSlotInner::Memo(_) => Some(crate::memo::BuiltRc::from_inner(Rc::clone(rc))),
+            ElColdSlotInner::Cold(c) => c.memo.clone(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_memo(&mut self, built: crate::memo::BuiltRc) {
+        if Self::cold_ptr_eq(self, &built.root.cold) {
+            self.0 = Some(built.0);
+        } else {
+            self.get_mut().memo = Some(built);
+        }
+    }
+
+    pub(crate) fn take_memo(&mut self) -> Option<crate::memo::BuiltRc> {
+        let is_memo = match self.0.as_deref()? {
+            ElColdSlotInner::Memo(_) => true,
+            ElColdSlotInner::Cold(c) => {
+                if c.memo.is_none() {
+                    return None;
+                }
+                false
+            }
+        };
+        if is_memo {
+            let rc = self.0.take()?;
+            let built = crate::memo::BuiltRc::from_inner(rc);
+            self.0 = built.root.cold.0.clone();
+            Some(built)
+        } else {
+            make_cold_mut(self.0.as_mut()?).memo.take()
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut ElCold {
+        if matches!(self.0.as_deref(), Some(ElColdSlotInner::Memo(_))) {
+            let Some(rc) = self.0.take() else {
+                unreachable!()
+            };
+            let built = crate::memo::BuiltRc::from_inner(rc);
+            let mut cold = built
+                .root
+                .cold
+                .get_cold_only()
+                .cloned()
+                .unwrap_or_else(|| ElCold::EMPTY.clone());
+            cold.memo = Some(built);
+            self.0 = Some(Rc::new(ElColdSlotInner::Cold(cold)));
+        }
+        let rc = self
+            .0
+            .get_or_insert_with(|| Rc::new(ElColdSlotInner::Cold(ElCold::EMPTY.clone())));
+        make_cold_mut(rc)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut_if_some(&mut self) -> Option<&mut ElCold> {
+        self.get()?;
+        Some(self.get_mut())
+    }
+
+    pub(crate) fn into_owned(self) -> ElCold {
+        match self.0 {
+            None => ElCold::EMPTY.clone(),
+            Some(rc) => match Rc::try_unwrap(rc) {
+                Ok(ElColdSlotInner::Cold(c)) => c,
+                Ok(ElColdSlotInner::Memo(b)) => b
+                    .root
+                    .cold
+                    .get_cold_only()
+                    .cloned()
+                    .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                Err(shared) => match shared.as_ref() {
+                    ElColdSlotInner::Cold(c) => c.clone(),
+                    ElColdSlotInner::Memo(b) => b
+                        .root
+                        .cold
+                        .get_cold_only()
+                        .cloned()
+                        .unwrap_or_else(|| ElCold::EMPTY.clone()),
+                },
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cold_ptr_eq(a: &Self, b: &Self) -> bool {
+        match (a.get(), b.get()) {
+            (None, None) => true,
+            (Some(x), Some(y)) => std::ptr::eq(x, y),
+            _ => false,
+        }
+    }
+}
+
+impl std::ops::Deref for ElColdSlot {
+    type Target = ElCold;
+    #[inline(always)]
+    fn deref(&self) -> &ElCold {
+        self.get().unwrap_or(ElCold::EMPTY)
+    }
+}
+
+impl std::ops::DerefMut for ElColdSlot {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ElCold {
+        self.get_mut()
+    }
+}
+
+/// An element's optional sibling key (`El::key`), stored as `Option<Rc<str>>` so memo/region
+/// reuse and flatten move or clone keys in O(1) with zero heap allocations, carrying its caller
+/// source location in debug builds within the same three-word inline footprint (`24` bytes on
+/// 64-bit, `12` bytes on 32-bit) so `size_of::<El>() == 160` on 64-bit in both debug and release
+/// without allocating `ElCold`.
 #[derive(Clone)]
 pub(crate) struct ElKey {
-    #[cfg(not(debug_assertions))]
-    text: Option<String>,
-    #[cfg(debug_assertions)]
-    text: Option<Box<str>>,
+    text: Option<Rc<str>>,
     #[cfg(debug_assertions)]
     source: Option<&'static std::panic::Location<'static>>,
+    #[cfg(not(debug_assertions))]
+    _pad: usize,
 }
 
 const _: () = assert!(std::mem::size_of::<ElKey>() == std::mem::size_of::<Option<String>>());
@@ -300,6 +516,8 @@ impl ElKey {
         text: None,
         #[cfg(debug_assertions)]
         source: None,
+        #[cfg(not(debug_assertions))]
+        _pad: 0,
     };
 
     #[inline(always)]
@@ -307,40 +525,40 @@ impl ElKey {
         self.text.as_deref()
     }
 
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn rc(&self) -> Option<&Rc<str>> {
+        self.text.as_ref()
+    }
+
     #[inline]
     pub(crate) fn to_string_opt(&self) -> Option<String> {
-        #[cfg(not(debug_assertions))]
-        { self.text.clone() }
-        #[cfg(debug_assertions)]
-        { self.text.as_deref().map(str::to_owned) }
+        self.text.as_deref().map(str::to_owned)
     }
 
     #[inline]
-    pub(crate) fn into_string(self) -> Option<String> {
-        #[cfg(not(debug_assertions))]
-        { self.text }
-        #[cfg(debug_assertions)]
-        { self.text.map(String::from) }
+    pub(crate) fn into_rc(self) -> Option<Rc<str>> {
+        self.text
     }
 
-    /// Takes the key text while preserving any debug caller location on `self` (for `Built::new`).
     #[inline]
-    pub(crate) fn take_string(&mut self) -> Option<String> {
-        #[cfg(not(debug_assertions))]
-        { self.text.take() }
-        #[cfg(debug_assertions)]
-        { self.text.take().map(String::from) }
+    pub(crate) fn clone_rc(&self) -> Option<Rc<str>> {
+        self.text.clone()
     }
 
-    /// Sets the key text and, in debug builds, records the caller location.
+    /// Takes the shared key text while preserving any debug caller location on `self` (for `Built::new`).
+    #[inline]
+    pub(crate) fn take_rc(&mut self) -> Option<Rc<str>> {
+        self.text.take()
+    }
+
+    /// Sets the shared key text and, in debug builds, records the caller location.
     #[cfg_attr(debug_assertions, track_caller)]
     #[inline]
-    pub(crate) fn set(&mut self, key: String) {
-        #[cfg(not(debug_assertions))]
-        { self.text = Some(key); }
+    pub(crate) fn set_rc(&mut self, key: Rc<str>) {
+        self.text = Some(key);
         #[cfg(debug_assertions)]
         {
-            self.text = Some(key.into_boxed_str());
             self.source = Some(std::panic::Location::caller());
         }
     }
@@ -348,19 +566,13 @@ impl ElKey {
     /// Sets the key text without altering any recorded debug caller location.
     #[inline]
     pub(crate) fn set_text(&mut self, key: String) {
-        #[cfg(not(debug_assertions))]
-        { self.text = Some(key); }
-        #[cfg(debug_assertions)]
-        { self.text = Some(key.into_boxed_str()); }
+        self.text = Some(Rc::from(key));
     }
 
-    /// Replaces the optional key text without altering any recorded debug caller location.
+    /// Replaces the optional shared key text without altering any recorded debug caller location.
     #[inline]
-    pub(crate) fn replace_text(&mut self, key: Option<String>) {
-        #[cfg(not(debug_assertions))]
-        { self.text = key; }
-        #[cfg(debug_assertions)]
-        { self.text = key.map(String::into_boxed_str); }
+    pub(crate) fn replace_rc(&mut self, key: Option<Rc<str>>) {
+        self.text = key;
     }
 
     #[cfg(debug_assertions)]
@@ -480,8 +692,11 @@ impl RoleTag {
 
     /// The tag for `role`, or `None` when it isn't in the canonical role table.
     #[inline]
-    pub(crate) fn of(role: &str) -> Option<RoleTag> {
-        crate::a11y::roles::ROLES.iter().position(|r| r.name == role).map(|i| RoleTag(i as u8))
+    pub(crate) const fn of(role: &str) -> Option<RoleTag> {
+        match crate::a11y::roles::index(role) {
+            Some(i) => Some(RoleTag(i)),
+            None => None,
+        }
     }
 
     /// The role's name; `CUSTOM` has none of its own.

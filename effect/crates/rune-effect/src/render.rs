@@ -377,17 +377,17 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) 
     }
     // A pane or scrim: presses run as `press` does, but it stays what its role says and takes no focus.
     if has(Event::BackgroundPress) && !has(Event::Press) {
-        e = e.on_background_press_tx(move |s: &mut S, tx: &mut Tx| {
+        e = e.on_background_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, id, Event::BackgroundPress, Data::Nil, tx);
         });
     }
     if has(Event::Press) {
-        e = e.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        e = e.on_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, id, Event::Press, press_payload(tx), tx);
         });
     }
     if has(Event::DoublePress) {
-        e = e.on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+        e = e.on_double_press(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, id, Event::DoublePress, Data::Nil, tx);
         });
     }

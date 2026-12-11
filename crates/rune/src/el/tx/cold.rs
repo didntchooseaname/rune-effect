@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::el::{ClipboardFormatRead, ClipboardFormatsRead, ClipboardRead, CopyImageCallback, PickRead, PrimarySelectionRead};
 
-use super::{FocusAsk, FullScreenRequest, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
+use super::{FocusAsk, FullScreenRequest, GpuResourcesRead, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
 /// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
 #[derive(Clone)]
@@ -164,6 +164,11 @@ tx_cold_fields! {
             /// `Tx::grow_visible_tail_from`: (stack, row, panel).
             tail_rooms: Vec<(String, String, String)>,
             pick_reads: Vec<PickRead>,
+            /// `Tx::read_gpu_resources`: on-demand renderer GPU byte breakdown callbacks.
+            gpu_resource_reads: Vec<GpuResourcesRead>,
+            /// `Tx::prewarm_shader` / `Tx::prewarm_shaders`: custom element shaders to compile
+            /// asynchronously on the window's or overlay's GPU renderer.
+            prewarm_shaders: Vec<crate::ShaderSpec>,
             /// Batched post-layout highlight reads (`Tx::read_highlights_after_layout*`).
             highlight_reads: Vec<crate::runtime::HighlightReadRequest>,
             /// `Tx::capture_subtree`: isolated subtree pixel captures to run after the next painted frame.
@@ -175,8 +180,12 @@ tx_cold_fields! {
             primary_format_reads: Vec<(String, ClipboardFormatRead)>,
             frame_captures: Vec<crate::frame::capture::CaptureRequest>,
             after_presented: Vec<crate::frame::after_presented::AfterPresentedRequest>,
+            /// One-shot `Tx::on_anim_complete(token, f)` callbacks latched into `MotionState`.
+            anim_completions: Vec<crate::runtime::AnimCompleteRequest>,
             /// `Tx::invalidate_memos_by_prefix`.
             evict_memos: Vec<String>,
+            /// `Tx::invalidate_region` / `Tx::retained_only`, in call order.
+            retained_invalidations: Vec<crate::memo::retained::RegionToken>,
             popups: Vec<crate::popup_menu::Call>,
             file_dialogs: Vec<crate::file_dialog::Call>,
             shares: Vec<crate::share::Call>,
@@ -184,6 +193,8 @@ tx_cold_fields! {
             superseded_copy_images: Vec<CopyImageCallback>,
             /// `Tx::send_key`, in order.
             keys: Vec<crate::KeyEvent>,
+            /// `Tx::dispatch_action`, in order.
+            dispatch_actions: Vec<String>,
             playground: Vec<crate::playground::Request>,
             open_urls: Vec<crate::open_url::Link>,
             /// `Tx::haptic`, in order.
@@ -204,7 +215,6 @@ tx_cold_fields! {
         or {
             /// `Tx::unclipped_flights`.
             unclipped_flights: bool,
-            paste: bool,
             /// `Tx::request_urgent_frame`: arms one-shot urgent frame admission on macOS.
             urgent_frame: bool,
             /// User-initiated close request (macOS unhandled ⌘W / Window › Close, assistive activation of
@@ -213,12 +223,18 @@ tx_cold_fields! {
             user_close_request: bool,
             /// `Tx::toggle_maximized`.
             toggle_maximized: bool,
+            /// `Tx::drag_window`: start an interactive OS/compositor window move.
+            drag_window: bool,
             /// `Tx::add_font`: new font bytes were registered during this handler.
             fonts_added: bool,
             /// `Tx::cancel_pointer`.
             cancel_pointer: bool,
+            /// `Tx::cancel_pending_key_sequence`.
+            cancel_pending_key_sequence: bool,
             /// `Tx::recover_panic`: clears this window's panic-recovery fallback state.
             recover_panic: bool,
+            /// `Tx::release_damage_copy`: drops the retained full-window partial-damage texture.
+            release_damage_copy: bool,
             /// `Tx::register_remote_notifications`: calls `UIApplication.registerForRemoteNotifications` on iOS.
             register_remote_notifications: bool,
         }
@@ -248,6 +264,8 @@ tx_cold_fields! {
             window_backdrop: Option<crate::WindowBackdrop>,
             /// `Tx::set_window_transparent`: toggles native window transparency at runtime.
             window_transparent: Option<bool>,
+            /// `Tx::set_window_opacity`: target opacity clamped to `0.0..=1.0` (last call wins).
+            window_opacity: Option<f32>,
             resize_anchor: Option<crate::ResizeAnchor>,
             window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
             /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.
@@ -271,6 +289,12 @@ tx_cold_fields! {
             menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
+            /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
+            cursor_override: Option<Option<crate::Cursor>>,
+            /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.
+            keymap_op: Option<super::KeymapTxOp>,
+            /// `Tx::handoff_drag_out`: explicitly hand off the active in-app payload drag to an OS `drag_out` session.
+            handoff_drag_out: Option<crate::DragItem>,
         }
 
         custom {
@@ -295,6 +319,8 @@ tx_cold_fields! {
             /// `Tx::resolve_popup_menu`: `Some(Some(id))` picks an item, `Some(None)` dismisses.
             popup_menu_resolution: Option<Option<String>>,
             window_frame: Option<crate::window::frame::FrameRequest>,
+            /// Number of `Tx::request_paste` calls queued in this transaction (saturating).
+            paste: u8,
             clear_secret: bool,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
@@ -318,6 +344,9 @@ tx_cold_fields! {
             drop_desc_set: Option<Option<crate::el::DropDescription>>,
             /// `Tx::drag_repeat_after`.
             drag_repeat_after: Option<std::time::Duration>,
+            /// `Tx::forward_wheel_to` and `Tx::release_wheel_owner`: per-call routing override
+            /// consumed immediately after the `on_wheel` handler returns.
+            wheel_route: Option<crate::input::canvas_input::WheelRoute>,
             /// `Tx::link_rect`.
             link_rect: Option<[f32; 4]>,
             /// Window-local pointer coordinates during an active in-app payload drag, for [`Tx::active_app_drag`](super::Tx::active_app_drag).
@@ -329,6 +358,10 @@ tx_cold_fields! {
             /// `El::virtual_document_copy`) for `Tx::virtual_document_selection` and
             /// `Tx::text_selection`.
             virtual_selection: Option<Rc<crate::runtime::selectable::LazyVirtualSelection>>,
+            /// Active focus chain's keymap snapshot during handler execution.
+            keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
+            /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
+            retained_only: bool,
         }
     }
 
@@ -350,6 +383,7 @@ impl TxCold {
             popup_menu_opened,
             popup_menu_resolution,
             window_frame,
+            paste,
             clear_secret,
             copy,
             copy_image_callback,
@@ -385,6 +419,7 @@ impl TxCold {
         if let Some(request) = window_frame {
             self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
         }
+        self.paste = self.paste.saturating_add(paste);
         if clear_secret && self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
         self.clear_secret |= clear_secret;
         if copy.is_some() {

@@ -28,7 +28,7 @@
 //! grid eases in over [`SETTLE`], so a zoom ends with no pop. Nothing depends on where a box
 //! sits against the pivot: whether the layer moves is how far it moves points of the window,
 //! and how near its scale is to 1 is one value for the whole layer, how far the scale moves the
-//! layer's edges. Two layers that draw a point in the same place snap it alike, wherever each
+//! layer's edges or points of the window. Two layers that draw a point in the same place snap it alike, wherever each
 //! is anchored, except while a scale is within a pixel of 1, where each lands on the unscaled
 //! grid.
 //!
@@ -42,6 +42,10 @@
 use rune_motion::{NodeId, Presented, Rect};
 
 use crate::runtime::HashMap;
+
+mod edges;
+use edges::{resting, start};
+pub(in crate::runtime) use edges::{frames, hairline, line_width, offset_delta_px, offset_snap_rect, snap};
 
 /// How far each edge of a moving node is from where it comes to rest (device px), and that
 /// resting rect (points), which keys its glide.
@@ -236,42 +240,6 @@ impl RigidSnap {
     }
 }
 
-/// Paint-only whole-pixel snap delta (device px) for a single `El::offset` / `El::live_offset`
-/// axis `v` (points) at `scale`: `round(v * scale) - v * scale`, or `0.0` for zero/non-finite.
-#[inline]
-pub(in crate::runtime) fn offset_delta_px(v: f32, scale: f32) -> f32 {
-    if v == 0.0 || !v.is_finite() || scale <= 0.0 || !scale.is_finite() {
-        0.0
-    } else {
-        round(v * scale) - v * scale
-    }
-}
-
-/// Applies a paint-only offset snap delta `d_rest` (device px) to exact unquantized edges
-/// `exact_edges` (points) before 1/64 px quantization, keeping `(y_base + off) * s + d_rest`
-/// free of `snap_rect(y_base + off)`'s ±0.5/64 quantization wobble across fractional offsets.
-#[inline]
-pub(in crate::runtime) fn offset_snap_rect(
-    exact_edges: [f32; 4],
-    d_rest: [f32; 2],
-    local_size: [f32; 2],
-    scale: f32,
-) -> [f32; 4] {
-    let mut px = [
-        quantize_px(exact_edges[0] * scale + d_rest[0]),
-        quantize_px(exact_edges[1] * scale + d_rest[1]),
-        quantize_px(exact_edges[2] * scale + d_rest[0]),
-        quantize_px(exact_edges[3] * scale + d_rest[1]),
-    ];
-    for (axis, target) in local_size.into_iter().enumerate() {
-        let target_px = quantize_px(target * scale);
-        if ((px[axis + 2] - px[axis]) - target_px).abs() < 1.0 / 32.0 {
-            px[axis + 2] = px[axis] + target_px;
-        }
-    }
-    px
-}
-
 /// The glides of the nodes moving now and the scaled layers, owned by the runtime.
 #[derive(Default)]
 pub(in crate::runtime) struct Glides {
@@ -288,6 +256,8 @@ pub(in crate::runtime) struct Glides {
     size: [f32; 2],
     /// A layer's correction still has a visible way to go.
     easing: bool,
+    /// This paint is settling (`Tx::settle` / `settle_all`): scaled layers land without easing.
+    settled: bool,
 }
 
 /// Frames a glide outlives its node's last paint (a cached subtree, a removed node).
@@ -296,16 +266,19 @@ const KEEP: u32 = 120;
 /// Seconds a still scaled layer's correction to the grid takes to ease in.
 pub(in crate::runtime) const SETTLE: f64 = 0.1;
 
+/// A scaled layer's drawn rect (device px, less its rigid translation) and composed scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LayerPose { rect: [f32; 4], sc: f32 }
+
 /// A node with its own scale, which heads a scaled layer.
 #[derive(Clone, Copy)]
 struct Layer {
-    /// Its drawn rect (device px, less its rigid translation) last frame.
-    rect: [f32; 4],
+    pose: LayerPose,
     seen: u32,
     phase: LayerPhase,
-    /// Rests it has left, each its rect there and the weight its correction was drawn with
+    /// Rests it has left, each its pose there and the weight its correction was drawn with
     /// when the layer left it: the two heaviest, fading out.
-    outs: [([f32; 4], f32); 2],
+    outs: [(LayerPose, f32); 2],
 }
 
 /// Whether a scaled layer moves or holds, and since when.
@@ -322,9 +295,9 @@ enum LayerPhase {
 struct LayerSnap {
     /// Weight of the snap where the layer is now: 0 while it moves, easing to 1 once it holds.
     to: f32,
-    /// Weight of the snap to the unscaled grid: 1 while the scale moves the layer's edges by
-    /// no more than 1/16 px, fading out over the pixel before, so a scale settling at 1 lands
-    /// without a jump.
+    /// Weight of the snap to the unscaled grid: 1 while the scale moves the layer's edges and
+    /// points of the window by no more than 1/16 px, fading out over the pixel before, so a
+    /// scale settling at 1 lands without a jump.
     near: f32,
     /// The corrections drawn at rests the layer left, fading out: each maps a device px
     /// coordinate now to where it was at that rest (`x * a + b` per axis), with its weight.
@@ -344,15 +317,23 @@ fn far(a: [f32; 4], b: [f32; 4]) -> f32 {
     (0..4).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max)
 }
 
-/// The map `x * a + b` per axis that takes `from`'s edges to `to`'s.
-fn affine(from: [f32; 4], to: [f32; 4]) -> [f32; 4] {
+/// The map `x * a + b` per axis that takes `from`'s edges to `to`'s, falling back to
+/// `to.sc / from.sc` on degenerate (`|w| <= 1e-3`) axes so zero-size wrappers track scale moves.
+fn affine(from: LayerPose, to: LayerPose) -> [f32; 4] {
     let mut map = IDENTITY;
     for a in 0..2 {
-        let (w, to_w) = (from[a + 2] - from[a], to[a + 2] - to[a]);
-        let k = if w.abs() > 1e-3 { to_w / w } else { 1.0 };
-        (map[a * 2], map[a * 2 + 1]) = (k, to[a] - from[a] * k);
+        let (w, to_w) = (from.rect[a + 2] - from.rect[a], to.rect[a + 2] - to.rect[a]);
+        let k = if w.abs() > 1e-3 { to_w / w } else if from.sc > 1e-6 && to.sc.is_finite() { to.sc / from.sc } else { 1.0 };
+        (map[a * 2], map[a * 2 + 1]) = (k, (f64::from(to.rect[a]) - f64::from(from.rect[a]) * f64::from(k)) as f32);
     }
     map
+}
+
+/// The map `x * a + b` per axis from `unscaled` to `r` under uniform scale `sc`.
+fn scale_map(unscaled: [f32; 4], r: [f32; 4], sc: f32) -> [f32; 4] {
+    if !sc.is_finite() { return IDENTITY; }
+    let (k, mid) = (f64::from(sc), |e: [f32; 4], a: usize| 0.5 * (f64::from(e[a]) + f64::from(e[a + 2])));
+    [sc, (mid(r, 0) - mid(unscaled, 0) * k) as f32, sc, (mid(r, 1) - mid(unscaled, 1) * k) as f32]
 }
 
 /// How far `map` moves a point of a window `size` across at most (device px).
@@ -368,6 +349,7 @@ impl Glides {
         (self.t, self.size) = (t, size);
         self.now.clear();
         self.easing = false;
+        self.settled = false;
         let frame = self.frame;
         if !self.glides.is_empty() {
             self.glides.retain(|_, g| frame.wrapping_sub(g.seen) < KEEP);
@@ -387,6 +369,13 @@ impl Glides {
         crate::runtime::rest::shrink_vec(&mut self.now, 16);
     }
 
+    /// Marks this paint pass as settling (`Tx::settle` / `settle_all`) so scaled layers land
+    /// immediately at rest without scheduling an extra easing frame.
+    #[inline]
+    pub(in crate::runtime) fn set_settled(&mut self, settled: bool) {
+        self.settled = settled;
+    }
+
     /// Whether a scaled layer's correction is still easing in or out: the last paint asks for
     /// another frame.
     pub(in crate::runtime) fn easing(&self) -> bool {
@@ -403,32 +392,32 @@ impl Glides {
         layer.checked_sub(1).and_then(|i| self.now.get(i as usize)).map(|l| l.rigid[1])
     }
 
-    pub(in crate::runtime) fn layer(&mut self, id: NodeId, (r, unscaled): ([f32; 4], [f32; 4]), rigid: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
+    pub(in crate::runtime) fn layer(&mut self, id: NodeId, (r, unscaled, sc): ([f32; 4], [f32; 4], f32), rigid: [f32; 2], shift_int_y: i64, cached: bool) -> u32 {
         let shift_y = shift_int_y as f64;
-        let cur: [f32; 4] = [
-            r[0] - rigid[0],
-            (f64::from(r[1]) - f64::from(rigid[1]) - shift_y) as f32,
-            r[2] - rigid[0],
-            (f64::from(r[3]) - f64::from(rigid[1]) - shift_y) as f32,
-        ];
+        let cur = LayerPose { rect: [r[0] - rigid[0], (f64::from(r[1]) - f64::from(rigid[1]) - shift_y) as f32, r[2] - rigid[0], (f64::from(r[3]) - f64::from(rigid[1]) - shift_y) as f32], sc };
         let (t, frame, size) = (self.t, self.frame, self.size);
-        let l = self.layers.entry(id).or_insert(Layer { rect: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
+        let l = self.layers.entry(id).or_insert(Layer { pose: cur, seen: frame, phase: LayerPhase::Rest { since: f64::NEG_INFINITY }, outs: [(cur, 0.0); 2] });
         let eased = |since: f64| {
             let x = if cached { 1.0 } else { ((t - since) / SETTLE).clamp(0.0, 1.0) as f32 };
             x * x * (3.0 - 2.0 * x)
         };
         let to;
-        if reach(affine(l.rect, cur), size) > 1.0 / 256.0 {
+        if self.settled {
+            l.pose = cur;
+            l.phase = LayerPhase::Rest { since: f64::NEG_INFINITY };
+            l.outs = [(cur, 0.0); 2];
+            to = 1.0;
+        } else if reach(affine(l.pose, cur), size) > 1.0 / 256.0 || (l.pose.sc <= 1e-6) != (sc <= 1e-6) {
             if let LayerPhase::Rest { since } = l.phase {
                 // It drew `f` of this rest's correction, and `1 - f` of what the rests before it
                 // still drew.
                 let f = eased(since);
                 let [a, b] = l.outs.map(|(rest, w)| (rest, w * (1.0 - f)));
-                let mut outs = [(l.rect, f), a, b];
+                let mut outs = [(l.pose, f), a, b];
                 outs.sort_by(|x, y| y.1.total_cmp(&x.1));
                 l.outs = [outs[0], outs[1]];
             }
-            (l.rect, l.phase) = (cur, LayerPhase::Moving { last: t });
+            (l.pose, l.phase) = (cur, LayerPhase::Moving { last: t });
             to = 0.0;
         } else {
             let since = match l.phase {
@@ -443,8 +432,9 @@ impl Glides {
             }
         }
         l.seen = frame;
-        let outs = l.outs.map(|(rest, w)| if w > 0.0 { (affine(cur, rest), w * (1.0 - to)) } else { (IDENTITY, 0.0) });
-        let near = ((1.0 - far(r, unscaled)) / (1.0 - 1.0 / 16.0)).clamp(0.0, 1.0);
+        let outs = l.outs.map(|(rest, w)| if w > 0.0 && sc > 1e-6 { (affine(cur, rest), w * (1.0 - to)) } else { (IDENTITY, 0.0) });
+        let moved = far(r, unscaled).max(reach(scale_map(unscaled, r, sc), size));
+        let near = if size[0] <= 0.0 && size[1] <= 0.0 && (sc - 1.0).abs() > 1e-5 { 0.0 } else { ((1.0 - moved) / (1.0 - 1.0 / 16.0)).clamp(0.0, 1.0) };
         self.now.push(LayerSnap { to, near, outs, rigid, shift_y: shift_int_y as f32 });
         self.now.len() as u32
     }
@@ -640,192 +630,6 @@ pub(in crate::runtime) fn quantize_px(v: f32) -> f32 {
     if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
 }
 
-/// `r` (device px edges, `x0, y0, x1, y1`) snapped, and its resting edges. `motion` is how far
-/// each edge is from where it comes to rest and `rigid` the translation that snaps as a whole
-/// (both device px). On an axis where its rest is centred in `parent`'s, its gaps to the
-/// parent's resting rounding match. Each edge's correction toward its resting rounding passes
-/// through `ease(edge, correction)`.
-#[inline]
-pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], parent: Option<Rest>, mut ease: impl FnMut(usize, f32) -> f32) -> ([f32; 4], Rest) {
-    let mut out = r;
-    let mut rest = Rest { exact: [0.0; 4], at: [0.0; 4] };
-    // A scaled layer's edges and its scaled rigid translation each land a little off the 1/64 px
-    // grid, so their difference wobbles by up to 1/128 px frame to frame even while the content
-    // holds still against the scroll. Back on the grid it holds, and an edge resting on a half
-    // pixel rounds the same way every frame instead of flickering a pixel.
-    let grid = |v: f32| (v * 64.0).round() / 64.0;
-    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
-    for axis in 0..2 {
-        let (a, b) = (axis, axis + 2);
-        let (rest_a, rest_b) = (grid(r[a] - motion[a] - rigid[axis]), grid(r[b] - motion[b] - rigid[axis]));
-        (rest.exact[a], rest.exact[b]) = (rest_a, rest_b);
-        (rest.at[a], rest.at[b]) = (rest_a, rest_b);
-        if rest_b - rest_a < 0.5 {
-            continue;
-        }
-        let shift = round(rigid[axis]);
-        let (lo, hi) = parent.and_then(|p| resting(p, axis, (rest_a, rest_b))).unwrap_or_else(|| {
-            let lo = round(rest_a);
-            (lo, round(rest_b).max(lo + 1.0))
-        });
-        (rest.at[a], rest.at[b]) = (lo, hi);
-        for (k, rest, at) in [(a, rest_a, lo), (b, rest_b, hi)] {
-            // Built from the rounded edge, so a box at rest lands exactly on whole pixels.
-            let (c, eased) = (at - rest, ease(k, at - rest));
-            out[k] = if eased == c { at } else { rest + eased } + shift + motion[k];
-        }
-    }
-    (out, rest)
-}
-
-/// Scales a hairline box (`El::hairline`) by half on its thin axis around its midpoint, matching
-/// Chromium's `height: 1px; transform: scaleY(0.5)` (or vertical `scaleX(0.5)`): the 1 pt box
-/// snaps its origin `r[axis]` and pre-scale extent `round(extent).max(1.0)` to device pixels,
-/// then scales `[0, h]` by 0.5 around `0.5 * extent`:
-/// - At 1.0x (`extent = 1.0`, `h = 1.0`): `[lo, lo + 1.0]` at 0.50 alpha (exact 0.50 coverage in
-///   row `lo`; `KIND_RECT` evaluates `0.5 - sd`, which gives 0.75 on a 0.5 px thin rect).
-/// - At 1.5x (`extent = 1.5`, `h = 2.0`): `[lo + 0.375, lo + 1.375]` (0.625 in `lo`, 0.375 in `lo + 1`).
-/// - At 2.0x (`extent = 2.0`, `h = 2.0`): `[lo + 0.5, lo + 1.5]` (1.0 device px centred in 2 px).
-#[inline]
-pub(in crate::runtime) fn hairline(mut r: [f32; 4], exact: [f32; 4]) -> ([f32; 4], f32) {
-    let (ew, eh) = ((exact[2] - exact[0]).max(0.0), (exact[3] - exact[1]).max(0.0));
-    let axis = usize::from(eh <= ew);
-    let extent = quantize_px(if axis == 1 { eh } else { ew });
-    let h = round(extent).max(1.0);
-    let lo = r[axis];
-    if 0.5 * h < 1.0 {
-        r[axis] = lo;
-        r[axis + 2] = lo + 1.0;
-        return (r, 0.5 * h);
-    }
-    let pad = quantize_px(0.25 * extent);
-    r[axis] = lo + pad;
-    r[axis + 2] = lo + 0.5 * h + pad;
-    (r, 1.0)
-}
-
-/// A border's or outline's width, or an outline's offset, `w` device px, snapped as Chromium
-/// snaps CSS border and outline widths: under a pixel it draws one whole pixel, above that it
-/// floors to whole pixels. So 0.5 pt is one crisp pixel at 1×, 1.25× and 1.5×, and 1 pt is one
-/// pixel at 1.25× and 1.5×. Zero stays zero; the sign stays.
-pub(in crate::runtime) fn line_width(w: f32) -> f32 {
-    if w == 0.0 || !w.is_finite() {
-        return w;
-    }
-    // Scene values sit on a 1/64 px grid, so 2.99 px is 3.
-    (w.abs() + 1.0 / 64.0).floor().max(1.0).copysign(w)
-}
-
-/// Whether a box paints something its children's gaps show against. Elsewhere centring would
-/// cost a pixel of size for nothing.
-pub(in crate::runtime) fn frames(v: &crate::el::Visual) -> bool {
-    let border = v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some()
-        || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0));
-    v.fill.a > 0.0 || v.hover().a > 0.0 || v.press().a > 0.0
-        || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0)
-        || v.gradient.is_some() || v.radial.is_some() || border
-}
-
-/// The correction a box at rest last frame drew with, now that it starts to glide from `r`:
-/// its rounding here, eased toward its centred one over the first pixel it is off centre.
-fn start(r: [f32; 4], rigid: [f32; 2], parent: Option<Rest>) -> [f32; 4] {
-    let mut now = [0.0; 4];
-    snap(r, [0.0; 4], rigid, None, |k, c| {
-        now[k] = c;
-        c
-    });
-    let Some(p) = parent else { return now };
-    #[allow(clippy::needless_range_loop, reason = "axis pairs the box's two edges with the same axis's rigid offset")]
-    for axis in 0..2 {
-        let (a, b) = (axis, axis + 2);
-        let (ra, rb) = (r[a] - rigid[axis], r[b] - rigid[axis]);
-        if rb - ra < 0.5 {
-            continue;
-        }
-        if let Some((lo, hi)) = centred(p, (a, b), (ra, rb), 1.0) {
-            let w = 1.0 - ((ra - p.exact[a]) - (p.exact[b] - rb)).abs();
-            now[a] += (lo - ra - now[a]) * w;
-            now[b] += (hi - rb - now[b]) * w;
-        }
-    }
-    now
-}
-
-/// Resting edges `lo..hi` on `axis` with equal whole-pixel gaps to `parent`'s resting
-/// rounding, if the rest `ra..rb` is centred in the parent's and the parent snaps on that axis.
-fn resting(parent: Rest, axis: usize, (ra, rb): (f32, f32)) -> Option<(f32, f32)> {
-    let (a, b) = (axis, axis + 2);
-    if parent.at[a].fract() != 0.0 || parent.at[b].fract() != 0.0 {
-        return None;
-    }
-    // Scene rects sit on a 1/64 px grid, so a centred box can be off by twice that.
-    centred(parent, (a, b), (ra, rb), 1.0 / 16.0)
-}
-
-/// Edges `lo..hi` on the axis of edges `a` and `b` with equal whole-pixel gaps to `parent`'s
-/// drawn edges, if `ra..rb` is centred in its exact ones to within `slack` px.
-fn centred(parent: Rest, (a, b): (usize, usize), (ra, rb): (f32, f32), slack: f32) -> Option<(f32, f32)> {
-    let ([pa, pb], [qa, qb]) = ([parent.exact[a], parent.exact[b]], [parent.at[a], parent.at[b]]);
-    if ((ra - pa) - (pb - rb)).abs() >= slack {
-        return None;
-    }
-    let gap = round((qb - qa - (rb - ra)) / 2.0);
-    (qb - qa - 2.0 * gap >= 1.0).then_some((qa + gap, qb - gap))
-}
-
 #[cfg(test)]
-mod layer_tests {
-    use super::*;
-
-    #[test]
-    fn a_scaled_layer_eases_to_the_grid_from_its_last_move() {
-        let (id, frame) = (NodeId(1), 1.0 / 60.0);
-        let mut g = Glides::default();
-        let paint = |g: &mut Glides, t: f64, r: [f32; 4]| {
-            g.begin_frame(t, [800.0, 600.0]);
-            g.layer(id, (r, r), [0.0; 2], 0, false);
-            (g.layers[&id].phase, g.now[0].to)
-        };
-        let (a, b) = ([10.3, 10.3, 50.3, 50.3], [12.6, 10.3, 52.6, 50.3]);
-        assert_eq!(paint(&mut g, 0.0, a), (LayerPhase::Rest { since: f64::NEG_INFINITY }, 1.0), "first seen still: snapped");
-        assert_eq!(paint(&mut g, frame, b), (LayerPhase::Moving { last: frame }, 0.0));
-        assert_eq!(g.layers[&id].outs[0], (a, 1.0), "the rest it left, at the weight it drew");
-        let (phase, to) = paint(&mut g, 2.0 * frame, b);
-        assert_eq!(phase, LayerPhase::Rest { since: frame }, "at rest from the paint that drew it there");
-        assert!(to > 0.0 && to < 1.0, "easing in: {to}");
-        assert_eq!(paint(&mut g, frame + 2.0 * SETTLE, b).1, 1.0);
-        assert_eq!(g.layers[&id].outs[0].1, 0.0, "the old rest let go once settled");
-    }
-
-    #[test]
-    fn a_node_at_rest_lets_go_of_its_glide_and_others_keep_theirs() {
-        let (a, b, size) = (NodeId(7), NodeId(8), [800.0, 600.0]);
-        let r = [10.3, 10.3, 50.3, 50.3];
-        let m = Motion { by: [4.0, 0.0, 4.0, 0.0], rest: [12.3, 10.3, 52.3, 50.3], k: 1.0 };
-        let still = snap(r, [0.0; 4], [0.0; 2], None, |_, c| c).0;
-        let mut g = Glides::default();
-        g.begin_frame(0.0, size);
-        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
-        assert!(g.glides.is_empty() && g.gliding == 0, "nothing glides: at rest records nothing");
-
-        g.begin_frame(1.0 / 60.0, size);
-        g.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None);
-        assert!(g.glides.contains_key(&a) && g.gliding & glide_bit(a) != 0);
-        assert_eq!(g.at_rest(b, r, [0.0; 2], None).0, still);
-        assert!(g.glides.contains_key(&a) && !g.glides.contains_key(&b), "another node at rest leaves a's glide");
-
-        g.begin_frame(2.0 / 60.0, size);
-        assert_eq!(g.at_rest(a, r, [0.0; 2], None).0, still);
-        assert!(!g.glides.contains_key(&a), "a at rest lets go of its glide");
-
-        // Gliding again starts over from where it draws at rest, as a node that never glided.
-        let mut fresh = Glides::default();
-        fresh.begin_frame(3.0 / 60.0, size);
-        g.begin_frame(3.0 / 60.0, size);
-        assert_eq!(g.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None).0, fresh.glide(a, m, r, RigidSnap::rigid_only([0.0; 2]), None).0);
-
-        // Unseen for KEEP frames, a glide goes and its bit with it.
-        for f in 0..KEEP { g.begin_frame(4.0 / 60.0 + f as f64 / 60.0, size); }
-        assert!(g.glides.is_empty() && g.gliding == 0);
-    }
-}
+#[path = "pixel_snap_layer_tests.rs"]
+mod layer_tests;

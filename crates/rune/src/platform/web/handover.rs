@@ -46,6 +46,7 @@ impl Browser {
     /// pages or pauses inline/document pages without exiting, so a later `webglcontextrestored`
     /// brings WebGL2 back. True when the app ended.
     pub(super) fn lost_device(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        self.islands.drain_lost_devices(&mut self.shared_webgpu);
         let mut loss = self.lost.borrow_mut().take();
         if loss.is_none()
             && self.webgl_watch.as_ref().is_some_and(health::WebglWatch::is_lost)
@@ -56,6 +57,8 @@ impl Browser {
         let Some(loss) = loss else { return false };
         let Some(window) = self.window.clone() else { return false };
         let why = loss.reason();
+        let window_key = self.running.borrow().as_ref().map(|r| r.window_key.clone());
+        loss.emit_diagnostic(window_key.as_deref());
         if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
             self.enter_terminal_gpu_loss(why.to_owned());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::DeviceLost, why);
@@ -88,7 +91,9 @@ impl Browser {
                 crate::marks::mark("web.gpu.lost");
                 side.gpu.device.destroy();
                 drop(side);
+                r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
+                r.in_canvas.release_gpu();
                 return false;
             }
             web_math::LossAction::FallbackToCpu { .. } => {}
@@ -175,8 +180,10 @@ impl Browser {
         let window = self.window.clone();
         if let Some(r) = &mut *self.running.borrow_mut() {
             r.last_presented = None;
+            r.shutdown_retained_present();
             r.draw.enter_terminal_failed();
             r.app.release_compositor_gpu();
+            r.in_canvas.release_gpu();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
     r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());
@@ -274,12 +281,13 @@ impl Browser {
             });
             // The renderer is made: the pipelines compiled ahead for it can go.
             self.warmed.borrow_mut().take();
-            match side {
+            let mut reset_loss = false;
+            let is_gl = match side {
                 Err(why) => {
                     web_sys::console::warn_1(&format!("rune: the page draws on the CPU ({why})").into());
                     crate::marks::mark("web.gpu.failed");
                     let stage = r.draw.on_pending_gpu_failed(restoring);
-                    fallback = Some((stage, why));
+                    fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
                 Ok(side) => {
@@ -294,6 +302,7 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
+                            reset_loss = true;
                             if let Some(window) = &self.window { window.request_redraw(); }
                         }
                         Some(WebDrawEffect::StartHandover { restored }) => {
@@ -307,14 +316,11 @@ impl Browser {
                                 rt.invalidate();
                             }
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
-                            r.draw = Draw::HandingOver {
-                                cpu,
-                                side,
-                                seq: crate::machine::Seq::default(),
-                                state: web_math::handover_machine::HandoverState::default(),
-                                barrier: Some(barrier),
-                            };
-                            if restored { crate::marks::mark("web.gpu.restored"); }
+                            r.draw = Draw::handing_over(cpu, side, Some(barrier));
+                            if restored {
+                                crate::marks::mark("web.gpu.restored");
+                                reset_loss = true;
+                            }
                             crate::marks::mark("web.gpu.ready");
                         }
                         _ => {
@@ -324,11 +330,22 @@ impl Browser {
                     }
                     is_gl
                 }
-            }
+            };
+            (is_gl, reset_loss)
         };
-        if let Some((stage, why)) = fallback {
+        if watch_webgl.1 {
+            rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
+        }
+        if let Some((stage, why, window_key)) = fallback {
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                Some(window_key.as_str()),
+                format!("the page draws on the CPU ({why})"),
+            );
             let _ = self.notify_gpu_fallback(stage, &why);
-        } else if watch_webgl {
+        } else if watch_webgl.0 {
             self.ensure_webgl_watch();
         }
     }
@@ -342,7 +359,8 @@ impl Browser {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
             match &mut r.draw {
-                Draw::HandingOver { side, seq, state, .. } => {
+                Draw::HandingOver(h) => {
+                    let super::draw::HandingOver { side, seq, state, .. } = &mut **h;
                     let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
                     let effects = state.step(seq, HandoverEvent::ChecksSettled {
                         still_checking: side.renderer.checking_gpu(),
@@ -371,7 +389,8 @@ impl Browser {
         let effects = {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
-            let Draw::HandingOver { side, seq, state, barrier, .. } = &mut r.draw else { return };
+            let Draw::HandingOver(h) = &mut r.draw else { return };
+            let super::draw::HandingOver { side, seq, state, barrier, .. } = &mut **h;
             *barrier = None;
             let _ = side.renderer.poll_breaker_checks(&side.gpu.device);
             state.step(seq, HandoverEvent::Built { checking_gpu: side.renderer.checking_gpu() })
@@ -391,13 +410,17 @@ impl Browser {
         let polled_done = {
             let running = self.running.borrow();
             match running.as_ref().map(|r| &r.draw) {
-                Some(Draw::HandingOver { side, barrier: Some(barrier), state, .. })
-                    if state.waiting_for_gpu() && web_math::needs_device_poll(side.backend) =>
+                Some(Draw::HandingOver(h))
+                    if h.state.waiting_for_gpu() && web_math::needs_device_poll(h.side.backend) =>
                 {
-                    // A lost device fails the poll; the barrier then stays unfinished and the
-                    // timeout below falls back to the CPU as it would without the poll.
-                    side.gpu.device.poll(wgpu::PollType::Poll).ok();
-                    barrier.is_done()
+                    if let Some(barrier) = h.barrier.as_ref() {
+                        // A lost device fails the poll; the barrier then stays unfinished and the
+                        // timeout below falls back to the CPU as it would without the poll.
+                        h.side.gpu.device.poll(wgpu::PollType::Poll).ok();
+                        barrier.is_done()
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             }
@@ -418,7 +441,8 @@ impl Browser {
         let effects = {
             let mut running = self.running.borrow_mut();
             let Some(r) = &mut *running else { return };
-            let Draw::HandingOver { seq, state, .. } = &mut r.draw else { return };
+            let Draw::HandingOver(h) = &mut r.draw else { return };
+            let super::draw::HandingOver { seq, state, .. } = &mut **h;
             state.step(seq, event)
         };
         self.apply_handover_effects(effects);
@@ -640,7 +664,7 @@ impl Browser {
             crate::marks::mark("web.gpu.asked");
         }
         crate::marks::mark("web.gpu.answered");
-        let why = prev.unwrap_or_else(|| "navigator.gpu unavailable".into());
+        let why = prev.as_deref().unwrap_or("navigator.gpu unavailable");
         *self.pending.borrow_mut() = Some(Err(format!(
             "WebGPU adapter unavailable (HTTPS and WebGPU are required): {why}"
         )));

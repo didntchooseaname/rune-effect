@@ -1,7 +1,7 @@
 name: check
 
 # Fast Linux and Windows MSVC compile checks for core crates (rune and rune-kit) on pull requests
-# and pushes to dev.
+# and pushes to dev, plus the Win32 lParam pointer convention guard.
 on:
   push:
     branches: [dev]
@@ -31,8 +31,20 @@ jobs:
           shared-key: check
           cache-on-failure: true
       - run: cargo check -p rune -p rune-headless -p rune-kit
+      - name: Check lean rune-kit-core (studio off) and no-default-features facade
+        run: |
+          cargo check -p rune-kit-core -p rune-theme-opencode
+          cargo check -p rune-kit-core --no-default-features --tests
+          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
+          cargo check -p rune-kit --no-default-features --tests
+      - name: Check rune-perf-monitor ui feature
+        run: |
+          cargo check -p rune-perf-monitor --features ui --all-targets
+          cargo check -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
       - name: Check hot feature
         run: cargo check -p rune --features hot --lib --tests
+      - name: Check test-support feature
+        run: cargo check -p rune --features test-support --lib --tests
       - name: Check Linux Wayland-only (x11 off)
         run: |
           cargo check -p rune --no-default-features --lib --tests
@@ -50,3 +62,24 @@ jobs:
           shared-key: windows-check
           cache-on-failure: true
       - run: cargo check -p rune -p rune-headless -p rune-kit
+      - name: Check lean rune-kit-core (studio off) and no-default-features facade
+        run: |
+          cargo check -p rune-kit-core -p rune-theme-opencode
+          cargo check -p rune-kit-core --no-default-features --tests
+          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
+          cargo check -p rune-kit --no-default-features --tests
+      - name: Check rune-perf-monitor ui feature
+        run: cargo check -p rune-perf-monitor --features ui --all-targets
+
+  # A lexical coding-convention check (seconds, no Rust toolchain), not a proof of alias safety:
+  # no raw-pointer cast of, or reference through, an lParam in the production files of
+  # crates/rune/src/platform/win32/, crates/rune/src/window/win32/ and
+  # crates/rune/src/platform/ime/. Each run first checks the rule against built-in detections
+  # and permitted forms. The script's header says what it enforces, what it can't see, and how
+  # test-only files are handled.
+  win32-lparam-casts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: node scripts/check-win32-lparam-casts.mjs

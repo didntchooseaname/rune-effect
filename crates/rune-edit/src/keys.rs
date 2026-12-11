@@ -28,7 +28,7 @@ pub enum KeyPlatform {
 
 impl KeyPlatform {
     /// The platform this build runs on.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub const fn current() -> Self {
         if cfg!(any(target_os = "macos", target_os = "ios")) { return Self::Mac; }
         if cfg!(target_os = "windows") { return Self::Windows; }
@@ -38,7 +38,7 @@ impl KeyPlatform {
     /// The platform the browser runs on: `Mac` on Apple devices, `Windows` on Windows, else
     /// `Linux`, reading `navigator.userAgentData.platform` before falling back to
     /// `navigator.platform`.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub fn current() -> Self {
         static PLATFORM: std::sync::OnceLock<KeyPlatform> = std::sync::OnceLock::new();
         *PLATFORM.get_or_init(|| {
@@ -50,7 +50,7 @@ impl KeyPlatform {
     /// Resolves a browser's `navigator.userAgentData.platform` (preferred) and
     /// `navigator.platform` (fallback) into a [`KeyPlatform`], following `rune-text`'s
     /// `browser_platform.js` / `coretext_match` convention.
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
     pub(crate) fn from_browser_platform(
         user_agent_data_platform: Option<&str>,
         navigator_platform: Option<&str>,
@@ -72,10 +72,10 @@ impl KeyPlatform {
         }
     }
 
-    fn mac(self) -> bool { matches!(self, Self::Mac) }
+    pub(crate) fn mac(self) -> bool { matches!(self, Self::Mac) }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn browser_platform_strings() -> (Option<String>, Option<String>) {
     let Ok(navigator) = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()) else {
         return (None, None);
@@ -221,7 +221,7 @@ pub fn fold(bits: u8, platform: KeyPlatform) -> u8 {
 #[doc(hidden)]
 pub fn held(m: Mods, platform: KeyPlatform) -> u8 {
     let bare = m.cmd && !m.ctrl && !m.logo;
-    let (ctrl, logo) = if bare || cfg!(target_arch = "wasm32") {
+    let (ctrl, logo) = if bare || cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         (m.ctrl, m.logo)
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
         (m.ctrl, m.logo || m.cmd)
@@ -312,7 +312,7 @@ pub enum Key {
     Modifier { modifier: Modifier, pressed: bool },
     /// A hardware media transport key (`PlayPause`, `Next`, `Previous`, ...), sent only where
     /// the app opts in with `App::media_keys` (or `WindowSpec::media_keys`,
-    /// `ConfiguredOverlay::media_keys`, `Runtime::set_media_keys`). Off by default so apps
+    /// `OverlaySpec::media_keys`, `Runtime::set_media_keys`). Off by default so apps
     /// written without it receive no new keys and never intercept system media keys on macOS.
     /// Text fields ignore it; apps can bind it in `on_key`, `El::on_key`, `El::on_key_preview`,
     /// `El::on_key_up`, and `Chord`.
@@ -438,10 +438,13 @@ impl KeyEvent {
         self.is_command_chord_on(KeyPlatform::current())
     }
 
-    pub(crate) fn is_command_chord_on(&self, platform: KeyPlatform) -> bool {
-        let m = self.mods;
-        matches!(self.key, Key::Text(_))
-            && if platform.mac() { m.cmd || m.ctrl } else { (m.cmd || m.ctrl) ^ m.alt }
+    #[doc(hidden)]
+    pub fn is_command_chord_on(&self, platform: KeyPlatform) -> bool {
+        if !matches!(self.key, Key::Text(_)) {
+            return false;
+        }
+        let h = held(self.mods, platform);
+        if platform.mac() { h & (PRIMARY | CTRL) != 0 } else { (h & PRIMARY != 0) ^ (h & ALT != 0) }
     }
 
     /// The standard edit command this is (paste, copy, cut, select all, undo, redo, format):
@@ -454,9 +457,21 @@ impl KeyEvent {
         self.edit_command_on(KeyPlatform::current())
     }
 
-    pub(crate) fn edit_command_on(&self, platform: KeyPlatform) -> Option<char> {
-        match self.key {
-            Key::Command(c) => (primary_alone_on(self.mods, platform) && (c == 'z' || !self.mods.shift)).then_some(c),
+    #[doc(hidden)]
+    pub fn edit_command_on(&self, platform: KeyPlatform) -> Option<char> {
+        match &self.key {
+            Key::Command(c) => (primary_alone_on(self.mods, platform) && (*c == 'z' || !self.mods.shift)).then_some(*c),
+            Key::Text(s) => {
+                if held(self.mods, platform) & !SHIFT != PRIMARY {
+                    return None;
+                }
+                let mut chars = s.chars();
+                let c = chars.next().filter(|_| chars.next().is_none())?.to_ascii_lowercase();
+                if c == ' ' || c.is_control() {
+                    return None;
+                }
+                (c == 'z' || !self.mods.shift).then_some(c)
+            }
             Key::Insert => (!platform.mac() && held(self.mods, platform) == SHIFT).then_some('v'),
             _ => None,
         }
@@ -466,17 +481,35 @@ impl KeyEvent {
     /// the window menu when no handler takes it. (Option+Space types on macOS.)
     #[doc(hidden)]
     pub fn is_window_menu_chord(&self) -> bool {
+        self.is_window_menu_chord_on(KeyPlatform::current())
+    }
+
+    #[doc(hidden)]
+    pub fn is_window_menu_chord_on(&self, platform: KeyPlatform) -> bool {
         let m = self.mods;
-        !cfg!(any(target_os = "macos", target_os = "ios")) && matches!(&self.key, Key::Text(t) if t == " ") && m.alt && !m.ctrl && !m.cmd && !m.logo
+        !platform.mac() && matches!(&self.key, Key::Text(t) if t == " ") && m.alt && !m.ctrl && !m.cmd && !m.logo
     }
 
     /// A macOS/iOS Control-letter text binding (Ctrl-A, Ctrl-E, Ctrl-K, …), as in every AppKit/UIKit field.
     #[doc(hidden)]
     pub fn control_binding(&self) -> Option<char> {
-        let m = self.mods;
-        let Key::Text(s) = &self.key else { return None };
-        let c = s.chars().next().filter(|_| s.chars().count() == 1)?.to_ascii_lowercase();
-        (cfg!(any(target_os = "macos", target_os = "ios")) && m.ctrl && !m.cmd && !m.alt && "abefpndhk".contains(c)).then_some(c)
+        self.control_binding_on(KeyPlatform::current())
+    }
+
+    #[doc(hidden)]
+    pub fn control_binding_on(&self, platform: KeyPlatform) -> Option<char> {
+        if !platform.mac() || held(self.mods, platform) & !SHIFT != CTRL {
+            return None;
+        }
+        let c = match &self.key {
+            Key::Text(s) => {
+                let mut chars = s.chars();
+                chars.next().filter(|_| chars.next().is_none())?.to_ascii_lowercase()
+            }
+            Key::Command(c) => c.to_ascii_lowercase(),
+            _ => return None,
+        };
+        matches!(c, 'a' | 'b' | 'e' | 'f' | 'p' | 'n' | 'd' | 'h' | 'k').then_some(c)
     }
 }
 

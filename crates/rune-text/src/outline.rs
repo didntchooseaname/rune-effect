@@ -5,6 +5,7 @@
 
 mod build;
 mod cover;
+mod diagram;
 mod fill;
 mod lanes;
 mod path;
@@ -15,7 +16,15 @@ pub use path::{Emit, PathEffect};
 pub(crate) use path::{Frame, Paths};
 // `coverage` is also the CPU renderer's, for glyphs it draws straight from outlines.
 #[doc(hidden)]
+pub use build::DiagramBuildStats;
+#[doc(hidden)]
 pub use cover::coverage;
+#[doc(hidden)]
+pub use diagram::{
+    CompiledDiagramPath, DEFAULT_DIAGRAM_CACHE_MAX_BYTES, DEFAULT_DIAGRAM_CACHE_MAX_ENTRIES,
+    DEFAULT_DIAGRAM_MAX_RESIDENTS, DEFAULT_MAX_DIAGRAM_STORE_TEXELS, DiagramPathCache,
+    DiagramPathResolution, ResolvedAnalyticPath, classify_diagram_path, compile_diagram_path,
+};
 pub use fill::Census;
 pub(crate) use fill::fill_mask;
 #[doc(hidden)]
@@ -24,7 +33,7 @@ pub use fill::{fill_shared, share_rows};
 pub use lanes::{F4, Lanes, Portable};
 pub(crate) use store::{Found, Glyph, Key};
 #[doc(hidden)]
-pub use store::{OutlineStore, Support, WIDTH};
+pub use store::{OutlineBacking, OutlineStore, Support, WIDTH};
 
 use skrifa::raw::TableProvider;
 use skrifa::MetadataProvider;
@@ -76,6 +85,20 @@ impl Hinting {
             Hinting::TrueType(ppem) => u64::from(ppem.to_bits()),
             Hinting::Auto(ppem) => 1 << 32 | u64::from(ppem.to_bits()),
             Hinting::Vertical(ppem) => 2 << 32 | u64::from(ppem.to_bits()),
+        }
+    }
+
+    /// Reconstructs the [`Hinting`] value previously encoded by [`Self::key`].
+    pub(crate) fn from_key(bits: u64) -> Self {
+        if bits == 0 {
+            return Hinting::None;
+        }
+        let ppem = f32::from_bits(bits as u32);
+        match bits >> 32 {
+            0 => Hinting::TrueType(ppem),
+            1 => Hinting::Auto(ppem),
+            2 => Hinting::Vertical(ppem),
+            _ => Hinting::None,
         }
     }
 }
@@ -150,7 +173,19 @@ struct HinterKey {
     index: u32,
     ppem: u32,
     kind: HintKind,
-    coords: Vec<i16>,
+    coords: Box<[i16]>,
+}
+
+impl HinterKey {
+    /// Whether this key was made for these inputs, compared field by field so a hit builds no key.
+    #[inline]
+    fn is(&self, font: u64, index: u32, ppem: u32, kind: HintKind, coords: &[i16]) -> bool {
+        self.font == font
+            && self.index == index
+            && self.ppem == ppem
+            && self.kind == kind
+            && *self.coords == *coords
+    }
 }
 
 thread_local! {
@@ -171,11 +206,22 @@ fn skrifa_hinted(font: &skrifa::FontRef<'_>, id: u64, index: u32, coords: &[i16]
     use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
     let outlines = font.outline_glyphs();
     let g = outlines.get(skrifa::GlyphId::new(glyph as u32))?;
-    let key = HinterKey { font: id, index, ppem: ppem.to_bits(), kind, coords: coords.to_vec() };
+    let ppem_bits = ppem.to_bits();
     HINTERS.with_borrow_mut(|kept| {
-        let at = match kept.iter().position(|(made_for, _)| *made_for == key) {
+        // Hit first: compare in place; only a miss copies `coords` into a new key.
+        let hit = kept
+            .iter()
+            .position(|(k, _)| k.is(id, index, ppem_bits, kind, coords));
+        let at = match hit {
             Some(at) => at,
             None => {
+                let key = HinterKey {
+                    font: id,
+                    index,
+                    ppem: ppem_bits,
+                    kind,
+                    coords: coords.into(),
+                };
                 let location: Vec<skrifa::instance::NormalizedCoord> = coords.iter().map(|&c| skrifa::instance::NormalizedCoord::from_bits(c)).collect();
                 let options = match kind {
                     HintKind::TrueType => HintingOptions { engine: Engine::AutoFallback, target: Target::Smooth { mode: SmoothMode::Lcd, symmetric_rendering: true, preserve_linear_metrics: true } },
@@ -209,6 +255,26 @@ impl skrifa::outline::OutlinePen for Pen {
         self.0.push(zeno::Command::CurveTo([cx0, cy0].into(), [cx1, cy1].into(), [x, y].into()));
     }
     fn close(&mut self) { self.0.push(zeno::Command::Close); }
+}
+
+/// Shrinks this thread's outline-fill scratch buffers and, on `idle_rest`, clears cached
+/// thread-local hinting instances and [`crate::measure::ink`] entries.
+pub(crate) fn trim_thread_scratch(idle_rest: bool) {
+    fill::trim_scratch(idle_rest);
+    if idle_rest {
+        HINTERS.try_with(|cell| {
+            if let Ok(mut kept) = cell.try_borrow_mut() {
+                kept.clear();
+                kept.shrink_to(0);
+            }
+        }).ok();
+        crate::measure::ink::clear_cache();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn hinters_len_for_test() -> usize {
+    HINTERS.with_borrow(Vec::len)
 }
 
 #[cfg(test)]

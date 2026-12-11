@@ -270,3 +270,327 @@ fn opening_over_an_open_scrubber_resumes_the_recorder_it_froze() {
     scrub.close();
     assert!(!first.is_paused());
 }
+
+#[test]
+fn tape_scrubs_interned_name_when_node_transitions_to_secure() {
+    let q = tape::quantize([10.0, 20.0, 100.0, 24.0], 1.0);
+    let mut t = tape::Tape::new(60.0, 1 << 20);
+
+    // Frame 1: intern static, dynamic, and empty-static non-secure nodes.
+    t.begin(0.0, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("password_input"), || unreachable!());
+    t.sample_tagged(2, q, false, None, || "secret-dynamic-key".to_owned());
+    t.sample_tagged(3, q, false, Some(""), || unreachable!());
+    t.sample_tagged(4, q, false, Some("stays_public"), || unreachable!());
+    t.end();
+
+    assert_eq!(t.names[0], "password_input");
+    assert!(t.static_names[0]);
+    assert_eq!(t.names[1], "secret-dynamic-key");
+    assert!(!t.static_names[1]);
+    assert_eq!(t.names[2], "");
+    assert!(t.static_names[2]);
+    assert_eq!(t.omitted_dynamic_names, 0);
+
+    // Frame 2: nodes 1, 2, and 3 transition to secure (unchanged q emits no delta words).
+    let bytes_before = t.bytes();
+    t.begin(1.0 / 60.0, (400.0, 300.0));
+    t.sample_tagged(1, q, true, Some("password_input"), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(2, q, true, None, || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(3, q, true, Some(""), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(4, q, false, Some("stays_public"), || unreachable!());
+
+    let expected_dropped = "password_input".len() + "secret-dynamic-key".len();
+    assert_eq!(t.bytes(), bytes_before - expected_dropped);
+    assert_eq!(t.names[0], "");
+    assert_eq!(t.names[0].heap_bytes(), 0);
+    assert!(!t.static_names[0]);
+    assert_eq!(t.names[1], "");
+    assert_eq!(t.names[1].heap_bytes(), 0);
+    assert!(!t.static_names[1]);
+    assert_eq!(t.names[2], "");
+    assert!(!t.static_names[2]);
+    assert_eq!(t.names[3], "stays_public");
+    assert!(t.static_names[3]);
+    // Only the two non-empty cleared names increment omitted_dynamic_names.
+    assert_eq!(t.omitted_dynamic_names, 2);
+    t.end();
+
+    // Frame 3: staying secure does not double-count omitted_dynamic_names or underflow name_bytes.
+    let bytes_f3 = t.bytes();
+    t.begin(2.0 / 60.0, (400.0, 300.0));
+    t.sample_tagged(1, q, true, Some("password_input"), || panic!("must not evaluate dynamic_name"));
+    t.sample_tagged(2, q, true, None, || panic!("must not evaluate dynamic_name"));
+    assert_eq!(t.bytes(), bytes_f3);
+    assert_eq!(t.omitted_dynamic_names, 2);
+    t.end();
+
+    // Frame 4: transitioning back to non-secure keeps the interned slot anonymous.
+    t.begin(3.0 / 60.0, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("password_input"), || panic!("must not evaluate dynamic_name"));
+    assert_eq!(t.names[0], "");
+    assert!(!t.static_names[0]);
+    assert_eq!(t.omitted_dynamic_names, 2);
+    // Same-frame transition from non-secure to secure still scrubs despite duplicate serial.
+    t.sample_tagged(5, q, false, Some("same_frame_secret"), || unreachable!());
+    assert_eq!(t.names[4], "same_frame_secret");
+    t.sample_tagged(5, q, true, Some("same_frame_secret"), || panic!("must not evaluate dynamic_name"));
+    assert_eq!(t.names[4], "");
+    assert!(!t.static_names[4]);
+    assert_eq!(t.omitted_dynamic_names, 3);
+    t.end();
+
+    // Direct scrub_node_name clears unseen nodes and ignores unknown IDs.
+    let bytes_before_direct = t.bytes();
+    t.scrub_node_name(4);
+    t.scrub_node_name(999);
+    assert_eq!(t.names[3], "");
+    assert!(!t.static_names[3]);
+    assert_eq!(t.bytes(), bytes_before_direct - "stays_public".len());
+    assert_eq!(t.omitted_dynamic_names, 4);
+}
+
+#[test]
+fn tape_secure_transition_does_not_double_count_privacy_safe_anonymous_node() {
+    let q = tape::quantize([0.0, 0.0, 50.0, 20.0], 1.0);
+    let mut t = tape::Tape::new(60.0, 1 << 20);
+    t.privacy_safe = true;
+
+    t.begin(0.0, (200.0, 200.0));
+    t.sample_tagged(10, q, false, None, || panic!("privacy_safe must not call dynamic_name"));
+    t.end();
+    assert_eq!(t.names[0], "");
+    assert_eq!(t.omitted_dynamic_names, 1);
+
+    t.begin(1.0 / 60.0, (200.0, 200.0));
+    t.sample_tagged(10, q, true, None, || panic!("secure must not call dynamic_name"));
+    t.end();
+    assert_eq!(t.names[0], "");
+    assert!(!t.static_names[0]);
+    assert_eq!(t.omitted_dynamic_names, 1);
+}
+
+#[test]
+fn runtime_rewind_scrubs_name_when_element_toggles_secure() {
+    struct ToggleState {
+        secure: bool,
+        rewind: Rewind,
+    }
+    fn toggle_view(s: &ToggleState, _: &mut Cx<ToggleState>) -> El {
+        let mut traced = crate::text("token")
+            .key("toggle-traced-key")
+            .trace_name("toggle_secret_trace")
+            .size(100.0, 20.0);
+        let mut keyed = crate::text("token")
+            .key("toggle-dynamic-secret-key")
+            .size(100.0, 20.0);
+        if s.secure {
+            traced = traced.secure();
+            keyed = keyed.secure();
+        }
+        crate::col()
+            .size(300.0, 200.0)
+            .child(traced)
+            .child(keyed)
+    }
+
+    let state = ToggleState { secure: false, rewind: Rewind::new() };
+    let mut rt = Runtime::new(state, toggle_view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+
+    let before = rt.state.rewind.snapshot_clip();
+    let traced_id = (0..before.names.len() as u32)
+        .find(|&id| before.name(id) == "toggle_secret_trace")
+        .expect("static trace_name interned while non-secure");
+    let keyed_id = (0..before.names.len() as u32)
+        .find(|&id| before.name(id) == "toggle-dynamic-secret-key")
+        .expect("dynamic key interned while non-secure");
+    let traced_node = before.node_id(traced_id);
+    let keyed_node = before.node_id(keyed_id);
+    assert!(before.is_static_name(traced_id));
+
+    rt.update(|s, tx| {
+        s.secure = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let after = rt.state.rewind.freeze();
+    assert_eq!(after.node_id(traced_id), traced_node);
+    assert_eq!(after.node_id(keyed_id), keyed_node);
+    assert_eq!(after.name(traced_id), "");
+    assert!(!after.is_static_name(traced_id));
+    assert_eq!(after.name(keyed_id), "");
+    assert!(!after.is_static_name(keyed_id));
+    assert!(after.names.iter().all(|n| !n.contains("toggle_secret_trace") && !n.contains("toggle-dynamic-secret-key")));
+}
+
+#[test]
+fn tape_name_static_is_zero_alloc_and_dynamic_is_exact_fit() {
+    let q = tape::quantize([0.0, 0.0, 40.0, 20.0], 1.0);
+    let mut t = tape::Tape::new(1.0, 1 << 20);
+
+    t.begin(0.0, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("header_bar"), || unreachable!());
+    t.sample_tagged(2, q, false, None, || String::with_capacity(64));
+    t.sample_tagged(3, q, false, None, || {
+        let mut s = String::with_capacity(128);
+        s.push_str("dyn-row");
+        s
+    });
+    t.end();
+
+    // Static trace names and empty dynamic strings incur zero heap bytes; dynamic names trim
+    // excess String capacity to an exact-fit Box<str>.
+    assert_eq!(t.names[0], "header_bar");
+    assert_eq!(t.names[0].heap_bytes(), 0);
+    assert!(t.static_names[0]);
+    assert_eq!(t.names[1], "");
+    assert_eq!(t.names[1].heap_bytes(), 0);
+    assert!(!t.static_names[1]);
+    assert_eq!(t.names[2], "dyn-row");
+    assert_eq!(t.names[2].heap_bytes(), "dyn-row".len());
+    assert!(!t.static_names[2]);
+    assert_eq!(t.name_heap_bytes(), "dyn-row".len());
+
+    // Clip snapshots preserve every name and static tag losslessly.
+    let clip = Clip::from_tape(&t);
+    assert_eq!(clip.name(0), "header_bar");
+    assert!(clip.is_static_name(0));
+    assert_eq!(clip.name(1), "");
+    assert!(!clip.is_static_name(1));
+    assert_eq!(clip.name(2), "dyn-row");
+    assert!(!clip.is_static_name(2));
+
+    // Scrubbing the dynamic slot releases its heap bytes in O(1).
+    let heap_before_scrub = t.heap_bytes();
+    t.scrub_node_name(3);
+    assert_eq!(t.names[2], "");
+    assert_eq!(t.names[2].heap_bytes(), 0);
+    assert_eq!(t.name_heap_bytes(), 0);
+    assert_eq!(t.heap_bytes(), heap_before_scrub - "dyn-row".len());
+
+    // Add an ephemeral dynamic node, let it disappear and age out, then verify compaction keeps
+    // `name_heap_bytes()` exact.
+    t.begin(0.1, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("header_bar"), || unreachable!());
+    t.sample_tagged(4, q, false, None, || "ephemeral-dynamic-key".to_owned());
+    t.end();
+    assert_eq!(t.name_heap_bytes(), "ephemeral-dynamic-key".len());
+
+    t.begin(0.2, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("header_bar"), || unreachable!());
+    t.end();
+    t.begin(2.0, (400.0, 300.0));
+    t.sample_tagged(1, q, false, Some("header_bar"), || unreachable!());
+    t.end();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        t.rest();
+        assert_eq!(t.names.len(), 1);
+        assert_eq!(t.names[0], "header_bar");
+        assert_eq!(t.names[0].heap_bytes(), 0);
+        assert_eq!(t.name_heap_bytes(), 0);
+    }
+}
+
+#[test]
+fn default_rewind_budget_is_8_mib_and_bounds_words_capacity() {
+    assert_eq!(Rewind::DEFAULT_MAX_BYTES, 8 << 20);
+    assert_eq!(Rewind::new().lock().max_bytes, 8 << 20);
+    assert_eq!(Rewind::new_privacy_safe().lock().max_bytes, 8 << 20);
+
+    // Simulate a burst frame that temporarily exceeds a tight 4 KiB budget, followed by steady
+    // frames and `record_unchanged` fast-path frames: eviction must bound both `bytes()` and
+    // transient `words.capacity()` slack without breaking `record_unchanged`.
+    let budget = 4096usize;
+    let mut t = tape::Tape::new(60.0, budget);
+    t.begin(0.0, (400.0, 300.0));
+    for i in 0..400u64 {
+        t.sample_tagged(
+            i + 1,
+            tape::quantize([i as f32, 0.0, 10.0, 10.0], 1.0),
+            false,
+            Some("burst_cell"),
+            || unreachable!(),
+        );
+    }
+    t.end_for(1);
+    assert!(t.words.capacity() > budget / std::mem::size_of::<u32>());
+
+    // Steady frame keeps a single element; subsequent frames push the burst frame out of the ring.
+    t.begin(0.1, (400.0, 300.0));
+    t.sample_tagged(1, tape::quantize([1.0, 0.0, 10.0, 10.0], 1.0), false, Some("burst_cell"), || unreachable!());
+    t.end_for(1);
+    assert!(t.can_record_unchanged(1, (400.0, 300.0)));
+    for step in 1..=8u32 {
+        assert!(t.record_unchanged(1, 0.1 + step as f64 * 0.016, (400.0, 300.0)));
+    }
+    let cap_ceiling = budget / std::mem::size_of::<u32>();
+    let target_cap = cap_ceiling + cap_ceiling / 4;
+    assert!(
+        t.words.capacity() <= target_cap,
+        "transient words spike should shrink back to budget target ({target_cap}), got cap {}",
+        t.words.capacity()
+    );
+    assert_eq!(t.name_heap_bytes(), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(t.gauge_bytes(), t.heap_bytes());
+    }
+}
+
+#[test]
+fn steady_full_ring_does_not_oscillate_words_capacity() {
+    let budget = 8192usize;
+    let cap_ceiling = budget / std::mem::size_of::<u32>();
+    let target_cap = cap_ceiling + cap_ceiling / 4;
+    let mut t = tape::Tape::new(60.0, budget);
+    // Simulate a prior transient spike so eviction shrinks `words` to `target_cap`, then push
+    // many consecutive steady frames at the full ring budget and verify `words.capacity()` stays
+    // completely flat (zero per-frame realloc/shrink oscillation).
+    t.words.reserve(cap_ceiling * 2);
+    for frame in 0..80u32 {
+        t.begin(frame as f64 * (1.0 / 60.0), (400.0, 300.0));
+        for i in 0..16u64 {
+            let x = (frame as f32) + (i as f32) * 10.0;
+            t.sample_tagged(
+                i + 1,
+                tape::quantize([x, x * 0.5, 20.0 + (frame % 7) as f32, 16.0], 0.5 + (frame % 5) as f32 * 0.1),
+                false,
+                Some("steady_cell"),
+                || unreachable!(),
+            );
+        }
+        t.end_for(1);
+        if frame == 20 {
+            assert!(t.frames.len() > 1);
+            assert!(t.bytes() <= budget, "bytes {} > budget {budget}", t.bytes());
+            assert!(t.words.capacity() <= target_cap);
+        }
+    }
+    let settled_cap = t.words.capacity();
+    assert!(settled_cap <= target_cap, "settled cap {settled_cap} > {target_cap}");
+    for frame in 80..160u32 {
+        t.begin(frame as f64 * (1.0 / 60.0), (400.0, 300.0));
+        for i in 0..16u64 {
+            let x = (frame as f32) + (i as f32) * 10.0;
+            t.sample_tagged(
+                i + 1,
+                tape::quantize([x, x * 0.5, 20.0 + (frame % 7) as f32, 16.0], 0.5 + (frame % 5) as f32 * 0.1),
+                false,
+                Some("steady_cell"),
+                || unreachable!(),
+            );
+        }
+        t.end_for(1);
+        assert!(t.bytes() <= budget, "bytes {} > budget {budget}", t.bytes());
+        assert_eq!(
+            t.words.capacity(),
+            settled_cap,
+            "steady full-ring frame {frame} must not oscillate words.capacity()"
+        );
+    }
+}

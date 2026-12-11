@@ -52,7 +52,12 @@ unsafe fn center() -> *mut AnyObject {
 }
 
 pub(super) unsafe fn ns(s: &str) -> *mut AnyObject {
-    let c = std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default();
+    let c = if s.as_bytes().contains(&0) {
+        std::ffi::CString::new(s.replace('\0', ""))
+    } else {
+        std::ffi::CString::new(s)
+    }
+    .unwrap_or_default();
     // SAFETY: `c` is a NUL-terminated UTF-8 C string that outlives the call; caller holds an
     // autorelease pool for the returned autoreleased `NSString`.
     unsafe { msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()] }
@@ -119,7 +124,8 @@ pub(super) unsafe fn permission_on(
                 let raw: isize = unsafe { msg_send![settings, authorizationStatus] };
                 super::permission_from_un_authorization_status(raw)
             };
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });
@@ -149,7 +155,8 @@ pub(super) unsafe fn request_permission_on(
             } else {
                 Permission::Denied
             };
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });
@@ -313,7 +320,7 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
                     pairs.push((string(key).unwrap_or_default(), string(value).unwrap_or_default()));
                 }
             }
-            pairs.sort();
+            pairs.sort_unstable();
         }
         // A button: its identifier (not the notification's own default or dismiss action), and a
         // text box's words.

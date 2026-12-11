@@ -58,7 +58,9 @@ impl Stagger {
             StaggerFrom::Index(i) => i.min(count - 1) as f32,
         };
         let distance = (index as f32 - origin).abs();
-        let max = (0..count).map(|i| (i as f32 - origin).abs()).fold(0.0, f32::max);
+        // `origin` lies in `[0, count - 1]`, so the farthest item is one of the two ends:
+        // O(1) instead of an O(count) scan per item (O(count²) per stagger).
+        let max = origin.max((count - 1) as f32 - origin);
         let d = match self.ease {
             Some(e) if max > 0.0 => e.eval(distance / max) * max,
             _ => distance,
@@ -154,6 +156,7 @@ impl Ops {
     }
 
     fn apply(&self, store: &mut AnimationStore, delay: f32, set: bool, out: &mut Vec<(TrackId, u32)>) {
+        out.reserve(self.ops.len());
         for op in &self.ops {
             let tg = &self.targets[op.first as usize..op.first as usize + op.lanes as usize];
             let t = store.ensure(op.node, op.prop, op.class, tg) as usize;
@@ -216,6 +219,7 @@ impl Choreography {
     {
         let it = items.into_iter();
         let n = it.len();
+        self.steps.reserve(n);
         it.enumerate()
             .map(|(i, item)| {
                 let c = cue.after(stagger.delay(i, n));

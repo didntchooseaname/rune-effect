@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use rune::machine::Effects;
 use rune::{
-    CloseResponse, ColorScheme, ConfiguredWindowOptions, Cursor, Cx, El, MacTabbingMode, MacWindowOptions, SharedWindowSpec, Tx,
+    CloseResponse, ColorScheme, Cursor, Cx, El, MacTabbingMode, MacWindowOptions, SharedWindowSpec, Tx,
     WindowBackdrop, WindowHandle, WindowPlacement,
 };
 use rune_effect_js::Data;
@@ -585,16 +585,14 @@ pub(crate) fn placement_data(p: &WindowPlacement) -> Data {
 }
 
 pub(crate) fn open<S: HostState>(tx: &mut Tx, key: &str, spec: &Spec) -> WindowHandle {
-    let options = rune::WindowOptions {
-        transparent: spec.transparent,
-        borderless: !spec.decorations,
-        always_on_top: spec.always_on_top,
-        click_through: spec.click_through,
-        resizable: spec.resizable,
-        min_size: spec.min,
-        max_size: spec.max,
-        ..Default::default()
-    };
+    let mut options = rune::WindowOptions::default()
+        .transparent(spec.transparent)
+        .borderless(!spec.decorations)
+        .always_on_top(spec.always_on_top)
+        .click_through(spec.click_through)
+        .resizable(spec.resizable);
+    options.min_size = spec.min;
+    options.max_size = spec.max;
     let mac = |m: MacWindowOptions| {
         let m = match &spec.tabbing {
             Some(id) => m.tabbing_identifier(id.as_str()),
@@ -605,9 +603,9 @@ pub(crate) fn open<S: HostState>(tx: &mut Tx, key: &str, spec: &Spec) -> WindowH
             None => m,
         }
     };
-    let configured = ConfiguredWindowOptions::from(options).macos(mac).windows(|w| w.skip_taskbar(spec.skip_taskbar));
+    let options = options.macos(mac).windows(|w| w.skip_taskbar(spec.skip_taskbar));
     let window = SharedWindowSpec::new(key, spec.title.as_str(), spec.size, view::<S>)
-        .configured_options(configured)
+        .options(options)
         .color_scheme(spec.scheme)
         .window_backdrop(spec.backdrop)
         .poll(poll::<S>)

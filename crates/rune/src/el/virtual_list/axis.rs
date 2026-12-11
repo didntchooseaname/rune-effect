@@ -309,14 +309,25 @@ impl super::VirtualList {
     }
 
     #[inline]
-    pub(crate) fn item_offset(&self, item: usize) -> f32 {
+    pub(crate) fn item_offset(&self, item: usize) -> f64 {
         self.prefix(self.row_of_item(item))
+    }
+
+    #[inline]
+    pub(crate) fn pad_start_f64(&self) -> f64 {
+        f64::from(self.pad_start())
     }
 
     #[inline]
     pub(crate) fn item_extent(&self, item: usize) -> f32 {
         let r = self.row_of_item(item);
-        self.row_heights.get(r).copied().unwrap_or(self.estimate)
+        self.extents.extent_of(r).map_or(self.estimate, |h| h as f32)
+    }
+
+    #[inline]
+    pub(crate) fn item_extent_f64(&self, item: usize) -> f64 {
+        let r = self.row_of_item(item);
+        self.extents.extent_of(r).unwrap_or_else(|| f64::from(self.estimate))
     }
 
     pub(crate) fn set_grid_cols(&mut self, cols: usize) -> bool {
@@ -325,22 +336,30 @@ impl super::VirtualList {
         }
         self.grid_cols = cols;
         let rows = self.row_count();
-        self.measured = vec![None; rows];
+        self.measured = vec![super::OptExtent::NONE; rows];
         self.known.clear();
         self.estimates = Vec::new();
         self.heights_cache.clear_stamp();
-        self.row_heights = vec![self.estimate; rows];
-        self.sums_stale.set(true);
+        self.heights_cache.clear_reconcile();
+        self.heights_cache.measured_count = 0;
+        self.heights_cache.known_count = 0;
+        self.heights_cache.estimates_count = 0;
+        let prev_ext_gen = self.extents.extents_gen();
+        self.extents = super::RowExtentIndex::with_gap(rows, f64::from(self.estimate), f64::from(self.gap));
+        self.extents.advance_extents_gen_from(prev_ext_gen);
+        self.layout_gen = self.layout_gen.wrapping_add(1);
         self.reported_visible = None;
         true
     }
 
     pub(crate) fn set_row_height(&mut self, row: usize, height: f32) {
-        if row >= self.row_heights.len() { return; }
-        self.measured[row] = Some(height);
-        if self.row_heights[row] != height {
-            self.row_heights[row] = height;
-            self.sums_stale.set(true);
+        if row >= self.measured.len() { return; }
+        self.set_measured_slot(row, Some(height));
+        if height.is_finite() {
+            self.extents.set_extent(row, f64::from(height));
+        } else {
+            self.sync_row_extent(row);
         }
+        self.finish_reconcile_if_clean();
     }
 }
