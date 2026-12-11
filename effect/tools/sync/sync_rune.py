@@ -11,6 +11,7 @@ EFFECT = Path(__file__).resolve().parents[2]
 REPO = EFFECT.parent
 OUT = EFFECT / "target" / "sync"
 UPSTREAM = "https://github.com/anomalyco/rune.git"
+LIMIT = 60000
 BREAKING = re.compile(r"\bbreaking\s*(\([^)]*\))?\s*:", re.I)
 
 
@@ -21,15 +22,30 @@ def git(*args, check=True):
     return r.stdout.strip()
 
 
+def clip(text, limit=600):
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
 def report(old, new):
-    log = git("log", "--oneline", "--no-decorate", f"{old}..{new}")
+    log = git("log", "--oneline", "--no-decorate", f"{old}..{new}").splitlines()
     fragments = git("diff", "--name-only", "--diff-filter=A", old, new, "--", "changelog/unreleased").split()
-    breaking = [f"- `{f}`: {git('show', f'{new}:{f}').strip()}" for f in fragments if BREAKING.search(git("show", f"{new}:{f}"))]
-    breaking += [f"- CHANGELOG.md: {l[1:].strip()}" for l in git("diff", old, new, "--", "CHANGELOG.md").splitlines()
+    breaking = [f"- `{f}`: {clip(git('show', f'{new}:{f}'))}" for f in fragments if BREAKING.search(git("show", f"{new}:{f}"))]
+    breaking += [f"- CHANGELOG.md: {clip(l[1:])}" for l in git("diff", old, new, "--", "CHANGELOG.md").splitlines()
                  if l.startswith("+") and BREAKING.search(l)]
-    lines = [f"# Rune {old[:9]} to {new[:9]}", "", f"{len(log.splitlines())} commits, {len(fragments)} changelog fragments.", "",
-             "## Breaking", "", *(breaking or ["None marked upstream."]), "", "## Commits", "", "```", log, "```", ""]
-    return "\n".join(lines), bool(breaking)
+    head = [f"# Rune {old[:9]} to {new[:9]}", "", f"Compare: {UPSTREAM.removesuffix('.git')}/compare/{old}...{new}", "",
+            f"{len(log)} commits, {len(fragments)} changelog fragments.", "", "## Breaking", "", *(breaking or ["None marked upstream."]),
+            "", "## Commits", "", "```"]
+    # A pull request body holds at most 65,536 characters.
+    budget = LIMIT - len("\n".join(head)) - 200
+    shown = []
+    for line in log:
+        budget -= len(line) + 1
+        if budget < 0:
+            break
+        shown.append(line)
+    rest = [f"... and {len(log) - len(shown)} more"] if len(shown) < len(log) else []
+    return "\n".join([*head, *shown, *rest, "```", ""]), bool(breaking)
 
 
 def follow_patches():
