@@ -218,6 +218,16 @@ impl Measurement<'_> {
         self.caret_read |= replayed.caret;
         self.window_size_read |= replayed.window_size;
         self.edr_headroom_read |= replayed.edr_headroom;
+        for hash in replayed.shader_statuses {
+            cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
+        }
+        self.network_status_read |= replayed.network_status;
+        if let Some(replayed_wake) = replayed.wall_wake {
+            self.view_wall_wake = Some(match self.view_wall_wake {
+                Some(cur) => cur.min(replayed_wake),
+                None => replayed_wake,
+            });
+        }
         for read in replayed.layout {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -391,6 +401,7 @@ impl Measurement<'_> {
         RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
             layout,
+            owns_layout: true,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
@@ -402,6 +413,9 @@ impl Measurement<'_> {
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
+            shader_status_reads: Some(self.shader_status_reads),
+            network_status_read: Some(self.network_status_read),
+            view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),

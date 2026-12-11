@@ -150,6 +150,8 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) recording: bool,
     has_lifted: bool,
     pub(in crate::runtime::paint) in_lifted: bool,
+    /// Blend space (`srgb_blend`) that the current `RuntimeCore::instances` stream was painted in.
+    pub(in crate::runtime::paint) built_srgb_blend: Option<bool>,
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
     pub(in crate::runtime) frame: u64,
     painted: u64,
@@ -161,6 +163,9 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) prev_has_outlines: bool,
     /// `atlas.missed()` at `keep_open` so a capacity-missed (`Unplaced`) glyph never keeps.
     node_missed: u64,
+    /// Current node emitted non-quantized shape triangles (expanded strokes or gradient meshes)
+    /// whose `f32` vertex placement is not associative under `Instance::translate_geometry`.
+    pub(in crate::runtime::paint) node_unquantized_tri: bool,
     /// This paint's nodes: last paint's index of each, one past each subtree, whether each
     /// subtree is as it was.
     pub(in crate::runtime::paint) old: Vec<u32>,
@@ -210,6 +215,8 @@ pub(in crate::runtime) struct PaintKeep {
     unmarked: usize,
     /// Nodes copied this paint, and why the others weren't as they were (`RUNE_PAINT_KEEP_LOG`).
     kept: usize,
+    /// Nodes copied without a scroll/rigid shift this paint (O(1) gate for upload-prefix certification).
+    pub(in crate::runtime::paint) unshifted_kept: usize,
     /// Per-frame paint-keep reuse counts (reset each frame step, populated on `keep_end`).
     pub(in crate::runtime) frame_hits: u32,
     pub(in crate::runtime) frame_misses: u32,
@@ -260,6 +267,16 @@ impl PaintKeep {
     #[inline(always)]
     pub(in crate::runtime::paint) fn scan_flag(&self, i: usize, bit: u8) -> bool {
         self.scan_flags.get(i).is_some_and(|&f| f & bit != 0)
+    }
+
+    /// Returns `true` when `node_idx`'s subtree is not recorded as shift-safe (`SHIFT_VIS` cleared
+    /// or `PaintKeep` recording inactive), so retained fallback must fail closed instead of
+    /// translating previously emitted instances.
+    #[inline]
+    pub(in crate::runtime::paint) fn subtree_shift_vis_cleared(&self, node_idx: usize) -> bool {
+        !self.recording
+            || self.in_lifted
+            || self.shift.get(node_idx).is_none_or(|sr| (sr.flags & shift::SHIFT_VIS) == 0)
     }
 
 
@@ -417,6 +434,7 @@ impl RuntimeCore {
         k.cur_max_id = 0;
         k.hi = 0;
         k.kept = 0;
+        k.unshifted_kept = 0;
         k.base_cache = None;
     }
 
@@ -446,6 +464,7 @@ impl RuntimeCore {
         k.cur_max_id = 0;
         k.hi = 0;
         k.kept = 0;
+        k.unshifted_kept = 0;
         k.base_cache = None;
         k.off_once = true;
     }
@@ -469,7 +488,7 @@ impl RuntimeCore {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
             bits(&mut h, &vp);
-            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.env.system_dark, self.text.emit_key(), self.tree.has_sticky, tree_order).hash(&mut h);
+            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.system_invert_colors, self.env.system_dark, self.text.emit_key(), self.tree.has_sticky, tree_order).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
             h.finish()
@@ -604,20 +623,39 @@ impl RuntimeCore {
             k.open.clear();
             k.end_nodes_gen = Some(nodes_gen);
         }
-        for i in (0..n).rev() {
-            let o = k.old[i];
-            if (k.scan_flags[i] & SCAN_CLEAN) != 0 && k.prev[o as usize].end - o != k.end[i] - i as u32 {
-                k.scan_flags[i] &= !SCAN_CLEAN;
+        if same_topo && reuse_end {
+            // Under identical topology (`o == i`, `prev[i].end == end[i]`), every node that stayed
+            // `SCAN_CLEAN` after the forward loop already matched `prev[i].up == (i - p)`, so only
+            // dirty nodes need to clear their parent's `SCAN_CLEAN` bit.
+            let flags = &mut k.scan_flags;
+            let nodes = &self.tree.nodes;
+            #[cfg(debug_assertions)]
+            let (prev, end) = (&k.prev, &k.end);
+            for i in (0..n).rev() {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(prev[i].end, end[i]);
+                if (flags[i] & SCAN_CLEAN) == 0
+                    && let Some(p) = nodes[i].parent()
+                {
+                    flags[p] &= !SCAN_CLEAN;
+                }
             }
-            if let Some(p) = self.tree.nodes[i].parent() {
-                let up = (i - p) as u32;
-                let same_slot = o != NONE
-                    && k.prev[o as usize].up == up
-                    && k.old[p] != NONE
-                    && o >= up
-                    && o - up == k.old[p];
-                if (k.scan_flags[i] & SCAN_CLEAN) == 0 || !same_slot {
-                    k.scan_flags[p] &= !SCAN_CLEAN;
+        } else {
+            for i in (0..n).rev() {
+                let o = k.old[i];
+                if (k.scan_flags[i] & SCAN_CLEAN) != 0 && k.prev[o as usize].end - o != k.end[i] - i as u32 {
+                    k.scan_flags[i] &= !SCAN_CLEAN;
+                }
+                if let Some(p) = self.tree.nodes[i].parent() {
+                    let up = (i - p) as u32;
+                    let same_slot = o != NONE
+                        && k.prev[o as usize].up == up
+                        && k.old[p] != NONE
+                        && o >= up
+                        && o - up == k.old[p];
+                    if (k.scan_flags[i] & SCAN_CLEAN) == 0 || !same_slot {
+                        k.scan_flags[p] &= !SCAN_CLEAN;
+                    }
                 }
             }
         }
@@ -632,6 +670,7 @@ impl RuntimeCore {
 
     /// Opens node `i`'s record, before it paints anything.
     pub(in crate::runtime) fn keep_open(&mut self, i: usize, glyphs: usize) {
+        self.paint.keep.node_unquantized_tri = false;
         self.paint.slide_node_opens(i, self.instances.len(), self.env.scale);
         if !self.paint.keep.recording { return; }
         if self.paint.keep.has_lifted && !self.paint.keep.in_lifted && self.is_lifted_root(i) {
@@ -698,6 +737,7 @@ pub(in crate::runtime::paint) use reclip::{
     headroom_1_125, rest_paint_state, shrink_tight_clear, shrink_tight_vec,
 };
 pub(in crate::runtime::paint) use scan::NodeImage;
+pub(in crate::runtime) use scan::upload_prefix::UploadPrefixTracker;
 pub(in crate::runtime) use shift::ShiftNode;
 
 /// Ensures `now` has room for `was_len` plus refill slack without hitting `RawVec`'s 2× doubling:

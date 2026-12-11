@@ -28,16 +28,17 @@ impl Renderer {
         let clear_transparent = clear == [0.0; 4];
         let needs_blit = !copy_dst;
         let spec = RetainedSpec { size, format, view_format: self.format, needs_blit };
-        let armed_pixels = if USE_TBDR_RETAINED_GATE && !spec.exceeds_apple_tbdr_cap() && spec.exceeds_apple_tbdr_gate() {
+        let policy = d.policy;
+        let armed_pixels = if !policy.exceeds_cap_for(size, format) && policy.gates_target_for(size, format) {
             precomputed_pixels.unwrap_or_else(|| armed_rect_pixels(rects, size))
         } else {
             0
         };
-        let (effect, retired) = d.retained.step(RetainedEvent::Arm { spec, armed_pixels });
+        let (effect, retired) = d.retained.step_with_policy(RetainedEvent::Arm { spec, armed_pixels }, policy);
         if effect == RetainedEffect::None {
             d.armed.clear(); d.loop_armed = false; d.hazard_scratch.reset_armed();
             let old_runs = d.runs.take(); d.scratch.stash_runs(old_runs);
-            let reason = if spec.exceeds_apple_tbdr_cap() { "apple tbdr size" } else { "apple tbdr area" };
+            let reason = policy.reject_reason(policy.exceeds_cap_for(size, format));
             (d.layers_reached, d.use_copy, d.drawn) = (false, false, Some(Err(reason)));
             #[cfg(not(target_arch = "wasm32"))]
             d.present_baseline.begin_frame();
@@ -56,7 +57,11 @@ impl Renderer {
                 let view_formats = if self.format != format { &[self.format][..] } else { &[] };
                 let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC
-                    | if needs_blit { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
+                    | if needs_blit {
+                        wgpu::TextureUsages::TEXTURE_BINDING
+                    } else {
+                        wgpu::TextureUsages::COPY_DST
+                    };
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("last frame"),
                     size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -72,7 +77,14 @@ impl Renderer {
                     ..Default::default()
                 });
                 let blit_bind = needs_blit.then(|| d.blit.as_ref().expect("blit prepared").bind(device, &view));
-                d.retained.install(Retained { texture, view, view_format: self.format, blit_bind, hazards: RetainedHazards::default() });
+                d.retained.install(Retained {
+                    texture,
+                    view,
+                    view_format: self.format,
+                    blit_bind,
+                    hazards: RetainedHazards::default(),
+                    scroll_back: None,
+                });
             }
             if !clear_transparent && d.retained.is_current() {
                 let fill_count = rects.len().min(MAX_RECTS);
@@ -130,7 +142,9 @@ impl Renderer {
         d.armed.extend(rects.iter().take(MAX_RECTS).copied());
         let old_runs = d.runs.take();
         d.scratch.stash_runs(old_runs);
-        (d.layers_reached, d.loop_armed, d.use_copy, d.clear, d.last_restore) = (false, false, copy_dst, clear, Default::default());
+        (d.layers_reached, d.loop_armed, d.use_copy, d.clear, d.last_restore, d.last_copy_plan) = (false, false, copy_dst, clear, Default::default(), Default::default());
+        d.scroll_blit = None;
+        d.last_scroll_blit = Default::default();
         d.drawn = Some(Err("drawn by the compositor"));
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.begin_frame();
@@ -155,12 +169,13 @@ impl Renderer {
         copy_dst: bool,
     ) {
         let target = DamageTarget { clear, size, format, copy_dst };
-        let tbdr_cap = USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format);
-        let tbdr_pixels = (USE_TBDR_RETAINED_GATE && !tbdr_cap && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
+        let policy = self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy;
+        let gate_cap = policy.exceeds_cap_for(size, format);
+        let gate_pixels = (!gate_cap && policy.gates_target_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
-        let tbdr_skip = tbdr_cap || tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
-        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || tbdr_skip {
-            self.arm_damage_target(device, queue, rects, target, tbdr_pixels);
+        let gate_skip = gate_cap || gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
+        if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || gate_skip {
+            self.arm_damage_target(device, queue, rects, target, gate_pixels);
             return;
         }
         let rect_count = rects.len().min(MAX_RECTS);
@@ -175,7 +190,7 @@ impl Renderer {
             d.scratch.cull_instances(&mut d.runs, instances, size, &i32_rects[..rect_count])
         };
         let armed_rects = if culled.is_some() { &draw[..rect_count] } else { rects };
-        self.arm_damage_target(device, queue, armed_rects, target, tbdr_pixels);
+        self.arm_damage_target(device, queue, armed_rects, target, gate_pixels);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
             if let Some((runs, _)) = culled { d.scratch.stash_runs(Some(runs)); d.sync_gauge(); }
@@ -184,6 +199,68 @@ impl Renderer {
         if let Some((runs, layers)) = culled { (d.runs, d.layers_reached) = (Some(runs), layers); }
         d.record_armed_prefix(instances);
         d.sync_gauge();
+    }
+
+    /// Arms a validated GPU [`ScrollBlit`] shift paired with culled dirty strip rectangles `rects`.
+    ///
+    /// Lazily allocates [`ScrollBack`] only once the retained texture is already `Current`, and
+    /// fails closed (returning `false` without arming partial strips) when `copy_dst` is false,
+    /// `blit` is out of bounds, a custom compositor is active, or the viewport exceeds
+    /// [`SCROLL_BACK_MAX_BYTES`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_damage_scroll_culled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[Instance],
+        blit: ScrollBlit,
+        rects: &[[u32; 4]],
+        clear: [f32; 4],
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        copy_dst: bool,
+    ) -> bool {
+        if !copy_dst
+            || !supports_clear(clear)
+            || size.0 == 0
+            || size.1 == 0
+            || !blit.is_valid_for(size)
+            || RetainedSpec::logical_bytes_for(size, format) > SCROLL_BACK_MAX_BYTES
+        {
+            return false;
+        }
+        if lock(&self.damage).slots != Slots::Off {
+            return false;
+        }
+        self.arm_damage_culled(device, queue, instances, rects, clear, size, format, copy_dst);
+        let mut retired_scroll = None;
+        let armed = {
+            let mut d = lock(&self.damage);
+            if d.armed.is_empty() || d.slots != Slots::Off {
+                d.armed.clear();
+                d.scroll_blit = None;
+                false
+            } else {
+                if let Some((r, true)) = d.retained.as_allocated_mut() {
+                    let needs_alloc = r
+                        .scroll_back
+                        .as_ref()
+                        .is_none_or(|b| !b.matches(size, format));
+                    if needs_alloc {
+                        retired_scroll = r.scroll_back.replace(ScrollBack::allocate(
+                            device,
+                            size,
+                            format,
+                            self.format,
+                        ));
+                    }
+                }
+                d.scroll_blit = Some(blit);
+                true
+            }
+        };
+        drop(retired_scroll);
+        armed
     }
 
     fn cached_by_paint<T: Clone>(
@@ -208,13 +285,17 @@ impl Renderer {
         plan: impl FnOnce(&Self) -> Result<(C, R), &'static str>,
     ) -> Result<R, &'static str> {
         if !supports_clear(target.clear) { return Err("clear"); }
-        if USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_cap_for(target.size, target.format) { self.arm_damage_target(device, queue, &[], target, None); return Err("apple tbdr size"); }
+        let policy = self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy;
+        if policy.exceeds_cap_for(target.size, target.format) {
+            self.arm_damage_target(device, queue, &[], target, None);
+            return Err(policy.reject_reason(true));
+        }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
         self.arm_damage_target(device, queue, draw, target, None);
         let mut d = lock(&self.damage);
         if d.armed.is_empty() {
-            return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));
+            return Err(d.drawn.and_then(Result::err).unwrap_or_else(|| d.policy.reject_reason(false)));
         }
         (d.runs, d.layers_reached, d.loop_armed) = (Some(std::sync::Arc::clone(runs)), *layers, true);
         Ok(out)
@@ -257,9 +338,10 @@ impl Renderer {
     ) -> Result<RectList<[i32; 4]>, &'static str> {
         let target = DamageTarget { clear, size, format, copy_dst };
         if !supports_clear(clear) { return Err("clear"); }
-        if USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format) {
+        let policy = self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy;
+        if policy.exceeds_cap_for(size, format) {
             self.arm_damage_target(device, queue, &[], target, None);
-            return Err("apple tbdr size");
+            return Err(policy.reject_reason(true));
         }
         let compositor = self.armed_for_compositor();
         self.non_spatial_in_place(compositor)?;
@@ -334,12 +416,14 @@ impl Renderer {
         let rect_count = rects.len();
         let mut draw = [[0u32; 4]; MAX_RECTS];
         for (dst, r) in draw[..rect_count].iter_mut().zip(rects.as_slice()) { *dst = rect_to_u32(r); }
-        let tbdr_pixels = (USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
+        let policy = self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy;
+        let gate_pixels = policy
+            .gates_target_for(size, format)
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
-        if tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
+        if gate_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
             if geom_changed { lock(&self.damage).loop_units.recycle(); }
-            self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
-            return Err("apple tbdr area");
+            self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels);
+            return Err(policy.reject_reason(false));
         }
         if let Err(e) = self.check_i32_rects_in_place(compositor, rects.as_slice(), size, Some(hazards::min_slot(filtered).unwrap_or(usize::MAX))) {
             if geom_changed { lock(&self.damage).loop_units.recycle(); }
@@ -351,14 +435,14 @@ impl Renderer {
             let units_ref = d.loop_units.sync_for_loop((paint, size), instances, filtered, geom_changed, held_has_layer)?;
             d.scratch.cull_into(&mut d.runs, instances, units_ref, rects.as_slice(), filtered)
         };
-        self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
+        self.arm_damage_target(device, queue, &draw[..rect_count], target, gate_pixels);
         {
             let mut d = lock(&self.damage);
             if d.armed.is_empty() {
                 d.loop_units.recycle();
                 d.scratch.stash_runs(Some(runs));
                 d.sync_gauge();
-                return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));
+                return Err(d.drawn.and_then(Result::err).unwrap_or_else(|| d.policy.reject_reason(false)));
             }
             (d.runs, d.layers_reached, d.loop_armed) = (Some(runs), layers, true);
             d.record_armed_prefix(instances);

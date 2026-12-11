@@ -7,7 +7,7 @@
 use super::cull::{LoopUnitsState, PresentBaseline};
 use super::cull::{CullScratch, Runs, UnitBlock};
 use super::hazards::{BlurHazard, LayerHazard, RetainedHazards};
-use super::retained::{ClearQuadCache, Retained, RetainedEvent, RetainedState};
+use super::retained::{ClearQuadCache, Retained, RetainedDamagePolicy, RetainedEvent, RetainedState};
 use super::{DamageState, Instance, MAX_RECTS, Renderer, Slots, lock};
 
 /// Rust-heap breakdown gauge tracking partial-damage CPU scratch (`CullScratch`, `HazardScratch`,
@@ -110,6 +110,7 @@ impl Default for DamageState {
     fn default() -> Self {
         Self {
             retained: RetainedState::default(),
+            policy: RetainedDamagePolicy::platform_default(),
             blit: None,
             clear_transparent: None,
             armed: Vec::new(),
@@ -125,6 +126,11 @@ impl Default for DamageState {
             clear: [0.0; 4],
             drawn: None,
             last_restore: Default::default(),
+            copy_ring: super::CopyRing::default(),
+            copy_ring_target: super::CopyRingTarget::NonPreserving,
+            last_copy_plan: Default::default(),
+            scroll_blit: None,
+            last_scroll_blit: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             looped: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -230,7 +236,8 @@ impl DamageState {
     }
 
     pub(super) fn clear_retained_with(&mut self, event: RetainedEvent) -> Option<Retained> {
-        let (_, retired) = self.retained.step(event);
+        let policy = self.policy;
+        let (_, retired) = self.retained.step_with_policy(event, policy);
         (self.runs, self.drawn, self.cycle) = (None, None, None);
         self.armed.clear();
         self.armed.shrink_to_fit();
@@ -238,6 +245,11 @@ impl DamageState {
         self.hazard_scratch.clear_and_shrink();
         (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) =
             (false, false, Slots::Off, false, Default::default());
+        self.copy_ring.reset();
+        self.copy_ring_target = super::CopyRingTarget::NonPreserving;
+        self.last_copy_plan = Default::default();
+        self.scroll_blit = None;
+        self.last_scroll_blit = Default::default();
         self.clear_quad_cache.invalidate();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -299,12 +311,18 @@ impl Renderer {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_active(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
-        let (_, retired) = d.retained.step(RetainedEvent::ActiveTrim);
+        let policy = d.policy;
+        let (_, retired) = d.retained.step_with_policy(RetainedEvent::ActiveTrim, policy);
         let dropped = retired.is_some();
-        if dropped {
+        let retired_scroll = if dropped {
+            d.copy_ring.reset();
             d.sync_gauge();
-        }
+            None
+        } else {
+            d.retained.take_scroll_back()
+        };
         drop(retired);
+        drop(retired_scroll);
         dropped
     }
 
@@ -348,11 +366,23 @@ impl Renderer {
         lock(&self.damage).loop_units.is_some()
     }
 
-    /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).
-    pub fn retained_damage_residency(&self) -> Option<(u64, bool)> {
+    /// Logical bytes, distinct GPU texture count (`1`, or `2` while `scroll_back` is allocated),
+    /// and `current` validity of the retained partial-damage textures (`None` while deferred).
+    pub fn retained_damage_residency_with_count(&self) -> Option<(u64, u32, bool)> {
         let d = lock(&self.damage);
         let r = d.retained.as_allocated()?;
-        Some((crate::residency::texture_logical_bytes(&r.texture), d.retained.as_current().is_some()))
+        let base = crate::residency::texture_logical_bytes(&r.texture);
+        let (scroll, count) = match &r.scroll_back {
+            Some(b) => (crate::residency::texture_logical_bytes(&b.texture), 2u32),
+            None => (0, 1u32),
+        };
+        Some((base.saturating_add(scroll), count, d.retained.as_current().is_some()))
+    }
+
+    /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).
+    pub fn retained_damage_residency(&self) -> Option<(u64, bool)> {
+        self.retained_damage_residency_with_count()
+            .map(|(bytes, _, current)| (bytes, current))
     }
 
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]

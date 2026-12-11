@@ -107,9 +107,12 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_spellcheck.is_some())
             + usize::from(r.on_spellcheck_languages.is_some())
             + usize::from(r.on_escape.is_some())
+            + usize::from(r.on_back_gesture.is_some())
             + usize::from(r.key_layer.is_some())
             + usize::from(r.key_layer_up.is_some())
             + usize::from(r.menu_bar_key.is_some())
+            + usize::from(r.menu_shortcut.is_some())
+            + usize::from(r.menu_shortcut_fallback.is_some())
             + usize::from(r.on_double_press.is_some())
             + usize::from(r.on_middle_press.is_some())
             + usize::from(r.on_any_press.is_some())
@@ -128,6 +131,8 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_anim_complete.is_some())
             + usize::from(r.on_far_from_bottom.is_some())
             + usize::from(r.on_visible_rows.is_some())
+            + usize::from(r.on_fully_visible_rows.is_some())
+            + usize::from(r.on_visible_rows_detail.is_some())
             + usize::from(r.on_layout.is_some())
             + usize::from(r.on_screen_layout.is_some())
             + usize::from(r.on_drawn_layout.is_some())
@@ -155,6 +160,12 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             }
             closures += acts.len();
         }
+        if let Some(mp) = r.modified_presses.as_deref() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of_val(mp))
+                .saturating_add(vec_cap_bytes(mp));
+            closures += mp.len();
+        }
         if let Some(g) = r.gestures.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of_val(g))
@@ -174,6 +185,10 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
         if let Some(lp) = r.long_press.as_deref() {
             bytes = bytes.saturating_add(std::mem::size_of_val(lp));
             closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
+        }
+        if let Some(scm) = r.system_context_menu.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(scm));
+            closures += 2;
         }
         if let Some(io) = r.on_intersection.as_deref() {
             bytes = bytes.saturating_add(std::mem::size_of_val(io));
@@ -235,6 +250,7 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             + usize::from(r.virtual_row_heights.is_some())
             + usize::from(r.virtual_row_estimates.is_some())
             + usize::from(r.virtual_row_set_pos.is_some())
+            + usize::from(r.virtual_row_labels.is_some())
             + usize::from(r.virtual_items.is_some());
         bytes = bytes.saturating_add(cold_closures.saturating_mul(CLOSURE_BOX_BYTES));
         if let Some(sh) = r.virtual_sticky_headers.as_deref() {
@@ -248,6 +264,9 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
         }
         if let Some(anchor) = &r.help_anchor {
             bytes = bytes.saturating_add(anchor.capacity());
+        }
+        if let Some(lc) = r.large_content.as_deref() {
+            bytes = bytes.saturating_add(lc.heap_bytes());
         }
         if let Some(p) = r.portal.as_deref() {
             bytes = bytes

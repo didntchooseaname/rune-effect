@@ -3735,8 +3735,12 @@ dependencies = [
 name = "rune-mermaid"
 version = "0.0.1"
 dependencies = [
+ "js-sys",
  "procwatch",
  "rune",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -3824,6 +3828,7 @@ version = "0.0.1"
 dependencies = [
  "block2 0.6.2",
  "js-sys",
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "rune-core",

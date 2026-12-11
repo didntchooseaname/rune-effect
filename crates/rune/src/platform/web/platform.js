@@ -449,6 +449,19 @@ export function writeClipboardImage(extract, checkOutcome, maxBytes) {
 }
 
 const MAX_IMAGE_PIXELS = 64 * 1024 * 1024;
+const MAX_TRANSCODE_PIXELS = 4_000_000;
+
+function fitTranscodeSize(w, h, maxPixels = MAX_TRANSCODE_PIXELS) {
+    if (w * h <= maxPixels) return [w, h];
+    const scale = Math.sqrt(maxPixels / (w * h));
+    let tw = Math.max(1, Math.floor(w * scale));
+    let th = Math.max(1, Math.floor(h * scale));
+    if (tw * th > maxPixels) {
+        if (tw >= th) tw = Math.max(1, Math.floor(maxPixels / th));
+        else th = Math.max(1, Math.floor(maxPixels / tw));
+    }
+    return [tw, th];
+}
 
 function isRasterImageType(type) {
     if (typeof type !== 'string') return false;
@@ -457,7 +470,8 @@ function isRasterImageType(type) {
 }
 
 // Decodes a non-PNG raster image blob (JPEG, WebP, GIF, AVIF, BMP, etc.) via `createImageBitmap`
-// and re-encodes it as PNG bytes within `MAX_IMAGE_PIXELS` and `max` bytes.
+// and re-encodes it as PNG bytes within `MAX_IMAGE_PIXELS` and `max` bytes, proportionally scaling
+// images above `MAX_TRANSCODE_PIXELS` and retrying once at 0.5x if the PNG still exceeds `max`.
 async function transcodeImageToPng(blob, max) {
     if (typeof globalThis.createImageBitmap !== 'function') return undefined;
     let bitmap;
@@ -466,39 +480,62 @@ async function transcodeImageToPng(blob, max) {
     } catch {
         return undefined;
     }
+    let canvas;
     try {
         const w = bitmap.width | 0, h = bitmap.height | 0;
         if (w <= 0 || h <= 0 || w * h > MAX_IMAGE_PIXELS) return undefined;
-        let canvas, ctx;
-        if (typeof globalThis.OffscreenCanvas === 'function') {
-            canvas = new globalThis.OffscreenCanvas(w, h);
-            ctx = canvas.getContext('2d');
-        } else if (typeof globalThis.document?.createElement === 'function') {
-            canvas = globalThis.document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            ctx = canvas.getContext('2d');
-        }
-        if (!ctx) return undefined;
-        ctx.drawImage(bitmap, 0, 0);
-        if (typeof canvas.convertToBlob === 'function') {
-            const out = await canvas.convertToBlob({ type: 'image/png' });
-            return out && out.size > 0 && out.size <= max ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        if (typeof canvas.toBlob === 'function') {
-            const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-            return out && out.size > 0 && out.size <= max ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        if (typeof ctx.getImageData === 'function') {
-            const data = ctx.getImageData(0, 0, w, h)?.data;
-            if (!data) return undefined;
-            const res = await encodePngAsync(w, h, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), false, max);
-            return res?.png;
-        }
-        return undefined;
+        const [tw, th] = fitTranscodeSize(w, h);
+        const encode = async (ew, eh) => {
+            if (!canvas) {
+                if (typeof globalThis.OffscreenCanvas === 'function') {
+                    canvas = new globalThis.OffscreenCanvas(ew, eh);
+                } else if (typeof globalThis.document?.createElement === 'function') {
+                    canvas = globalThis.document.createElement('canvas');
+                    canvas.width = ew;
+                    canvas.height = eh;
+                }
+            } else {
+                canvas.width = ew;
+                canvas.height = eh;
+            }
+            const ctx = canvas?.getContext('2d');
+            if (!ctx) return { done: true, bytes: undefined };
+            ctx.drawImage(bitmap, 0, 0, ew, eh);
+            if (typeof canvas.convertToBlob === 'function') {
+                const out = await canvas.convertToBlob({ type: 'image/png' });
+                if (!out || out.size <= 0) return { done: true, bytes: undefined };
+                return out.size <= max
+                    ? { done: true, bytes: new Uint8Array(await out.arrayBuffer()) }
+                    : { done: false, bytes: undefined };
+            }
+            if (typeof canvas.toBlob === 'function') {
+                const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+                if (!out || out.size <= 0) return { done: true, bytes: undefined };
+                return out.size <= max
+                    ? { done: true, bytes: new Uint8Array(await out.arrayBuffer()) }
+                    : { done: false, bytes: undefined };
+            }
+            if (typeof ctx.getImageData === 'function') {
+                const data = ctx.getImageData(0, 0, ew, eh)?.data;
+                if (!data) return { done: true, bytes: undefined };
+                const res = await encodePngAsync(ew, eh, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), false, max);
+                if (res?.png) return { done: true, bytes: res.png };
+                return res?.code === 'too_large'
+                    ? { done: false, bytes: undefined }
+                    : { done: true, bytes: undefined };
+            }
+            return { done: true, bytes: undefined };
+        };
+        const first = await encode(tw, th);
+        if (first.done) return first.bytes;
+        const rw = Math.max(1, Math.floor(tw * 0.5));
+        const rh = Math.max(1, Math.floor(th * 0.5));
+        if (rw === tw && rh === th) return undefined;
+        return (await encode(rw, rh)).bytes;
     } catch {
         return undefined;
     } finally {
+        if (canvas) { try { canvas.width = 0; canvas.height = 0; } catch {} }
         bitmap.close?.();
     }
 }
@@ -560,6 +597,106 @@ export function resolveLink(url) {
 
 export function assignLink(href) {
     location.assign(href);
+}
+
+// Active location watchers updated whenever `pushUrl` / `replaceUrl` or `syncLocation` observes a
+// programmatic history mutation, so subsequent Back/Forward `popstate` + `hashchange` events
+// compare against the post-navigation URL and double-fires for one navigation deliver once.
+const locationWatchers = new Set();
+
+function syncLocationWatchers(href) {
+    for (const sync of locationWatchers) sync(href);
+}
+
+// Current page URL (`window.location.href`), or '' when unavailable.
+export function currentUrl() {
+    try {
+        const href = globalThis.window?.location?.href ?? globalThis.location?.href;
+        return typeof href === 'string' ? href : '';
+    } catch {
+        return '';
+    }
+}
+
+function resolveSameOriginHistoryUrl(url) {
+    const base = currentUrl() || globalThis.document?.baseURI;
+    if (!base) throw new Error('Page location is unavailable.');
+    const parsed = new URL(url, base);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Unsupported history URL scheme.');
+    }
+    const pageOrigin = globalThis.window?.location?.origin ?? globalThis.location?.origin;
+    if (pageOrigin && parsed.origin !== pageOrigin) {
+        throw new Error('History URL must match the page origin.');
+    }
+    return parsed.href;
+}
+
+function updateHistory(url, replace) {
+    const href = resolveSameOriginHistoryUrl(url);
+    const hist = globalThis.window?.history ?? globalThis.history;
+    const method = replace ? 'replaceState' : 'pushState';
+    if (!hist || typeof hist[method] !== 'function') {
+        throw new Error('Browser history API is unavailable.');
+    }
+    const beforeHref = currentUrl();
+    try {
+        if (replace) hist.replaceState(null, '', href);
+        else hist.pushState(null, '', href);
+    } catch (err) {
+        throw new Error(err?.message || String(err));
+    }
+    const afterHref = currentUrl();
+    const next = (afterHref && afterHref !== beforeHref) ? afterHref : href;
+    syncLocationWatchers(next);
+    return next;
+}
+
+// Pushes a same-origin URL via `history.pushState`, catching `SecurityError` cleanly and
+// returning the resolved absolute URL.
+export function pushUrl(url) {
+    return updateHistory(url, false);
+}
+
+// Replaces the current same-origin URL via `history.replaceState`, catching `SecurityError`
+// cleanly and returning the resolved absolute URL.
+export function replaceUrl(url) {
+    return updateHistory(url, true);
+}
+
+// Synchronizes active `watchLocation` deduplication state with the current `window.location.href`
+// (e.g. after `App::same_tab_router` mutated `history` directly) and returns it.
+export function syncLocation() {
+    const href = currentUrl();
+    if (href) syncLocationWatchers(href);
+    return href;
+}
+
+// Subscribes to `popstate` and `hashchange` on `window`, deduplicating consecutive identical URLs
+// (such as a browser firing both `popstate` and `hashchange` for one hash navigation). Returns a
+// dispose callback that removes both listeners.
+export function watchLocation(callback) {
+    let disposed = false;
+    let lastHref = currentUrl();
+    const sync = href => { lastHref = href; };
+    locationWatchers.add(sync);
+    const notify = () => {
+        if (disposed) return;
+        const href = currentUrl();
+        if (!href || href === lastHref) return;
+        lastHref = href;
+        callback(href);
+    };
+    const target = globalThis.window ?? globalThis;
+    target.addEventListener('popstate', notify);
+    target.addEventListener('hashchange', notify);
+    return () => {
+        if (disposed) return;
+        disposed = true;
+        locationWatchers.delete(sync);
+        target.removeEventListener('popstate', notify);
+        target.removeEventListener('hashchange', notify);
+    };
 }
 
 export function objectUrl(bytes, type) {
@@ -796,6 +933,21 @@ export function preferredLanguages() {
     return raw.filter(tag => typeof tag === 'string' && tag.trim().length > 0);
 }
 
+// Browser resolved hour cycle (`"h11"`, `"h12"`, `"h23"`, `"h24"`, or `""` when unavailable).
+// `{ hour: 'numeric' }` is required by ECMA-402 so `resolvedOptions()` includes `hourCycle`/`hour12`.
+export function systemHourCycle() {
+    try {
+        const opts = new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions();
+        if (typeof opts.hourCycle === 'string' && opts.hourCycle.length > 0) {
+            return opts.hourCycle;
+        }
+        if (typeof opts.hour12 === 'boolean') {
+            return opts.hour12 ? 'h12' : 'h23';
+        }
+    } catch {}
+    return '';
+}
+
 export function viewport(canvas, callback, embedded) {
     const probe = document.createElement('div');
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
@@ -903,13 +1055,51 @@ export function viewport(canvas, callback, embedded) {
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
-    const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
+    let lastHourCycle = null;
+    const languageChange = () => {
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
+        const hourCycle = systemHourCycle();
+        if (hourCycle && hourCycle !== lastHourCycle) {
+            lastHourCycle = hourCycle;
+            callback(JSON.stringify({ kind: 'hour_cycle', hourCycle }));
+        }
+    };
+    const CLOCK_DRIFT_THRESHOLD_MS = 2000;
+    const sampleClock = () => ({
+        wallMs: Date.now(),
+        monoMs: performance.now(),
+        tzOffsetMin: new Date().getTimezoneOffset(),
+    });
+    let lastClockSample = sampleClock();
+    const checkClockChange = () => {
+        if (disposed) return;
+        const now = sampleClock();
+        const prev = lastClockSample;
+        lastClockSample = now;
+        const tzChanged = now.tzOffsetMin !== prev.tzOffsetMin;
+        const wallDelta = now.wallMs - prev.wallMs;
+        const monoDelta = now.monoMs - prev.monoMs;
+        const drift = Math.abs(wallDelta - monoDelta);
+        if (tzChanged) {
+            callback(JSON.stringify({ kind: 'clock_change', change: 'time_zone' }));
+        } else if (Number.isFinite(drift) && drift >= CLOCK_DRIFT_THRESHOLD_MS) {
+            callback(JSON.stringify({
+                kind: 'clock_change',
+                change: wallDelta < 0 ? 'system_clock' : 'significant_time',
+            }));
+        }
+    };
     const emitVisibility = (visible, focused = document.hasFocus()) => {
         if (disposed) return;
         if (visible) {
+            checkClockChange();
+            if (disposed) return;
             checkDpr();
             if (disposed) return;
             textScale();
+        } else {
+            lastClockSample = sampleClock();
         }
         if (disposed) return;
         callback(JSON.stringify({ kind: 'visibility', visible, focused }));
@@ -1431,4 +1621,28 @@ export function disposePageLifecycle(handle) {
     state.entries.delete(handle);
     syncWindowBeforeUnload(state);
     detachWindowLifecycleListenersIfEmpty(state);
+}
+
+// Bounded `localStorage` helpers for runtime `[data-rune-static]` first-frame snapshots.
+export function writeStaticSnapshot(key, value) {
+    const storage = globalThis.localStorage;
+    if (!storage) throw new Error('localStorage unavailable');
+    storage.setItem(key, value);
+}
+
+export function readStaticSnapshot(key) {
+    try {
+        const storage = globalThis.localStorage;
+        if (!storage) return undefined;
+        const value = storage.getItem(key);
+        return value === null ? undefined : value;
+    } catch {
+        return undefined;
+    }
+}
+
+export function clearStaticSnapshot(key) {
+    try {
+        globalThis.localStorage?.removeItem(key);
+    } catch {}
 }

@@ -1,7 +1,8 @@
 //! The platform's spell checker for text fields that ask for it (`El::spellcheck`): Windows'
-//! spell checking API (`ISpellChecker`), AppKit's `NSSpellChecker` on macOS, installed system
-//! Hunspell dictionaries on Linux (`linux.rs`, default-on `hunspell` feature), and Hunspell
-//! dictionaries a page fetches in a browser (`web.rs`, `hunspell` feature), none elsewhere.
+//! spell checking API (`ISpellChecker`), AppKit's `NSSpellChecker` on macOS, Android's
+//! `SpellCheckerSession` (`android.rs`), installed system Hunspell dictionaries on Linux
+//! (`linux.rs`, default-on `hunspell` feature), and lazily fetched `spell.wasm` + Hunspell
+//! dictionaries in a browser (`web.rs` / `wasm_host.rs`, `hunspell` feature), none elsewhere.
 //! A field's misspelled words get a red marker under them and their suggestions in its menu.
 //!
 //! Where the platform checks one language at a time (Windows, Linux, web), an app picks the
@@ -18,6 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::FxHashMap;
 
+#[cfg(any(test, target_os = "android"))]
+#[doc(hidden)]
+pub mod android;
 #[cfg(any(test, all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell")))]
 mod hunspell;
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
@@ -25,8 +29,18 @@ mod linux;
 #[doc(hidden)]
 pub mod pause;
 mod revision;
+mod substitutions;
 #[doc(hidden)]
 pub use revision::{TestOverrideGuard, revision, thread_learn_count, with_test_misspelled};
+pub use substitutions::{
+    SystemSubstitutionPrefs, refresh_user_replacements, system_substitution_prefs, user_quotes,
+    user_replacements,
+};
+#[doc(hidden)]
+pub use substitutions::{
+    TestQuotesGuard, TestReplacementsGuard, TestSubstitutionPrefsGuard, with_test_quotes,
+    with_test_replacements, with_test_substitution_prefs,
+};
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;
@@ -36,6 +50,7 @@ mod platform;
 #[cfg(not(any(
     target_os = "windows",
     target_os = "macos",
+    target_os = "android",
     all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
 )))]
 mod platform {
@@ -49,8 +64,16 @@ mod platform {
     pub(super) fn name_in(_: &str, _: &str) -> Option<String> { None }
     pub(super) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+mod wasm_host;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+mod wasm_state;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
 mod web;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+mod wire;
+#[cfg(target_os = "android")]
+use android as platform;
 #[cfg(all(target_os = "linux", feature = "hunspell"))]
 use linux as platform;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
@@ -104,13 +127,33 @@ pub fn set_web_dictionaries(tags: &[&str]) {
     #[cfg(feature = "hunspell")]
     {
         platform::set_tags(tags.iter().map(|t| (*t).to_owned()).collect());
-        GENERATION.fetch_add(1, Ordering::Relaxed);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
     }
     #[cfg(not(feature = "hunspell"))]
     {
         let _ = tags;
     }
 }
+
+/// Configures the URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`
+/// (defaults to `"spell.wasm"`). No-op on native and non-browser targets or when the `hunspell`
+/// feature is disabled.
+///
+/// Empty, whitespace-only, or unchanged URLs are ignored. Changing the URL while a previous load
+/// is in flight supersedes the old attempt immediately; changing the URL after failure or once
+/// already ready resets the module and web dictionary state so the next spellcheck fetches cleanly
+/// from the new URL.
+pub fn set_web_spell_url(url: impl AsRef<str>) {
+    set_web_spell_url_inner(url.as_ref());
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+fn set_web_spell_url_inner(url: &str) {
+    platform::set_spell_url(url);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+fn set_web_spell_url_inner(_url: &str) {}
 
 /// Check with these dictionaries. None, or none the platform has, follows the system languages.
 pub fn set_languages(tags: &[String]) {
@@ -125,7 +168,9 @@ pub fn set_languages(tags: &[String]) {
         std::mem::replace(&mut *chosen, tags.to_vec())
     };
     drop(prev);
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+    platform::sync_active_languages();
 }
 
 /// A language tag's English name as a browser's `Intl.DisplayNames` gives it: `en-US` is
@@ -287,7 +332,7 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
             *generation = self::generation();
             checked.clear();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         platform::drain_async(*generation, checked);
         if let Some(found) = checked.get(&key) {
             return found.clone();
@@ -296,13 +341,13 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
         if checked.len() > 256 {
             checked.clear();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         if let Some(wake) = wake {
             return platform::request_misspelled(key, *generation, text, wake);
         }
-        // macOS finds each text's language from the text, so it checks the whole of it.
-        // A page fetches its dictionaries the first time it checks: until they're in, nothing is
-        // marked and nothing kept, and the window asking is woken when they arrive.
+        // macOS and Android check full sentences asynchronously; a page fetches its dictionaries
+        // the first time it checks: until they're in, nothing is marked and nothing kept, and the
+        // window asking is woken when they arrive.
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
         let ready = platform::prepare(wake);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
@@ -312,6 +357,8 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
             all(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")), feature = "hunspell"),
         )) {
             by_words(text, wake)
+        } else if cfg!(target_os = "android") {
+            (platform::misspelled(text), false)
         } else {
             (platform::misspelled(text), true)
         };
@@ -451,7 +498,7 @@ impl Words {
 /// How many times the checker thread (or native async spell checker) has brought results back.
 pub(crate) fn arrivals() -> u64 { worker::ARRIVED.load(Ordering::Acquire) }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos", target_os = "android"))]
 pub(crate) fn note_async_arrival() {
     worker::ARRIVED.fetch_add(1, Ordering::AcqRel);
 }
@@ -566,6 +613,8 @@ pub fn learn(word: &str) {
     revision::note_learned();
 }
 
+#[cfg(test)]
+mod android_tests;
 #[cfg(test)]
 mod linux_tests;
 #[cfg(test)]

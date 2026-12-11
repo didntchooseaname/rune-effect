@@ -181,12 +181,12 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
 fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
     let crate::el::HandlersRare {
         on_a11y_action, custom_a11y_actions, on_magic_tap, on_paste, on_window_focus, on_spellcheck,
-        on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
-        on_middle_press, on_any_press, on_pressing_change, on_focus_change,
+        on_spellcheck_languages, modal, on_escape, on_back_gesture, key_layer, key_layer_up, menu_bar_key, menu_shortcut, menu_shortcut_fallback, on_double_press,
+        on_middle_press, modified_presses, on_any_press, on_pressing_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
-        edge_drags, long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
-        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_layout_exact, on_screen_layout,
+        edge_drags, long_press, system_context_menu, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
+        on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_fully_visible_rows, on_visible_rows_detail, on_layout, on_layout_exact, on_screen_layout,
         on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect, reveal_caret, on_scroll_offset, selection_copy,
         selection_copy_html, virtual_document_copy, on_selection_change, local_only,
         #[cfg(debug_assertions)]
@@ -206,11 +206,20 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.on_spellcheck_languages.is_some() == on_spellcheck_languages.is_some()
         && same_modal(&a.modal, modal)
         && a.on_escape.is_some() == on_escape.is_some()
+        && a.on_back_gesture.is_some() == on_back_gesture.is_some()
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
         && a.menu_bar_key.is_some() == menu_bar_key.is_some()
+        && a.menu_shortcut.is_some() == menu_shortcut.is_some()
+        && a.menu_shortcut_fallback.is_some() == menu_shortcut_fallback.is_some()
         && a.on_double_press.is_some() == on_double_press.is_some()
         && a.on_middle_press.is_some() == on_middle_press.is_some()
+        && match (&a.modified_presses, modified_presses) {
+            (None, None) => true,
+            (Some(ma), Some(mb)) => ma.len() == mb.len()
+                && ma.iter().zip(mb.iter()).all(|(x, y)| x.mods == y.mods),
+            _ => false,
+        }
         && a.on_any_press.is_some() == on_any_press.is_some()
         && a.on_pressing_change.is_some() == on_pressing_change.is_some()
         && a.on_focus_change.is_some() == on_focus_change.is_some()
@@ -240,6 +249,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             (Some(la), Some(lb)) => la.same_shape(lb),
             _ => false,
         }
+        && a.system_context_menu.is_some() == system_context_menu.is_some()
         && match (&a.keymap, keymap) {
             (None, None) => true,
             (Some(ka), Some(kb)) => ka.same_shape(kb),
@@ -261,6 +271,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && a.on_visible_rows.is_some() == on_visible_rows.is_some()
+        && a.on_fully_visible_rows.is_some() == on_fully_visible_rows.is_some()
+        && a.on_visible_rows_detail.is_some() == on_visible_rows_detail.is_some()
         && a.on_layout.is_some() == on_layout.is_some()
         && a.on_layout_exact == *on_layout_exact
         && a.on_screen_layout.is_some() == on_screen_layout.is_some()

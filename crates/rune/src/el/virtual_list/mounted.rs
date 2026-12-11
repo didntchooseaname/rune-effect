@@ -346,6 +346,7 @@ impl VirtualList {
         self.grid_row_map.clear();
         self.grid_avail_w = 0.0;
         self.set_pos = None;
+        self.row_labels = None;
         self.eager_set_items = None;
         self.shown.clear();
         self.drawn.clear();
@@ -359,9 +360,10 @@ impl VirtualList {
         self.passed = false;
         self.sticky_headers = None;
         self.pinned_header = None;
+        self.visible_inset = (0.0, 0.0);
         self.anchor = None;
         self.anchor_offset = None;
-        self.reported_visible = None;
+        self.clear_reported_visible();
         self.mounted = None;
         self.pinned_fill = PinnedFill::Settled;
         self.keys_gen = self.keys_gen.wrapping_add(1);

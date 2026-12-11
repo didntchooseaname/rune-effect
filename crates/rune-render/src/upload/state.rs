@@ -87,6 +87,10 @@ pub struct Uploads {
     pub atlas_external_rows: Vec<u32>,
     /// Last-seen live row counts (`atlas.page_rows(p)`) per glyph atlas page for rest/trim shrink.
     pub atlas_used_rows: Vec<u32>,
+    /// Last-uploaded `(Atlas::page_epoch(p), Atlas::page_content_rev(p))` per glyph atlas page
+    /// for this renderer so growing a GPU-backed page copies existing rows GPU-to-GPU via
+    /// `COPY_SRC` only when this renderer actually received every previously drained revision.
+    pub atlas_page_epochs: Vec<(u64, u64)>,
     /// Last-seen `OutlineStore::rows()` count for idle GPU outline texture shrink.
     pub outline_used_rows: u32,
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
@@ -111,6 +115,8 @@ pub struct Uploads {
     pub surface_format_compiles: u64,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
     pub(crate) block_images: compressed::BlockImageState,
+    /// Budgeted image atlases whose drawn heads stay pinned until `Renderer::submit` completes.
+    pub(crate) pinned_budget_atlases: head_control::PinnedBudgetAtlases,
     /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
     #[cfg(any(test, feature = "test-hooks"))]
     pub disable_plain_image_view: bool,
@@ -144,6 +150,7 @@ impl Default for Uploads {
             patched: false,
             atlas_external_rows: Vec::new(),
             atlas_used_rows: Vec::new(),
+            atlas_page_epochs: Vec::new(),
             outline_used_rows: 0,
             atlas_rect: Vec::new(),
             lists: Vec::new(),
@@ -159,6 +166,7 @@ impl Default for Uploads {
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
             surface_format_compiles: 0,
             block_images: compressed::BlockImageState::default(),
+            pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             disable_plain_image_view: false,
         }
@@ -207,6 +215,19 @@ impl Uploads {
     #[inline]
     pub(crate) fn external_atlas_rows(&self, page: usize) -> u32 {
         self.atlas_external_rows.get(page).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn atlas_page_state(&self, page: usize) -> (u64, u64) {
+        self.atlas_page_epochs.get(page).copied().unwrap_or((0, 0))
+    }
+
+    #[inline]
+    pub(crate) fn set_atlas_page_state(&mut self, page: usize, state: (u64, u64)) {
+        if self.atlas_page_epochs.len() <= page {
+            self.atlas_page_epochs.resize(page + 1, (0, 0));
+        }
+        self.atlas_page_epochs[page] = state;
     }
 
     pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {

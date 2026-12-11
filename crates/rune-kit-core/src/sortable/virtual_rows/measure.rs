@@ -59,6 +59,11 @@ pub(crate) struct VirtualMeasure {
     /// Cached content `El` of the actively pressed/dragged row so `Ghost` and offscreen `Lift`
     /// floating copies stay rendered after the original row scrolls out of the mounted window.
     drag_content: RefCell<Option<(String, El)>>,
+    /// Focus target `(item_id, handle_key)` captured when lifting a `SortableItem::with_handle`
+    /// row via keyboard so commit or cancel restores focus to that row's handle instead of the
+    /// outer slot. Stored per-list on `VirtualMeasure` rather than via TLS `runtime_slot` inside
+    /// event handlers.
+    lifted_focus_key: RefCell<Option<(String, String)>>,
 }
 
 impl Default for VirtualMeasure {
@@ -81,6 +86,7 @@ impl VirtualMeasure {
             seed_rects: RefCell::new(HashMap::new()),
             drag_indices: RefCell::new(Vec::new()),
             drag_content: RefCell::new(None),
+            lifted_focus_key: RefCell::new(None),
         }
     }
 
@@ -131,7 +137,7 @@ impl VirtualMeasure {
         next_gen
     }
 
-    /// Registers a lazily built row and returns its `Live<[f32; 4]>` rect handle, seeded with its
+    /// Registers a lazily built row and returns `(rect, newly_mounted)`, seeding `rect` with its
     /// last known rect so hit-testing remains valid before the next paint completes.
     pub(crate) fn register_row(
         &self,
@@ -141,7 +147,7 @@ impl VirtualMeasure {
         allow_drop_onto: bool,
         selected: bool,
         item_draggable: bool,
-    ) -> Live<[f32; 4]> {
+    ) -> (Live<[f32; 4]>, bool) {
         let mut rows = self.rows.borrow_mut();
         if build_gen == self.view_gen.get() && !self.cleared_for_gen.get() {
             let mut seeds = self.seed_rects.borrow_mut();
@@ -156,19 +162,20 @@ impl VirtualMeasure {
             self.cleared_for_gen.set(true);
         }
 
-        let seeded = rows
+        let prev_same_slot = rows
             .get(&index)
             .filter(|old| old.id == id)
             .map(|old| old.rect.get())
-            .filter(|&r| rect_has_height(r))
-            .or_else(|| self.seed_rects.borrow().get(&id).copied().filter(|&r| rect_has_height(r)))
-            .unwrap_or([0.0; 4]);
+            .filter(|&r| rect_has_height(r));
+        let prev_seeded = self.seed_rects.borrow().get(&id).copied().filter(|&r| rect_has_height(r));
+        let newly_mounted = prev_same_slot.is_none() && prev_seeded.is_none();
+        let seeded = prev_same_slot.or(prev_seeded).unwrap_or([0.0; 4]);
         let rect = Live::new(seeded);
         rows.insert(
             index,
             VirtualRowEntry { id, rect: rect.clone(), allow_drop_onto, selected, item_draggable },
         );
-        rect
+        (rect, newly_mounted)
     }
 
     /// Updates the currently visible index range reported by `El::on_visible_rows`, pruning entries
@@ -304,6 +311,24 @@ impl VirtualMeasure {
 
     pub(crate) fn clear_drag_content(&self) {
         self.drag_content.borrow_mut().take();
+    }
+
+    pub(crate) fn set_lifted_focus_key(&self, item_id: &str, focus_key: Option<&str>) {
+        *self.lifted_focus_key.borrow_mut() =
+            focus_key.map(|fk| (item_id.to_owned(), fk.to_owned()));
+    }
+
+    pub(crate) fn take_lifted_focus_key(&self, item_id: &str) -> Option<String> {
+        let mut slot = self.lifted_focus_key.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _)| id == item_id) {
+            slot.take().map(|(_, fk)| fk)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn clear_lifted_focus_key(&self) {
+        self.lifted_focus_key.borrow_mut().take();
     }
 
     /// Resolves drop-onto or gap target from only the currently visible (or measured mounted) rows.

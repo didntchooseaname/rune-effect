@@ -14,8 +14,9 @@ use rune::{El, Live, ScrollPos};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::virtual_rows::VirtualMeasure;
 
-/// Upper bound on cached list entries across views; once exceeded, unreferenced entries are
-/// dropped first, clearing the map only if `KEPT` live entries are still held.
+/// Initial threshold for sweeping unreferenced list entries across views. Once reached, only dead
+/// entries (`Rc::strong_count == 1`) are pruned and the next threshold grows with the surviving
+/// live count so live sortable lists are never evicted.
 const KEPT: usize = 64;
 
 pub(crate) struct MeasuredItem {
@@ -46,8 +47,12 @@ pub(crate) struct SortableMeasure {
     viewport_rect: Live<[f32; 4]>,
     host_rect: Live<[f32; 4]>,
     ghost_offset: Live<[f32; 2]>,
+    ghost_window_pos: Cell<Option<[f32; 2]>>,
     scroll_pos: Cell<ScrollPos>,
     painted_scroll: Cell<[f32; 2]>,
+    pointer_dragging: Cell<bool>,
+    scroll_resync_pending: Cell<bool>,
+    last_list_drawn_rect: Cell<Option<[f32; 4]>>,
     has_viewport: Cell<bool>,
     host_is_scrolled: Cell<bool>,
     groups: RefCell<Vec<MeasuredGroup>>,
@@ -58,8 +63,24 @@ pub(crate) struct SortableMeasure {
     virtual_state: VirtualMeasure,
 }
 
-#[derive(Default)]
-struct MeasureMap(HashMap<String, Rc<SortableMeasure>>);
+struct MeasureMap {
+    entries: HashMap<String, Rc<SortableMeasure>>,
+    next_prune_at: usize,
+}
+
+impl Default for MeasureMap {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), next_prune_at: KEPT }
+    }
+}
+
+#[cfg(test)]
+impl MeasureMap {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.next_prune_at = KEPT;
+    }
+}
 
 fn measure_map() -> Rc<RefCell<MeasureMap>> {
     rune::runtime_slot(MeasureMap::default, None)
@@ -70,29 +91,34 @@ fn measure_map() -> Rc<RefCell<MeasureMap>> {
 pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
     let slot = measure_map();
     let mut guard = slot.borrow_mut();
-    let map = &mut guard.0;
-    if let Some(existing) = map.get(list_key) {
+    let map = &mut *guard;
+    if let Some(existing) = map.entries.get(list_key) {
         return Rc::clone(existing);
     }
-    if map.len() >= KEPT {
-        map.retain(|_, measure| Rc::strong_count(measure) > 1);
-        if map.len() >= KEPT {
-            map.clear();
+    if map.entries.len() >= map.next_prune_at {
+        map.entries.retain(|_, measure| Rc::strong_count(measure) > 1);
+        map.next_prune_at = map.entries.len().saturating_mul(2).max(KEPT);
+        if map.entries.capacity() > map.next_prune_at.saturating_mul(2) {
+            map.entries.shrink_to(map.next_prune_at);
         }
     }
     let measure = Rc::new(SortableMeasure {
         viewport_rect: Live::new([0.0; 4]),
         host_rect: Live::new([0.0; 4]),
         ghost_offset: Live::new([0.0; 2]),
+        ghost_window_pos: Cell::new(None),
         scroll_pos: Cell::new(ScrollPos::default()),
         painted_scroll: Cell::new([0.0; 2]),
+        pointer_dragging: Cell::new(false),
+        scroll_resync_pending: Cell::new(false),
+        last_list_drawn_rect: Cell::new(None),
         has_viewport: Cell::new(false),
         host_is_scrolled: Cell::new(false),
         groups: RefCell::new(Vec::new()),
         cache: RefCell::new(SnapshotCache::default()),
         virtual_state: VirtualMeasure::new(),
     });
-    map.insert(list_key.to_owned(), Rc::clone(&measure));
+    map.entries.insert(list_key.to_owned(), Rc::clone(&measure));
     measure
 }
 
@@ -112,8 +138,7 @@ pub(crate) fn watch_scroll_inner(scroll: El, m: &Rc<SortableMeasure>) -> El {
     let rect = m.viewport_rect.clone();
     let shared = m.clone();
     scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| {
-        shared.scroll_pos.set(at);
-        shared.painted_scroll.set(at.offset);
+        shared.on_scroll_offset(at);
     })
 }
 
@@ -135,15 +160,97 @@ impl SortableMeasure {
         self.host_is_scrolled.set(scrolled);
     }
 
+    /// Handles a scroll offset update from [`watch_scroll_inner`], marking any active pointer drag
+    /// for target resync and shifting [`Self::ghost_offset`] in the same frame when the ghost lives
+    /// inside a scrolled external host.
+    ///
+    /// When no pointer drag is active, only the cached scroll position is updated so idle scrolling
+    /// skips movement checks and leaves `scroll_resync_pending` untouched.
+    fn on_scroll_offset(&self, at: ScrollPos) {
+        if !self.pointer_dragging.get() {
+            self.scroll_pos.set(at);
+            self.painted_scroll.set(at.offset);
+            return;
+        }
+        let prev_painted = self.painted_scroll.get();
+        let scroll_moved = (at.offset[0] - prev_painted[0]).abs() > 1e-4
+            || (at.offset[1] - prev_painted[1]).abs() > 1e-4;
+        self.scroll_pos.set(at);
+        self.painted_scroll.set(at.offset);
+        if scroll_moved {
+            self.scroll_resync_pending.set(true);
+            if self.host_is_scrolled.get()
+                && let Some([gx, gy]) = self.ghost_window_pos.get()
+            {
+                let host = self.host_rect.get();
+                let adj_x = at.offset[0] - prev_painted[0];
+                let adj_y = at.offset[1] - prev_painted[1];
+                self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
+            }
+        }
+    }
+
+    /// Updates whether a pointer drag is currently active on this list, clearing scroll-resync
+    /// tracking whenever no pointer drag is in flight.
+    pub(crate) fn set_pointer_dragging(&self, active: bool) {
+        if active {
+            self.pointer_dragging.set(true);
+        } else {
+            self.reset_scroll_resync();
+        }
+    }
+
+    /// Records the latest drawn rect of the list container during an active pointer drag and
+    /// returns `true` if its origin moved since the previous observation.
+    pub(crate) fn note_list_drawn_rect(&self, rect: [f32; 4]) -> bool {
+        let prev = self.last_list_drawn_rect.replace(Some(rect));
+        prev.is_some_and(|old| (old[0] - rect[0]).abs() > 1e-3 || (old[1] - rect[1]).abs() > 1e-3)
+    }
+
+    /// Marks the active drag as needing a target resync once the current frame's painted rects land.
+    pub(crate) fn mark_scroll_resync_pending(&self) {
+        if self.pointer_dragging.get() {
+            self.scroll_resync_pending.set(true);
+        }
+    }
+
+    /// Consumes the pending scroll-resync flag, returning `true` if a scroll or virtual remount
+    /// occurred since the last resync.
+    pub(crate) fn take_scroll_resync_pending(&self) -> bool {
+        self.scroll_resync_pending.replace(false)
+    }
+
+    /// Clears scroll-resync tracking and cached ghost window coordinates when no pointer drag is
+    /// active so idle scrolling incurs zero wakes or extra work.
+    pub(crate) fn reset_scroll_resync(&self) {
+        self.pointer_dragging.set(false);
+        self.scroll_resync_pending.set(false);
+        self.last_list_drawn_rect.set(None);
+        self.ghost_window_pos.set(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scroll_resync_pending(&self) -> bool {
+        self.scroll_resync_pending.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pointer_dragging(&self) -> bool {
+        self.pointer_dragging.get()
+    }
+
     /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position, keeping
     /// the floating ghost glued to the pointer even during same-frame auto-scroll steps.
     pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>) {
         let Some([gx, gy]) = ghost_window_pos else {
+            self.ghost_window_pos.set(None);
             return;
         };
         if !gx.is_finite() || !gy.is_finite() {
+            self.ghost_window_pos.set(None);
             return;
         }
+        self.ghost_window_pos.set(Some([gx, gy]));
         let host = self.host_rect.get();
         let (adj_x, adj_y) = if self.host_is_scrolled.get() {
             let cur = self.scroll_pos.get().offset;
@@ -360,9 +467,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn measures_retains_live_handles_before_falling_back_to_clear() {
+    fn measures_prunes_only_dead_handles_and_preserves_live_entries_past_cap() {
         let map = measure_map();
-        map.borrow_mut().0.clear();
+        map.borrow_mut().clear();
+
+        // Stale unreferenced entries are swept at the threshold while live handles survive.
         let live = for_list("live-list");
         for i in 0..KEPT {
             let stale = for_list(&format!("stale-{i}"));
@@ -373,17 +482,58 @@ mod tests {
             "live watched SortableMeasure handle must survive stale eviction"
         );
         assert!(
-            map.borrow().0.len() < KEPT,
+            map.borrow().entries.len() < KEPT,
             "stale unreferenced entries should be pruned"
         );
 
-        // When KEPT live handles are held simultaneously, fall back to clear() to stay bounded.
-        map.borrow_mut().0.clear();
-        let held: Vec<Rc<SortableMeasure>> = (0..KEPT).map(|i| for_list(&format!("held-{i}"))).collect();
+        // When more than KEPT live handles are held simultaneously, none are evicted (so a
+        // rebuild during a keyboard lift never loses lifted_focus_key on a live list).
+        map.borrow_mut().clear();
+        let held: Vec<Rc<SortableMeasure>> =
+            (0..KEPT).map(|i| for_list(&format!("held-{i}"))).collect();
+        held[0].virtual_measure().set_lifted_focus_key("row-0", Some("handle-0"));
+
         let overflow = for_list("overflow-list");
-        assert_eq!(map.borrow().0.len(), 1);
+        assert_eq!(map.borrow().entries.len(), KEPT + 1);
         assert!(Rc::ptr_eq(&for_list("overflow-list"), &overflow));
-        assert!(!Rc::ptr_eq(&for_list("held-0"), &held[0]));
+        for (i, handle) in held.iter().enumerate() {
+            assert!(
+                Rc::ptr_eq(&for_list(&format!("held-{i}")), handle),
+                "live handle held-{i} must not be evicted past KEPT ({KEPT})"
+            );
+        }
+        assert_eq!(
+            for_list("held-0").virtual_measure().take_lifted_focus_key("row-0").as_deref(),
+            Some("handle-0"),
+            "lifted_focus_key on a live list must survive past KEPT live lists"
+        );
+
+        // Stale entries created above KEPT are still swept on the amortized threshold without
+        // evicting any live handle.
+        let prune_at = map.borrow().next_prune_at;
+        let extra_stale = prune_at.saturating_sub(map.borrow().entries.len()) + 1;
+        for i in 0..extra_stale {
+            let stale = for_list(&format!("stale-over-cap-{i}"));
+            drop(stale);
+        }
+        assert_eq!(
+            map.borrow().entries.len(),
+            KEPT + 2,
+            "dead entries past KEPT should be pruned while all live handles remain"
+        );
+        assert!(Rc::ptr_eq(&for_list("held-0"), &held[0]));
+        assert!(Rc::ptr_eq(&for_list("overflow-list"), &overflow));
+
+        // Once all live handles drop, the next sweep reclaims them and resets the threshold.
         drop(held);
+        drop(overflow);
+        let prune_after_drop = map.borrow().next_prune_at;
+        let trigger_sweep = prune_after_drop.saturating_sub(map.borrow().entries.len()) + 1;
+        for i in 0..trigger_sweep {
+            let stale = for_list(&format!("stale-reclaim-{i}"));
+            drop(stale);
+        }
+        assert_eq!(map.borrow().entries.len(), 1);
+        assert_eq!(map.borrow().next_prune_at, KEPT);
     }
 }

@@ -45,12 +45,14 @@ impl RuntimeCore {
                 || (j == root_idx && node.vis_flags.cache())
                 || (node.ime_cursor() && app_ime)
                 || node.is_portal_surface()
+                || crate::runtime::has_presented_3d(&self.scene, node)
             {
                 return true;
             }
             if let Some(vc) = node.vis.cold.get()
                 && (vc.backdrop_blur > 0.0
                     || vc.effect.is_some()
+                    || vc.web_image.is_some()
                     || vc.affine.is_some()
                     || vc.mask.is_some()
                     || vc.shader.is_some())
@@ -84,6 +86,26 @@ impl RuntimeCore {
                 || node.vis.cold.get().is_some_and(|vc| {
                     vc.grid.is_some() || vc.shape.is_some() || vc.shape_builder.is_some()
                 })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `root_idx`'s subtree contains shape or grid ops that can emit
+    /// non-quantized / expanded-stroke or gradient triangles whose `f32` vertices are not
+    /// associative under `Instance::translate`.
+    pub(super) fn subtree_has_unquantized_shape_ops(&self, root_idx: usize) -> bool {
+        let n_nodes = self.tree.nodes.len();
+        for j in root_idx..n_nodes {
+            if j > root_idx && !self.is_descendant_of(j, root_idx) {
+                break;
+            }
+            if let Some(vc) = self.tree.nodes[j].vis.cold.get()
+                && (vc.grid.is_some()
+                    || vc.shape_builder.is_some()
+                    || vc.shape.as_deref().is_some_and(shape_has_unquantized_op))
             {
                 return true;
             }
@@ -143,13 +165,15 @@ impl RuntimeCore {
         let raw_dy_px = dy_pt * s;
         let is_frac = (raw_dx_px - raw_dx_px.round()).abs() >= pixel_snap::RIGID_EPS
             || (raw_dy_px - raw_dy_px.round()).abs() >= pixel_snap::RIGID_EPS;
+        let has_shift = is_frac || raw_dx_px.round() != 0.0 || raw_dy_px.round() != 0.0;
         let has_active_rigid = self.paint.pixel_snap.has_active_rigid(node_id)
             || self.paint.pixel_snap.has_active_rigid(scroll_key);
         let needs_bake = forced_reason.is_some()
             || has_active_rigid
             || (is_frac
                 && (self.paint.pixel_snap.easing()
-                    || self.subtree_has_integer_baked_leaves(i)));
+                    || self.subtree_has_integer_baked_leaves(i)))
+            || (has_shift && self.subtree_has_unquantized_shape_ops(i));
         if !needs_bake {
             return None;
         }
@@ -296,4 +320,22 @@ impl RuntimeCore {
         self.paint.layer_scratch = std::mem::take(layers);
         true
     }
+}
+
+fn shape_has_unquantized_op(shape: &crate::Shape) -> bool {
+    use crate::shape::{LineCap, Op};
+    shape.ops.iter().any(|op| match op {
+        Op::Stroke { points, closed, cap, .. } => {
+            *cap == LineCap::Square || *closed || points.len() > 2
+        }
+        Op::Segment { cap, .. } => *cap == LineCap::Square,
+        Op::StrokeStyled { points, closed, style, .. } => {
+            style.is_dashed() || style.cap() == LineCap::Square || *closed || points.len() != 2
+        }
+        Op::FillGradient { .. }
+        | Op::FillCompoundGradient { .. }
+        | Op::FillAreaGradient { .. }
+        | Op::RectGradient { .. } => true,
+        _ => false,
+    })
 }

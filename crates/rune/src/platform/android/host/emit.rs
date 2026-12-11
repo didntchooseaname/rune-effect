@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jmethodID, jobject, jvalue};
+use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
     self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_int,
@@ -177,6 +177,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
+    let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
@@ -185,6 +186,10 @@ pub(super) fn dispatch_with_target(
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_pane_events: Vec<crate::a11y::android::semantics::PaneEvent> = Vec::new();
+    #[cfg(feature = "media")]
+    if matches!(event, Event::Stopped) {
+        crate::video::android_bridge::pause_all_android_players();
+    }
     let is_suspend = matches!(
         event,
         Event::Paused
@@ -222,6 +227,7 @@ pub(super) fn dispatch_with_target(
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
         if (matches!(event, Event::TrimMemory(_)) && view_obj.is_null())
+            || (matches!(event, Event::ClockChanged(_)) && view_obj.is_null())
             || !host.matches_view(env, view_obj)
         {
             return;
@@ -339,6 +345,8 @@ pub(super) fn dispatch_with_target(
                 Effect::SetIncreasedContrast(increased) => host.stack.set_increased_contrast(increased),
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
+                Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
+                Effect::SetHourCycle(cycle) => host.stack.set_hour_cycle(cycle),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
@@ -377,6 +385,16 @@ pub(super) fn dispatch_with_target(
                 Effect::DispatchBack => {
                     let consumed = host.stack.handle_back() == BackOutcome::Consumed;
                     consumed_back = consumed;
+                    let follow = machine::step(&mut host.state, Event::BackDone { consumed });
+                    for next in follow {
+                        apply_view_schedule(env, &host.bridge, next);
+                    }
+                }
+                Effect::DispatchBackGesture(gesture) => {
+                    let consumed = host.stack.handle_back_gesture(gesture) == BackOutcome::Consumed;
+                    if gesture.is_commit() {
+                        consumed_back = consumed;
+                    }
                     let follow = machine::step(&mut host.state, Event::BackDone { consumed });
                     for next in follow {
                         apply_view_schedule(env, &host.bridge, next);
@@ -541,7 +559,12 @@ pub(super) fn dispatch_with_target(
                             queued_a11y_events = sync.events;
                             queued_a11y_pane_events = sync.pane_events;
                         }
-                    } else if pre_draw_changed {
+                        if super::inspect::pump_host(env, host) {
+                            for next in machine::step(&mut host.state, Event::Wake) {
+                                apply_view_schedule(env, &host.bridge, next);
+                            }
+                        }
+                    } else if super::inspect::pump_host(env, host) || pre_draw_changed {
                         host.state.pending_wake = true;
                     }
                 }
@@ -558,6 +581,15 @@ pub(super) fn dispatch_with_target(
                 Effect::TrimMemory(action) => {
                     let stale = host.stack.trim_memory_on_surface(host.surface.as_ref(), action);
                     if stale && host.state.can_draw() {
+                        let follow = machine::step(&mut host.state, Event::Wake);
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
+                    }
+                }
+                Effect::ClockChanged(kind) => {
+                    host.stack.notify_clock_change(kind);
+                    if host.state.can_draw() {
                         let follow = machine::step(&mut host.state, Event::Wake);
                         for next in follow {
                             apply_view_schedule(env, &host.bridge, next);
@@ -590,6 +622,7 @@ pub(super) fn dispatch_with_target(
             }
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
+            pending_back_intercept = host.take_back_gesture_intercept_sync(env);
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
@@ -614,6 +647,11 @@ pub(super) fn dispatch_with_target(
         // not borrowed.
         unsafe { call_void_int(env, obj.obj(), method, icon_type) };
     }
+    if let Some((obj, method, enabled)) = pending_back_intercept {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
+        // not borrowed (toggling `OnBackInvokedDispatcher` interacts with the Activity window).
+        unsafe { call_void_bool(env, obj.obj(), method, enabled) };
+    }
 
     #[cfg(feature = "accessibility")]
     if let Some(events) = queued_a11y_events {
@@ -636,15 +674,16 @@ pub(super) fn dispatch_with_target(
     // Run `setImeState`, `updateImeSelection`, and SAF pickers after releasing the `HOST`
     // RefCell borrow so synchronous Java callbacks cannot re-enter a borrowed `HOST`.
     if let Some((obj, method, editor, bounds_px, restart)) = pending_ime {
-        let (enabled, input_type, ime_options, autofill_hint, autofill_off) = match editor {
+        let (enabled, input_type, ime_options, autofill_hint, autofill_off, accepts_content) = match editor {
             Some(cfg) => (
                 true,
                 cfg.input_type,
                 cfg.ime_options,
                 cfg.autofill_hint(),
                 cfg.autofill_off(),
+                cfg.accepts_content,
             ),
-            None => (false, 0, 0, None, false),
+            None => (false, 0, 0, None, false, false),
         };
         let [left, top, right, bottom] = if enabled {
             bounds_px.unwrap_or([0, 0, 0, 0])
@@ -665,6 +704,7 @@ pub(super) fn dispatch_with_target(
                 jvalue { i: top },
                 jvalue { i: right },
                 jvalue { i: bottom },
+                jvalue { z: if accepts_content { JNI_TRUE } else { JNI_FALSE } },
             ];
             if let Some(call) = (**env).CallVoidMethodA {
                 call(env, obj.obj(), method, args.as_ptr());
@@ -700,4 +740,24 @@ pub(super) fn dispatch_with_target(
         }
     }
     consumed_back
+}
+
+/// JNI entry point forwarding `ConnectivityManager` updates from `RuneView.kt`.
+pub(super) unsafe extern "system" fn native_network_status(
+    env: *mut JNIEnv,
+    this: jobject,
+    online: jboolean,
+    expensive: jboolean,
+    constrained: jboolean,
+    kind_code: jint,
+) {
+    bridge::jni_guard((), || {
+        let status = crate::platform::network::decode_android_status(
+            online != JNI_FALSE,
+            expensive != JNI_FALSE,
+            constrained != JNI_FALSE,
+            kind_code,
+        );
+        _ = dispatch(env, this, Event::NetworkStatusChanged(status), ptr::null_mut());
+    })
 }

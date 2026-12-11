@@ -11,20 +11,36 @@ use crate::slots::{Slot, Slots};
 
 mod allocate;
 mod blocks;
+mod budget;
 mod lifecycle;
+mod standalone;
+mod tail;
 mod upload;
 
 pub use blocks::BlockUpload;
 pub use crate::shelf::ImagePage;
+pub use standalone::StandaloneUpload;
 pub use upload::{DirtyAtlasRect, DirtyImages};
 
 pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 /// Maximum retained atlas pages when evicting unshown slots across frames.
+#[cfg(not(target_arch = "wasm32"))]
 pub const IMAGE_ATLAS_MAX_PAGES: usize = 10;
+/// Maximum retained atlas pages when evicting unshown slots across frames (tightened on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const IMAGE_ATLAS_MAX_PAGES: usize = 4;
 /// Maximum retained decoded pixel bytes across atlas pages (40 MiB: 10 full 1024×1024 pages).
+#[cfg(not(target_arch = "wasm32"))]
 pub const IMAGE_ATLAS_MAX_BYTES: usize = 40 * 1024 * 1024;
+/// Maximum retained decoded pixel bytes across atlas pages (16 MiB on `wasm32`: exact 4 × 4 MiB match).
+#[cfg(target_arch = "wasm32")]
+pub const IMAGE_ATLAS_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum retained slot entries in the atlas.
+#[cfg(not(target_arch = "wasm32"))]
 pub const IMAGE_ATLAS_MAX_SLOTS: usize = 2560;
+/// Maximum retained slot entries in the atlas (tightened on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub const IMAGE_ATLAS_MAX_SLOTS: usize = 1024;
 
 /// The largest texture side of any GPU that draws images in this process (`limit_side`).
 static LIMIT: AtomicU32 = AtomicU32::new(crate::MAX_SIDE);
@@ -101,16 +117,21 @@ pub struct ImageAtlas {
     /// Window-level pause clock gate for animated images drawn through this atlas.
     anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
-    frame: u64,
+    pub(super) frame: u64,
     /// Strictly monotonic counter bumped on every slot pixel write (lossless upload identity).
     pub(super) next_upload_rev: u64,
     /// Rects of touched slots replaced by a mid-frame resize, held until the frame finishes drawing.
-    deferred_this_frame: Vec<(usize, u32, u32, u32)>,
+    pub(super) deferred_this_frame: Vec<(usize, u32, u32, u32)>,
     /// Deferred rects from the previous frame, released on the next `end_frame` or `rest`.
-    deferred_prev_frame: Vec<(usize, u32, u32, u32)>,
+    pub(super) deferred_prev_frame: Vec<(usize, u32, u32, u32)>,
     /// Page-backing mode: `Backing::Cpu` keeps `ImagePage::data`; `Backing::Gpu` drops it and
     /// uploads dirty rectangles directly from `Pixels`.
-    backing: Backing,
+    pub(super) backing: Backing,
+    /// Active GPU upload-worker device key when running on a live GPU renderer with off-UI-thread
+    /// image uploads enabled (`None` on CPU-only/headless frame-0 or `wasm32`).
+    pub(super) gpu_device_key: Option<u64>,
+    /// Process-unique atlas identity for global GPU residency budgeting.
+    pub(super) atlas_id: u64,
     /// Monotonic counter incremented whenever at-rest shelf compaction relocates live slots.
     layout_gen: u64,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
@@ -147,6 +168,26 @@ impl ImageAtlas {
     #[inline]
     pub fn animated_images_paused(&self) -> bool {
         self.anim_clock.is_paused()
+    }
+
+    /// Associates this atlas with a live off-UI-thread GPU upload worker (`Some(device_key)`) or
+    /// clears the association (`None` on CPU fallback or device loss).
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
+        let old_scope = self.budget_scope();
+        self.gpu_device_key = key;
+        let new_scope = self.budget_scope();
+        if old_scope != new_scope && crate::residency::gpu_budget_active() {
+            crate::residency::migrate_scope(old_scope, new_scope);
+        }
+    }
+
+    /// Active off-UI-thread GPU upload worker device key associated with this atlas, if any.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gpu_device_key(&self) -> Option<u64> {
+        self.gpu_device_key
     }
 
     /// The atlas origin and size of `pixels`, copying a new frame in when it changed. None while
@@ -282,15 +323,133 @@ impl ImageAtlas {
             )),
             _ => None,
         };
+        let pre_uploaded = pixels.gpu_slot().is_some_and(|g| match self.gpu_device_key {
+            Some(key) => g.get_handle(key, generation).is_some(),
+            None => g.get_any_live_handle(generation).is_some(),
+        });
+        if crate::residency::gpu_budget_active()
+            && pixels.gpu_slot().is_some()
+            && let Some(placed) =
+                self.try_place_budgeted(pixels, drawn, filter, limit, generation, &data, pre_uploaded)
+        {
+            return placed;
+        }
         if let Some(dispatch) = block_dispatch {
+            let mut block_pre_uploaded = pre_uploaded;
+            if !block_pre_uploaded
+                && self.backing == Backing::Gpu
+                && let Some(device_key) = self.gpu_device_key
+                && crate::gpu_upload::has_live_uploader(device_key)
+                && !self.has_uploaded_block_sibling(pixels.id, generation)
+                && crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
+            {
+                if pixels
+                    .gpu_slot()
+                    .is_some_and(|g| g.get_handle(device_key, generation).is_some())
+                {
+                    block_pre_uploaded = true;
+                } else {
+                    return None;
+                }
+            }
             return match dispatch {
                 BlockDispatch::Retained(decoded) => {
                     let blocks = decoded.blocks.as_deref().unwrap();
                     self.place_block_image(pixels, drawn, filter, limit, generation, data, blocks, decoded.gamut)
                 }
-                BlockDispatch::GpuOnly(handle, decoded, bmeta) => {
-                    self.place_block_gpu_only(pixels, drawn, filter, limit, generation, data, &handle, decoded.as_ref(), bmeta)
+                BlockDispatch::GpuOnly(handle, decoded, bmeta) => self.place_block_gpu_only(
+                    pixels,
+                    drawn,
+                    filter,
+                    limit,
+                    generation,
+                    data,
+                    &handle,
+                    decoded.as_ref(),
+                    bmeta,
+                    block_pre_uploaded,
+                ),
+            };
+        }
+        // Standalone per-image multi-mip RGBA8 placement for decoded still images above the
+        // small-image threshold (> 256 px) or explicitly warmed with `Image::warm()`.
+        enum StandaloneDispatch {
+            Retained(Arc<crate::Decoded>),
+            GpuOnly(Arc<crate::GpuOnlyImage>, Option<Arc<crate::Decoded>>),
+        }
+        let standalone_dispatch = match &data {
+            FrameData::Mips(decoded)
+                if decoded.motion.is_none()
+                    && decoded.size().is_some_and(|[bw, bh]| {
+                        pre_uploaded || crate::gpu_upload::is_standalone_size(bw, bh)
+                    }) =>
+            {
+                Some(StandaloneDispatch::Retained(Arc::clone(decoded)))
+            }
+            FrameData::GpuOnly { handle, decoded }
+                if pre_uploaded
+                    || crate::gpu_upload::is_standalone_size(
+                        handle.meta.size[0],
+                        handle.meta.size[1],
+                    ) =>
+            {
+                Some(StandaloneDispatch::GpuOnly(Arc::clone(handle), decoded.clone()))
+            }
+            _ => None,
+        };
+        if let Some(dispatch) = standalone_dispatch {
+            return match dispatch {
+                StandaloneDispatch::Retained(decoded) => {
+                    let base_size = decoded.size()?;
+                    let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                        return None;
+                    }
+                    self.place_standalone_image(
+                        pixels,
+                        base_size,
+                        decoded.mips.len(),
+                        lv,
+                        mw,
+                        mh,
+                        limit,
+                        generation,
+                        decoded.gamut,
+                        Some(data),
+                        pre,
+                    )
                 }
+                StandaloneDispatch::GpuOnly(handle, Some(decoded)) => {
+                    let base_size = handle.meta.size;
+                    let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
+                        return None;
+                    }
+                    self.place_standalone_image(
+                        pixels,
+                        base_size,
+                        decoded.mips.len(),
+                        lv,
+                        mw,
+                        mh,
+                        limit,
+                        generation,
+                        decoded.gamut,
+                        Some(data),
+                        pre,
+                    )
+                }
+                StandaloneDispatch::GpuOnly(handle, None) => self.place_standalone_gpu_only(
+                    pixels,
+                    drawn,
+                    filter,
+                    limit,
+                    generation,
+                    &handle,
+                    pre_uploaded,
+                ),
             };
         }
         let source: MipSource<'_> = match &data {
@@ -553,6 +712,7 @@ impl ImageAtlas {
             && slot.generation == held.generation
             && slot.frame == 0
             && !slot.relocate
+            && self.is_held_budget_valid(held.id, slot.page, held.generation)
             && slot.live.upgrade().is_some_and(|i| i.generation.load(Ordering::Acquire) == held.generation)
     }
 
@@ -563,7 +723,9 @@ impl ImageAtlas {
         let Some(slot) = self.slots.get_mut(&(held.id, held.level)) else { return false; };
         slot.touched = true;
         slot.last_frame = self.frame;
-        self.pages[slot.page].touched = true;
+        let page = slot.page;
+        self.pages[page].touched = true;
+        self.touch_held_budget_head(held.id, page, held.generation);
         true
     }
 
@@ -575,7 +737,9 @@ impl ImageAtlas {
             if let Some(slot) = self.slots.get_mut(&(h.id, h.level)) {
                 slot.touched = true;
                 slot.last_frame = self.frame;
-                self.pages[slot.page].touched = true;
+                let page = slot.page;
+                self.pages[page].touched = true;
+                self.touch_held_budget_head(h.id, page, h.generation);
             }
         }
         true
@@ -621,8 +785,16 @@ impl ImageAtlas {
         self.starts = HashMap::new();
         self.deferred_this_frame = Vec::new();
         self.deferred_prev_frame = Vec::new();
+        crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         had
+    }
+
+    /// Process-unique identifier for this `ImageAtlas` (used to pin drawn heads through GPU submit).
+    #[doc(hidden)]
+    #[inline]
+    pub fn atlas_id(&self) -> u64 {
+        self.atlas_id
     }
 }
 

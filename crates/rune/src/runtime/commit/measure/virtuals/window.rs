@@ -145,6 +145,7 @@ impl Measurement<'_> {
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
+        v.set_visible_inset(el.cold.virtual_visible_inset);
         // The viewport's own pin moves its offset; the list windows where that leaves it.
         let held = pinned;
         let (list_offset, pinned) = v.locate(offset, held);
@@ -156,6 +157,7 @@ impl Measurement<'_> {
         }
         v.indexed = source.is_some();
         v.set_pos = el.cold.virtual_row_set_pos.clone();
+        v.row_labels = el.cold.virtual_row_labels.clone();
         v.eager_set_items = (source.is_none() && v.set_pos.is_none())
             .then(|| crate::el::virtual_rows::EagerSetItems::from_children(&el.children));
         #[cfg(debug_assertions)]

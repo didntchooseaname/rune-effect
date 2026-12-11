@@ -6,7 +6,17 @@ impl Renderer {
     /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
     /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
     pub fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView) -> bool {
-        self.draw_armed_with(encoder, dst_view, None)
+        self.draw_armed_timed(encoder, dst_view, None)
+    }
+
+    /// `draw_armed` with optional render-pass GPU timestamp writes.
+    pub fn draw_armed_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        self.draw_armed_with_timed(encoder, dst_view, None, timestamps, false)
     }
 
     /// `draw_armed` for `draw_with` (`hook`, cleared to `clear`): an opted-in compositor's
@@ -14,6 +24,17 @@ impl Renderer {
     /// reach an armed rectangle, and left as kept elsewhere. The damage state isn't locked while
     /// anything is drawn: `hook` may use the renderer.
     pub fn draw_armed_with(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView, hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>) -> bool {
+        self.draw_armed_with_timed(encoder, dst_view, hook, None, false)
+    }
+
+    pub(crate) fn draw_armed_with_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        owns_ring: bool,
+    ) -> bool {
         let (hook, asked) = match hook { Some((hook, clear)) => (Some(hook), Some(clear)), None => (None, None) };
         let mut none = |_: EffectPhase<'_, '_>, _: &EffectSite<'_>| {};
         let slots = hook.is_some();
@@ -47,9 +68,11 @@ impl Renderer {
         rects_buf[..rect_count].copy_from_slice(&d.armed[..rect_count]);
         d.armed.clear(); d.loop_armed = false;
         let rects = &rects_buf[..rect_count];
+        let scroll_blit = d.scroll_blit.take();
         let runs = d.runs.take();
         let layers_reached = d.layers_reached;
         let clear = d.clear;
+        let copy_target = d.copy_ring_target;
         // First eligible partial-damage frame draws whole directly to `dst_view` without
         // allocating `"last frame"`, avoiding full-viewport VRAM on sparse boot/whole bursts.
         if let Some(spec) = d.retained.priming_spec() {
@@ -60,14 +83,22 @@ impl Renderer {
             }
             drop(guard);
             if slots {
-                self.encode_layers_with_backdrop(encoder, hook);
+                let layers_wrote_begin = self.encode_layers_timed_inner(encoder, timestamps.as_ref(), hook);
+                let pass_ts = timestamps.and_then(|mut t| {
+                    if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
+                    (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
+                });
                 let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_target_range_with(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+                self.draw_target_range_with_timed(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring);
             } else {
-                self.draw_timed(encoder, dst_view, clear, None);
+                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                self.draw_load_inner(encoder, dst_view, wgpu::LoadOp::Clear(clear), timestamps, owns_ring);
             }
             let mut d = lock(&self.damage);
-            d.retained.step(RetainedEvent::FinishDraw { partial: false });
+            let policy = d.policy;
+            d.retained.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+            d.copy_ring.note_whole(copy_target, (dst.width(), dst.height()));
+            d.last_copy_plan.record(CopyPlan::Whole);
             d.scratch.stash_runs(runs);
             d.drawn = Some(Ok(KeptDraw::Whole));
             return true;
@@ -107,34 +138,118 @@ impl Renderer {
             d.drawn = Some(Err("size"));
             return false;
         }
+        let scroll_targets = if partial && let Some(blit) = scroll_blit {
+            let copy_both = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+            let Some(back) = kept.scroll_back.as_ref().filter(|b| {
+                can_copy
+                    && !slots
+                    && blit.is_valid_for((dst.width(), dst.height()))
+                    && kept.texture.usage().contains(copy_both)
+                    && b.matches((dst.width(), dst.height()), kept.texture.format())
+            }) else {
+                d.scratch.stash_runs(runs);
+                d.drawn = Some(Err("scroll blit"));
+                return false;
+            };
+            Some((blit, back.texture.clone(), back.view.clone()))
+        } else {
+            None
+        };
         let (kept_texture, kept_view, blit_bind) = (kept.texture.clone(), kept.view.clone(), kept.blit_bind.clone());
         let cached_blur_epoch = if partial { kept.hazards.pyramid_epoch } else { None };
         let blur_epoch_before = (!partial).then(|| self.backdrop_blur_pyramid_epoch());
+        let copy_plan = if can_copy {
+            if let Some((blit, _, _)) = &scroll_targets {
+                let mut copy_rects = [[0u32; 4]; MAX_RECTS + 1];
+                copy_rects[0] = blit.dst_xywh();
+                copy_rects[1..1 + rect_count].copy_from_slice(rects);
+                d.copy_ring.plan_copy(
+                    copy_target,
+                    (dst.width(), dst.height()),
+                    true,
+                    &copy_rects[..1 + rect_count],
+                )
+            } else {
+                d.copy_ring
+                    .plan_copy(copy_target, (dst.width(), dst.height()), partial, rects)
+            }
+        } else {
+            d.copy_ring.reset();
+            CopyPlan::Whole
+        };
         // Behind until it's drawn: a frame that panics drawing leaves the next to draw whole.
-        d.retained.step(RetainedEvent::BeginDraw);
+        let policy = d.policy;
+        d.retained.step_with_policy(RetainedEvent::BeginDraw, policy);
         #[cfg(not(target_arch = "wasm32"))]
         let mut pixel = if looped && partial { d.pixel.take() } else { None };
         drop(guard);
+        let begin_only = timestamps.as_ref().and_then(|t| {
+            t.beginning_of_pass_write_index
+                .map(|b| wgpu::RenderPassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: Some(b),
+                    end_of_pass_write_index: None,
+                })
+        });
+        let end_only = timestamps.as_ref().and_then(|t| {
+            t.end_of_pass_write_index
+                .map(|e| wgpu::RenderPassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(e),
+                })
+        });
         if partial {
             // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
             // much as the rest of a loop-only frame.
-            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached || self.layers.has_pending_cache_renders() {
-                self.encode_layers_timed(encoder, None, hook);
+            let layers_wrote_begin = if runs.as_ref().is_none_or(|r| r.is_empty())
+                || layers_reached
+                || self.layers.has_pending_cache_renders()
+            {
+                self.encode_layers_timed_inner(encoder, begin_only.as_ref(), hook)
             } else {
                 self.flush_uploads(encoder);
+                false
+            };
+            let pass_ts = timestamps.as_ref().and_then(|t| {
+                let beginning_of_pass_write_index =
+                    if layers_wrote_begin { None } else { t.beginning_of_pass_write_index };
+                let end_of_pass_write_index = if can_copy { t.end_of_pass_write_index } else { None };
+                (beginning_of_pass_write_index.is_some() || end_of_pass_write_index.is_some()).then_some(
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: t.query_set,
+                        beginning_of_pass_write_index,
+                        end_of_pass_write_index,
+                    },
+                )
+            });
+            if let Some((blit, back_texture, _)) = &scroll_targets {
+                scroll_blit::encode_scroll_blit_copy(
+                    encoder,
+                    &kept_texture,
+                    back_texture,
+                    *blit,
+                    (dst.width(), dst.height()),
+                    rects,
+                );
             }
+            let render_view = scroll_targets.as_ref().map_or(&kept_view, |(_, _, v)| v);
+            if owns_ring {
+                self.frame_draw_counters.mark_timestamps_written();
+            }
+            self.frame_draw_counters.add_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &kept_view,
+                    view: render_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: pass_ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -149,6 +264,7 @@ impl Renderer {
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
                 pass.set_scissor_rect(x, y, w, h);
+                self.frame_draw_counters.add_draws(1);
                 if let Some(clear_pipeline) = &clear_pipeline {
                     pass.set_pipeline(clear_pipeline);
                     pass.draw(0..3, 0..1);
@@ -158,8 +274,10 @@ impl Renderer {
                     pass.set_vertex_buffer(0, quads.expect("checked").slice(..));
                     pass.draw(0..4, n as u32..n as u32 + 1);
                 }
+                let unscaled = size == self.target_frame(None).1 && size[0] > 0 && size[1] > 0;
                 let mut active = ActivePass::borrowed_within(&mut pass, rect)
                     .with_opaque(opaque)
+                    .with_unscaled_viewport(unscaled)
                     .with_cached_blur_epoch(cached_blur_epoch);
                 active.set_scissor(None, size);
                 match runs.as_deref().and_then(|r| r.get(n)) {
@@ -170,23 +288,46 @@ impl Renderer {
             }
         } else {
             // Behind: this frame draws whole, into the kept frame (a compositor's as its `draw_with` would).
+            let draw_ts = if can_copy { timestamps.clone() } else { begin_only.clone() };
+            let clear_color = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
             if slots {
-                self.encode_layers_with_backdrop(encoder, hook);
-                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_target_range_with(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+                let layers_wrote_begin = self.encode_layers_timed_inner(encoder, draw_ts.as_ref(), hook);
+                let pass_ts = draw_ts.and_then(|mut t| {
+                    if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
+                    (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
+                });
+                self.draw_target_range_with_timed(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear_color), 0..self.count, hook, pass_ts, owns_ring);
             } else {
-                self.draw_timed(encoder, &kept_view, clear, None);
+                self.draw_load_inner(encoder, &kept_view, wgpu::LoadOp::Clear(clear_color), draw_ts, owns_ring);
             }
         }
+        let restore_texture = scroll_targets.as_ref().map_or(&kept_texture, |(_, t, _)| t);
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, &kept_texture, clear, rects, slots.then_some(&mut *hook)); }
+        if let Some(c) = pixel.as_mut() { self.pixel_check_encode(encoder, c, restore_texture, clear, rects, slots.then_some(&mut *hook)); }
         if can_copy {
-            let whole = wgpu::Extent3d { width: dst.width(), height: dst.height(), depth_or_array_layers: 1 };
-            encoder.copy_texture_to_texture(kept_texture.as_image_copy(), dst.as_image_copy(), whole);
+            match copy_plan {
+                CopyPlan::Whole => {
+                    let whole = wgpu::Extent3d {
+                        width: dst.width(),
+                        height: dst.height(),
+                        depth_or_array_layers: 1,
+                    };
+                    encoder.copy_texture_to_texture(
+                        restore_texture.as_image_copy(),
+                        dst.as_image_copy(),
+                        whole,
+                    );
+                }
+                CopyPlan::SubRects(subrects) => {
+                    encode_subrect_copy(encoder, restore_texture, dst, subrects.as_slice());
+                }
+            }
         } else {
             let pipeline = blit_pipeline.as_ref().expect("checked");
             let bind = blit_bind.as_ref().expect("checked");
+            self.frame_draw_counters.add_pass();
+            self.frame_draw_counters.add_draws(1);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("damage blit"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -199,7 +340,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: end_only,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -208,7 +349,23 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         let mut d = lock(&self.damage);
-        d.retained.step(RetainedEvent::FinishDraw { partial });
+        let mut retired_scroll = None;
+        if let Some((blit, _, _)) = &scroll_targets {
+            if let Some((k, _)) = d.retained.as_allocated_mut()
+                && let Some(back) = k.scroll_back.as_mut()
+            {
+                std::mem::swap(&mut k.texture, &mut back.texture);
+                std::mem::swap(&mut k.view, &mut back.view);
+                back.idle_frames = 0;
+            }
+            d.last_scroll_blit.record(*blit);
+        } else if partial {
+            retired_scroll = d.retained.tick_scroll_back_idle();
+        } else {
+            retired_scroll = d.retained.take_scroll_back();
+        }
+        let policy = d.policy;
+        d.retained.step_with_policy(RetainedEvent::FinishDraw { partial }, policy);
         if let Some(before) = blur_epoch_before
             && let Some((k, true)) = d.retained.as_allocated_mut()
         {
@@ -221,7 +378,101 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         if pixel.is_some() { d.pixel = pixel; }
         d.last_restore.record(can_copy);
+        if can_copy {
+            d.last_copy_plan.record(copy_plan);
+        }
         d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
+        drop(d);
+        drop(retired_scroll);
         true
+    }
+}
+
+/// Bridge into the vendored `wgpu-hal` DX12 one-shot sub-rect copy hook
+/// (`wgpu_hal::dx12::Texture::set_next_copy_subrects`), using the `without_patch` trait fallback
+/// so downstream workspaces without `[patch.crates-io]` still compile and fail closed to `Whole`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod dx12_subrect_copy {
+    // Unused when the vendored wgpu-hal's inherent `set_next_copy_subrects` takes the call.
+    #[allow(unused_imports)]
+    use without_patch::CopySubrects as _;
+
+    mod without_patch {
+        #[allow(dead_code)]
+        pub(super) trait CopySubrects {
+            fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool {
+                false
+            }
+        }
+
+        impl CopySubrects for wgpu::hal::dx12::Texture {}
+    }
+
+    pub(super) enum Stage {
+        /// Patched DX12 HAL staged the sub-rectangles; issue a full-extent copy so `wgpu-core`
+        /// marks the swap-chain back buffer `ImplicitlyInitialized` without zero-clearing it.
+        Staged,
+        /// Texture is DX12 but `wgpu-hal` is unpatched or refused the slice; fail closed to whole.
+        FailClosedWhole,
+        /// Texture is not backed by DX12; issue direct sub-rectangle copies.
+        NotDx12,
+    }
+
+    pub(super) fn stage(dst: &wgpu::Texture, rects: &[[u32; 4]]) -> Stage {
+        // SAFETY: borrows the DX12 HAL texture handle for the duration of this call only to stage
+        // one-shot copy sub-rectangles consumed by the immediately following full-extent copy.
+        match unsafe { dst.as_hal::<wgpu::hal::api::Dx12>() } {
+            Some(hal) => {
+                let hal: &wgpu::hal::dx12::Texture = &hal;
+                if hal.set_next_copy_subrects(rects) {
+                    Stage::Staged
+                } else {
+                    Stage::FailClosedWhole
+                }
+            }
+            None => Stage::NotDx12,
+        }
+    }
+}
+
+fn encode_subrect_copy(
+    encoder: &mut wgpu::CommandEncoder,
+    kept_texture: &wgpu::Texture,
+    dst: &wgpu::Texture,
+    rects: &[[u32; 4]],
+) {
+    #[cfg(target_os = "windows")]
+    match dx12_subrect_copy::stage(dst, rects) {
+        dx12_subrect_copy::Stage::Staged | dx12_subrect_copy::Stage::FailClosedWhole => {
+            let whole = wgpu::Extent3d {
+                width: dst.width(),
+                height: dst.height(),
+                depth_or_array_layers: 1,
+            };
+            encoder.copy_texture_to_texture(
+                kept_texture.as_image_copy(),
+                dst.as_image_copy(),
+                whole,
+            );
+            return;
+        }
+        dx12_subrect_copy::Stage::NotDx12 => {}
+    }
+    for &[x, y, w, h] in rects {
+        let origin = wgpu::Origin3d { x, y, z: 0 };
+        let mut src = kept_texture.as_image_copy();
+        src.origin = origin;
+        let mut dst_copy = dst.as_image_copy();
+        dst_copy.origin = origin;
+        encoder.copy_texture_to_texture(
+            src,
+            dst_copy,
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 }

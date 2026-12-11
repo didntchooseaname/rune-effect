@@ -52,6 +52,8 @@ pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
 #[doc(hidden)]
+pub use atlas::MAX_OVERFLOW_PAGES;
+#[doc(hidden)]
 pub use atlas::fill::QueuedFill;
 #[doc(hidden)]
 pub use atlas::fill_bench;
@@ -95,11 +97,34 @@ pub use fonts::families::normalize_emoji_family;
 #[doc(hidden)]
 pub use fonts::families::resolved_family_of;
 #[doc(hidden)]
+pub use fonts::family_features::FamilyFeatureMap;
+#[doc(hidden)]
+pub use fonts::family_features::build_family_feature_map;
+#[doc(hidden)]
+pub use fonts::family_features::choose_all_family_features;
+#[doc(hidden)]
+pub use fonts::family_features::choose_family_feature_list;
+#[doc(hidden)]
+pub use fonts::family_features::choose_family_features;
+pub use fonts::family_features::clear_family_features;
+#[doc(hidden)]
+pub use fonts::family_features::normalize_family_feature_key;
+#[doc(hidden)]
+pub use fonts::family_features::normalize_feature_list;
+pub use fonts::family_features::set_all_family_features;
+pub use fonts::family_features::set_family_features;
+#[doc(hidden)]
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::full_faces::add_static_font;
 pub use fonts::language::set_language;
 pub use fonts::lazy_pua::register_lazy_pua_fonts;
+#[doc(hidden)]
+pub use fonts::on_demand;
+pub use fonts::on_demand::LazyFont;
+pub use fonts::on_demand::register_lazy_font;
+pub use fonts::on_demand::register_lazy_font_for;
+pub use fonts::on_demand::register_lazy_font_with;
 #[doc(hidden)]
 pub use fonts::script_fonts::ScriptFallbackMap;
 pub use fonts::script_fonts::ScriptTag;
@@ -199,6 +224,8 @@ pub use layout::hash::directed;
 pub use layout::hash::elide_key;
 #[doc(hidden)]
 pub use layout::hash::mix_element_features;
+#[doc(hidden)]
+pub use layout::hash::mix_family_features;
 #[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
@@ -407,7 +434,7 @@ pub use whitespace::collapse_whitespace_owned;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
-use atlas::{MAX_OVERFLOW_PAGES, MAX_STEADY_PAGES};
+use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]
@@ -501,6 +528,17 @@ pub struct TextSystem {
     script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
     /// The `set_script_fonts` / `choose_script_fallback` epoch this text system last followed.
     script_fonts_epoch: u64,
+    /// Per-font-family default OpenType features (`Self::set_family_features`, `set_family_features`),
+    /// scoped strictly to runs resolved to each matching family.
+    family_features: fonts::family_features::FamilyFeatureMap,
+    /// Precomputed 64-bit hash of `family_features` (`0` when empty, keeping plain keys unchanged).
+    family_features_hash: u64,
+    /// The `set_family_features` / `choose_family_features` epoch this text system last followed.
+    family_features_epoch: u64,
+    /// Predicted primary font's per-family default OpenType features per `(Family, weight, italic)`.
+    primary_family_features: FxHashMap<(Family, u32, bool), Option<Rc<[([u8; 4], u16)]>>>,
+    /// Resolved font face `(blob_id, face_index)` -> per-family default OpenType features cache.
+    family_feature_blobs: FxHashMap<(u64, u32), Option<Rc<[([u8; 4], u16)]>>>,
     /// The installed math families, once a text has needed them.
     math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),
@@ -589,6 +627,9 @@ pub struct TextSystem {
     glide: [f32; 2],
     /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).
     emit: outline::Emit,
+    /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
+    /// `Emit::Outline` (`true` by default; `false` on low-fill-rate GPUs).
+    outline_gliding: bool,
     /// Optional outline stroke or drop-shadow mask mode for subsequent glyph placements.
     glyph_effect: Option<GlyphEffect>,
     /// Each painted text's raster path (`outline::RasterPath`), by node.
@@ -609,6 +650,13 @@ pub struct TextSystem {
     local_lazy_pua: Option<Box<fonts::lazy_pua::LazyPuaState>>,
     /// The `register_lazy_pua_fonts` epoch this text system last observed.
     lazy_pua_reg_epoch: u64,
+    /// Optional per-instance on-demand font state for isolated unit tests.
+    #[cfg(test)]
+    local_on_demand: Option<Box<fonts::on_demand::LocalOnDemand>>,
+    /// The `on_demand::reg_epoch` this text system last observed.
+    on_demand_reg_epoch: u64,
+    /// The `on_demand::fallback_epoch` this text system last observed.
+    on_demand_fallback_epoch: u64,
     /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
     system_fonts: Option<bool>,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

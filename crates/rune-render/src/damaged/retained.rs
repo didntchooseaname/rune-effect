@@ -11,7 +11,12 @@
 use super::hazards::RetainedHazards;
 
 mod blit;
+mod policy;
 pub use self::blit::{Blit, Clear};
+pub use self::policy::{
+    LOW_FILL_RATE_UMA_GATE_MIN_BYTES, RetainedDamagePolicy,
+    is_intel_pre_xe_integrated_device_id, is_low_fill_rate_uma,
+};
 
 /// Whether this build targets an Apple Silicon TBDR GPU (`aarch64` macOS/iOS, excluding
 /// `x86_64` Intel/AMD Macs).
@@ -214,6 +219,8 @@ pub struct Retained {
     pub view_format: wgpu::TextureFormat,
     pub blit_bind: Option<wgpu::BindGroup>,
     pub hazards: RetainedHazards,
+    /// Lazily allocated ping-pong backing texture used during active GPU scroll-blit bursts.
+    pub scroll_back: Option<super::scroll_blit::ScrollBack>,
 }
 
 impl Retained {
@@ -228,8 +235,8 @@ impl Retained {
     }
 
     #[inline]
-    fn exceeds_apple_tbdr_gate(&self) -> bool {
-        RetainedSpec::exceeds_apple_tbdr_gate_for(
+    fn is_gated_by(&self, policy: RetainedDamagePolicy) -> bool {
+        policy.gates_target_for(
             (self.texture.width(), self.texture.height()),
             self.texture.format(),
         )
@@ -339,10 +346,11 @@ pub enum RetainedEffect {
 }
 
 impl RetainedState {
-    /// Transitions `self` on `event`, returning the next caller effect together with any retired
-    /// `Retained` GPU handle so the caller can drop GPU resources outside the damage mutex.
+    /// Transitions `self` on `event` using the compile-time target default policy, returning the
+    /// next caller effect together with any retired `Retained` GPU handle so the caller can drop
+    /// GPU resources outside the damage mutex.
     pub fn step(&mut self, event: RetainedEvent) -> (RetainedEffect, Option<Retained>) {
-        self.step_with_apple_tbdr(event, USE_TBDR_RETAINED_GATE)
+        self.step_with_policy(event, RetainedDamagePolicy::platform_default())
     }
 
     /// Like [`Self::step`], with an explicit `apple_tbdr` switch so unit tests can verify the
@@ -353,11 +361,26 @@ impl RetainedState {
         event: RetainedEvent,
         apple_tbdr: bool,
     ) -> (RetainedEffect, Option<Retained>) {
+        self.step_with_policy(
+            event,
+            if apple_tbdr {
+                RetainedDamagePolicy::AppleTbdr
+            } else {
+                RetainedDamagePolicy::Standard
+            },
+        )
+    }
+
+    /// Transitions `self` on `event` under an explicit [`RetainedDamagePolicy`] (`Standard`,
+    /// `AppleTbdr`, or `LowFillRateUma`).
+    pub fn step_with_policy(
+        &mut self,
+        event: RetainedEvent,
+        policy: RetainedDamagePolicy,
+    ) -> (RetainedEffect, Option<Retained>) {
         let prev = std::mem::take(self);
-        if apple_tbdr
-            && let RetainedEvent::Arm { spec, armed_pixels } = event
-        {
-            if spec.exceeds_apple_tbdr_cap() {
+        if let RetainedEvent::Arm { spec, armed_pixels } = event {
+            if policy.exceeds_cap_for(spec.size, spec.format) {
                 let retired = match prev {
                     Self::Behind { retained: r, .. } | Self::Current { retained: r, .. } => Some(r),
                     Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
@@ -365,7 +388,7 @@ impl RetainedState {
                 *self = Self::Cold;
                 return (RetainedEffect::None, retired);
             }
-            if spec.exceeds_apple_tbdr_gate() {
+            if policy.gates_target_for(spec.size, spec.format) {
                 let (next, effect, retired) = step_apple_tbdr_gated_arm(prev, spec, armed_pixels);
                 *self = next;
                 return (effect, retired);
@@ -469,7 +492,7 @@ impl RetainedState {
                 Self::Behind { retained: mut r, frames, frames_since_partial },
                 RetainedEvent::DrawFailedOrUnarmed,
             ) => {
-                let release_frames = if apple_tbdr && r.exceeds_apple_tbdr_gate() {
+                let release_frames = if r.is_gated_by(policy) {
                     APPLE_TBDR_BEHIND_RELEASE_FRAMES
                 } else {
                     BEHIND_RELEASE_FRAMES
@@ -587,6 +610,29 @@ impl RetainedState {
             Self::Behind { retained: r, .. } => Some((r, false)),
             Self::Current { retained: r, .. } => Some((r, true)),
             Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
+        }
+    }
+
+    /// Takes any allocated ping-pong scroll backing texture so the caller can drop its GPU handle
+    /// outside the damage mutex.
+    #[inline]
+    pub fn take_scroll_back(&mut self) -> Option<super::scroll_blit::ScrollBack> {
+        self.as_allocated_mut()
+            .and_then(|(r, _)| r.scroll_back.take())
+    }
+
+    /// Advances the idle counter on an allocated ping-pong scroll backing texture after a
+    /// non-scroll partial frame, retiring it once [`super::SCROLL_BACK_IDLE_FRAMES`] consecutive
+    /// non-scroll frames have elapsed.
+    #[inline]
+    pub fn tick_scroll_back_idle(&mut self) -> Option<super::scroll_blit::ScrollBack> {
+        let (r, _) = self.as_allocated_mut()?;
+        let back = r.scroll_back.as_mut()?;
+        back.idle_frames = back.idle_frames.saturating_add(1);
+        if back.idle_frames >= super::SCROLL_BACK_IDLE_FRAMES {
+            r.scroll_back.take()
+        } else {
+            None
         }
     }
 
