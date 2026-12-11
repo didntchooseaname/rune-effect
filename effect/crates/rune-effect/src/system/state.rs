@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use rune::{
     Cx, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, EdrHeadroom,
+    RenderTier,
 };
 use rune_effect_js::Data;
 
@@ -21,6 +22,8 @@ pub(crate) struct Snapshot {
     locale: Option<String>,
     /// Folds and hinges across the main window.
     features: Vec<DisplayFeature>,
+    /// What draws the main window, once settled.
+    tier: Option<RenderTier>,
 }
 
 impl Snapshot {
@@ -38,6 +41,7 @@ impl Snapshot {
             languages: cx.system_languages().to_vec(),
             locale: cx.locale().map(str::to_owned),
             features: cx.display_features().to_vec(),
+            tier: cx.render_tier(),
         }
     }
 
@@ -56,7 +60,18 @@ impl Snapshot {
             ("languages", languages),
             ("locale", self.locale.as_deref().map_or(Data::Nil, Data::str)),
             ("displayFeatures", Data::List(self.features.iter().map(feature).collect())),
+            ("renderTier", self.tier.map_or(Data::Nil, |t| Data::str(tier(t)))),
         ])
+    }
+}
+
+/// `hardwareGpu`, `softwareGpu` (a software rasterizer behind the GPU API, such as WARP or
+/// lavapipe) or `softwareCpu` (Rune's CPU painter).
+pub(crate) fn tier(t: RenderTier) -> &'static str {
+    match t {
+        RenderTier::SoftwareCpu => "softwareCpu",
+        RenderTier::SoftwareGpu => "softwareGpu",
+        _ => "hardwareGpu",
     }
 }
 

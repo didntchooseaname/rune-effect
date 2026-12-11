@@ -180,6 +180,8 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::List(l) if l.iter().all(crate::system::clipboard::is_drag_file) => Ok(()),
             _ => bad(prop, v, "a list of file paths or { name, bytes, mime }"),
         },
+        Prop::DragUrl if crate::system::clipboard::is_drag_link(v) => Ok(()),
+        Prop::DragUrl => bad(prop, v, "a web link, or { url, title }"),
         Prop::Paths => crate::shapes::check_paths(v),
         Prop::ViewBox => match values::nums::<2>(v).or_else(|| v.as_f32().map(|n| [n, n])) {
             Some([w, h]) if w > 0.0 && h > 0.0 => Ok(()),

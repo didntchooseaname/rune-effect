@@ -62,7 +62,14 @@ export const SystemInfo = Schema.Struct({
   /** The system's languages, most preferred first. */
   languages: Schema.Array(Schema.String),
   locale: Schema.optional(Schema.String),
-  displayFeatures: Schema.optional(Schema.Array(DisplayFeature))
+  displayFeatures: Schema.optional(Schema.Array(DisplayFeature)),
+  /**
+   * What draws the main window once it settles: a GPU (`hardwareGpu`), a software rasterizer
+   * behind the GPU API such as WARP or lavapipe (`softwareGpu`), or Rune's CPU painter
+   * (`softwareCpu`). Absent while Rune is still choosing, and in headless runs. A view can drop
+   * costly blurs and shadows on the software ones.
+   */
+  renderTier: Schema.optional(Schema.Literals(["hardwareGpu", "softwareGpu", "softwareCpu"]))
 })
 export type SystemInfo = typeof SystemInfo.Type
 
@@ -179,6 +186,14 @@ export class FinishRemoteNotification extends Command.Service<FinishRemoteNotifi
   "RuneSystem.finishRemoteNotification",
   { args: { id: Schema.Number, result: FetchResult }, error: ServiceError }
 ) {}
+export class IdleTime extends Command.Service<IdleTime>()("RuneSystem.idleTime", {
+  success: Schema.Option(Schema.Number),
+  error: ServiceError
+}) {}
+export class ConfirmLeave extends Command.Service<ConfirmLeave>()("RuneSystem.confirmLeave", {
+  args: { on: Schema.Boolean },
+  error: ServiceError
+}) {}
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
@@ -198,6 +213,8 @@ declare module "effect/ui/Command" {
     readonly RuneSystemSetAppBadge: SetAppBadge
     readonly RuneSystemKeepSystemAwake: KeepSystemAwake
     readonly RuneSystemFontCoverage: FontCoverage
+    readonly RuneSystemIdleTime: IdleTime
+    readonly RuneSystemConfirmLeave: ConfirmLeave
   }
 }
 
@@ -205,7 +222,8 @@ const decodeInfo = (ok: any): SystemInfo => ({
   ...ok,
   locale: optional(ok?.locale),
   selectionColor: optional(ok?.selectionColor),
-  displayFeatures: ok?.displayFeatures ?? []
+  displayFeatures: ok?.displayFeatures ?? [],
+  renderTier: optional(ok?.renderTier)
 })
 
 register(Info, "systemInfo", decodeInfo)
@@ -224,6 +242,8 @@ register(FinishRemoteNotification, "remoteNotificationDone")
 register(SetAppBadge, "appBadge")
 register(KeepSystemAwake, "keepSystemAwake")
 register(FontCoverage, "fontCoverage", (ok) => Option.fromNullishOr(ok))
+register(IdleTime, "systemIdle", (ok) => Option.fromNullishOr(ok))
+register(ConfirmLeave, "confirmLeave")
 
 /** The system settings now. `onSystem` hears them change. */
 export const info = <B, C>(handlers: Handlers<SystemInfo, B, C>) => Info.make().pipe(Command.match(handle(handlers)))
@@ -293,8 +313,9 @@ export const setColorScheme = <B = Component.Noop, C = Component.Noop>(scheme: C
 
 /**
  * One badge for the whole app over the windows' own (`RuneWindow.setBadge`): the Dock's on macOS,
- * the icon's on iOS, shown with or without a window. 0 hides it; `null` gives the windows'
- * counts back. `Unsupported` elsewhere.
+ * the icon's on iOS, and an installed web app's (the Badging API) in browsers that have it, shown
+ * with or without a window. 0 hides it; `null` gives the windows' counts back (clears it on the
+ * web). `Unsupported` elsewhere.
  */
 export const setAppBadge = <B = Component.Noop, C = Component.Noop>(count: number | null, handlers?: Handlers<void, B, C>) =>
   SetAppBadge.make({ count }).pipe(Command.match(handle(handlers)))
@@ -324,6 +345,24 @@ export const keepSystemAwake = <B = Component.Noop, C = Component.Noop>(
  */
 export const fontCoverage = <B, C>(family: string, text: string, handlers: Handlers<Option.Option<number>, B, C>) =>
   FontCoverage.make({ family, text }).pipe(Command.match(handle(handlers)))
+
+/**
+ * Milliseconds since the person last used a keyboard, pointer or other input anywhere in their
+ * session, in any app: for an away status, or pausing sync while nobody is there. `None` where
+ * the system can't say: phones, the web, and Linux desktops that publish neither GNOME's idle
+ * monitor nor the freedesktop screen saver (and for a moment after the first ask there).
+ */
+export const idleTime = <B, C>(handlers: Handlers<Option.Option<number>, B, C>) =>
+  IdleTime.make().pipe(Command.match(handle(handlers)))
+
+/**
+ * Has the browser ask "Leave site?" when the person closes, reloads or leaves the page, while
+ * `on` (when there is unsaved work); off by default, which keeps the page in the back-forward
+ * cache. Pair it with `onQuit` to save on the way out. `Unsupported` outside a browser, where
+ * `onQuitRequest` and a window's close request do this.
+ */
+export const confirmLeave = <B = Component.Noop, C = Component.Noop>(on: boolean, handlers?: Handlers<void, B, C>) =>
+  ConfirmLeave.make({ on }).pipe(Command.match(handle(handlers)))
 
 /** Quits, then starts the app again with the same arguments (after an update, say). */
 export const relaunch = <B = Component.Noop, C = Component.Noop>(handlers?: Handlers<void, B, C>) =>
@@ -376,11 +415,21 @@ export const onDesktopSetting = <Msg>(
 }
 
 /**
- * The system is short of memory (iOS, Android): the engine has already freed what it could; drop
- * caches of what isn't on screen.
+ * The system is short of memory (macOS memory pressure, Linux pressure stall information or a
+ * cgroup limit, Windows' low memory notification, iOS, Android), even while a window draws: the
+ * engine has already freed what it could; drop caches of what isn't on screen.
  */
 export const onMemoryWarning = <Msg>(handler: View.Handler<Msg, {}>): Subscription.Subscription<Msg> =>
   listen("@effect/ui-rune/memory-warning", [], "memorywarning", { handler })
+
+/**
+ * The app is quitting, or on the web the page goes away (closed, reloaded, left, or kept in the
+ * back-forward cache, after which it can come again): the last moment to save. The message runs
+ * at once, but nothing waits for Commands it starts, so save synchronously (`localStorage` on
+ * the web) or keep the work small.
+ */
+export const onQuit = <Msg>(handler: View.Handler<Msg, {}>): Subscription.Subscription<Msg> =>
+  listen("@effect/ui-rune/quit", [], "quit", { handler })
 
 /**
  * macOS asks whether the app may quit (its Quit item, logging out, shutting down). A message

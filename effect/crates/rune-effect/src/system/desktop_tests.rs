@@ -141,3 +141,77 @@ fn the_app_hears_when_rune_closes_the_popup_menu_it_draws() {
     let answers = answers(&rt);
     assert!(answers.contains(r#"popupMenu:{"ok":"a"}"#) && answers.contains("popupMenu:{}"), "{answers}");
 }
+
+#[test]
+fn attention_asks_at_a_level_and_stops() {
+    let (mut rt, _) = runtime("");
+    eval(
+        &mut rt,
+        r#"ask("windowAttention", { on: true, level: "critical" });
+        ask("windowAttention", { on: false });
+        ask("windowAttention", { on: true, level: "loud" });"#,
+    );
+    let answers = answers(&rt);
+    if cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux")) {
+        assert_eq!(answers.matches("windowAttention:{}").count(), 2, "{answers}");
+        assert!(answers.contains(r#"windowAttention:{"error":"failed""#) && answers.contains("no attention level `loud`"), "{answers}");
+    } else {
+        assert_eq!(answers.matches(r#"windowAttention:{"error":"unsupported""#).count(), 3, "{answers}");
+    }
+}
+
+#[test]
+fn idle_time_answers_without_failing_and_leaving_a_page_is_for_browsers() {
+    let (mut rt, _) = runtime("");
+    eval(&mut rt, r#"ask("systemIdle", {}); ask("confirmLeave", { on: true })"#);
+    let answers = answers(&rt);
+    assert!(answers.contains("systemIdle:{"), "{answers}");
+    assert!(!answers.contains(r#"systemIdle:{"error""#), "{answers}");
+    assert!(answers.contains(r#"confirmLeave:{"error":"unsupported""#), "{answers}");
+}
+
+#[test]
+fn the_app_hears_it_is_quitting() {
+    let (mut rt, _) = runtime("");
+    rt.update(|s, tx| super::hooks::quit(s, tx));
+    settle(&mut rt);
+    assert_eq!(heard(&rt, "quit"), "quit:{}");
+}
+
+#[test]
+fn system_info_says_what_draws_the_window_once_settled() {
+    let (mut rt, _) = runtime("");
+    let last = |rt: &Runtime<EffectUi>| js(rt, "heard.filter((h) => h.startsWith('system:')).at(-1)");
+    assert!(!last(&rt).contains("renderTier"), "{}", last(&rt));
+    rt.set_render_tier(Some(rune::RenderTier::SoftwareGpu));
+    settle(&mut rt);
+    assert!(last(&rt).contains(r#""renderTier":"softwareGpu""#), "{}", last(&rt));
+}
+
+#[test]
+fn a_web_link_goes_on_the_clipboard_in_its_own_format() {
+    let (mut rt, _) = runtime("");
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    eval(&mut rt, r#"ask("clipboardWrite", { url: "https://example.com/docs", urlTitle: "Docs" })"#);
+    eval(&mut rt, r#"ask("clipboardRead", {}); ask("clipboardWrite", { url: "javascript:alert(1)" })"#);
+    let answers = answers(&rt);
+    assert!(answers.contains("clipboardWrite:{}"), "{answers}");
+    assert!(answers.contains(r#""url":"https://example.com/docs","urlTitle":"Docs""#), "{answers}");
+    assert!(answers.contains(r#"clipboardWrite:{"error":"failed""#), "{answers}");
+}
+
+#[test]
+fn a_drag_carries_a_web_link_with_its_title() {
+    use crate::protocol::Prop;
+    let titled = Data::map([("url", Data::str("https://example.com")), ("title", Data::str("Example"))]);
+    assert_eq!(crate::style::check(Prop::DragUrl, &Data::str("https://example.com")), Ok(()));
+    assert_eq!(crate::style::check(Prop::DragUrl, &titled), Ok(()));
+    assert!(crate::style::check(Prop::DragUrl, &Data::Num(1.0)).is_err());
+    assert!(crate::style::check(Prop::DragUrl, &Data::map([("title", Data::str("no link"))])).is_err());
+    let link = ("https://example.com".to_owned(), Some("Example".to_owned()));
+    let item = super::clipboard::drag_item(&[], Some(&link));
+    assert_eq!((item.url_str(), item.url_title()), (Some("https://example.com"), Some("Example")));
+    let script = ("javascript:alert(1)".to_owned(), None);
+    assert_eq!(super::clipboard::drag_item(&[], Some(&script)).url_str(), None);
+}

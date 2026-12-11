@@ -16,7 +16,14 @@ export const Content = Schema.Struct({
   html: Schema.optional(Schema.String),
   png: Schema.optional(Schema.Uint8Array),
   files: Schema.optional(Schema.Array(Schema.String)),
-  formats: Schema.optional(Schema.Record(Schema.String, Schema.Uint8Array))
+  formats: Schema.optional(Schema.Record(Schema.String, Schema.Uint8Array)),
+  /**
+   * A web link (`https:`, `mailto:`, ...) in the system's link format, so a browser or a mail app
+   * pastes it as a link, with `urlTitle` as its name where the system keeps one (macOS); it is
+   * the text too when `text` is left out. A file or script URL fails.
+   */
+  url: Schema.optional(Schema.String),
+  urlTitle: Schema.optional(Schema.String)
 })
 export type Content = typeof Content.Type
 
@@ -28,6 +35,9 @@ export const Contents = Schema.Struct({
   width: Schema.optional(Schema.Number),
   height: Schema.optional(Schema.Number),
   files: Schema.Array(Schema.String),
+  /** A web link another app copied as one, and its name. */
+  url: Schema.optional(Schema.String),
+  urlTitle: Schema.optional(Schema.String),
   types: Schema.Array(Schema.String)
 })
 export type Contents = typeof Contents.Type
@@ -90,6 +100,8 @@ register(Read, "clipboardRead", (ok): Contents => ({
   width: optional(ok?.width),
   height: optional(ok?.height),
   files: ok?.files ?? [],
+  url: optional(ok?.url),
+  urlTitle: optional(ok?.urlTitle),
   types: ok?.types ?? []
 }))
 

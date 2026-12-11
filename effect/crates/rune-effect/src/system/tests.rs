@@ -126,7 +126,7 @@ pub(super) fn eval(rt: &mut Runtime<EffectUi>, src: &str) {
 }
 
 /// Waits for `expr` to stop being `undefined`, for answers that come from another thread.
-fn until(rt: &mut Runtime<EffectUi>, expr: &str) -> String {
+pub(super) fn until(rt: &mut Runtime<EffectUi>, expr: &str) -> String {
     for _ in 0..400 {
         let got = js(rt, expr);
         if got != "undefined" {

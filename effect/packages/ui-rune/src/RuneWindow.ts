@@ -52,8 +52,15 @@ export class Badge extends Command.Service<Badge>()("RuneWindow.badge", {
   error: ServiceError
 }) {}
 
+/**
+ * How hard a window asks for the person: `informational` once (one Dock bounce, two taskbar
+ * flashes), `critical` until the app comes forward.
+ */
+export const AttentionLevel = Schema.Literals(["informational", "critical"])
+export type AttentionLevel = typeof AttentionLevel.Type
+
 export class Attention extends Command.Service<Attention>()("RuneWindow.attention", {
-  args: { window: Schema.String, on: Schema.Boolean },
+  args: { window: Schema.String, on: Schema.Boolean, level: Schema.optional(AttentionLevel) },
   error: ServiceError
 }) {}
 export class Zoom extends Command.Service<Zoom>()("RuneWindow.zoom", { args: Target, error: ServiceError }) {}
@@ -166,15 +173,19 @@ export const setBadge = <B = Component.Noop, C = Component.Noop>(
   }).pipe(Command.match(done(options)))
 
 /**
- * Asks for the person without taking focus, until the window comes to the front (`on: false`
- * stops it): Windows flashes its taskbar button, macOS bounces the Dock icon, Linux marks it
- * urgent. `Unsupported` on the web and on phones.
+ * Asks for the person without taking focus (`on: false` stops it): Windows flashes its taskbar
+ * button, macOS bounces the Dock icon, Linux marks it urgent. `level` is `informational` by
+ * default; `critical` keeps flashing and bouncing until the window or the app comes forward.
+ * `Unsupported` on the web and on phones.
  */
 export const requestAttention = <B = Component.Noop, C = Component.Noop>(
   window: string,
   on: boolean,
-  handlers?: Done<B, C>
-) => Attention.make({ window, on }).pipe(Command.match(done(handlers)))
+  options?: { readonly level?: AttentionLevel | undefined } & Done<B, C>
+) =>
+  Attention.make({ window, on, ...(options?.level === undefined ? {} : { level: options.level }) }).pipe(
+    Command.match(done(options))
+  )
 
 /** The title bar's double click: macOS zooms the window, elsewhere it maximizes or restores. */
 export const zoom = <B = Component.Noop, C = Component.Noop>(window: string, handlers?: Done<B, C>) =>

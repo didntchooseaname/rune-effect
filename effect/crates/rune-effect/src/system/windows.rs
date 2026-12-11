@@ -226,7 +226,8 @@ pub(crate) enum Op {
     ClickThrough(bool),
     RepresentedFile(Option<String>),
     DocumentEdited(bool),
-    Attention(bool),
+    /// `None` stops asking.
+    Attention(Option<rune::Attention>),
     Transparent(bool),
     OuterFrame(f64, f64, f32, f32),
     Zoom,
@@ -453,7 +454,7 @@ impl Windows {
                         crate::js::warn(&format!("window `{key}` can't let clicks through: {e}"));
                     }
                 }
-                (Some(h), Op::Attention(on)) => h.flash(on),
+                (Some(h), Op::Attention(level)) => h.request_attention(level),
                 (Some(h), Op::Transparent(on)) => h.set_transparent(on),
                 (Some(h), Op::OuterFrame(x, y, w, hh)) => h.set_outer_frame((x, y), (w, hh)),
                 (Some(h), Op::Zoom) => h.zoom(),

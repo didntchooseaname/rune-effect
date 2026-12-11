@@ -5,6 +5,7 @@ mod attach;
 pub(crate) mod clipboard;
 mod desktop;
 mod dialogs;
+mod files;
 mod hooks;
 mod keychain;
 mod keymaps;
@@ -156,6 +157,7 @@ pub(crate) struct System {
     pub(crate) inbox: Arc<Inbox>,
     pub(crate) windows: windows::Windows,
     pub(crate) dialogs: dialogs::Dialogs,
+    pub(crate) files: files::Files,
     pub(crate) state: state::Seen,
     pub(crate) edr: state::Edr,
     /// Calls a platform answers later, by token.
@@ -185,6 +187,7 @@ impl System {
             inbox,
             windows: windows::Windows::default(),
             dialogs: dialogs::Dialogs::default(),
+            files: files::Files::default(),
             state: state::Seen::default(),
             edr: state::Edr::default(),
             pending: HashMap::new(),
@@ -288,7 +291,7 @@ impl EffectUi {
                 self.system.native.login_item(flag(&args, "enabled"), token, &self.system.inbox);
             }
             Op::MessageDialog => settle(done, self.system.native.message_dialog(&args)),
-            Op::OpenFile | Op::SaveFile | Op::OpenFolder | Op::PickPhotos => {
+            Op::OpenFile | Op::SaveFile | Op::OpenFolder | Op::PickPhotos | Op::PickFile => {
                 let Some(a) = attach else { return Some(Call { op, args, done }) };
                 dialogs::ask(self, a, op, &args, done, tx);
             }
@@ -418,6 +421,23 @@ impl EffectUi {
                 ok(done, info);
             }
             Op::Keymap | Op::KeymapDispatch => return keymaps::call(self, op, args, done, tx),
+            Op::FileRead => files::read(&mut self.system, &args, done),
+            Op::FileWrite => files::write(&mut self.system, &args, done),
+            Op::FileRelease => {
+                self.system.files.release(&args);
+                ok(done, Data::Nil);
+            }
+            Op::SystemIdle => {
+                let idle = rune::system_idle_time().map_or(Data::Nil, |d| Data::Num(d.as_secs_f64() * 1000.0));
+                ok(done, idle);
+            }
+            Op::ConfirmLeave if !cfg!(target_arch = "wasm32") => {
+                fail(done, Failure::Unsupported("only a browser asks before leaving a page".into()));
+            }
+            Op::ConfirmLeave => {
+                tx.set_confirm_leave(flag(&args, "on").unwrap_or(false));
+                ok(done, Data::Nil);
+            }
             Op::OpenPath => {
                 let path = text(&args, "path").unwrap_or_default();
                 let opened = if flag(&args, "reveal") == Some(true) { tx.reveal_path(path) } else { tx.open_path(path) };

@@ -83,6 +83,7 @@ const Gestures = Rune.component({ name: "Gestures", model: Schema.Array(Schema.S
         h.text.style({ id: "copy", selectable: true, freezeWhileSelected: true }).children("1234"),
         h.input.style({ id: "field", noWrapRanges: [[0, 4]] }),
         h.view.style({ id: "drag", dragFiles: ["/tmp/a.txt", { name: "b.txt", bytes: new Uint8Array([104, 105]), mime: "text/plain" }] }),
+        h.view.style({ id: "link", dragUrl: { url: "https://example.com/docs", title: "Docs" } }),
         h.row.style({ id: "bind" }).on("press", Heard.Bind()),
         h.row.style({ id: "send" }).on("press", Heard.Send()),
         h.row.style({ id: "forward" }).on("press", Heard.Forward()),
@@ -105,6 +106,7 @@ describe("presses, touches, keymaps, motion and snapping", () => {
       expect(t.prop("menu", "focusWithinRing")).toEqual({ width: 2, except: ["clear"], always: true })
       expect(t.prop("field", "noWrapRanges")).toEqual([[0, 4]])
       expect(t.prop("drag", "dragFiles")).toEqual(["/tmp/a.txt", { name: "b.txt", bytes: new Uint8Array([104, 105]), mime: "text/plain" }])
+      expect(t.prop("link", "dragUrl")).toEqual({ url: "https://example.com/docs", title: "Docs" })
       expect(Object.keys(events)).toEqual(expect.arrayContaining(["longpress", "pressing", "touch", "animcomplete", "scrollsnap", "magnify", "rotate"]))
       expect(Object.keys(events).length).toBeLessThanOrEqual(53)
       expect(props.escapeBand).toBeGreaterThan(props.lineLayouts)

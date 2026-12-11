@@ -757,6 +757,12 @@ export interface Style {
    */
   readonly dragFiles?: ReadonlyArray<string | DragFile> | undefined
   /**
+   * A web link a drag starting on this element carries out, in the system's link format (a
+   * browser opens it, a mail app makes a link of it), with or without `dragFiles`. A file or
+   * script URL is left out.
+   */
+  readonly dragUrl?: string | DragLink | undefined
+  /**
    * Keyframes of its opacity, scale, translate and rotation on the render clock. A finished one
    * replays under a new `id`; it replaces a `loop`.
    */
@@ -909,6 +915,12 @@ export interface DragFile {
   readonly name: string
   readonly bytes: Uint8Array
   readonly mime?: string | undefined
+}
+
+/** A link a drag carries out, with the name apps show for it (macOS keeps it). */
+export interface DragLink {
+  readonly url: string
+  readonly title?: string | undefined
 }
 
 /**
