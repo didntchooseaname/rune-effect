@@ -26,6 +26,7 @@ mod containers;
 mod controls;
 pub mod diff;
 mod feedback;
+pub mod fx;
 pub mod image_zoom;
 pub mod line_selection;
 #[cfg(feature = "markdown")]
@@ -70,8 +71,8 @@ pub use ansi_log::{
 pub use chart::{BarChart, LineChart};
 #[cfg(feature = "studio")]
 pub use code_editor::{
-    CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldMap, FoldRange,
-    IndentStyle, LineNumberGutter, SourceAnchor, VisibleLineMetrics, VisualRow,
+    CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldByteMap,
+    FoldLabel, FoldMap, FoldRange, IndentStyle, LineNumberGutter, SourceAnchor, VisibleLineMetrics, VisualRow,
 };
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;
@@ -178,6 +179,7 @@ pub use feedback::Progress;
 pub use feedback::ProgressCircle;
 pub use feedback::Skeleton;
 pub use feedback::Spinner;
+pub use fx::{Fx, FxClient, FxFn, SharedFx};
 pub use headless::DisclosureEffect;
 pub use headless::DisclosureEvent;
 pub use headless::DisclosurePhase;
@@ -194,13 +196,12 @@ pub use image_zoom::Preview;
 pub use image_zoom::PreviewFrame;
 pub use image_zoom::Stage;
 pub use image_zoom::StageZoom;
-#[cfg(feature = "mermaid")]
-pub use markdown::DiagramFrame;
 #[cfg(feature = "markdown")]
 pub use markdown::{
-    Case, CodeFrame, DiffFrame, Highlight, ImageFrame, InlineBlockKind, InlineBoxItem, InlineBoxPlacement,
-    InlineDecorations, InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownStyle, MissingImage, QuoteFrame,
-    TableShrink, TaskActiveMark, TextLink,
+    Case, CodeFrame, DiagramFrame, DiagramPaint, DiffFrame, FenceContext, Highlight, ImageFrame,
+    InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineMathContext,
+    InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownRenderers, MarkdownStyle,
+    MissingImage, QuoteFrame, TableShrink, TaskActiveMark, TextLink,
 };
 #[cfg(feature = "studio")]
 pub use media_viewer::{
@@ -248,6 +249,8 @@ pub use overlays::menu::MenuEntry;
 pub use overlays::menu::MenuItem;
 pub use overlays::menu::Menubar;
 pub use overlays::menu::MenubarMenu;
+pub use overlays::menu::MenubarState;
+pub use overlays::menu::native_menu_bar;
 pub use overlays::menu::context_menu;
 pub use overlays::overlay::Placement;
 pub use overlays::overlay::Popover;
@@ -321,6 +324,7 @@ pub use shell::NavigationKeyAction;
 pub use shell::NavigationOffsets;
 pub use shell::NavigationPage;
 pub use shell::NavigationPhase;
+pub use shell::NavigationSizing;
 pub use shell::NavigationStack;
 pub use shell::NavigationStackState;
 pub use shell::NavigationSwipeConfig;
@@ -341,9 +345,9 @@ pub use shell::WindowTitlebar;
 #[cfg(feature = "studio")]
 pub use sortable::{
     AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableDragPresentation, SortableDropOnto, SortableEffect,
-    SortableEvent, SortableGroup, SortableGroupLayout, SortableItem, SortableItemLayout, SortableKeyboardMode,
-    SortableLabel, SortableLayout, SortableList, SortableMove, SortableMultiMove, SortablePhase, SortableReveal,
-    SortableState, SortableTarget, watch_scroll_viewport,
+    SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableItem, SortableItemLayout,
+    SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove, SortableMultiMove, SortablePhase,
+    SortableReveal, SortableState, SortableTarget, watch_scroll_viewport,
 };
 #[cfg(feature = "studio")]
 pub use swipe_row::{
@@ -381,9 +385,9 @@ pub use tokens::legible::legible;
 pub use tokens::legible::legible_on_all;
 pub use tokens::metrics::{
     BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, DialogMetrics, FieldMetrics,
-    FocusRingMetrics, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuMetrics, Metrics, PopoverMetrics,
-    PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook, SegmentedMetrics, SelectMetrics,
-    StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
+    FocusRingMetrics, IconButtonLook, IconButtonMetrics, ImageZoomMetrics, KeybindMetrics, MenuCheckPlacement,
+    MenuMetrics, Metrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook,
+    SegmentedMetrics, SelectMetrics, StandardSwitchMetrics, SwitchLook, SwitchMetrics, TextAreaMetrics,
 };
 pub use tokens::palette::PaletteFocus;
 pub use tokens::palette::PaletteSeed;

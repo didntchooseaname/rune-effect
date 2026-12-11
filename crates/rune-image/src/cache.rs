@@ -151,6 +151,27 @@ impl ImageCache {
         Self { entries: Mutex::new(CacheEntries::new()), waker }
     }
 
+    /// Sets or clears the process-wide GPU texture residency budget for all images loaded through
+    /// any [`ImageCache`] across every window and device.
+    ///
+    /// Pass `None` to restore Rune's default draw-only texture lifetime. Pass `Some(budget)` to
+    /// retain off-screen image textures in global least-recently-used order up to
+    /// `budget.resident` bytes and purgeable (`MTLPurgeableState.volatile` on Metal) up to
+    /// `budget.volatile` bytes.
+    pub fn set_gpu_budget(budget: Option<crate::GpuBudget>) {
+        crate::residency::set_gpu_budget(budget);
+    }
+
+    /// Returns the currently configured process-wide GPU texture residency budget, if any.
+    pub fn gpu_budget() -> Option<crate::GpuBudget> {
+        crate::residency::gpu_budget()
+    }
+
+    /// Returns a process-wide GPU image texture residency snapshot across all caches and windows.
+    pub fn gpu_stats() -> crate::GpuStats {
+        crate::residency::gpu_stats()
+    }
+
     /// Straight-alpha sRGB RGBA8. Validation, premultiplication and mips happen off-thread.
     #[inline]
     pub fn rgba(&self, width: u32, height: u32, bytes: impl Into<Arc<[u8]>>) -> Image {
@@ -350,7 +371,7 @@ impl ImageCache {
         // so the cache lock is never held during mip generation, `Image::finish`, or waking.
         if let Input::Blocks(_) = &input {
             drop(entries);
-            let image = Image::new(Arc::new(State::new(id, Pixels::from_url(None, srcset))));
+            let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
             if let Some(decoded) = input.decode(&|| true) {
                 image.finish(decoded);
             }
@@ -368,7 +389,7 @@ impl ImageCache {
             && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS
         {
             drop(entries);
-            let image = Image::new(Arc::new(State::new(id, Pixels::from_url(None, srcset))));
+            let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(None, srcset), None, Some(self.waker.clone()))));
             if let Some(decoded) = input.decode_caught(&|| true) {
                 image.finish(decoded);
             }
@@ -397,7 +418,7 @@ impl ImageCache {
         };
         let reload = crate::gpu_only::ReloadInput::from_input(&input)
             .map(|input| ReloadSpec { input, waker: self.waker.clone() });
-        let image = Image::new(Arc::new(State::new_with_reload(id, Pixels::from_url(url, srcset), reload)));
+        let image = Image::new(Arc::new(State::new_with_reload_and_waker(id, Pixels::from_url(url, srcset), reload, Some(self.waker.clone()))));
         entries.insert(id, Arc::downgrade(image.state()));
         drop(entries);
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

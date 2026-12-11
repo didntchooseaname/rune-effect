@@ -1,6 +1,6 @@
 //! Rewrites the precompiled DX12 uber shader (`uber.vs.dxbc`, `uber.fs.dxbc`, the subpixel
 //! variant's `uber.vs-dual.dxbc` and `uber.fs-dual.dxbc`, the fragments pinned to one kind each
-//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`, `-k2-atlas`), and `src/uber/dxbc_hash.rs`), the
+//! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`, `-k2-atlas`, `-k7`, `-k8`), and `src/uber/dxbc_hash.rs`), the
 //! compact gray-glyph pass (`glyph_compact.{vs,fs}.dxbc`), and the straight-alpha/blur passes in
 //! `src/uber/pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, `glyph_compact.wgsl`, the uber layout or wgpu
 //! changes, without building Rune's unit tests: `cargo run -p rune --example regen_dxbc` on
@@ -26,7 +26,7 @@ fn main() {
     // The subpixel variant (render/variant.rs `dual_wgsl`): FXC takes about a minute for it.
     renderer.compile_subpixel_now(&gpu.device).expect("the subpixel pipeline compiles");
     // The frame pass's pipelines pinned to one kind each (render/variant.rs `DXBC_PINNED`),
-    // including the outline-free Classic atlas-glyph fragment (`k2-atlas`).
+    // including outline-free Classic atlas-glyph (`k2-atlas`), image (`k7`), and layer (`k8`).
     let pinned_logged: Vec<(_, usize)> = rune::render::DXBC_PINNED.iter().map(|&spec| {
         let at = HLSL.lock().unwrap().len();
         if spec.classic {
@@ -147,7 +147,7 @@ fn main() {
 
     drop(logged);
 
-    // The 24 B compact gray-glyph pass (`glyph_compact.wgsl`), sharing Windfoil's group 0 layout.
+    // The 24 B compact gray-glyph pass (`clip.wgsl` + `glyph_compact.wgsl`), sharing Windfoil's group 0 layout.
     let start = HLSL.lock().unwrap().len();
     renderer.make_compact_glyph(&gpu.device);
     let logged = HLSL.lock().unwrap();
@@ -157,11 +157,90 @@ fn main() {
     );
     std::fs::write(format!("{dxbc_dir}/glyph_compact.vs.dxbc"), &compact_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/glyph_compact.fs.dxbc"), &compact_fs).unwrap();
-    let glyph_compact_wgsl = blake3::hash(read("glyph_compact.wgsl").as_bytes()).to_hex();
+    let clip_src = read("clip.wgsl");
+    let glyph_compact_wgsl =
+        blake3::hash(format!("{clip_src}\n{}", read("glyph_compact.wgsl")).as_bytes()).to_hex();
     let glyph_compact_vs = blake3::hash(&compact_vs).to_hex();
     let glyph_compact_fs = blake3::hash(&compact_fs).to_hex();
     let glyph_compact_abi = rune::render::glyph_compact_abi_hash();
     println!("glyph_compact.vs.dxbc {} bytes, glyph_compact.fs.dxbc {} bytes, WGSL {glyph_compact_wgsl}, ABI {glyph_compact_abi:#018x}", compact_vs.len(), compact_fs.len());
+
+    drop(logged);
+
+    // The write-only flat opaque rect pass (`rect_opaque.wgsl`), sharing Windfoil's group 0 layout.
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_rect_opaque(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (rect_opaque_vs, rect_opaque_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/rect_opaque.vs.dxbc"), &rect_opaque_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/rect_opaque.fs.dxbc"), &rect_opaque_fs).unwrap();
+    let rect_opaque_wgsl = blake3::hash(read("rect_opaque.wgsl").as_bytes()).to_hex();
+    let rect_opaque_vs_hash = blake3::hash(&rect_opaque_vs).to_hex();
+    let rect_opaque_fs_hash = blake3::hash(&rect_opaque_fs).to_hex();
+    println!("rect_opaque.vs.dxbc {} bytes, rect_opaque.fs.dxbc {} bytes, WGSL {rect_opaque_wgsl}, ABI {abi:#018x}", rect_opaque_vs.len(), rect_opaque_fs.len());
+
+    drop(logged);
+
+    // The fast solid/circular-rounded rect pass (`rect_fast.wgsl`), sharing Windfoil's group 0 layout.
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_rect_fast(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (rect_fast_vs, rect_fast_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/rect_fast.vs.dxbc"), &rect_fast_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/rect_fast.fs.dxbc"), &rect_fast_fs).unwrap();
+    let rect_fast_wgsl = blake3::hash(read("rect_fast.wgsl").as_bytes()).to_hex();
+    let rect_fast_vs_hash = blake3::hash(&rect_fast_vs).to_hex();
+    let rect_fast_fs_hash = blake3::hash(&rect_fast_fs).to_hex();
+    println!("rect_fast.vs.dxbc {} bytes, rect_fast.fs.dxbc {} bytes, WGSL {rect_fast_wgsl}, ABI {abi:#018x}", rect_fast_vs.len(), rect_fast_fs.len());
+
+    drop(logged);
+
+    // The 24 B compact dual-source LCD-glyph pass (`glyph_compact_lcd.wgsl`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_compact_glyph_lcd(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (compact_lcd_vs, compact_lcd_fs) = (
+        fxc(&stage(&logged[start..], "vs_glyph_compact_lcd"), "vs_glyph_compact_lcd", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_glyph_compact_lcd"), "fs_glyph_compact_lcd", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd.vs.dxbc"), &compact_lcd_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/glyph_compact_lcd.fs.dxbc"), &compact_lcd_fs).unwrap();
+    let glyph_compact_lcd_wgsl = blake3::hash(
+        format!("enable dual_source_blending;\n{clip_src}\n{}", read("glyph_compact_lcd.wgsl"))
+            .as_bytes(),
+    )
+    .to_hex();
+    let glyph_compact_lcd_vs = blake3::hash(&compact_lcd_vs).to_hex();
+    let glyph_compact_lcd_fs = blake3::hash(&compact_lcd_fs).to_hex();
+    println!("glyph_compact_lcd.vs.dxbc {} bytes, glyph_compact_lcd.fs.dxbc {} bytes, WGSL {glyph_compact_lcd_wgsl}, ABI {glyph_compact_abi:#018x}", compact_lcd_vs.len(), compact_lcd_fs.len());
+
+    drop(logged);
+
+    // The outline-free wide dual-source LCD atlas glyph pass (`glyph_lcd_atlas.wgsl`).
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_glyph_lcd_atlas(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (lcd_atlas_vs, lcd_atlas_fs) = (
+        fxc(&stage(&logged[start..], "vs_glyph_lcd_atlas"), "vs_glyph_lcd_atlas", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs_glyph_lcd_atlas"), "fs_glyph_lcd_atlas", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/glyph_lcd_atlas.vs.dxbc"), &lcd_atlas_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/glyph_lcd_atlas.fs.dxbc"), &lcd_atlas_fs).unwrap();
+    let glyph_lcd_atlas_wgsl = blake3::hash(
+        format!("enable dual_source_blending;\n{clip_src}\n{}", read("glyph_lcd_atlas.wgsl"))
+            .as_bytes(),
+    )
+    .to_hex();
+    let glyph_lcd_atlas_vs = blake3::hash(&lcd_atlas_vs).to_hex();
+    let glyph_lcd_atlas_fs = blake3::hash(&lcd_atlas_fs).to_hex();
+    println!("glyph_lcd_atlas.vs.dxbc {} bytes, glyph_lcd_atlas.fs.dxbc {} bytes, WGSL {glyph_lcd_atlas_wgsl}, ABI {abi:#018x}", lcd_atlas_vs.len(), lcd_atlas_fs.len());
+
 
     drop(logged);
 
@@ -189,7 +268,24 @@ fn main() {
          pub const GLYPH_COMPACT_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl}\";\n\
          pub const GLYPH_COMPACT_DXBC_VS_BLAKE3: &str = \"{glyph_compact_vs}\";\n\
          pub const GLYPH_COMPACT_DXBC_FS_BLAKE3: &str = \"{glyph_compact_fs}\";\n\
-         pub const GLYPH_COMPACT_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n")).unwrap();
+         pub const GLYPH_COMPACT_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n\
+         pub const RECT_OPAQUE_DXBC_WGSL_BLAKE3: &str = \"{rect_opaque_wgsl}\";\n\
+         pub const RECT_OPAQUE_DXBC_VS_BLAKE3: &str = \"{rect_opaque_vs_hash}\";\n\
+         pub const RECT_OPAQUE_DXBC_FS_BLAKE3: &str = \"{rect_opaque_fs_hash}\";\n\
+         pub const RECT_OPAQUE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const RECT_FAST_DXBC_WGSL_BLAKE3: &str = \"{rect_fast_wgsl}\";\n\
+         pub const RECT_FAST_DXBC_VS_BLAKE3: &str = \"{rect_fast_vs_hash}\";\n\
+         pub const RECT_FAST_DXBC_FS_BLAKE3: &str = \"{rect_fast_fs_hash}\";\n\
+         pub const RECT_FAST_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_lcd_wgsl}\";\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3: &str = \"{glyph_compact_lcd_vs}\";\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3: &str = \"{glyph_compact_lcd_fs}\";\n\
+         pub const GLYPH_COMPACT_LCD_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{glyph_lcd_atlas_wgsl}\";\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3: &str = \"{glyph_lcd_atlas_vs}\";\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3: &str = \"{glyph_lcd_atlas_fs}\";\n\
+         pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = {abi:#018x};\n")).unwrap();
+
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -33,6 +33,10 @@ pub mod first_use;
 #[cfg(feature = "frame-profile")]
 mod frame_profile;
 #[doc(hidden)]
+pub mod gpu_timer;
+#[cfg(test)]
+mod gpu_timer_tests;
+#[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
 pub mod instance;
@@ -93,6 +97,7 @@ pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, Backdro
 pub use blend::{blend_mode_state, blend_state};
 pub use damaged::KeptDraw;
 pub use damaged::MAX_RECTS;
+pub use damaged::{CopyPlan, CopyRing, CopyRingTarget, ScrollBlit, scroll_blit_fits};
 #[cfg(not(target_arch = "wasm32"))]
 pub use damaged::restore_via_copy as damage_restore_via_copy;
 pub use damaged::supports_clear;
@@ -109,12 +114,20 @@ pub use effect_warm::PrewarmEffects;
 pub use frame_profile::report_pinned;
 pub use element_shader::{
     ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM,
-    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec,
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
+    ShaderSpec, ShaderStatus,
 };
 #[doc(hidden)]
 pub use fill::FillDrift;
 pub use first_use::{builtin_wgsl_hash, make_layer_blur, make_straight_alpha, precompiled_misses};
+pub use gpu_timer::{
+    CompletedTimestamps, FrameDrawStats, GPU_TIMER_SLOTS, GpuTimestampSample, SlotEffect,
+    SlotEvent, SlotPhase, step_slot, ticks_to_gpu_us,
+};
 pub use host::{DeviceKey, HostDeviceHooks};
+#[cfg(any(target_os = "macos", target_os = "android"))]
+#[doc(hidden)]
+pub use upload::PlainSubmitPinGuard;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host::{NativeHostServices, register_native_host_services};
 #[cfg(target_arch = "wasm32")]
@@ -170,6 +183,16 @@ pub use shader_check::{ShaderError, ShaderErrorKind};
 pub use uber_wgsl::vulkan_shader_fingerprint;
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub use upload::worker::{
+    clear_half_write_hook, evict_all_resident, install_half_write_hook,
+    set_resident_budget_for_test,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use upload::worker::{ImageUploadThreadCounters, take_image_upload_thread_counters};
+#[cfg(not(target_arch = "wasm32"))]
+pub use upload::worker::evict_image_uploader_by_key;
+pub use upload::worker::ImageUploadGuard;
 pub use upload::{
     UploadPrefixRejectReasons, UploadPrefixStats, is_unit_aligned_image,
     occluder_opaque_box_max_area,
@@ -335,6 +358,8 @@ macro_rules! def_renderer {
             $vis damage: std::sync::Mutex<damaged::DamageState>,
             $vis pose: Option<Box<pose::PoseGpuState>>,
             $vis layer_encode_passes: std::sync::atomic::AtomicU64,
+            $vis gpu_timer: Option<Box<gpu_timer::GpuTimestampRing>>,
+            $vis frame_draw_counters: gpu_timer::FrameDrawCounters,
         }
     };
 }
@@ -360,6 +385,12 @@ impl Renderer {
     #[inline]
     pub fn set_prefer_backdrop_blit(&mut self, prefer: bool) {
         self.prefer_backdrop_blit = prefer;
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_retained_damage_policy(&mut self, policy: damaged::RetainedDamagePolicy) {
+        self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy = policy;
     }
 
     /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact
@@ -476,6 +507,47 @@ impl Renderer {
         format: wgpu::TextureFormat,
     ) -> Result<Renderer, String> {
         Self::try_create(device, format, true).map_err(Into::into)
+    }
+}
+
+/// Whether `RUNE_GPU_LOG` diagnostic stderr output is enabled (any value other than `"0"`).
+/// Cached once in a `OnceLock` so disabled runs pay zero overhead on the hot path.
+#[inline]
+pub(crate) fn gpu_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
+}
+
+#[cold]
+#[inline(never)]
+fn gpu_log_claim(fingerprint: u64) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_DEDUP_KEYS: usize = 256;
+    static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    guard.len() < MAX_DEDUP_KEYS && guard.insert(fingerprint)
+}
+
+/// Emits a `RUNE_GPU_LOG` diagnostic line to stderr at most once per distinct `key`
+/// (up to a bounded cap of distinct keys), so steady-state animation frames do not flood
+/// stderr with repeated identical fallback warnings.
+#[cold]
+#[inline(never)]
+pub(crate) fn gpu_log_fallback_once(key: impl std::hash::Hash, msg: impl FnOnce() -> String) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+
+    if !gpu_log_enabled() {
+        return;
+    }
+    let mut hasher = DefaultHasher::new();
+    std::hash::Hash::hash(&key, &mut hasher);
+    if gpu_log_claim(hasher.finish()) {
+        eprintln!("{} (further identical warnings suppressed)", msg());
     }
 }
 

@@ -23,6 +23,7 @@ pub(super) struct StartedWebApp {
     pub(super) shortcuts: crate::shortcuts::Guard,
     pub(super) fonts: &'static [&'static [u8]],
     pub(super) observability: crate::frame::stage::HostObservability,
+    pub(super) prewarm_shaders: Vec<crate::ShaderSpec>,
 }
 
 pub(super) type StartFn = Box<dyn FnOnce(Vec<Vec<u8>>, (f32, f32), Env, Waker, Waker) -> StartedWebApp>;
@@ -45,6 +46,7 @@ pub(super) struct PendingApp {
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
+    pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded`, told about each frame the page draws.
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -191,11 +193,22 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| { let _ = rt.window_focus(app, focused); });
     }
 
+    pub(super) fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        self.driver(|rt, app| rt.set_network_status(app, status))
+    }
+
     pub(super) fn apply_focus(
         &mut self,
         event: &serde_json::Value,
     ) -> super::web_math::platform_events::FocusChange {
         self.driver(|rt, app| super::web_math::platform_events::apply_focus(rt, app, event))
+    }
+
+    pub(super) fn apply_native_view_focus_events(
+        &mut self,
+        events: Vec<crate::native_view::focus::PlatformFocusEvent>,
+    ) -> bool {
+        self.driver(|rt, app| rt.apply_native_view_focus_events(app, events))
     }
 
     pub(super) fn apply_visibility(
@@ -204,6 +217,14 @@ impl dyn WebApp + '_ {
         event: &serde_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction {
         self.driver(|rt, app| super::web_math::platform_events::apply_visibility(rt, app, shared, event))
+    }
+
+    pub(super) fn apply_url_change(&mut self, url: &str) -> bool {
+        self.driver(|rt, app| rt.notify_url_change(app, url))
+    }
+
+    pub(super) fn apply_clock_change(&mut self, event: &serde_json::Value) -> bool {
+        self.driver(|rt, app| super::web_math::platform_events::apply_clock_change(rt, app, event))
     }
 
     pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
@@ -329,6 +350,7 @@ impl<S: 'static> TypedWebApp<S> {
     ) -> StartFn {
         let use_shared = app.compositor.is_none() && app.on_frame_drawn.is_none() && app.playground.is_none();
         let initial_shared = std::mem::take(&mut app.web_islands);
+        let prewarm_shaders = std::mem::take(&mut app.prewarm_shaders);
         let families = app.spec.families;
         let srgb_blend = app.runtime.srgb_blend;
         let test_id_attribute = app.runtime.test_id_attribute.clone();
@@ -396,6 +418,7 @@ impl<S: 'static> TypedWebApp<S> {
                 shortcuts,
                 fonts: spec_fonts,
                 observability,
+                prewarm_shaders,
             }
         })
     }
@@ -436,6 +459,7 @@ impl<S: 'static> TypedWebApp<S> {
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
         let late_font_urls = std::mem::take(&mut app.late_font_urls);
+        let on_demand_fonts = std::mem::take(&mut app.on_demand_fonts);
         let on_ready = app.on_ready.take();
         let on_frame_encoded = app.on_frame_encoded.take();
         let same_tab_router = app.same_tab_router.take();
@@ -475,6 +499,7 @@ impl<S: 'static> TypedWebApp<S> {
             gpu_loss_policy,
             font_urls,
             late_font_urls,
+            on_demand_fonts,
             on_ready,
             on_frame_encoded,
             same_tab_router,

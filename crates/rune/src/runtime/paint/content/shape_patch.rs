@@ -81,58 +81,6 @@ pub(in crate::runtime::paint) struct PendingShapeSlot {
     pub(super) emit: ShapeEmitArgs,
 }
 
-static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
-
-/// Per-runtime stream generation and last certified same-offset prefix/suffix proof emitted by
-/// `build()` or synchronized across in-place `loop_step` and shape-splice mutations.
-#[derive(Clone, Copy)]
-pub(in crate::runtime) struct UploadPrefixTracker {
-    pub(in crate::runtime) active_stream_gen: u64,
-    pub(in crate::runtime) active_len: usize,
-    pub(in crate::runtime) prev_paint: u64,
-    pub(in crate::runtime) prev_stream_gen: u64,
-    pub(in crate::runtime) prev_len: usize,
-    pub(in crate::runtime) loop_dirty_min_inst: usize,
-    pub(in crate::runtime) loop_dirty_max_end: usize,
-    pub(in crate::runtime) prev_loop_dirty_min: usize,
-    pub(in crate::runtime) prev_loop_dirty_max_end: usize,
-    pub(in crate::runtime) hold_build_frame: Option<u64>,
-    #[cfg(debug_assertions)]
-    pub(in crate::runtime) check_mismatches_before: usize,
-    #[cfg(debug_assertions)]
-    pub(in crate::runtime) verify_mismatches_before: usize,
-    pub(in crate::runtime) last_proof: Option<crate::render::UploadPrefixProof>,
-}
-
-impl Default for UploadPrefixTracker {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            active_stream_gen: 0, active_len: 0, prev_paint: 0, prev_stream_gen: 0, prev_len: 0,
-            loop_dirty_min_inst: usize::MAX, loop_dirty_max_end: 0,
-            prev_loop_dirty_min: usize::MAX, prev_loop_dirty_max_end: 0, hold_build_frame: None,
-            #[cfg(debug_assertions)] check_mismatches_before: 0,
-            #[cfg(debug_assertions)] verify_mismatches_before: 0,
-            last_proof: None,
-        }
-    }
-}
-
-impl UploadPrefixTracker {
-    #[inline]
-    pub(in crate::runtime) fn alloc_stream_gen(&self) -> u64 {
-        NEXT_UPLOAD_STREAM_GEN
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .max(1)
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn invalidate(&mut self) {
-        *self = Self::default();
-    }
-}
-
 /// Per-runtime retained state for in-place versioned-shape splicing and idle-paint skipping.
 #[derive(Default)]
 pub(in crate::runtime) struct PaintFastState {
@@ -170,7 +118,7 @@ pub(in crate::runtime) struct PaintFastState {
     pub(in crate::runtime) prev_frame_missed_glyphs: bool,
     pub(in crate::runtime) idle_stamp: Option<crate::runtime::frame::idle_paint::IdlePaintStamp>,
     /// Per-runtime stream generation and certified unchanged prefix proof for `Uploads`.
-    pub(in crate::runtime) upload_prefix: UploadPrefixTracker,
+    pub(in crate::runtime) upload_prefix: paint_keep::UploadPrefixTracker,
     /// Active semantic frame snapshot recorder, populated strictly inside `Runtime::frame_snapshot`.
     pub(in crate::runtime::paint) snapshot: Option<Box<crate::runtime::paint::build::snapshot::SnapshotRecorder>>,
     #[cfg(test)]
@@ -320,7 +268,7 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     s: f32,
     srgb: bool,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
-) {
+) -> bool {
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
     let k_px = a.sc * s;
@@ -359,11 +307,11 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else if a.draw < 1.0 {
-        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     } else {
-        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines);
+        push_shape(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.fade, outlines)
     }
 }
 
@@ -675,9 +623,9 @@ impl RuntimeCore {
             }
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             let scratch_start = scratch.len();
-            if let Some(shape) = new_shape.as_deref() {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None);
-            }
+            let unquantized_tri = new_shape.as_deref().is_some_and(|shape| {
+                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
+            });
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
@@ -695,7 +643,7 @@ impl RuntimeCore {
             patches.push(LoopShapePatch {
                 node_idx: i, node_id: n.id, node_epoch: n.epoch, rev: spliced_rev,
                 shape_size: slot.emit.shape_size, staged_shape: new_shape, new_overlaps,
-                abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
+                unquantized_tri, abs_start, abs_end, scratch_start, scratch_end, mark: slot.post.mark,
             });
         }
 
@@ -751,7 +699,7 @@ impl RuntimeCore {
                 slot.had_overlaps = p.new_overlaps;
             }
             self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev);
+            self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.unquantized_tri);
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
@@ -783,6 +731,7 @@ struct LoopShapePatch {
     shape_size: [f32; 2],
     staged_shape: Option<std::rc::Rc<crate::Shape>>,
     new_overlaps: bool,
+    unquantized_tri: bool,
     abs_start: usize,
     abs_end: usize,
     scratch_start: usize,

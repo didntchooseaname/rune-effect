@@ -46,7 +46,7 @@ impl Layers {
         let disposition = self.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
         match disposition {
             Disposition::Skip => Some(backdrop_blur::LayerStep::Skip { end: l.end }),
-            Disposition::Inline => Some(backdrop_blur::LayerStep::Inline),
+            Disposition::Inline | Disposition::InlineCutout(_) => Some(backdrop_blur::LayerStep::Inline),
             Disposition::Render { rect, .. } | Disposition::Cached { rect, .. } | Disposition::Tiled { rect } | Disposition::ScrollFadeBlur { rect } => {
                 let has_backing = if matches!(disposition, Disposition::Tiled { .. }) {
                     self.tiled.get(index).is_some_and(|al| !al.tiles.is_empty())
@@ -127,7 +127,7 @@ impl Renderer {
             let l = self.layers.plan[index];
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
-                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } => return None,
+                Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) => return None,
                 Disposition::ScrollFadeBlur { .. } => { layer = l.parent; }
                 Disposition::Render { .. } => {
                     if self.layers.targets[index].is_some() {
@@ -173,16 +173,23 @@ impl Renderer {
     }
 
     pub fn encode_layers_timed(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
+        let _ = self.encode_layers_timed_inner(encoder, timestamps, hook);
+    }
+
+    pub(crate) fn encode_layers_timed_inner(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) -> bool {
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
+        // Layer passes only carry `beginning_of_pass_write_index`: never pass an empty
+        // `RenderPassTimestampWrites { beginning: None, end: None }` on continuation draws.
+        let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         for (index, l) in self.layers.plan.iter().enumerate().rev() {
             let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
-                self.encode_scroll_fade_blur_layer(encoder, index, &mut first, timestamps);
+                self.encode_scroll_fade_blur_layer(encoder, index, &mut first, begin_ts);
                 continue;
             }
             if matches!(disposition, Disposition::Tiled { .. }) {
@@ -190,13 +197,14 @@ impl Renderer {
                 for tile in &al.tiles {
                     if !tile.needs_render { continue; }
                     self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.frame_draw_counters.add_pass();
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("tiled cache"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &tile.target.view, depth_slice: None, resolve_target: None,
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                         })], depth_stencil_attachment: None,
-                        timestamp_writes: if first { timestamps.map(|t| wgpu::RenderPassTimestampWrites {
+                        timestamp_writes: if first { begin_ts.map(|t| wgpu::RenderPassTimestampWrites {
                             query_set: t.query_set, beginning_of_pass_write_index: t.beginning_of_pass_write_index,
                             end_of_pass_write_index: None,
                         }) } else { None },
@@ -221,13 +229,14 @@ impl Renderer {
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.frame_draw_counters.add_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("isolated group"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: draw_view, depth_slice: None, resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })], depth_stencil_attachment: None,
-                timestamp_writes: if first { timestamps.map(|t| wgpu::RenderPassTimestampWrites {
+                timestamp_writes: if first { begin_ts.map(|t| wgpu::RenderPassTimestampWrites {
                     query_set: t.query_set, beginning_of_pass_write_index: t.beginning_of_pass_write_index,
                     end_of_pass_write_index: None,
                 }) } else { None },
@@ -235,7 +244,16 @@ impl Renderer {
             }).forget_lifetime();
             first = false;
             pass.set_viewport(0.0, 0.0, rect[2], rect[3], 0.0, 1.0);
-            let mut active = ActivePass::owned(pass, encoder, draw_view);
+            let layer_tex = draw_view.texture();
+            let unscaled = rect[2].is_finite()
+                && rect[3].is_finite()
+                && rect[2] > 0.0
+                && rect[3] > 0.0
+                && rect[2].fract() == 0.0
+                && rect[3].fract() == 0.0
+                && (rect[2] as u32) <= layer_tex.width()
+                && (rect[3] as u32) <= layer_tex.height();
+            let mut active = ActivePass::owned(pass, encoder, draw_view).with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
             drop(active);
             if let Some(shader) = target.shader.as_ref().filter(|s| s.active()) {
@@ -254,6 +272,7 @@ impl Renderer {
         if !recorded_targets.is_empty() {
             self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
         }
+        !first && begin_ts.is_some()
     }
 
     pub fn layer_composite_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
@@ -305,6 +324,7 @@ impl Renderer {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &t.composite, &[]);
                             pass.set_vertex_buffer(0, quad);
+                            self.frame_draw_counters.add_draws(1);
                             pass.draw(0..4, 0..1);
                         }
                     } else {
@@ -316,6 +336,7 @@ impl Renderer {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &t.composite, &[]);
                             pass.set_vertex_buffer(0, quad);
+                            self.frame_draw_counters.add_draws(1);
                             pass.draw(0..4, 0..1);
                         }
                     } else {
@@ -329,6 +350,7 @@ impl Renderer {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &t.composite, &[]);
                         pass.set_vertex_buffer(0, quad);
+                        self.frame_draw_counters.add_draws(1);
                         pass.draw(0..4, 0..1);
                     }
                 }
@@ -345,9 +367,12 @@ impl Renderer {
                     if let Some(quad) = self.layers.slabs.quad_slice(tile.target.slab_slot.index()) {
                         pass.set_bind_group(0, &tile.target.composite, &[]);
                         pass.set_vertex_buffer(0, quad);
+                        self.frame_draw_counters.add_draws(1);
                         pass.draw(0..4, 0..1);
                     }
                 }
+            } else if let Disposition::InlineCutout(slot) = disposition {
+                self.draw_inline_cutout(pass, format, slot, target);
             } else if disposition == Disposition::Inline {
                 // An opaque group that needs no target, or any group while layers can't isolate
                 // (`breaker`).

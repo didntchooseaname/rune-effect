@@ -124,6 +124,15 @@ avif = ["rune-image/avif"]
 # inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL bytes resolve to
 # `Image::error`. No effect on web, where the browser decodes JPEG XL.
 jxl = ["rune-image/jxl"]
+# OpenEXR stills (`ImageCache::load`, `file`, and `file_scaled_with_limits` on `.exr` bytes),
+# decoded natively via `image/exr` (pure Rust, single-threaded with `rayon` off) with linear-to-
+# sRGB encoding and per-load `ImageLimits` budgets. Off, EXR bytes resolve to `Image::error` and
+# no `exr` crate is linked. No effect on web.
+exr = ["rune-image/exr"]
+# HEIF/HEIC stills (`ImageCache::load` on HEIF/HEIC bytes), decoded natively via runtime-loaded
+# system `libheif` (`libheif.so.1` / `libheif.1.dylib` / `heif.dll`) with no compile-time C
+# headers required. Off, HEIF/HEIC bytes resolve to `Image::error`. No effect on web.
+heif = ["rune-image/heif"]
 # Linux and web (`wasm32`): spell check text fields (`El::spellcheck`) against Hunspell
 # dictionaries via `spellbook` (MPL-2.0) and `unicode-segmentation` (installed system dictionaries
 # on Linux, fetched `spell/<tag>.aff`/`.dic` files on web). Off (for example with
@@ -250,7 +259,7 @@ web-sys = { workspace = true, features = ["Window", "Document", "Element", "Html
 block2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFData", "CFCGTypes", "CFDictionary", "CFNumber", "CFPreferences", "CFString", "objc2"] }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSLocale", "NSString"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDate", "NSLocale", "NSNotification", "NSString"] }
 objc2-metal = { workspace = true, features = ["std", "MTLDrawable", "block2", "objc2-core-foundation"] }
 # wgpu's Metal backend on Apple targets alone: off Apple, wgpu compiles neither `wgpu-hal/metal`
 # nor `naga/msl-out`.
@@ -321,7 +330,7 @@ wgpu = { workspace = true, features = ["dx12"] }
 accesskit_windows = { package = "rune-accesskit-windows", path = "../../vendor/accesskit_windows", optional = true }
 # `AppHandle::register_url_scheme` writes the per-user `Software\Classes\<scheme>` entry.
 windows-registry = "0.6"
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # TalkBack / Android AccessibilityNodeProvider adapter over JNI.

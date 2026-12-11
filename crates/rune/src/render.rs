@@ -78,6 +78,8 @@ mod abi_tests;
 #[cfg(test)]
 mod backdrop_tests;
 #[cfg(test)]
+mod draw_rect_fast_tests;
+#[cfg(test)]
 mod draw_tests;
 #[cfg(test)]
 mod draw_triangle_pinned_tests;
@@ -93,6 +95,10 @@ mod image_plain_view_tests;
 mod image_scaled_tests;
 #[cfg(test)]
 mod image_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
+mod image_residency_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod image_upload_offthread_tests;
 #[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;
@@ -175,7 +181,7 @@ pub(crate) use rune_render::backdrop_blur_visible;
 pub use rune_render::builtin_wgsl_hash;
 pub(crate) use rune_render::corner_extent;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::damage_restore_via_copy;
+pub(crate) use rune_render::{CopyRingTarget, ScrollBlit, damage_restore_via_copy, scroll_blit_fits};
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
 pub(crate) use rune_render::PaintSurfaceDraw;

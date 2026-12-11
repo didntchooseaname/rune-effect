@@ -138,6 +138,7 @@ impl TextSystem {
         is_default: bool,
     ) -> Self {
         let (script_fonts_epoch, script_fallbacks) = fonts::script_fonts::chosen_snapshot();
+        let (family_features_epoch, family_features) = fonts::family_features::chosen_snapshot();
         let mut text = Self::finish_new_configured(
             collection,
             source_cache,
@@ -150,12 +151,16 @@ impl TextSystem {
             false,
             None,
             script_fallbacks,
+            family_features,
             None,
             None,
             None,
         );
         text.script_fonts_epoch = script_fonts_epoch;
+        text.family_features_epoch = family_features_epoch;
         text.lazy_pua_reg_epoch = fonts::lazy_pua::reg_epoch();
+        text.on_demand_reg_epoch = fonts::on_demand::reg_epoch();
+        text.on_demand_fallback_epoch = fonts::on_demand::fallback_epoch();
         text.follow_full_faces();
         text.load_installed(families.0);
         text.load_installed(families.1);
@@ -178,6 +183,7 @@ impl TextSystem {
         isolated: bool,
         system_fonts: Option<bool>,
         script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
+        family_features: fonts::family_features::FamilyFeatureMap,
         language: Option<parley::fontique::Language>,
         preferred_emoji: Option<String>,
         measurer: Option<Rc<dyn TextMeasurer>>,
@@ -192,8 +198,11 @@ impl TextSystem {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let _ = is_default;
         let (sans, mono) = families::slots(families.0, families.1);
+        let family_features_hash = fonts::family_features::family_features_map_hash(&family_features);
         TextSystem {
             script_fallbacks,
+            family_features,
+            family_features_hash,
             language,
             preferred_emoji,
             isolated,
@@ -250,6 +259,11 @@ impl TextSystem {
             preferred_emoji: None,
             script_fallbacks: std::collections::BTreeMap::new(),
             script_fonts_epoch: 0,
+            family_features: std::collections::BTreeMap::new(),
+            family_features_hash: 0,
+            family_features_epoch: 0,
+            primary_family_features: Default::default(),
+            family_feature_blobs: Default::default(),
             math: None,
             mono_scripts: None,
             system_mono: None,
@@ -300,6 +314,7 @@ impl TextSystem {
             glyph_cache: Default::default(),
             glide: [0.0; 2],
             emit: outline::Emit::Atlas,
+            outline_gliding: true,
             glyph_effect: None,
             paths: Default::default(),
             masks: Default::default(),
@@ -309,6 +324,10 @@ impl TextSystem {
             isolated: false,
             local_lazy_pua: None,
             lazy_pua_reg_epoch: 0,
+            #[cfg(test)]
+            local_on_demand: None,
+            on_demand_reg_epoch: 0,
+            on_demand_fallback_epoch: 0,
             system_fonts: None,
             measurer: None,
         }

@@ -24,6 +24,7 @@ pub mod embed;
 pub(crate) mod embed_frame;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
+pub(crate) mod hour_cycle;
 pub(crate) mod idle_inhibit;
 pub(crate) mod ime;
 #[cfg(target_os = "ios")]
@@ -39,6 +40,7 @@ pub(crate) mod layer_shell_machine;
 pub(crate) mod linux_color_scheme;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod memory_pressure;
+pub(crate) mod network;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -79,6 +81,8 @@ pub(crate) mod text_scale;
 pub(crate) mod wayland;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
+#[path = "platform/web_math/history.rs"]
+pub(crate) mod web_history;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod web_math;
 #[cfg(target_os = "windows")]
@@ -98,6 +102,9 @@ pub(crate) mod win32_direct_manipulation;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/drop_target/session.rs"]
 pub(crate) mod win32_drop_target_session;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/input_pane.rs"]
+pub(crate) mod win32_input_pane;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;

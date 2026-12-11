@@ -69,7 +69,7 @@ mod commit;
 mod core_prefix;
 use core_prefix::runtime_core_fields;
 mod cx;
-pub(crate) use cx::{PrimaryPointer, viewport::ViewportMetrics};
+pub(crate) use cx::{PrimaryPointer, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
 mod drag_out_host;
 mod edge_pump;
 pub(crate) mod elements;
@@ -85,7 +85,9 @@ pub use input::arena as gesture_arena;
 pub(crate) use input::app_ime::{KeyboardEdit, KeyboardTarget};
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::field_menu::EditAction;
+pub use input::LargeContentItem;
 pub use input::paste::PasteRequest;
+pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::PointerTarget;
 mod interaction;
@@ -247,6 +249,9 @@ use selection::{caret, click as input_click, links, select_all, text_marks};
 use virtual_list::{fill as virtual_fill, row_reorder};
 
 pub(crate) use web::{a11y as web_a11y, export as web_export, page as web_page};
+pub use web::export::{
+    DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
+};
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use web::runtime as web_runtime;
 
@@ -256,6 +261,9 @@ pub(crate) use cx::CxCore;
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
+pub use cx::keyboard_inset::KeyboardCurve;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use cx::keyboard_inset::sanitize_duration as sanitize_keyboard_anim_duration;
 pub use cx::provided::{Provided, provided};
 pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;
@@ -271,7 +279,7 @@ pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
-use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, is_rotate_y_culled, open_turned_layer, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
+use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;

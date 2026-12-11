@@ -185,6 +185,12 @@ impl CxCore {
     }
 
     #[inline]
+    pub(crate) fn keyboard_inset_target(&self) -> f32 {
+        self.keyboard_inset_read.set(true);
+        self.keyboard_inset_target
+    }
+
+    #[inline]
     pub(crate) fn visible_viewport(&self) -> [f32; 4] {
         self.window_size_read.set(true);
         self.keyboard_inset_read.set(true);
@@ -258,7 +264,7 @@ impl RuntimeCore {
     }
 
     /// Updates `keyboard_inset` and returns whether it changed (matching [`Self::set_keyboard_inset`]).
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(any(target_arch = "wasm32", target_os = "windows", test))]
     pub(crate) fn sync_keyboard_inset(&mut self, points: f32) -> bool {
         if !self.host.set_keyboard_inset(points) {
             return false;

@@ -20,6 +20,7 @@ pub(super) mod gesture;
 pub(super) mod help;
 pub(super) mod help_look;
 pub(super) mod hit;
+pub use hit::LargeContentItem;
 pub(super) mod hover;
 pub(super) mod hover_delay;
 pub(super) mod key_releases;
@@ -42,10 +43,14 @@ pub(super) mod press_run;
 pub(super) mod primary_selection;
 pub(super) mod secondary;
 pub(super) mod share;
+pub(super) mod system_context_menu;
 pub(super) mod titlebar;
 pub(super) mod touch;
 pub(super) mod touch_machine;
 pub(super) mod user_presence;
+
+#[cfg(test)]
+mod substitutions_tests;
 
 /// Result of routing a logical key press through handlers and built-in fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

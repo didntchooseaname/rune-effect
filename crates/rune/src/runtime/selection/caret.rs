@@ -41,6 +41,8 @@ pub(crate) struct TextInputState {
     pub(super) links: links::LinkState,
     /// Multi-click and drag selection state for `text_input`.
     pub(in crate::runtime) input_click: input_click::InputClick,
+    /// Text selection drag-and-drop and external text-drop caret state.
+    pub(in crate::runtime) text_drag: super::drag::TextDragState,
     /// Native touch selection handle drag state (`touch_ui`).
     pub(in crate::runtime) handle_drag: super::touch_ui::HandleDrag,
     /// Monotonic counter bumped on touch taps / field-menu opens / caret-handle releases so the
@@ -84,6 +86,9 @@ pub(crate) struct TextInputState {
     /// A finger tap landed on an editable text field since the host last polled it, so mobile
     /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
     pub(crate) field_tap: bool,
+    /// Whether the most recently dispatched `Action::Paste` was accepted by a handler or field.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) last_paste_accepted: bool,
     /// The focused spellchecked field's word at the caret (`spell::pause`).
     pub(in crate::runtime) spell_watch: Option<crate::spell::pause::Watch>,
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
@@ -142,6 +147,7 @@ impl TextInputState {
             sel_heard: Default::default(),
             links: Default::default(),
             input_click: Default::default(),
+            text_drag: Default::default(),
             handle_drag: Default::default(),
             touch_selection_rev: 0,
             input_scroll: HashMap::default(),
@@ -159,6 +165,8 @@ impl TextInputState {
             ime_empty_preedit: false,
             dead_key_reset: false,
             field_tap: false,
+            #[cfg(any(target_os = "android", test))]
+            last_paste_accepted: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),

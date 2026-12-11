@@ -77,10 +77,15 @@ impl CodeEditor {
             FoldMap::empty(source_line_count)
         };
         let has_folds = fold_map.has_folds();
-        let fold_conceal: Vec<Range<usize>> = if fold_map.has_collapsed() {
-            let starts = source_starts.as_deref().unwrap_or(&[]);
-            let ranges = fold_map.concealed_byte_ranges_with_starts(&edit.text, starts);
-            if edit.has_concealed() { edit.concealed().iter().cloned().chain(ranges).collect() } else { ranges }
+        let fold_byte_map = fold_map
+            .has_collapsed()
+            .then(|| fold_map.byte_map_with_starts(&edit.text, source_starts.as_deref().unwrap_or(&[])));
+        let fold_conceal: Vec<Range<usize>> = if let Some(bm) = &fold_byte_map {
+            if edit.has_concealed() {
+                edit.concealed().iter().cloned().chain(bm.concealed_ranges()).collect()
+            } else {
+                bm.concealed_ranges().collect()
+            }
         } else {
             Vec::new()
         };
@@ -100,7 +105,10 @@ impl CodeEditor {
                 let focus_clamped = edit.focus.min(edit.text.len());
                 let active_src = edit.text.as_bytes()[..focus_clamped].iter().filter(|&&b| b == b'\n').count();
                 let display_text = if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
-                    fold_map.display_text(&edit.text, None)
+                    match &fold_byte_map {
+                        Some(bm) => bm.display_text(&edit.text),
+                        None => Cow::Borrowed(edit.text.as_str()),
+                    }
                 } else {
                     let mut tmp = edit.clone();
                     if !fold_conceal.is_empty() {
@@ -136,6 +144,7 @@ impl CodeEditor {
                     format_numbers: self.surface.line_numbers,
                 },
                 has_folds.then_some(&fold_map),
+                fold_byte_map.as_ref(),
             )
         } else {
             GutterPlan::default()
@@ -149,6 +158,7 @@ impl CodeEditor {
                 &edit.text,
                 starts,
                 fold_map,
+                fold_byte_map,
                 CodeLayoutOptions {
                     style,
                     first_line: self.surface.first_line,
@@ -172,6 +182,7 @@ impl CodeEditor {
             .line_home_end(self.line_home_end)
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
             .spellcheck(self.spellcheck)
+            .text_substitutions(rune::TextSubstitutions::NONE)
             .trailing_space_on_double_click(self.trailing_space_on_double_click)
             .invalid(self.invalid)
             .read_only(self.read_only);
@@ -392,6 +403,7 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             b.min_inner,
             b.active_bg,
             surface.on_fold_toggle.as_ref(),
+            surface.fold_labels.as_ref(),
             b.disabled,
         ));
     }

@@ -24,6 +24,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (composing spans, `replaceText`, surrounding text queries) to `RuneView`.
   - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
+  - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
 - **Document picker (`Tx::pick_file`, `Tx::pick_files`, `Tx::pick_save_file`)**:
   - Handle-based dialogs launch `ACTION_OPEN_DOCUMENT` (single or multi-select with filter extensions mapped to MIME types) or `ACTION_CREATE_DOCUMENT` (with the suggested file name).
   - Picked `content://` URIs are wrapped in `FileHandle::from_provider` backed by `ContentResolver.openFileDescriptor(..).detachFd()`, streaming directly through `std::fs::File` without copying into app cache.
@@ -125,6 +126,30 @@ Register `App::on_open_url` in Rust and add an `ACTION_VIEW` `<intent-filter>` t
 - **Embedded hosts**: activities that host `RuneView` directly can call `runeView.handleViewIntent(intent)` (in `onCreate` when `savedInstanceState == null` and in `onNewIntent`) or `runeView.handleOpenUrl(url)`.
 - **Testing**: `adb shell am start -a android.intent.action.VIEW -d "myapp://callback?code=1"`.
 
+### Incoming shared content (`App::on_share` and `intent-filter`)
+
+Register `App::on_share` in Rust and add `ACTION_SEND` and/or `ACTION_SEND_MULTIPLE` `<intent-filter>` blocks to `dev.rune.RuneActivity` in `AndroidManifest.xml` (with `android:exported="true"` and `android:launchMode="singleTask"` or `"singleTop"` so shares delivered while the app is running route to `onNewIntent`):
+
+```xml
+<intent-filter>
+    <action android:name="android.intent.action.SEND" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="text/plain" />
+</intent-filter>
+<intent-filter>
+    <action android:name="android.intent.action.SEND" />
+    <action android:name="android.intent.action.SEND_MULTIPLE" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="image/*" />
+</intent-filter>
+```
+
+- **Payload**: `App::on_share` receives a `SharedContent` with `text` (`EXTRA_TEXT`), `subject` (`EXTRA_SUBJECT`), `html` (`EXTRA_HTML_TEXT`), `mime` (`Intent.type`), and `files: Vec<FileHandle>` (`EXTRA_STREAM` and `ClipData` `content://` URIs, deduplicated in order).
+- **Files**: each shared stream arrives as a read-only `FileHandle` backed by `ContentResolver.openFileDescriptor(uri, "r")` (with `.name()`, `.mime()`, and `.size()` populated from `ContentResolver` / `OpenableColumns`, and `.writer()` returning `io::ErrorKind::Unsupported`). Read files asynchronously (`FileHandle::read` / `read_range`) or on a worker thread rather than blocking the UI thread.
+- **Cold launch, rotation, Recents, and warm launch**: follows the exact same rules as `App::on_open_url` (`savedInstanceState == null` in `onCreate`, skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`, delivering live shares via `onNewIntent`).
+- **Embedded hosts**: activities hosting `RuneView` directly can call `runeView.handleShareIntent(intent)` in `onCreate` (when `savedInstanceState == null`) and in `onNewIntent`.
+- **Testing**: `adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hi <pkg>/dev.rune.RuneActivity`.
+
 ### Clipboard image copy (`RuneClipboardProvider`)
 
 Plain text, HTML, sensitive secret copy, and image paste work out of the box. To also allow `Tx::copy_image` and rich image copies on Android, declare `dev.rune.RuneClipboardProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary URI grants enabled so only the pasting app can read the image):
@@ -148,6 +173,16 @@ Apps that call `Tx::request_user_presence` should declare the normal `USE_BIOMET
 ```
 
 Without this permission, `BiometricPrompt` throws a `SecurityException` which Rune reports as `UserPresenceError::Failed`. On desktop, iOS, and web, `Tx::request_user_presence` returns `UserPresenceError::Unavailable` in v1.
+
+### Network reachability (`ACCESS_NETWORK_STATE`)
+
+Apps that read `Cx::network_status()` or subscribe to `App::on_network_change` should declare the normal `ACCESS_NETWORK_STATE` permission in `AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+```
+
+Without this permission, `ConnectivityManager` queries fail with `SecurityException` and `RuneView` leaves `Cx::network_status()` at `NetworkStatus::UNKNOWN`.
 
 ### Performance & high refresh (120 Hz)
 
@@ -213,3 +248,67 @@ Rune forwards hardware D-pad and TV remote keys from `RuneView` into its focus s
     </activity>
 </application>
 ```
+
+### Live inspection and automation (`--inspect-socket` over `adb forward` / `iproxy`)
+
+Rune exposes the desktop `--inspect-socket` (`rune-inspect` v2 JSON-RPC) command vocabulary (`hello`, `windows`, `tree`, `tree.diff`, `find`, `action`, `input`, `snap`, `capture.save`, `wait`, `clock`, `window.appearance`) on Android and iOS so the same test scripts drive desktop and real devices without OS input-injection permissions.
+
+#### Security and opt-in rules
+
+- **Never enabled by default:** Neither Android nor iOS opens a listener unless explicitly opted in.
+- **Debug / tooling builds only:** Binding is refused in release builds unless compiled with `--features rune/tooling` (or `rune/hot`). On Android, `RuneActivity` and `RuneView` additionally require `ApplicationInfo.FLAG_DEBUGGABLE` before forwarding the Intent extra.
+- **Strict loopback only:** Listeners bind exclusively to `localabstract:<name>` (Android abstract Unix socket), `127.0.0.1:<port>`, or `[::1]:<port>`. Wildcard (`0.0.0.0`, `::`), LAN/WAN IPs, and hostnames are rejected.
+- **Bounded framing and deterministic teardown:** Uses the same 1 MiB per-line request cap, client/in-flight budgets, and deterministic listener shutdown on detach/destroy as desktop.
+
+#### Android workflow (`adb forward`)
+
+1. Enable opt-in inspection in one of three ways (precedence order: `App::inspect_socket` > Intent extra > `RUNE_INSPECT_SOCKET`):
+   - **Intent extra (no code change, debuggable APK only):**
+     ```bash
+     adb shell am start -n your.package/dev.rune.RuneActivity \
+       --es dev.rune.INSPECT_SOCKET localabstract:rune-inspect
+     ```
+     (Or pass `127.0.0.1:9222` if you prefer loopback TCP.)
+   - **Rust builder API:**
+     ```rust
+     App::new(spec)
+         .inspect_socket("localabstract:rune-inspect")
+         .run();
+     ```
+2. Forward a local host TCP port over USB with `adb forward`:
+   ```bash
+   # Abstract Unix socket (recommended on Android — no network permission needed)
+   adb forward tcp:9222 localabstract:rune-inspect
+
+   # Or loopback TCP if you bound 127.0.0.1:9222 on device
+   adb forward tcp:9222 tcp:9222
+   ```
+3. Drive the running phone with the standard `rune inspect` CLI (or any newline-delimited JSON-RPC 2.0 client):
+   ```bash
+   rune inspect --socket tcp://127.0.0.1:9222 hello
+   rune inspect --socket tcp://127.0.0.1:9222 tree
+   rune inspect --socket tcp://127.0.0.1:9222 input --file scenario.json
+   rune inspect --socket tcp://127.0.0.1:9222 wait --text "Done" --idle
+   rune inspect --socket tcp://127.0.0.1:9222 snap /data/user/0/your.package/cache/screen.png
+   ```
+4. Remove the port forward when finished:
+   ```bash
+   adb forward --remove tcp:9222
+   ```
+
+#### iOS workflow (`iproxy` / Simulator)
+
+iOS shares the same `rune-inspect` v2 protocol and `App::inspect_socket("127.0.0.1:9222")` (or `RUNE_INSPECT_SOCKET=127.0.0.1:9222` launch environment variable in debug/tooling builds):
+
+- **iOS Simulator (shares macOS host loopback):**
+  ```bash
+  SIMCTL_CHILD_RUNE_INSPECT_SOCKET=127.0.0.1:9222 xcrun simctl launch booted your.bundle.id
+  rune inspect --socket tcp://127.0.0.1:9222 tree
+  ```
+- **Physical iOS device over USB (`iproxy` from `libusbmuxd`):**
+  ```bash
+  # Launch with RUNE_INSPECT_SOCKET=127.0.0.1:9222 (or App::inspect_socket("127.0.0.1:9222"))
+  iproxy 9222 9222
+  rune inspect --socket tcp://127.0.0.1:9222 hello
+  rune inspect --socket tcp://127.0.0.1:9222 input --file scenario.json
+  ```
