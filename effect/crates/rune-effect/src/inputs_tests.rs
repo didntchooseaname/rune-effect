@@ -112,7 +112,8 @@ fn paste_reaches_the_field_unless_prevented() {
 fn spellcheck_skips_ranges_counted_in_utf16() {
     let text = "\u{e9} wrnog m8i-8xlarge";
     let pair = |a: f64, b: f64| Data::List(vec![Data::Num(a), Data::Num(b)]);
-    assert_eq!(super::no_wrap(text, &Data::List(vec![pair(8.0, 19.0)])), [9..text.len()]);
+    let skipped = super::no_wrap(text, &Data::List(vec![pair(8.0, 19.0)]));
+    assert_eq!(skipped.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(), vec![(9, text.len())], "\u{e9} is one UTF-16 unit and two bytes");
     let rt = runtime(r#"el(1, "input", 0, { id: "cmd", w: 200, value: "run m8i-8xlarge", spellcheck: true, spellcheckSkip: [[4, 15]] }, []);"#);
     assert_eq!(rt.state.error(), None);
     assert!(crate::style::check(Prop::SpellcheckSkip, &Data::List(vec![pair(4.0, 2.0)])).is_err(), "an end before its start");

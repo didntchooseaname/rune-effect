@@ -85,14 +85,9 @@ pub(crate) fn stops(env: &Env, v: &Data) -> Vec<(f32, Color)> {
 }
 
 /// A box shadow `{ x, y, blur, spread, color, inset }`: offsets and sizes in points, `blur` as
-/// CSS takes it.
-pub(crate) fn is_shadow(v: &Data) -> bool {
-    is_shadow_with(v, false)
-}
-
-/// As `is_shadow`; with `drop`, a shadow may also be `{ drop: true }`, cast from what the element
+/// CSS takes it. With `drop`, a shadow may also be `{ drop: true }`, cast from what the element
 /// draws (CSS `filter: drop-shadow`), which takes no `spread` or `inset`.
-fn is_shadow_with(v: &Data, drop: bool) -> bool {
+pub(crate) fn is_shadow(v: &Data, drop: bool) -> bool {
     let Data::Map(fields) = v else { return false };
     let cast = drop && is_drop(v);
     fields.iter().all(|(k, x)| match &**k {
@@ -108,8 +103,8 @@ fn is_shadow_with(v: &Data, drop: bool) -> bool {
 /// One shadow or a list of them, the first on top as in CSS; `drop` lets them be drop shadows.
 pub(crate) fn is_shadows(v: &Data, drop: bool) -> bool {
     match v {
-        Data::List(l) => l.len() <= 8 && l.iter().all(|s| is_shadow_with(s, drop)),
-        v => is_shadow_with(v, drop),
+        Data::List(l) => l.len() <= 8 && l.iter().all(|s| is_shadow(s, drop)),
+        v => is_shadow(v, drop),
     }
 }
 

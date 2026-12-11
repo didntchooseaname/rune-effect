@@ -50,7 +50,7 @@ fn shadows_read_css_fields_and_paint_the_first_on_top() {
     assert!(is_shadows(&s, false));
     let painted = shadows(&env(), &s);
     assert_eq!(painted.iter().map(|s| s.y).collect::<Vec<_>>(), [8.0, 1.0]);
-    assert!(!is_shadow(&Data::map([("depth", Data::Num(1.0))])));
+    assert!(!is_shadow(&Data::map([("depth", Data::Num(1.0))]), false));
 }
 
 #[test]
