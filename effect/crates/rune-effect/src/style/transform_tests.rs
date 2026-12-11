@@ -18,6 +18,7 @@ fn transforms_draw_without_moving_layout() {
         el(5, "view", 1, { id: "card", w: 40, h: 20, fill: "accent", rotateY: 30, perspective: 600, motion: { rotateY: "spring:0.3" } }, []);
         el(6, "view", 1, { id: "zoomed", w: 40, h: 20, scale: 2, scaleMode: "screen-units", pixelSnapOffset: false }, []);
         el(7, "view", 1, { id: "flip", w: 40, h: 20, fill: "accent" }, []);
+        el(8, "view", 6, { id: "pin", w: 10, h: 10, fill: "accent", screenBox: true, origin: [0, 0] }, []);
         r.live(7, P.liveRotateY, 45);
         r.live(7, P.liveMotionBlur, [6, 0]);"##,
     );
@@ -51,4 +52,6 @@ fn transform_values_are_checked() {
     bad(Prop::ScaleMode, Data::str("screen"));
     bad(Prop::NonScalingStrokes, Data::Num(1.0));
     good(Prop::ScreenText, Data::Bool(true));
+    good(Prop::ScreenBox, Data::Bool(false));
+    bad(Prop::ScreenBox, Data::str("yes"));
 }

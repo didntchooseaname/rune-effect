@@ -87,7 +87,24 @@ export interface Shadow {
   readonly spread?: number | undefined
   readonly color?: Color | undefined
   readonly inset?: boolean | undefined
+  /**
+   * Casts the shadow from what the element draws (its text, icons and transparent pixels), as CSS
+   * `drop-shadow()`, rather than from its box. Takes no `spread` or `inset`; `shadow` only.
+   */
+  readonly drop?: boolean | undefined
 }
+
+/** Points, or a share of the parent's size. */
+export type Length = number | `${number}%`
+
+/** On a scroll view, as CSS `overscroll-behavior`: `"contain"` keeps a scroll that reaches its end from moving the views around it. */
+export type Overscroll = "auto" | "contain" | "none"
+
+/** A picture a shader samples: bytes, a file path or a URL, or with how it fits the element (stretched by default). */
+export type ShaderTexture =
+  | string
+  | Uint8Array
+  | { readonly src: string | Uint8Array; readonly fit?: "fill" | "contain" | "cover" | undefined }
 
 export interface Ring {
   readonly width?: number | undefined
@@ -229,12 +246,14 @@ export interface Style {
     readonly id?: string | undefined
   readonly w?: Size | undefined
   readonly h?: Size | undefined
-  readonly minW?: number | undefined
-  readonly minH?: number | undefined
-  readonly maxW?: number | undefined
-  readonly maxH?: number | undefined
+  readonly minW?: Length | undefined
+  readonly minH?: Length | undefined
+  readonly maxW?: Length | undefined
+  readonly maxH?: Length | undefined
   readonly grow?: number | undefined
   readonly shrink?: number | undefined
+  /** Its size along the parent's main axis before `grow` and `shrink`, as CSS `flex-basis`. */
+  readonly basis?: Length | undefined
   readonly aspect?: number | undefined
   readonly pad?: number | undefined
   readonly px?: number | undefined
@@ -447,6 +466,8 @@ export interface Style {
   readonly shaderParams?: ReadonlyArray<number> | undefined
   /** Runs the shader every frame with `u_rune.time` moving. */
   readonly shaderClock?: boolean | undefined
+  /** Up to 4 pictures the shader samples with `rune_tex0(uv)` to `rune_tex3(uv)`. */
+  readonly shaderTextures?: ReadonlyArray<ShaderTexture> | undefined
   /** Replaces the fill while hovered. */
   readonly hoverFill?: Color | undefined
   readonly pressFill?: Color | undefined
@@ -527,6 +548,11 @@ export interface Style {
   readonly hFrac?: number | undefined
   /** The point `scale`, `rotate`, `wFrac` and `hFrac` keep in place, as shares of the element's size. */
   readonly origin?: readonly [number, number] | undefined
+  /**
+   * Keeps it and its children at screen size when an ancestor scales, as a pin on a zoomed map;
+   * where it sits still follows the scale around `origin`.
+   */
+  readonly screenBox?: boolean | undefined
   /**
    * Makes this element a virtual list of `count` items, which Rune draws as it scrolls from the
    * children that carry an `index`, asking for the ones it needs with a `rows` event. Its scroll
@@ -719,7 +745,8 @@ export interface Style {
   readonly bounce?: boolean | number | undefined
   /**
    * A motion loop: `"spin:<secs>"`, `"slide:<secs>:<dx>:<dy>"`, `"blink:<secs>:<low>"` or
-   * `"pulse:<secs>:<low>:<high>"`. On a `video` or `audio`, `true` loops playback.
+   * `"pulse:<secs>:<low>:<high>"`. Reduced motion stops it, unless it ends in `":essential"`
+   * because it shows that work is going on. On a `video` or `audio`, `true` loops playback.
    */
   readonly loop?: string | boolean | undefined
   readonly loopTimes?: number | undefined
@@ -876,6 +903,8 @@ export interface Style {
   readonly childExitOpacityMotion?: Curve | undefined
   /** On a scroll view, as CSS `scroll-snap-type`: `"none"`, or an axis and `mandatory` or `proximity` (the default). */
   readonly scrollSnap?: ScrollSnap | undefined
+  /** What a scroll past its end does: one behavior, or `[x, y]`. */
+  readonly overscroll?: Overscroll | readonly [Overscroll, Overscroll] | undefined
   /** Where a child of a snapping view comes to rest in it: one alignment, or `[x, y]`. */
   readonly scrollSnapAlign?: SnapAlign | readonly [SnapAlign, SnapAlign] | undefined
   /** `"always"`: a fling or a page scroll stops at this child rather than pass over it. */
@@ -1084,6 +1113,32 @@ export interface VirtualSpec extends VirtualAxis {
   readonly columns?: VirtualAxis | undefined
   /** Guesses at item sizes by index, which stand until Rune measures the item. */
   readonly estimates?: ReadonlyArray<number> | undefined
+  /**
+   * Wraps the items into rows of tiles. `horizontal`, `columns`, `sizes` and `estimates` then do
+   * nothing, nor does `count` when the grid has `sections`.
+   */
+  readonly grid?: VirtualGrid | undefined
+}
+
+/**
+ * Tiles of `cell` size, as many to a row as fit (or `cols`). `fullRows` items span the row. With
+ * `sections`, the items are each section's header (spanning the row) then its tiles, in order.
+ */
+export interface VirtualGrid {
+  /** `[width, height]` of a tile; the height is an estimate until Rune measures the row. */
+  readonly cell: readonly [number, number]
+  readonly cols?: number | undefined
+  readonly fullRows?: ReadonlyArray<number> | undefined
+  readonly sections?: ReadonlyArray<VirtualGridSection> | undefined
+}
+
+export interface VirtualGridSection {
+  /** Tiles after its header. */
+  readonly count: number
+  /** The header's height until Rune measures it (the tile height when left out). */
+  readonly headerHeight?: number | undefined
+  /** Pins the header at the top while its tiles scroll under it. */
+  readonly sticky?: boolean | undefined
 }
 
 /**
@@ -1283,6 +1338,8 @@ export interface InputStyle extends TextStyle {
   readonly fieldMenu?: boolean | undefined
   /** Underlines misspelled words; the field's menu offers suggestions. */
   readonly spellcheck?: boolean | undefined
+  /** `[start, end]` ranges (UTF-16 code units) spellcheck leaves alone, such as code or names. */
+  readonly spellcheckSkip?: ReadonlyArray<readonly [number, number]> | undefined
   /** The software keyboard it asks for. */
   readonly inputMode?: "text" | "email" | "url" | "search" | "numeric" | "decimal" | "tel" | "none" | undefined
   /** What the platform may fill it with. */
@@ -1432,6 +1489,14 @@ export interface HoverPayload {
 }
 
 export interface FocusPayload {}
+
+/** A link span taking keyboard focus: the rect of its first line, in window points. */
+export interface LinkFocusPayload {
+  readonly x?: number | undefined
+  readonly y?: number | undefined
+  readonly width?: number | undefined
+  readonly height?: number | undefined
+}
 
 export interface BlurPayload {}
 
@@ -1889,7 +1954,13 @@ export type FieldEvents = Omit<Events, "select"> & {
 export type EventsOf<K extends string> = K extends "input" ? FieldEvents & { readonly submit: ValuePayload }
   : K extends "textarea" ? FieldEvents & { readonly submit: ValuePayload }
   : K extends "image" ? Events & { readonly load: LoadPayload }
-  : K extends "span" ? { readonly press: PressPayload; readonly hover: HoverPayload; readonly contextmenu: ContextMenuPayload }
+  : K extends "span" ? {
+    readonly press: PressPayload
+    readonly hover: HoverPayload
+    readonly contextmenu: ContextMenuPayload
+    readonly focus: LinkFocusPayload
+    readonly blur: BlurPayload
+  }
   : K extends "window" ? Events & { readonly window: WindowEventPayload }
   : K extends keyof ContentEvents ? Omit<Events, keyof ContentEvents[K]> & ContentEvents[K]
   : Events

@@ -35,7 +35,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "a positive distance in points"),
         },
         Prop::ScaleMode => one_of(prop, v, &["layer", "screen-units"]),
-        Prop::NonScalingStrokes | Prop::ScreenText | Prop::PixelSnapOffset => flag(prop, v),
+        Prop::NonScalingStrokes | Prop::ScreenText | Prop::PixelSnapOffset | Prop::ScreenBox => flag(prop, v),
         _ => return None,
     })
 }
@@ -75,6 +75,10 @@ pub(super) fn apply(e: El, prop: Prop, v: &Data) -> Step {
         },
         Prop::ScreenText => match on {
             Some(on) => e.screen_text(on),
+            None => e,
+        },
+        Prop::ScreenBox => match on {
+            Some(on) => e.screen_box(on),
             None => e,
         },
         Prop::PixelSnapOffset => match on {

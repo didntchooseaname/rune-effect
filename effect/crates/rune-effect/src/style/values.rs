@@ -85,23 +85,32 @@ pub(crate) fn stops(env: &Env, v: &Data) -> Vec<(f32, Color)> {
 }
 
 /// A box shadow `{ x, y, blur, spread, color, inset }`: offsets and sizes in points, `blur` as
-/// CSS takes it.
-pub(crate) fn is_shadow(v: &Data) -> bool {
+/// CSS takes it. With `drop`, a shadow may also be `{ drop: true }`, cast from what the element
+/// draws (CSS `filter: drop-shadow`), which takes no `spread` or `inset`.
+pub(crate) fn is_shadow(v: &Data, drop: bool) -> bool {
     let Data::Map(fields) = v else { return false };
+    let cast = drop && is_drop(v);
     fields.iter().all(|(k, x)| match &**k {
-        "x" | "y" | "blur" | "spread" => matches!(x, Data::Nil) || finite(x).is_some(),
+        "x" | "y" | "blur" => matches!(x, Data::Nil) || finite(x).is_some(),
+        "spread" if !cast => matches!(x, Data::Nil) || finite(x).is_some(),
         "color" => matches!(x, Data::Nil) || is_color(x),
-        "inset" => matches!(x, Data::Nil | Data::Bool(_)),
+        "inset" if !cast => matches!(x, Data::Nil | Data::Bool(_)),
+        "drop" if drop => matches!(x, Data::Nil | Data::Bool(_)),
         _ => false,
     })
 }
 
-/// One shadow or a list of them, the first on top as in CSS.
-pub(crate) fn is_shadows(v: &Data) -> bool {
+/// One shadow or a list of them, the first on top as in CSS; `drop` lets them be drop shadows.
+pub(crate) fn is_shadows(v: &Data, drop: bool) -> bool {
     match v {
-        Data::List(l) => l.len() <= 8 && l.iter().all(is_shadow),
-        v => is_shadow(v),
+        Data::List(l) => l.len() <= 8 && l.iter().all(|s| is_shadow(s, drop)),
+        v => is_shadow(v, drop),
     }
+}
+
+/// Whether a shadow is cast from what the element draws rather than from its box.
+pub(crate) fn is_drop(v: &Data) -> bool {
+    field(v, "drop").and_then(Data::as_bool).unwrap_or(false)
 }
 
 pub(crate) fn shadow(env: &Env, v: &Data) -> Shadow {

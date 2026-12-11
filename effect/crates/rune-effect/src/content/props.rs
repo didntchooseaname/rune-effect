@@ -37,7 +37,8 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::StreamingMotion
         | Prop::ShortcutKeycaps
         | Prop::LineCursor
-        | Prop::RouteToFocus => {
+        | Prop::RouteToFocus
+        | Prop::Essential => {
             match v {
                 Data::Bool(_) => Some(Ok(())),
                 _ => bad("a boolean"),

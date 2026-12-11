@@ -63,7 +63,7 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag, children: Vec<El>) -> 
             Keybind::new(&strings(n.prop(Prop::Keys))).variant(variant).build(k)
         }
         Tag::Spinner => {
-            let mut spinner = Spinner::new();
+            let mut spinner = Spinner::new().essential(flag(n, Prop::Essential));
             if let Some(v) = size {
                 spinner = spinner.size(v);
             }
@@ -73,7 +73,7 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag, children: Vec<El>) -> 
             spinner.build(k)
         }
         Tag::Loader => {
-            let mut loader = Loader::new().paused(n.prop(Prop::Playing) == Some(&Data::Bool(false)));
+            let mut loader = Loader::new().paused(n.prop(Prop::Playing) == Some(&Data::Bool(false))).essential(flag(n, Prop::Essential));
             if let Some(v) = size {
                 loader = loader.size(v);
             }

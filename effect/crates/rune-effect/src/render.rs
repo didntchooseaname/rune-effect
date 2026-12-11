@@ -82,7 +82,8 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
             content::element(&content::Build::new(ui, state, id, n, env, key_of(n, id)), children)
         }
     };
-    e = style::apply(e, &n.props, env, is_text);
+    let textures = if n.prop(Prop::Shader).is_some() { ui.images.borrow_mut().shader_textures(id, n) } else { Vec::new() };
+    e = style::apply(e, &n.props, env, is_text, &textures);
     // A panel a gesture moves binds its translate before the first drag.
     if n.prop(Prop::Gesture).is_some_and(crate::gesture::follows) {
         ui.bridge.lives.borrow_mut().translate(id);
@@ -169,6 +170,34 @@ fn text<S: HostState>(tree: &Tree, id: NodeId, env: &Env) -> El {
                 {
                     dispatch(s, span, Event::Hover, Data::map([("inside", Data::Bool(inside))]), tx);
                 }
+            }
+        });
+    }
+    // Keyboard focus moving onto a link focuses its span, with the rect of its first line.
+    if spans_want(tree, id, Event::Focus) || spans_want(tree, id, Event::Blur) {
+        e = e.on_link_focus(move |s: &mut S, link: Option<&str>, rect: Option<[f32; 4]>, tx: &mut Tx| {
+            let now = link.and_then(|l| l.parse::<NodeId>().ok());
+            let ui = s.effect_ui_mut();
+            let before = match now {
+                Some(span) => ui.link_focus.insert(id, span),
+                None => ui.link_focus.remove(&id),
+            };
+            if before == now {
+                return;
+            }
+            if let Some(span) = before
+                && s.effect_ui().wants(span, Event::Blur)
+            {
+                dispatch(s, span, Event::Blur, Data::map([]), tx);
+            }
+            if let Some(span) = now
+                && s.effect_ui().wants(span, Event::Focus)
+            {
+                let payload = match rect {
+                    Some([x, y, w, h]) => Data::map([("x", num(x)), ("y", num(y)), ("width", num(w)), ("height", num(h))]),
+                    None => Data::map([]),
+                };
+                dispatch(s, span, Event::Focus, payload, tx);
             }
         });
     }

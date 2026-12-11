@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
+use std::rc::Rc;
 
-use rune::{El, GrowthSpec, Tx};
+use rune::{El, GridSection, GridSectionItem, GrowthSpec, Tx};
 use rune_effect_js::Data;
 
 use super::{Axis, Shape, SharedVirtuals};
@@ -144,12 +145,93 @@ fn growth_row<S: HostState>(mut e: El, id: NodeId, n: &Node) -> El {
     e
 }
 
+fn index(d: &Data) -> Option<usize> {
+    num(Some(d)).filter(|n| *n >= 0.0).map(|n| n as usize)
+}
+
+/// `grid.sections`: tiles in sections, each after a full-width header.
+fn sections_of(g: &Data) -> Option<Vec<GridSection>> {
+    let Some(Data::List(l)) = g.get("sections") else { return None };
+    let section = |s: &Data| {
+        let mut section = GridSection::new(s.get("count").and_then(index).unwrap_or(0));
+        if let Some(h) = num(s.get("headerHeight")).filter(|h| *h > 0.0) {
+            section = section.header_height(h as f32);
+        }
+        if s.get("sticky") == Some(&Data::Bool(true)) {
+            section = section.sticky();
+        }
+        section
+    };
+    Some(l.iter().map(section).collect())
+}
+
+/// The item index of a section's header or tile: each section's header, then its tiles.
+fn flat(starts: &[usize], item: GridSectionItem) -> usize {
+    match item {
+        GridSectionItem::Header(s) => starts.get(s).copied().unwrap_or(0),
+        GridSectionItem::Tile { section, index } => starts.get(section).map_or(0, |h| h + 1 + index),
+    }
+}
+
+/// A tile (or full-width row) of a `grid` list; one the app doesn't hold yet keeps a cell's room.
+fn tile<S: HostState>(s: &S, list: NodeId, i: usize, env: &Env, (w, h): (f32, f32)) -> El {
+    let ui = s.effect_ui();
+    let tree = ui.bridge.tree.borrow();
+    match tree.get(list).and_then(|n| child_at(&tree, n, i)) {
+        Some(child) => crate::render::node::<S>(&tree, ui, child, env, Some(s)),
+        None => rune::el().w(w).h(h),
+    }
+}
+
+fn section_keys<S: HostState>(list: NodeId, starts: Rc<[usize]>) -> impl for<'a> Fn(&'a S, GridSectionItem) -> Cow<'a, str> + 'static {
+    move |s, item| Cow::Owned(row_key(&s.effect_ui().bridge.tree.borrow(), list, flat(&starts, item)))
+}
+
+/// `grid`: tiles of `cell` size wrapped into as many columns as fit (or `cols`), with `fullRows`
+/// drawn across the whole width, or `sections` of tiles each after a full-width header.
+fn grid<S: HostState>(e: El, id: NodeId, g: &Data, sections: Option<Vec<GridSection>>, count: usize, size: f32, env: &Env) -> El {
+    let [w, h] = g.get("cell").and_then(crate::style::values::nums::<2>).filter(|[w, h]| *w > 0.0 && *h > 0.0).unwrap_or([size, size]);
+    let cell = (w, h);
+    let env = env.clone();
+    let mut e = match sections {
+        Some(sections) => {
+            let starts: Rc<[usize]> = sections
+                .iter()
+                .scan(0, |at, s| {
+                    let header = *at;
+                    *at += s.count + 1;
+                    Some(header)
+                })
+                .collect();
+            let key = section_keys::<S>(id, starts.clone());
+            e.virtual_grid_sections(sections, cell, key, move |s: &S, item| tile::<S>(s, id, flat(&starts, item), &env, cell))
+        }
+        None => {
+            let e = e.virtual_grid(count, cell, keys::<S>(id), move |s: &S, i| tile::<S>(s, id, i, &env, cell));
+            match g.get("fullRows") {
+                Some(Data::List(l)) => e.virtual_grid_full_rows(l.iter().filter_map(index)),
+                _ => e,
+            }
+        }
+    };
+    if let Some(cols) = g.get("cols").and_then(index).filter(|c| *c >= 1) {
+        e = e.virtual_grid_cols(cols);
+    }
+    e
+}
+
 /// A list element whose `virtual` prop describes its items: Rune builds the rows it mounts
 /// from the indexed children the app holds.
 pub(crate) fn list<S: HostState>(e: El, tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &Env) -> El {
     let Some(v) = n.prop(Prop::Virtual) else { return e };
-    let (count, size, horizontal) = (count_of(v), size_of(v), v.get("horizontal") == Some(&Data::Bool(true)));
-    let columns = v.get("columns").map(|c| {
+    let grid_spec = v.get("grid").filter(|g| matches!(g, Data::Map(_)));
+    let sections = grid_spec.and_then(sections_of);
+    let count = match &sections {
+        Some(sections) => sections.iter().map(|s| s.count + 1).sum::<usize>(),
+        None => count_of(v),
+    };
+    let (size, horizontal) = (size_of(v), grid_spec.is_none() && v.get("horizontal") == Some(&Data::Bool(true)));
+    let columns = v.get("columns").filter(|_| grid_spec.is_none()).map(|c| {
         let axis = Axis { count: count_of(c), size: size_of(c), sizes: sizes(c.get("sizes")) };
         // The columns the app holds are the cells of its first row.
         let first = n.children.first().and_then(|&r| tree.get(r));
@@ -157,21 +239,22 @@ pub(crate) fn list<S: HostState>(e: El, tree: &Tree, ui: &EffectUi, id: NodeId, 
     });
     let shape = Shape { count, overscan: overscan_of(v), horizontal, held: held(tree, n), columns };
     ui.virtuals.borrow_mut().configure(id, shape);
-    let env = env.clone();
-    let key = keys::<S>(id);
-    let build = move |s: &S, i: usize| row::<S>(s, id, i, &env, horizontal);
-    let mut e = if horizontal {
-        e.virtual_cols(count, size, key, build)
-    } else {
-        e.growth(GrowthSpec::default()).virtual_rows(count, size, key, build)
+    let mut e = match grid_spec {
+        Some(g) => grid::<S>(e, id, g, sections, count, size, env),
+        None => {
+            let env = env.clone();
+            let key = keys::<S>(id);
+            let build = move |s: &S, i: usize| row::<S>(s, id, i, &env, horizontal);
+            if horizontal { e.virtual_cols(count, size, key, build) } else { e.growth(GrowthSpec::default()).virtual_rows(count, size, key, build) }
+        }
     };
-    if v.get("sizes").is_some() {
+    if grid_spec.is_none() && v.get("sizes").is_some() {
         e = e.virtual_row_heights(move |s: &S, i: usize| {
             let tree = s.effect_ui().bridge.tree.borrow();
             tree.get(id).and_then(|n| n.prop(Prop::Virtual)).and_then(|v| known(v, i))
         });
     }
-    if v.get("estimates").is_some() {
+    if grid_spec.is_none() && v.get("estimates").is_some() {
         e = e
             .virtual_row_estimates(move |s: &S, i: usize| {
                 let tree = s.effect_ui().bridge.tree.borrow();
