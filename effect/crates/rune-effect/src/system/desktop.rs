@@ -1,8 +1,14 @@
-use rune::{AppIcon, ColorScheme, Haptic, HapticOutcome, ImpactStrength, JumpItem, JumpList, Tx};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rune::taskbar::AppBadgeError;
+use rune::{
+    AppIcon, ColorScheme, Haptic, HapticOutcome, ImpactStrength, JumpItem, JumpList, KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, Tx,
+};
 use rune_effect_js::Data;
 
 use super::hooks::app_ops;
-use super::{Failure, bytes, flag, list, text};
+use super::{Failure, Inbox, bytes, flag, list, number, text};
 
 /// Plays `{ kind }`: `selection`, an impact (`light`, `medium`, `heavy`, `soft`, `rigid`) or an
 /// outcome (`success`, `warning`, `error`). Rune asks for it everywhere, so a host that embeds
@@ -83,4 +89,57 @@ pub(crate) fn app_scheme(args: &Data) -> Result<Data, Failure> {
     let app = app_ops().ok_or_else(|| Failure::Unsupported("the app isn't running".into()))?;
     app.set_color_scheme(scheme);
     Ok(Data::Nil)
+}
+
+/// `{ count }`: one badge for the whole app over the windows' own counts (the Dock on macOS, the
+/// icon on iOS), shown while the app runs whether or not a window is open. 0 hides it; `null`
+/// gives the windows' counts back.
+pub(crate) fn app_badge(args: &Data) -> Result<Data, Failure> {
+    let count = number(args, "count").map(|n| n.max(0.0) as u32);
+    if cfg!(target_os = "ios") {
+        return if rune_notify::set_badge(count.unwrap_or(0)) {
+            Ok(Data::Nil)
+        } else {
+            Err(Failure::Unsupported("notifications are unavailable".into()))
+        };
+    }
+    rune::taskbar::set_app_badge(count).map(|()| Data::Nil).map_err(|e| {
+        if e == AppBadgeError::Unsupported { Failure::Unsupported(e.to_string()) } else { Failure::Failed(e.to_string()) }
+    })
+}
+
+/// `{ id, on, scope, reason }`: keeps the computer from sleeping (`system`) or the screen too
+/// (`display`) until the same `id` lets go, with or without a window showing. `reason` is what
+/// the system shows for it.
+pub(crate) fn keep_awake(holds: &mut HashMap<String, KeepAwakeGuard>, args: &Data) -> Result<Data, Failure> {
+    let (scope, name) = match text(args, "scope") {
+        Some("display") => (KeepAwakeScope::Display, "display"),
+        _ => (KeepAwakeScope::System, "system"),
+    };
+    let id = text(args, "id").unwrap_or(name).to_owned();
+    if flag(args, "on") != Some(true) {
+        holds.remove(&id);
+        return Ok(Data::Nil);
+    }
+    match KeepAwakeGuard::acquire(scope, text(args, "reason").unwrap_or("Working")) {
+        Ok(guard) => {
+            holds.insert(id, guard);
+            Ok(Data::Nil)
+        }
+        Err(KeepAwakeError::Unsupported(why)) => Err(Failure::Unsupported(why)),
+        Err(e) => Err(Failure::Failed(e.to_string())),
+    }
+}
+
+/// `{ family, text }`: how many characters of `text` the installed family's regular face draws,
+/// `null` when the family isn't installed. Its character map may come from disk, so the count
+/// runs off the UI thread and answers `token`.
+pub(crate) fn font_coverage(args: &Data, token: u32, inbox: &Arc<Inbox>) {
+    let family = text(args, "family").unwrap_or_default().to_owned();
+    let chars: Vec<char> = text(args, "text").unwrap_or_default().chars().collect();
+    let inbox = inbox.clone();
+    super::off_thread(move || {
+        let covered = rune::text::family_coverage(&family, &chars);
+        inbox.reply(token, Ok(covered.map_or(Data::Nil, |n| Data::Num(n as f64))));
+    });
 }

@@ -94,8 +94,9 @@ pub trait Native {
 
 #[derive(Default)]
 pub struct RuneNative {
-    /// Each tray item, and whether a primary click opens its menu.
-    trays: RefCell<HashMap<String, (Tray, bool)>>,
+    /// Each tray item, and what it was made with: whether a primary click opens its menu, and
+    /// whether it takes file drops.
+    trays: RefCell<HashMap<String, (Tray, (bool, bool))>>,
     shortcuts: super::shortcuts::Shared,
     settings: RefCell<HashMap<String, rune::DesktopSettingWatch>>,
 }
@@ -136,6 +137,10 @@ pub(crate) fn tray_event(key: &str, event: TrayEvent) -> Option<Data> {
         TrayEvent::Activate { .. } => Data::map([tray, ("type", Data::str("activate"))]),
         TrayEvent::MenuOpened => Data::map([tray, ("type", Data::str("menuopened"))]),
         TrayEvent::HostChanged(shown) => Data::map([tray, ("type", Data::str("host")), ("shown", Data::Bool(shown))]),
+        TrayEvent::FilesDropped(paths) => {
+            let files = paths.iter().map(|p| Data::str(&p.to_string_lossy())).collect();
+            Data::map([tray, ("type", Data::str("files")), ("files", Data::List(files))])
+        }
         _ => return None,
     })
 }
@@ -214,20 +219,25 @@ impl Native for RuneNative {
         let title = text(spec, "title").unwrap_or_default();
         let tooltip = text(spec, "tooltip").unwrap_or(title);
         let label = text(spec, "accessibilityLabel").unwrap_or_default();
-        let on_primary = flag(spec, "menuOnPrimaryClick").unwrap_or(false);
+        let made = (flag(spec, "menuOnPrimaryClick").unwrap_or(false), flag(spec, "acceptFileDrops").unwrap_or(false));
         let menu = tray_items(super::list(spec, "menu"));
-        // The primary click's menu is fixed when the item is made: a change makes it again.
-        let kept = self.trays.borrow_mut().remove(id).filter(|(_, primary)| *primary == on_primary);
-        if let Some((tray, primary)) = kept {
+        // The primary click's menu and file drops are fixed when the item is made: a change makes
+        // it again.
+        let kept = self.trays.borrow_mut().remove(id).filter(|(_, was)| *was == made);
+        if let Some((tray, made)) = kept {
             tray.set_menu(menu);
             tray.set_tooltip(tooltip);
             tray.set_title(title);
             tray.set_accessibility_label(label);
             let icon = icon(spec).and_then(|i| tray.set_icon(i).map_err(tray_failure));
-            self.trays.borrow_mut().insert(id.to_owned(), (tray, primary));
+            self.trays.borrow_mut().insert(id.to_owned(), (tray, made));
             return icon;
         }
-        let spec = TraySpec::new(id, title, icon(spec)?).tooltip(tooltip).menu(menu).menu_on_primary_click(on_primary);
+        let spec = TraySpec::new(id, title, icon(spec)?)
+            .tooltip(tooltip)
+            .menu(menu)
+            .menu_on_primary_click(made.0)
+            .accept_file_drops(made.1);
         let (inbox, key) = (Arc::downgrade(inbox), id.to_owned());
         let tray = Tray::new(spec, move |event| {
             let Some(inbox) = inbox.upgrade() else { return };
@@ -237,7 +247,7 @@ impl Native for RuneNative {
         })
         .map_err(tray_failure)?;
         tray.set_accessibility_label(label);
-        self.trays.borrow_mut().insert(id.to_owned(), (tray, on_primary));
+        self.trays.borrow_mut().insert(id.to_owned(), (tray, made));
         Ok(())
     }
 
@@ -272,7 +282,7 @@ impl Native for RuneNative {
         }
         if rune_notify::post(&n) {
             Ok(())
-        } else if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")) {
+        } else if cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")) {
             Err(Failure::Failed("the system did not show the notification".into()))
         } else {
             Err(Failure::Unsupported("this platform has no notifications".into()))

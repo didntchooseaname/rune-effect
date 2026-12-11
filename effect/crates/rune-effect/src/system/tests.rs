@@ -14,7 +14,7 @@ use crate::tests::{bundle, js, settle};
 use crate::{ClockMode, EffectUi, Options};
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     log: RefCell<Vec<String>>,
     inbox: RefCell<Option<Arc<Inbox>>>,
 }
@@ -105,11 +105,11 @@ fn calls() -> String {
     )
 }
 
-fn runtime(body: &str) -> (Runtime<EffectUi>, Rc<Fake>) {
+pub(super) fn runtime(body: &str) -> (Runtime<EffectUi>, Rc<Fake>) {
     runtime_with(body, false)
 }
 
-fn runtime_with(body: &str, in_window_menus: bool) -> (Runtime<EffectUi>, Rc<Fake>) {
+pub(super) fn runtime_with(body: &str, in_window_menus: bool) -> (Runtime<EffectUi>, Rc<Fake>) {
     let fake = Rc::new(Fake::default());
     let mut app = crate::App::new("test", (400.0, 300.0), bundle(&format!("{}{body}", calls())));
     let native = Some(fake.clone() as Rc<dyn Native>);
@@ -120,7 +120,7 @@ fn runtime_with(body: &str, in_window_menus: bool) -> (Runtime<EffectUi>, Rc<Fak
     (rt, fake)
 }
 
-fn eval(rt: &mut Runtime<EffectUi>, src: &str) {
+pub(super) fn eval(rt: &mut Runtime<EffectUi>, src: &str) {
     rt.state.engine().enter(|ctx| ctx.eval::<(), _>(src)).expect("evaluates");
     settle(rt);
 }

@@ -2,7 +2,9 @@ import * as Option from "effect/Option"
 import * as Schema from "effect/Schema"
 import * as Command from "effect/ui/Command"
 import type * as Component from "effect/ui/Component"
-import { optional, register, ServiceError } from "./internal/services.ts"
+import type * as Subscription from "effect/ui/Subscription"
+import type * as View from "effect/ui/View"
+import { holder, listen, optional, register, ServiceError } from "./internal/services.ts"
 import { handle, type Handlers } from "./RuneSystem.ts"
 
 /**
@@ -54,6 +56,10 @@ export class ReadPrimary extends Command.Service<ReadPrimary>()("RuneClipboard.r
   success: Schema.Option(Schema.String),
   error: ServiceError
 }) {}
+export class Revision extends Command.Service<Revision>()("RuneClipboard.revision", {
+  success: Schema.Option(Schema.Number),
+  error: ServiceError
+}) {}
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
@@ -65,6 +71,7 @@ declare module "effect/ui/Command" {
     readonly RuneClipboardReadFormat: ReadFormat
     readonly RuneClipboardOfferPrimary: OfferPrimary
     readonly RuneClipboardReadPrimary: ReadPrimary
+    readonly RuneClipboardRevision: Revision
   }
 }
 
@@ -75,6 +82,7 @@ register(Formats, "clipboardFormats", (ok) => ok ?? [])
 register(ReadFormat, "clipboardReadFormat", (ok) => Option.fromNullishOr(ok))
 register(OfferPrimary, "primaryOffer")
 register(ReadPrimary, "primaryRead", (ok) => Option.fromNullishOr(ok))
+register(Revision, "clipboardRevision", (ok) => Option.fromNullishOr(ok?.revision))
 register(Read, "clipboardRead", (ok): Contents => ({
   text: ok?.text ?? "",
   html: optional(ok?.html),
@@ -127,3 +135,31 @@ export const offerPrimary = <B = Component.Noop, C = Component.Noop>(text: strin
 /** Linux's primary selection (what another app last selected); `Unsupported` elsewhere. */
 export const readPrimary = <B, C>(handlers: Handlers<Option.Option<string>, B, C>) =>
   ReadPrimary.make().pipe(Command.match(handle(handlers)))
+
+/**
+ * The clipboard's change counter, without reading what it holds: compare two readings for
+ * inequality to see whether it changed. Windows, macOS, iOS and Android keep one, Linux while
+ * `onChange` runs; none elsewhere.
+ */
+export const revision = <B, C>(handlers: Handlers<Option.Option<number>, B, C>) =>
+  Revision.make().pipe(Command.match(handle(handlers)))
+
+/** What `onChange` hears: the clipboard's change counter where the system keeps one. */
+export interface ChangePayload {
+  readonly revision?: number | undefined
+}
+
+const watching = holder()
+
+/**
+ * The clipboard changed, in this app or another. The system watches only while a Subscription
+ * runs (Windows, macOS, Linux, iOS and Android); browsers tell nothing.
+ */
+export const onChange = <Msg>(handler: View.Handler<Msg, ChangePayload>): Subscription.Subscription<Msg> =>
+  listen<ChangePayload, Msg>("@effect/ui-rune/clipboard-change", [], "clipboardchange", { handler }, {
+    start: (host) => {
+      watching.hold("clipboard")
+      void host.call("clipboardWatch", { on: true })
+    },
+    stop: (host) => watching.release("clipboard", () => void host.call("clipboardWatch", { on: false }))
+  })

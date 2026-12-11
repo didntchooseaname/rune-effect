@@ -66,6 +66,16 @@ export class MovePointer extends Command.Service<MovePointer>()("RuneWindow.move
   args: { window: Schema.String, x: Schema.Number, y: Schema.Number },
   error: ServiceError
 }) {}
+export const ResizeEdge = Schema.Literals(["north", "south", "east", "west", "northEast", "northWest", "southEast", "southWest"])
+export type ResizeEdge = typeof ResizeEdge.Type
+export class Drag extends Command.Service<Drag>()("RuneWindow.drag", {
+  args: { window: Schema.String, edge: Schema.optional(ResizeEdge) },
+  error: ServiceError
+}) {}
+export class SetCursor extends Command.Service<SetCursor>()("RuneWindow.setCursor", {
+  args: { window: Schema.String, cursor: Schema.NullOr(Schema.String) },
+  error: ServiceError
+}) {}
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {
@@ -79,6 +89,8 @@ declare module "effect/ui/Command" {
     readonly RuneWindowZoom: Zoom
     readonly RuneWindowTabs: Tabs
     readonly RuneWindowMovePointer: MovePointer
+    readonly RuneWindowDrag: Drag
+    readonly RuneWindowSetCursor: SetCursor
   }
 }
 
@@ -92,6 +104,8 @@ register(Attention, "windowAttention")
 register(Zoom, "windowZoom")
 register(Tabs, "windowTabs", (ok) => ok === true)
 register(MovePointer, "windowPointer")
+register(Drag, "windowDrag")
+register(SetCursor, "windowCursor")
 
 type Done<B, C> = Partial<Handlers<void, B, C>>
 
@@ -102,8 +116,9 @@ const done = <B, C>(handlers: Done<B, C> | undefined) =>
  * Changes the window keyed `window` (`main`, or a `window` element's `id`): title, size, limits,
  * position (`center: true` centers it), always on top, full screen, maximized, backdrop, colour
  * scheme, keeping the display awake, its aspect ratio, its document, screen capture and clicks,
- * animated images, how presses take focus and the cursor over disabled controls (`null` clears
- * `aspectRatio`, `representedFile` and `disabledCursor`).
+ * animated images, how presses take focus, the cursor over disabled controls, and its opacity
+ * and content frame on a spring (`null` clears `aspectRatio`, `representedFile` and
+ * `disabledCursor`).
  */
 export const update = <B = Component.Noop, C = Component.Noop>(
   window: string,
@@ -131,7 +146,9 @@ export const info = <B, C>(window: string, handlers: Handlers<Option.Option<Wind
 
 /**
  * The count on the app's Dock or taskbar button (0 for none) and, on Windows, its progress
- * state. `label` is what a screen reader says for the count.
+ * state. `label` is what a screen reader says for the count. On Linux the launcher shows them
+ * (through Unity's LauncherEntry) once the app has a desktop id (`App::app_id` in Rust).
+ * `RuneSystem.setAppBadge` sets one count for the whole app over these.
  */
 export const setBadge = <B = Component.Noop, C = Component.Noop>(
   count: number,
@@ -183,6 +200,29 @@ export const movePointer = <B = Component.Noop, C = Component.Noop>(
   at: { readonly x: number; readonly y: number },
   handlers?: Done<B, C>
 ) => MovePointer.make({ window, x: at.x, y: at.y }).pipe(Command.match(done(handlers)))
+
+/**
+ * Moves the window with the pointer, or resizes it from `edge`, until the button comes up: for a
+ * title bar or a grip the app draws. Send it from a press (`onPointerDown`), while the button is
+ * down; the system ignores it otherwise, and on the web and phones.
+ */
+export const drag = <B = Component.Noop, C = Component.Noop>(
+  window: string,
+  options?: { readonly edge?: ResizeEdge | undefined } & Done<B, C>
+) =>
+  Drag.make({ window, ...(options?.edge === undefined ? {} : { edge: options.edge }) }).pipe(
+    Command.match(done(options))
+  )
+
+/**
+ * The cursor over the whole window whatever it hovers, until `null` gives elements their own
+ * back or the pointer leaves the window: for a drag, or a busy state.
+ */
+export const setCursor = <B = Component.Noop, C = Component.Noop>(
+  window: string,
+  cursor: Rune.CursorName | null,
+  handlers?: Done<B, C>
+) => SetCursor.make({ window, cursor }).pipe(Command.match(done(handlers)))
 
 /**
  * What happens to windows: focus, size, scale, placement, close requests (a message claims the
