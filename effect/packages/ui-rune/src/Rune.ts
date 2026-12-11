@@ -1445,6 +1445,8 @@ export interface FocusPayload {}
 
 export interface BlurPayload {}
 
+export interface MagicTapPayload {}
+
 export interface KeyPayload {
   readonly key: string
   readonly shift: boolean
@@ -1869,7 +1871,7 @@ export interface Events {
    * the screen's main action (play or pause, start or stop recording). The innermost element
    * with a handler takes it; with none, it goes to `RuneSystem.onMagicTap`.
    */
-  readonly magictap: {}
+  readonly magictap: MagicTapPayload
 }
 
 /**
