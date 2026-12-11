@@ -59,14 +59,17 @@ pub(crate) fn keymap(args: &Data) -> Result<Keymap, Failure> {
 }
 
 /// What each bound action's shortcut reads as on this platform (`"⌘K ⌘S"`, `"Ctrl+K Ctrl+S"`),
-/// outside any key context.
+/// outside any key context, or as its first binding reads when each one needs a context.
 pub(crate) fn labels(keymap: &Keymap, args: &Data) -> Data {
     let mut out: Vec<(Arc<str>, Data)> = Vec::new();
     for action in list(args, "bindings").iter().filter_map(|b| text(b, "action")) {
         if out.iter().any(|(a, _)| &**a == action) {
             continue;
         }
-        if let Some(label) = keymap.shortcut_label(action, &KeyContext::default()) {
+        let label = keymap
+            .shortcut_label(action, &KeyContext::default())
+            .or_else(|| keymap.bindings_for_action(action).next().map(|b| b.sequence().label()));
+        if let Some(label) = label {
             out.push((action.into(), Data::str(&label)));
         }
     }
