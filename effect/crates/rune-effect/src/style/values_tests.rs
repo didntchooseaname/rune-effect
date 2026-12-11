@@ -21,6 +21,16 @@ fn transitions_parse_seconds_easings_and_springs() {
 }
 
 #[test]
+fn curves_take_a_rest_threshold_and_a_completion_token() {
+    let a = anim(&Data::str("spring:0.4:0.2:rest=0.5:done=7")).expect("a spring");
+    assert_eq!(a.token, 7);
+    let a = anim(&Data::str("ease-out:0.2:done=3:proportional")).expect("a tween");
+    assert_eq!(a.token, 3);
+    assert!(anim(&Data::str("ease:0.2:done=0")).is_err());
+    assert!(anim(&Data::str("spring:0.4:rest=-1")).is_err());
+}
+
+#[test]
 fn stops_spread_evenly_or_take_their_positions() {
     let even = Data::List(vec![Data::str("#000000"), Data::str("#ffffff"), Data::str("accent")]);
     assert!(is_stops(&even));

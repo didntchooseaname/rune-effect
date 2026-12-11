@@ -214,13 +214,14 @@ fn point(d: &Drag) -> Point {
     Point { x: d.x, y: d.y, w: d.w, h: d.h, dx: d.dx, dy: d.dy, rtl: d.direction() == rune::Direction::Rtl }
 }
 
-/// A plain `drag`'s payload, with the pointer's velocity in points per second and the modifiers
-/// held when it went down.
+/// A plain `drag`'s payload, with the pointer's velocity in points per second, the modifiers
+/// held when it went down, when it happened, how an `up` ended and the device behind it.
 pub(crate) fn drag_payload(d: &Drag) -> Data {
     let mut payload = drag_payload_at(d.phase, point(d));
     let ([vx, vy], mods) = (d.velocity(), d.press_mods());
-    if let Data::Map(fields) = &mut payload {
-        for (k, v) in [
+    crate::pointer::extend(
+        &mut payload,
+        [
             ("vx", Data::Num(vx.into())),
             ("vy", Data::Num(vy.into())),
             ("shift", Data::Bool(mods.shift)),
@@ -228,10 +229,12 @@ pub(crate) fn drag_payload(d: &Drag) -> Data {
             ("alt", Data::Bool(mods.alt)),
             ("meta", Data::Bool(mods.logo)),
             ("mod", Data::Bool(mods.cmd)),
-        ] {
-            fields.push((k.into(), v));
-        }
-    }
+            ("time", Data::Num(d.time())),
+            ("cancelled", Data::Bool(d.cancelled())),
+            ("escaped", Data::Bool(d.escaped())),
+        ],
+    );
+    crate::pointer::extend(&mut payload, crate::pointer::telemetry(d.pointer_kind(), d.pointer_id(), d.metrics()));
     payload
 }
 

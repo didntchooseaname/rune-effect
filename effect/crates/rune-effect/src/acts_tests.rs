@@ -85,3 +85,26 @@ fn an_element_out_of_view_is_centred_and_one_in_view_stays() {
     act(&mut rt, 1, "releaseStickBottom", "{}");
     assert_eq!(js(&rt, &last("scroll", "y")), y.to_string());
 }
+
+#[test]
+fn wheel_and_anchor_acts_parse() {
+    let tree = Tree::default();
+    assert_eq!(parse(&tree, 0, "forwardWheel", &Data::Nil), Ok(Act::ForwardWheel));
+    assert_eq!(parse(&tree, 0, "releaseWheel", &Data::Nil), Ok(Act::ReleaseWheel));
+    let anchor = Data::map([("key", Data::str("row-4")), ("offset", Data::Num(-12.0))]);
+    assert_eq!(parse(&tree, 0, "scrollToAnchor", &anchor), Ok(Act::ScrollToAnchor { row: "row-4".into(), offset: -12.0 }));
+    assert!(parse(&tree, 0, "scrollToAnchor", &Data::Nil).is_err());
+}
+
+#[test]
+fn a_scroll_view_goes_back_to_an_anchor() {
+    let mut rt = runtime(
+        r#"el(1, "scroll", 0, { id: "list", w: 200, h: 100 }, ["scroll"]);
+        el(2, "view", 1, { id: "top", w: 200, h: 40 }, []);
+        el(3, "view", 1, { w: 200, h: 600 }, []);
+        el(4, "view", 1, { id: "row", w: 200, h: 40 }, []);"#,
+    );
+    act(&mut rt, 1, "scrollToAnchor", "{ key: 'row', offset: 0 }");
+    let y: f32 = js(&rt, &last("scroll", "y")).parse().expect("a number");
+    assert!(y > 500.0, "scrolled to the row: {y}");
+}

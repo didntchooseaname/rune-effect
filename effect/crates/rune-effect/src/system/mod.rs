@@ -7,6 +7,7 @@ mod desktop;
 mod dialogs;
 mod hooks;
 mod keychain;
+mod keymaps;
 mod menus;
 mod native;
 mod printing;
@@ -416,6 +417,7 @@ impl EffectUi {
                 let info = self.system.state.info();
                 ok(done, info);
             }
+            Op::Keymap | Op::KeymapDispatch => return keymaps::call(self, op, args, done, tx),
             Op::OpenPath => {
                 let path = text(&args, "path").unwrap_or_default();
                 let opened = if flag(&args, "reveal") == Some(true) { tx.reveal_path(path) } else { tx.open_path(path) };

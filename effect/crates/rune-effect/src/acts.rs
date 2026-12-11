@@ -26,11 +26,19 @@ pub(crate) enum Act {
     /// Centers the element in the views at or inside the element `within` (all of the window's
     /// when left out), unless it already shows whole there.
     ScrollCenterUnlessVisible { within: Option<String>, smooth: bool },
+    /// From a `wheel` handler: this scroll view takes the wheel gesture, momentum included.
+    ForwardWheel,
+    /// From a `wheel` handler: lets go of the gesture, which goes to what is under the pointer.
+    ReleaseWheel,
+    /// Puts the row keyed `row` inside this view `offset` points below its top, as `readAnchor`
+    /// reads it.
+    ScrollToAnchor { row: String, offset: f64 },
 }
 
 /// The act named `action`, with `arg` as its options: `[start, end]` UTF-16 code units of the
 /// element's text for `selectText`, pages for `scrollPage`, `smooth` for `scrollToBottom`,
-/// `ring` for `focus` and `{ within, smooth }` for `scrollCenterUnlessVisible`.
+/// `ring` for `focus`, `{ within, smooth }` for `scrollCenterUnlessVisible` and `{ key, offset }`
+/// for `scrollToAnchor`.
 pub(crate) fn parse(tree: &Tree, id: NodeId, action: &str, arg: &Data) -> Result<Act, String> {
     let flag = |key: &str| values::field(arg, key).and_then(Data::as_bool).unwrap_or(false);
     Ok(match action {
@@ -58,6 +66,18 @@ pub(crate) fn parse(tree: &Tree, id: NodeId, action: &str, arg: &Data) -> Result
             within: values::field(arg, "within").and_then(Data::as_str).map(str::to_owned),
             smooth: flag("smooth"),
         },
+        "forwardWheel" => Act::ForwardWheel,
+        "releaseWheel" => Act::ReleaseWheel,
+        "scrollToAnchor" => match values::field(arg, "key").and_then(Data::as_str) {
+            Some(row) if !row.is_empty() => {
+                let offset = match values::field(arg, "offset") {
+                    Some(Data::Num(n)) if n.is_finite() => *n,
+                    _ => 0.0,
+                };
+                Act::ScrollToAnchor { row: row.to_owned(), offset }
+            }
+            _ => return Err("scrollToAnchor takes { key, offset }, as readAnchor answers".into()),
+        },
         other => return Err(format!("no element act `{other}`")),
     })
 }
@@ -80,6 +100,9 @@ pub(crate) fn run(act: Act, key: String, tx: &mut Tx) {
             let scope = within.unwrap_or_else(|| crate::render::LAYERS.to_owned());
             if smooth { tx.scroll_center_unless_visible_in(scope, key) } else { tx.scroll_center_unless_visible_in_instant(scope, key) }
         }
+        Act::ForwardWheel => tx.forward_wheel_to(key),
+        Act::ReleaseWheel => tx.release_wheel_owner(),
+        Act::ScrollToAnchor { row, offset } => tx.scroll_to_anchor(rune::ScrollAnchor::from_viewport_offset(format!("{key}/{row}"), offset)),
     }
 }
 

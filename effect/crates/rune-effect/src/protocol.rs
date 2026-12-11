@@ -540,6 +540,25 @@ vocabulary! {
         LineCursor = "lineCursor",
         Folds = "folds",
         RouteToFocus = "routeToFocus",
+        LongPressDelay = "longPressDelay",
+        LongPressDrag = "longPressDrag",
+        ClickSlop = "clickSlop",
+        KeyContext = "keyContext",
+        KeyActions = "keyActions",
+        ExitDelay = "exitDelay",
+        TransitionOpacityMotion = "transitionOpacityMotion",
+        ChildExitOpacityMotion = "childExitOpacityMotion",
+        ScrollSnap = "scrollSnap",
+        ScrollSnapAlign = "scrollSnapAlign",
+        ScrollSnapStop = "scrollSnapStop",
+        ScrollPadding = "scrollPadding",
+        ScrollSnapMargin = "scrollSnapMargin",
+        StickBottomStopAt = "stickBottomStopAt",
+        FreezeWhileSelected = "freezeWhileSelected",
+        NoWrapRanges = "noWrapRanges",
+        OverlayTarget = "overlayTarget",
+        Portal = "portal",
+        EscapeBand = "escapeBand",
     }
 }
 
@@ -599,6 +618,13 @@ vocabulary! {
         Wheel = "wheel",
         KeyUp = "keyup",
         InputPress = "inputpress",
+        LongPress = "longpress",
+        Pressing = "pressing",
+        Touch = "touch",
+        AnimComplete = "animcomplete",
+        ScrollSnap = "scrollsnap",
+        Magnify = "magnify",
+        Rotate = "rotate",
     }
 }
 
@@ -673,6 +699,8 @@ vocabulary! {
         KeepSystemAwake = "keepSystemAwake",
         FontCoverage = "fontCoverage",
         EdrHeadroom = "edrHeadroom",
+        Keymap = "keymap",
+        KeymapDispatch = "keymapDispatch",
     }
 }
 

@@ -43,7 +43,17 @@ pub(crate) fn element<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &E
     } else {
         e = e.single_line();
     }
+    if let Some(ranges) = n.prop(Prop::NoWrapRanges) {
+        e = e.no_wrap_ranges(no_wrap(&edit.text, ranges));
+    }
     e
+}
+
+/// `noWrapRanges`: `[start, end]` pairs in UTF-16 code units, as bytes of `text`.
+pub(crate) fn no_wrap(text: &str, ranges: &Data) -> Vec<std::ops::Range<usize>> {
+    let Data::List(l) = ranges else { return Vec::new() };
+    let at = |i: f32| values::utf16_to_byte(text, i.max(0.0) as usize);
+    l.iter().filter_map(values::nums::<2>).map(|[a, b]| at(a)..at(b)).filter(|r| r.start < r.end).collect()
 }
 
 /// A `textarea` with `maxRows` grows with its text up to that many lines, then scrolls.
