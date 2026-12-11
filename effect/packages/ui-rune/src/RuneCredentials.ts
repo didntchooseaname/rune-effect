@@ -24,6 +24,7 @@ export class Write extends Command.Service<Write>()("RuneCredentials.write", {
 }) {}
 export class Remove extends Command.Service<Remove>()("RuneCredentials.remove", {
   args: { service: Schema.String },
+  success: Schema.Boolean,
   error: ServiceError
 }) {}
 
@@ -72,8 +73,8 @@ export const write = <B = Component.Noop, C = Component.Noop>(
   handlers?: Handlers<void, B, C>
 ) => Write.make(credential).pipe(Command.match(handle(handlers)))
 
-/** Removes what `service` holds; nothing stored is not an error. */
-export const remove = <B = Component.Noop, C = Component.Noop>(service: string, handlers?: Handlers<void, B, C>) =>
+/** Removes what `service` holds and answers whether there was anything; nothing stored is not an error. */
+export const remove = <B = Component.Noop, C = Component.Noop>(service: string, handlers?: Handlers<boolean, B, C>) =>
   Remove.make({ service }).pipe(Command.match(handle(handlers)))
 
 /**
