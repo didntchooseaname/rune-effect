@@ -85,6 +85,30 @@ export interface MarkdownStyle extends Style {
   readonly linkTargets?: ReadonlyArray<string> | undefined
   /** Links found in the text outside code, links and math; a press sends `link` with the target. */
   readonly textLinks?: ReadonlyArray<TextLinkPattern> | undefined
+  /**
+   * While `streaming`, whether it moves as it grows (cards, diagrams and table columns glide,
+   * new blocks fade in); `false` keeps the streaming layout without the motion. On by default.
+   */
+  readonly streamingMotion?: boolean | undefined
+  /** What `reveal` fades in one at a time: words (the default) or characters as written. */
+  readonly revealUnit?: "word" | "grapheme" | undefined
+  /** Inline code that names only a keyboard shortcut (`⌘⇧K`, `Ctrl+Shift+P`) draws as keycaps; on by default. */
+  readonly shortcutKeycaps?: boolean | undefined
+  /** Links drawn as chips, by destination prefix (the first that matches), any scheme. */
+  readonly linkPills?: ReadonlyArray<LinkPill> | undefined
+}
+
+/** How a link whose destination starts with `prefix` draws as a chip; it stays a link. */
+export interface LinkPill {
+  readonly prefix: string
+  readonly fill?: Color | undefined
+  readonly color?: Color | undefined
+  readonly ring?: Color | undefined
+  /** In points, 1 by default. */
+  readonly ringWidth?: number | undefined
+  readonly radius?: number | undefined
+  /** A picture at the chip's start: a URL or a file path, such as a service's logo. */
+  readonly image?: string | undefined
 }
 
 export interface MarkdownDialect {
@@ -141,6 +165,21 @@ export interface CodeStyle extends Style {
   readonly lineNumbers?: boolean | undefined
   /** Wraps long lines instead of scrolling sideways. */
   readonly softWrap?: boolean | undefined
+  /** Lines that fold under their first, with an arrow by its number; a press sends `toggle`. */
+  readonly folds?: ReadonlyArray<CodeFold> | undefined
+}
+
+/** Lines `start` to `end`, counted as the numbers are: `start` stays, the rest hide when `collapsed`. */
+export interface CodeFold {
+  readonly start: number
+  readonly end: number
+  readonly collapsed?: boolean | undefined
+}
+
+/** A press on a fold's arrow: its first line, and whether it asks to open (else to fold). */
+export interface FoldTogglePayload {
+  readonly line: number
+  readonly open: boolean
 }
 
 /** A range of a text in UTF-16 code units, marked in the kit's find colours unless it says. */
@@ -208,6 +247,32 @@ export interface DiffStyle extends Style {
     | undefined
   /** The diff's colours over the kit's. */
   readonly diffColors?: DiffColors | undefined
+  /** Whole lines to mark, such as those with comments; `file` is 0 by default. */
+  readonly markedLines?:
+    | ReadonlyArray<{ readonly file?: number | undefined; readonly side: "old" | "new"; readonly line: number }>
+    | undefined
+  /**
+   * A keyboard line cursor: the diff takes focus, arrows, Home, End and the page keys move a
+   * line at a time, Shift extends the selection, Space selects a line and Enter sends `submit`
+   * for the lines (as the "+" a `submit` handler shows by the hovered line does).
+   */
+  readonly lineCursor?: boolean | undefined
+}
+
+/** The rows a diff draws, as it scrolls: file headers, lines and folds, `length` in all. */
+export interface DiffRowsPayload {
+  readonly start: number
+  readonly end: number
+  readonly length: number
+}
+
+/** A file of a diff edited in place (`RuneContent.editDiff`). */
+export interface DiffEditPayload {
+  readonly file: number
+  /** `started` by a press in a file not edited yet, `changed` as it is typed, `left` for another file, `stopped` by Escape. */
+  readonly phase: "started" | "changed" | "left" | "stopped"
+  /** The file's whole new side, with its own line endings. */
+  readonly text: string | null
 }
 
 export interface DiffColors {
@@ -683,14 +748,22 @@ interface MarkdownEvents {
 /** The events each content element adds to the common ones. */
 export interface ContentEvents {
   readonly markdown: MarkdownEvents
-  readonly code: {}
+  readonly code: { readonly toggle: FoldTogglePayload }
   readonly codeEditor: {
+    readonly toggle: FoldTogglePayload
     readonly input: CodeInputPayload
     readonly select: SelectionPayload
     /** Ctrl or Command with Return. */
     readonly submit: ValuePayload
   }
-  readonly diff: { readonly select: LineRangePayload; readonly toggle: FileTogglePayload }
+  readonly diff: {
+    readonly select: LineRangePayload
+    readonly toggle: FileTogglePayload
+    /** The "+" by a line, or Enter on the line cursor: the lines to comment on. */
+    readonly submit: LineRangePayload
+    readonly rows: DiffRowsPayload
+    readonly input: DiffEditPayload
+  }
   readonly mermaid: { readonly error: ErrorPayload }
   readonly math: MarkdownEvents
   readonly note: {}

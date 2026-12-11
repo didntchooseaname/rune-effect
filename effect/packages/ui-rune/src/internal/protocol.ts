@@ -474,6 +474,13 @@ export const props = {
   caretStyle: 419,
   lineLayouts: 420,
   marker: 421,
+  streamingMotion: 422,
+  revealUnit: 423,
+  shortcutKeycaps: 424,
+  linkPills: 425,
+  markedLines: 426,
+  lineCursor: 427,
+  folds: 428,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */

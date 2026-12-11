@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{El, Image, ImageCache, Tx, Waker};
+use rune::{El, Image, ImageCache, PillStyle, RevealUnit, Tx, Waker};
 use rune_effect_js::Data;
 use rune_kit::markdown::{Dialect, find_with};
 use rune_kit::search::Fold;
@@ -34,6 +34,7 @@ pub(crate) struct Shared {
     images: RefCell<HashMap<NodeId, Rc<RefCell<NodeImages>>>>,
     drawn: RefCell<HashSet<NodeId>>,
     styles: super::ByKit<MarkdownStyle>,
+    plain_keys: super::ByKit<MarkdownStyle>,
     #[cfg(feature = "math")]
     math: rune_kit::math::Client,
 }
@@ -53,6 +54,11 @@ impl Shared {
     /// Markdown's look in the kit content draws with (`Content::kit`).
     pub(crate) fn style(&self, dark: bool, contrast: bool, scale: f32) -> Rc<MarkdownStyle> {
         self.styles.get((dark, contrast, scale.to_bits()), || MarkdownStyle::from_kit(&super::neutral_kit(dark, contrast, scale)))
+    }
+
+    /// The same look with shortcut code spans drawn as code rather than keycaps.
+    fn plain_keys(&self, dark: bool, contrast: bool, scale: f32) -> Rc<MarkdownStyle> {
+        self.plain_keys.get((dark, contrast, scale.to_bits()), || (*self.style(dark, contrast, scale)).clone().shortcut_keycaps(false))
     }
 
     /// Markdown nodes to draw again: an image settled, or math finished rendering.
@@ -117,6 +123,22 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     if let Some(fade) = num(n, Prop::Reveal) {
         md = md.reveal(fade);
     }
+    if n.prop(Prop::RevealUnit).and_then(Data::as_str) == Some("grapheme") {
+        md = md.reveal_unit(RevealUnit::Grapheme);
+    }
+    if let Some(on) = n.prop(Prop::StreamingMotion).and_then(Data::as_bool) {
+        md = md.streaming_motion(on);
+    }
+    let pills = link_pills(b);
+    if !pills.is_empty() {
+        let ready = shared.images.borrow().get(&id).map_or(0, |i| i.borrow().ready);
+        md = md.link_pill_key((format!("{:?}", n.prop(Prop::LinkPills)), ready));
+        let images = shared.images(id);
+        md = md.link_pill(move |url: &str| {
+            let (_, style, image) = pills.iter().find(|(prefix, ..)| url.starts_with(prefix.as_str()))?;
+            Some((*style, image.as_deref().and_then(&images).map(|i| i.pixels().clone())))
+        });
+    }
     // A link opens unless the app's `link` handler prevents it, as a page's links do.
     md = md.on_link_tx(move |s: &mut S, href: &str, tx: &mut Tx| {
         if !prevented(emit(s, id, Event::Link, Data::map([("href", Data::str(href))]), tx)) {
@@ -134,7 +156,36 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     if !marks.is_empty() {
         md = md.highlights(marks);
     }
-    md.render(&shared.style(b.env.dark, b.env.increased_contrast, b.env.text_scale))
+    let keycaps = n.prop(Prop::ShortcutKeycaps).and_then(Data::as_bool).unwrap_or(true);
+    let (dark, contrast, scale) = (b.env.dark, b.env.increased_contrast, b.env.text_scale);
+    md.render(&if keycaps { shared.style(dark, contrast, scale) } else { shared.plain_keys(dark, contrast, scale) })
+}
+
+/// `linkPills`: the links drawn as chips, by destination prefix, each with its look and a picture
+/// at its start.
+fn link_pills<S>(b: &Build<S>) -> Vec<(String, PillStyle, Option<String>)> {
+    let Some(Data::List(l)) = b.n.prop(Prop::LinkPills) else { return Vec::new() };
+    let c = |v: &Data, k: &str| field(v, k).and_then(|x| values::color(b.env, x));
+    l.iter()
+        .filter_map(|v| {
+            let prefix = field(v, "prefix").and_then(super::props::data_text)?;
+            let mut style = PillStyle::new();
+            if let Some(fill) = c(v, "fill") {
+                style = style.bg(fill);
+            }
+            if let Some(color) = c(v, "color") {
+                style = style.fg(color);
+            }
+            if let Some(ring) = c(v, "ring") {
+                style = style.ring(ring, field_num(v, "ringWidth").unwrap_or(1.0));
+            }
+            if let Some(r) = field_num(v, "radius") {
+                style = style.radius(r);
+            }
+            let image = field(v, "image").and_then(Data::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+            Some((prefix, style, image))
+        })
+        .collect()
 }
 
 fn case(s: Option<&str>) -> Case {

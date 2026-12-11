@@ -30,6 +30,8 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
             Err(e) => Err(e),
         },
         "probeImage" => return probe_image(&args, done),
+        #[cfg(feature = "code")]
+        "editDiff" => node(id).and_then(|id| super::diff::edit(ui, id, &args)),
         #[cfg(feature = "markdown")]
         "findMarkdown" => super::markdown::find(&args),
         #[cfg(feature = "mermaid")]

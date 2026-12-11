@@ -118,6 +118,37 @@ export const ProbeImage: Command.Factory<{ readonly source: ImageSource }, Outco
 export const probeImage = <Msg>(source: ImageSource, f: (info: Outcome<ImageInfo>) => Msg) =>
   Command.map(ProbeImage.make({ source }), f)
 
+const DiffEditAction = Schema.Union([
+  Schema.TaggedStruct("start", { file: Schema.Number, line: Schema.Number }),
+  Schema.TaggedStruct("stop", {}),
+  Schema.TaggedStruct("cancel", {})
+])
+
+export type DiffEditAction = typeof DiffEditAction.Type
+
+export const EditDiff: Command.Factory<
+  { readonly ref: Renderer.Ref<any>; readonly action: DiffEditAction },
+  Outcome<string | null>
+> = Command.make(
+  "RuneContent.editDiff",
+  { args: { ref: Renderer.Ref, action: DiffEditAction } },
+  ({ action, ref }) =>
+    call<string | null>(
+      "editDiff",
+      ref,
+      action._tag === "start" ? { action: "start", file: action.file, line: action.line } : { action: action._tag }
+    )
+)
+
+/**
+ * Edits a file of the `diff` element `ref` in place: `start` makes the file's new side (index
+ * `file`, from `before` and `after` or a patch with both whole texts) editable with the caret on
+ * its 1-based `line`, `stop` keeps what was typed, `cancel` reverts it. The diff follows each
+ * keystroke and sends `input`. Answers the text being edited, before `stop` ends it.
+ */
+export const editDiff = <Msg>(ref: Renderer.Ref<any>, action: DiffEditAction, f: (text: Outcome<string | null>) => Msg) =>
+  Command.map(EditDiff.make({ ref, action }), f)
+
 export type FormatAction =
   | "bold"
   | "italic"

@@ -43,6 +43,16 @@ const Media = Rune.component({ name: "Media", model: Schema.Array(Schema.String)
         .on("ended", () => Heard.Ended())
         .on("error", (p) => Heard.Failed({ message: p.message })),
       h.video.style({ id: "clip", w: 160, h: 90, src: clip, fit: "fill" }),
+      h.markdown.style({
+        id: "md",
+        source: "Ask [Gmail](plugin:gmail), then `Ctrl+K`",
+        streaming: true,
+        streamingMotion: false,
+        reveal: 0.2,
+        revealUnit: "grapheme",
+        shortcutKeycaps: false,
+        linkPills: [{ prefix: "plugin:", fill: "accent", ring: "border", ringWidth: 1, radius: 999, image: "gmail.png" }]
+      }),
       h.row.style({ id: "probe" }).on("press", Heard.PressedProbe()),
       h.row.style({ id: "probeFile" }).on("press", Heard.PressedProbeFile()),
       h.text.style({ id: "log" }).children(log.join(" "))
@@ -62,6 +72,12 @@ describe("Lottie, media bytes and image headers", () => {
       expect(t.prop("clip", "src")).toEqual(clip)
       expect(t.prop("clip", "fit")).toBe("fill")
       expect(props.marker).toBeGreaterThan(props.lineLayouts)
+      expect(t.prop("md", "streamingMotion")).toBe(false)
+      expect(t.prop("md", "revealUnit")).toBe("grapheme")
+      expect(t.prop("md", "shortcutKeycaps")).toBe(false)
+      expect(t.prop("md", "linkPills")).toEqual([
+        { prefix: "plugin:", fill: "accent", ring: "border", ringWidth: 1, radius: 999, image: "gmail.png" }
+      ])
     }).pipe(Effect.scoped))
 
   it.effect("routes a lottie's load, ended and error", () =>

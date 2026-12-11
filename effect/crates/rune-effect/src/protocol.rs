@@ -497,6 +497,13 @@ vocabulary! {
         CaretStyle = "caretStyle",
         LineLayouts = "lineLayouts",
         Marker = "marker",
+        StreamingMotion = "streamingMotion",
+        RevealUnit = "revealUnit",
+        ShortcutKeycaps = "shortcutKeycaps",
+        LinkPills = "linkPills",
+        MarkedLines = "markedLines",
+        LineCursor = "lineCursor",
+        Folds = "folds",
     }
 }
 
