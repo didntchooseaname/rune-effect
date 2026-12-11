@@ -164,7 +164,10 @@ fn the_tooltip_opens_above_its_trigger_after_the_pointer_rests_and_closes_when_i
 fn the_collapsible_shows_its_panel() {
     let mut rt = runtime();
     tap(&mut rt, "tabs-tab-about");
-    assert!(find(&rt, "more-text").is_none());
+    // Kept mounted while closed, so it is there but takes no room.
+    let open = |rt: &Runtime<EffectUi>| find(rt, "more-panel").is_some_and(|e| e.rect[3] > 0.0);
+    assert!(!open(&rt));
     tap(&mut rt, "more-trigger");
+    assert!(open(&rt));
     assert_eq!(text(&rt, "more-text").as_deref(), Some("Rendered by Rune, driven by Effect."));
 }

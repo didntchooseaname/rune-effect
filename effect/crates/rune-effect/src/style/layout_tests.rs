@@ -140,3 +140,54 @@ fn wheel_routing_slant_and_anchor_margin_build_and_are_checked() {
     assert_eq!(check(Prop::Intersection, &Data::map([("root", Data::str("strip")), ("thresholds", Data::List(vec![Data::Num(0.0), Data::Num(1.0)]))])), Ok(()));
     bad(Prop::DropText, Data::str("yes"));
 }
+
+#[test]
+fn a_right_sticky_cell_holds_the_end_of_a_sideways_scroll_view() {
+    let rt = runtime(
+        r#"el(1, "scroll", 0, { id: "strip", w: 100, h: 20, scrollX: true }, []);
+        el(2, "row", 1, { w: 400, h: 20 }, []);
+        el(3, "view", 2, { w: 300, h: 20 }, []);
+        el(4, "view", 2, { id: "tail", w: 20, h: 20, stickyRight: 0, fill: "card" }, []);"#,
+    );
+    assert_eq!(rect(&rt, "tail")[0], rect(&rt, "strip")[0] + 80.0);
+    assert!(info(&rt, "tail").stuck_xy[0] < 0.0, "moved left from where it lies");
+}
+
+#[test]
+fn a_hidden_element_takes_no_room_until_it_shows_again() {
+    let mut rt = runtime(
+        r#"el(1, "col", 0, { id: "stack" }, []);
+        el(2, "view", 1, { id: "first", w: 20, h: 10 }, ["press"]);
+        el(3, "scroll", 1, { id: "gone", w: 20, h: 30, hidden: true }, []);
+        el(4, "view", 3, { w: 20, h: 300 }, []);
+        el(5, "view", 1, { id: "last", w: 20, h: 10 }, []);
+        r.register((id, event, payload) => {
+          log.push({ id, event, payload });
+          if (event === "press") { r.prop(3, P.hidden, false); r.commit() }
+          return 1
+        });"#,
+    );
+    let first = rect(&rt, "first");
+    assert_eq!(rect(&rt, "last")[1], first[1] + 10.0, "the hidden scroll view takes no room");
+    let (x, y) = rt.find("first").expect("first");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "last")[1], first[1] + 40.0, "shown again, it takes its room back");
+    assert_eq!(rect(&rt, "gone")[3], 30.0);
+}
+
+#[test]
+fn baseline_alignment_lines_up_text_of_different_sizes() {
+    let rt = runtime(
+        r#"el(1, "row", 0, { id: "line", w: 300, align: "baseline" }, []);
+        el(2, "text", 1, { id: "big", size: 30 }, []);
+        r.createText(3, "Big"); r.insert(2, 3, -1);
+        el(4, "text", 1, { id: "small", size: 10, alignSelf: "baseline" }, []);
+        r.createText(5, "small"); r.insert(4, 5, -1);
+        el(6, "scroll", 0, { id: "soft", w: 100, h: 60, scrollFade: { width: 16, blur: 4, end: { width: 24, blur: 8 } } }, []);
+        el(7, "view", 6, { w: 100, h: 300 }, []);"#,
+    );
+    assert!(rect(&rt, "small")[1] > rect(&rt, "big")[1], "the small text sits lower, on the big one's baseline");
+    assert!(info(&rt, "soft").clips);
+}

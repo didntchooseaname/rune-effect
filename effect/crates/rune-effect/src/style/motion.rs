@@ -13,7 +13,7 @@ pub(super) struct Pending {
 }
 
 /// The channels `motion` sets a curve for.
-const CHANNELS: &[&str] = &["frame", "opacity", "offset", "scale", "rotate", "blur", "brightness", "matched"];
+const CHANNELS: &[&str] = &["frame", "opacity", "offset", "scale", "rotate", "blur", "brightness", "matched", "rotateY"];
 
 /// `[lead, trail]`: the springs an element's leading and trailing edges travel on.
 fn lead(v: &Data) -> Option<(Spring, Spring)> {
@@ -109,7 +109,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
                 true => values::anim(x).map(|_| ()),
                 false => Err(format!("`motion` has no channel `{k}` ({})", CHANNELS.join(", "))),
             }),
-            _ => bad(prop, v, "{ frame, opacity, offset, scale, rotate, blur, brightness, matched }"),
+            _ => bad(prop, v, "{ frame, opacity, offset, scale, rotate, blur, brightness, matched, rotateY }"),
         },
         Prop::Lead => match lead(v) {
             Some(_) => Ok(()),
@@ -137,6 +137,7 @@ fn channel(e: El, name: &str, anim: Anim) -> El {
         "blur" => e.blur_motion(anim),
         "brightness" => e.brightness_motion(anim),
         "matched" => e.matched_motion(anim),
+        "rotateY" => e.rotate_y_motion(anim),
         _ => e,
     }
 }

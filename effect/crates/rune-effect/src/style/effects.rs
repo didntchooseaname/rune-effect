@@ -62,7 +62,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         _ => bad(prop, v, want),
     };
     Some(match prop {
-        Prop::Blur | Prop::BackdropBlur => non_neg("a non-negative blur in points"),
+        Prop::Blur => non_neg("a non-negative blur in points"),
         Prop::Brightness | Prop::LayerOpacity | Prop::Dim => non_neg("a non-negative factor"),
         Prop::Material => match is_material(v) {
             true => Ok(()),
@@ -86,7 +86,6 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
     let flag = v.as_bool().unwrap_or(false);
     Step::Done(match prop {
         Prop::Blur => opt(e, num, |e, n| e.blur(n)),
-        Prop::BackdropBlur => opt(e, num, |e, n| e.backdrop_blur(n)),
         Prop::Brightness => opt(e, num, |e, n| e.brightness(n)),
         Prop::LayerOpacity => opt(e, num, |e, n| e.layer_opacity(n)),
         Prop::Material => match v {

@@ -472,6 +472,38 @@ export const props = {
   returnInsertsNewline: 418,
   caretStyle: 419,
   lineLayouts: 420,
+  colorFilter: 421,
+  blendMode: 422,
+  scaleXY: 423,
+  skew: 424,
+  transformMatrix: 425,
+  rotateY: 426,
+  perspective: 427,
+  liveRotateY: 428,
+  motionBlur: 429,
+  liveMotionBlur: 430,
+  mask: 431,
+  clipFadeX: 432,
+  clipFadeXLinear: 433,
+  shadowOutside: 434,
+  hoverScale: 435,
+  hoverGroupScale: 436,
+  hoverRadius: 437,
+  hoverGroupRadius: 438,
+  scaleMode: 439,
+  nonScalingStrokes: 440,
+  screenText: 441,
+  textDecoration: 442,
+  alignContent: 443,
+  justifyItems: 444,
+  justifySelf: 445,
+  gridAutoFlow: 446,
+  gridRows: 447,
+  autoFitRows: 448,
+  autoFillRows: 449,
+  equalRows: 450,
+  stickyRight: 451,
+  pixelSnapOffset: 452,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */
@@ -587,7 +619,7 @@ export const calls = {
 } as const
 
 /** Props sent as live values. */
-export const liveProps: ReadonlySet<number> = new Set([149, 36, 66, 67, 150, 151])
+export const liveProps: ReadonlySet<number> = new Set([149, 36, 66, 67, 150, 151, 428, 430])
 
 /** Bits of a dispatch answer. */
 export const answer = {
