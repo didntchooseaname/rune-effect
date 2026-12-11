@@ -756,6 +756,23 @@ export interface WindowOptions {
   readonly noFocusRescue?: boolean | undefined
   /** The cursor over disabled controls. */
   readonly disabledCursor?: CursorName | null | undefined
+  /**
+   * The whole window's opacity, 0 to 1, moving on `spring` (macOS, Windows). At 0 clicks pass
+   * through it. Linux, phones and the web ignore it.
+   */
+  readonly opacity?: number | undefined
+  /**
+   * Moves and sizes the content, in desktop points, on `spring`; the move ends with a
+   * `framelanded` window event. macOS animates it; Windows and Linux land it at once, and on
+   * Wayland the compositor keeps the position.
+   */
+  readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
+  /**
+   * What `opacity` and `frame` changes move on: `"<seconds>"` or `"<seconds>:<bounce>"` (bounce
+   * from -1 to 1), or `"instant"`. Rune's default spring without it; Reduce Motion lands them at
+   * once.
+   */
+  readonly spring?: string | undefined
 }
 
 export interface WindowStyle extends Style {
@@ -1276,6 +1293,18 @@ export type WindowEventPayload =
     | { readonly type: "close" }
     /** The main window went off screen (minimised, hidden, covered whole) or came back. */
     | { readonly type: "visibility"; readonly visible: boolean }
+    /**
+     * A `frame` the app asked for landed, where the system put it; `superseded` when a newer
+     * one took its place first.
+     */
+    | {
+      readonly type: "framelanded"
+      readonly x: number
+      readonly y: number
+      readonly width: number
+      readonly height: number
+      readonly superseded: boolean
+    }
   )
 
 /** Where a window is: its top-left and content size in points, on a display of `scale`. */

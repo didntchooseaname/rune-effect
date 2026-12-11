@@ -60,7 +60,11 @@ export const send = <B = Component.Noop, C = Component.Noop>(
 export const remove = <B = Component.Noop, C = Component.Noop>(ids: ReadonlyArray<string>, handlers?: Handlers<void, B, C>) =>
   Remove.make({ ids }).pipe(Command.match(handle(handlers)))
 
-/** Whether notifications may show; with `request`, asks the person first (macOS). */
+/**
+ * Whether notifications may show; with `request`, asks the person first (macOS, iOS, and
+ * Android 13 and later, whose answer comes once the app's activity forwards
+ * `onRequestPermissionsResult` to Rune).
+ */
 export const permission = <B, C>(options: { readonly request?: boolean | undefined } & Handlers<Permission, B, C>) =>
   RequestPermission.make({ request: options.request ?? false }).pipe(Command.match(handle<Permission, B, C>(options)))
 
