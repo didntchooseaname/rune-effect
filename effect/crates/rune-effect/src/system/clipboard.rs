@@ -1,10 +1,11 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use rune::{ClipboardContent, ClipboardImage, ClipboardOffer, DragItem, DragOutcome, El, Tx};
+use rune::{ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, DragItem, DragOutcome, El, Tx};
 use rune_effect_js::Data;
 
-use super::{Failure, number, strings, text};
+use super::{Failure, Inbox, number, strings, text};
 use crate::protocol::{Event, Prop};
 use crate::tree::{Node, NodeId};
 use crate::{EffectUi, HostState};
@@ -71,6 +72,24 @@ pub(crate) fn data(c: &ClipboardContent) -> Data {
     fields.push(("files", Data::List(c.files().iter().map(|p| Data::str(&p.to_string_lossy())).collect())));
     fields.push(("types", Data::List(c.offered_types().iter().map(|t| Data::str(t)).collect())));
     Data::map(fields)
+}
+
+/// `{ revision }`: the OS clipboard's change counter where the system keeps one (Windows,
+/// macOS, iOS, Android, and Linux while a watch runs), `null` elsewhere. Reading it never reads the
+/// clipboard.
+pub(crate) fn revision() -> Data {
+    Data::map([("revision", rune::clipboard::revision().map_or(Data::Nil, |r| Data::Num(r as f64)))])
+}
+
+/// Sends each change of the OS clipboard to the app's `clipboardchange` listeners while the
+/// subscription lives. The platform watcher runs only while one is held.
+pub(crate) fn watch(inbox: &Arc<Inbox>) -> ClipboardSubscription {
+    let inbox: Weak<Inbox> = Arc::downgrade(inbox);
+    rune::clipboard::on_changed(move || {
+        if let Some(inbox) = inbox.upgrade() {
+            inbox.event("clipboardchange", revision());
+        }
+    })
 }
 
 fn outcome(o: DragOutcome) -> &'static str {

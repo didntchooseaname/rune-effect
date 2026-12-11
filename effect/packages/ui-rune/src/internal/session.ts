@@ -39,7 +39,15 @@ export class Fanout {
 }
 
 /** Events that carry a state, so a listener that starts late hears the current one. */
-const stateEvents: ReadonlySet<string> = new Set(["resize", "appearance", "reducedmotion", "keyboard", "system", "displays"])
+const stateEvents: ReadonlySet<string> = new Set([
+  "resize",
+  "appearance",
+  "reducedmotion",
+  "keyboard",
+  "system",
+  "displays",
+  "edrheadroom"
+])
 
 /**
  * What every root mounted on one transport shares: node ids, the nodes events reach, and the

@@ -1,6 +1,8 @@
 use std::cell::{Cell, RefCell};
 
-use rune::{Cx, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
+use rune::{
+    Cx, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, EdrHeadroom,
+};
 use rune_effect_js::Data;
 
 /// The system settings a view reads, as the app's `system` event carries them.
@@ -113,5 +115,45 @@ impl Seen {
 
     pub(crate) fn info(&self) -> Data {
         self.last.borrow().as_ref().map_or(Data::Nil, Snapshot::data)
+    }
+}
+
+/// The display's extended dynamic range headroom, read only while the app listens: reading it
+/// has Rune watch the display and redraw as the headroom moves.
+#[derive(Default)]
+pub(crate) struct Edr {
+    on: Cell<bool>,
+    last: Cell<Option<EdrHeadroom>>,
+    changed: Cell<bool>,
+}
+
+impl Edr {
+    pub(crate) fn listen(&self, on: bool) {
+        self.on.set(on);
+        self.last.set(None);
+    }
+
+    /// Reads the headroom while the app listens; true when it changed.
+    pub(crate) fn observe<S>(&self, cx: &Cx<S>) -> bool {
+        if !self.on.get() {
+            return false;
+        }
+        let now = cx.edr_headroom();
+        if self.last.replace(Some(now)) == Some(now) {
+            return false;
+        }
+        self.changed.set(true);
+        true
+    }
+
+    /// `{ current, potential, reference }`, once per change: multiples of SDR white the display
+    /// shows now, can reach, and holds in a reference mode.
+    pub(crate) fn take_change(&self) -> Option<Data> {
+        let edr = self.last.get().filter(|_| self.changed.replace(false))?;
+        Some(Data::map([
+            ("current", Data::Num(edr.current.into())),
+            ("potential", Data::Num(edr.potential.into())),
+            ("reference", edr.reference.map_or(Data::Nil, |r| Data::Num(r.into()))),
+        ]))
     }
 }

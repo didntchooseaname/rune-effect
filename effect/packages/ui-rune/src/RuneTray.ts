@@ -29,13 +29,19 @@ export interface TrayItem<Msg> {
    * a desktop may have no tray, or its tray may restart).
    */
   readonly onHostChanged?: ((shown: boolean) => Msg | undefined) | undefined
+  /**
+   * Files dropped on the item, as paths (macOS). With it the item takes file drags; without it
+   * a drag passes it by.
+   */
+  readonly onFilesDropped?: ((files: ReadonlyArray<string>) => Msg | undefined) | undefined
 }
 
 interface TrayPayload {
   readonly tray: string
-  readonly type: "activate" | "menu" | "menuopened" | "host"
+  readonly type: "activate" | "menu" | "menuopened" | "host" | "files"
   readonly item?: string
   readonly shown?: boolean
+  readonly files?: ReadonlyArray<string>
 }
 
 export class HostShown extends Command.Service<HostShown>()("RuneTray.hostShown", {
@@ -66,6 +72,8 @@ const message = <Msg>(spec: TrayItem<Msg>, p: TrayPayload): Msg | undefined => {
       return spec.onMenuOpened
     case "host":
       return spec.onHostChanged?.(p.shown === true)
+    case "files":
+      return spec.onFilesDropped?.(p.files ?? [])
     default:
       return spec.onActivate
   }
@@ -83,7 +91,8 @@ export const item = <Msg>(spec: TrayItem<Msg>): Subscription.Subscription<Msg> =
     icon: spec.icon,
     menu: describe(spec.menu ?? []),
     ...(spec.accessibilityLabel === undefined ? {} : { accessibilityLabel: spec.accessibilityLabel }),
-    ...(spec.menuOnPrimaryClick === undefined ? {} : { menuOnPrimaryClick: spec.menuOnPrimaryClick })
+    ...(spec.menuOnPrimaryClick === undefined ? {} : { menuOnPrimaryClick: spec.menuOnPrimaryClick }),
+    ...(spec.onFilesDropped === undefined ? {} : { acceptFileDrops: true })
   }
   return listen<TrayPayload, Msg>(
     "@effect/ui-rune/tray",

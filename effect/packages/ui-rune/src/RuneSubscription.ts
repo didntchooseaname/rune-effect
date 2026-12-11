@@ -24,6 +24,16 @@ export interface KeyboardPayload {
   readonly inset: number
   readonly width: number
   readonly height: number
+  /** The part of the window the keyboard leaves visible, in window points. */
+  readonly visible?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | undefined
+  /**
+   * The window's size before a keyboard shrank it. Mobile browsers that resize the page for the
+   * keyboard report it here; elsewhere it is the window's size.
+   */
+  readonly unoccludedWidth?: number | undefined
+  readonly unoccludedHeight?: number | undefined
+  /** Whether the keyboard shrinks the window instead of covering it (`inset` is then 0). */
+  readonly resizesViewport?: boolean | undefined
 }
 
 export interface WindowEvents {
