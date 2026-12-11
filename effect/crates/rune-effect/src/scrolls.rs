@@ -23,6 +23,8 @@ pub(crate) struct Scrolls {
     last: HashMap<NodeId, Snapshot>,
     /// `atbottom` and `farfrombottom` reports, the newest per viewport and event.
     edges: Vec<(NodeId, Event, bool)>,
+    /// `scrollsnap` reports: the id of the child each viewport settled on, the newest per viewport.
+    snaps: Vec<(NodeId, Option<String>)>,
     waker: Option<Waker>,
 }
 
@@ -72,6 +74,20 @@ impl Scrolls {
         self.last.remove(&id);
         self.pending.retain(|(n, _)| *n != id);
         self.edges.retain(|(n, _, _)| *n != id);
+        self.snaps.retain(|(n, _)| *n != id);
+    }
+
+    /// Viewport `id` settled on the child keyed `key`, or off every snap point.
+    pub(crate) fn snap(&mut self, id: NodeId, key: Option<&str>) {
+        // A child without an `id` has a generated key the app never saw.
+        let key = key.filter(|k| !generated(k)).map(str::to_owned);
+        match self.snaps.iter_mut().find(|(n, _)| *n == id) {
+            Some(slot) => slot.1 = key,
+            None => self.snaps.push((id, key)),
+        }
+        if let Some(w) = &self.waker {
+            w();
+        }
     }
 
     /// Viewport `id` reached or left its bottom (`atbottom`), or stood far from it or came back
@@ -88,14 +104,21 @@ impl Scrolls {
 
     pub(crate) fn take_edges(&mut self) -> Vec<(NodeId, Event, Data)> {
         let edges = std::mem::take(&mut self.edges);
+        let snaps = std::mem::take(&mut self.snaps);
         edges
             .into_iter()
             .map(|(id, event, on)| {
                 let key = if event == Event::AtBottom { "atBottom" } else { "far" };
                 (id, event, Data::map([(key, Data::Bool(on))]))
             })
+            .chain(snaps.into_iter().map(|(id, key)| (id, Event::ScrollSnap, Data::map([("id", key.map_or(Data::Nil, |k| Data::str(&k)))]))))
             .collect()
     }
+}
+
+/// A key `render::key_of` made up: `ru` and a node id.
+fn generated(key: &str) -> bool {
+    key.strip_prefix("ru").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn payload([x, y, max_x, max_y, w, h]: Snapshot) -> Data {

@@ -472,6 +472,25 @@ export const props = {
   returnInsertsNewline: 418,
   caretStyle: 419,
   lineLayouts: 420,
+  longPressDelay: 421,
+  longPressDrag: 422,
+  clickSlop: 423,
+  keyContext: 424,
+  keyActions: 425,
+  exitDelay: 426,
+  transitionOpacityMotion: 427,
+  childExitOpacityMotion: 428,
+  scrollSnap: 429,
+  scrollSnapAlign: 430,
+  scrollSnapStop: 431,
+  scrollPadding: 432,
+  scrollSnapMargin: 433,
+  stickBottomStopAt: 434,
+  freezeWhileSelected: 435,
+  noWrapRanges: 436,
+  overlayTarget: 437,
+  portal: 438,
+  escapeBand: 439,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */
@@ -520,6 +539,13 @@ export const events = {
   wheel: 41,
   keyup: 42,
   inputpress: 43,
+  longpress: 44,
+  pressing: 45,
+  touch: 46,
+  animcomplete: 47,
+  scrollsnap: 48,
+  magnify: 49,
+  rotate: 50,
 } as const
 
 /** Host services by id, for `call`. */
@@ -584,6 +610,8 @@ export const calls = {
   searchReplace: 57,
   diagnostics: 58,
   trayHost: 59,
+  keymap: 60,
+  keymapDispatch: 61,
 } as const
 
 /** Props sent as live values. */

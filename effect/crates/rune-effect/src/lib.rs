@@ -9,6 +9,7 @@ mod keys;
 mod lives;
 pub mod motion;
 mod placement;
+mod pointer;
 pub mod protocol;
 #[cfg(not(target_arch = "wasm32"))]
 mod quickjs;

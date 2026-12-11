@@ -1,7 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use rune::{ClipboardContent, ClipboardImage, ClipboardOffer, DragItem, DragOutcome, El, Tx};
+use rune::{ClipboardContent, ClipboardImage, ClipboardOffer, DragItem, DragOutcome, El, PromisedFile, Tx};
 use rune_effect_js::Data;
 
 use super::{Failure, number, strings, text};
@@ -84,14 +85,57 @@ fn outcome(o: DragOutcome) -> &'static str {
     }
 }
 
+/// A `dragFiles` entry: a path, or `{ name, bytes, mime }`, a file written where it is dropped.
+pub(crate) fn is_drag_file(v: &Data) -> bool {
+    match v {
+        Data::Str(_) => true,
+        Data::Map(_) => {
+            matches!(v.get("name"), Some(Data::Str(n)) if !n.is_empty())
+                && matches!(v.get("bytes"), Some(Data::Bytes(_)))
+                && matches!(v.get("mime"), None | Some(Data::Nil | Data::Str(_)))
+        }
+        _ => false,
+    }
+}
+
+enum DragFile {
+    Path(PathBuf),
+    Made { name: String, bytes: Arc<[u8]>, mime: Option<String> },
+}
+
+fn drag_file(v: &Data) -> Option<DragFile> {
+    match (v, v.get("name"), v.get("bytes")) {
+        (Data::Str(p), _, _) => Some(DragFile::Path(PathBuf::from(&**p))),
+        (_, Some(Data::Str(name)), Some(Data::Bytes(bytes))) => {
+            let mime = v.get("mime").and_then(Data::as_str).map(str::to_owned);
+            Some(DragFile::Made { name: name.to_string(), bytes: bytes.clone(), mime })
+        }
+        _ => None,
+    }
+}
+
+fn drag_item(files: &[DragFile]) -> DragItem {
+    files.iter().fold(DragItem::new(), |item, f| match f {
+        DragFile::Path(p) => item.file(p.clone()),
+        DragFile::Made { name, bytes, mime } => {
+            let bytes = bytes.clone();
+            let file = PromisedFile::bytes(name, move || Ok(bytes.to_vec()));
+            item.promised_file(match mime {
+                Some(m) => file.mime(m.clone()),
+                None => file,
+            })
+        }
+    })
+}
+
 /// An element with `dragFiles` drags those files out to other apps.
 pub(crate) fn drag_out<S: HostState>(mut e: El, id: NodeId, n: &Node) -> El {
-    let Some(Data::List(paths)) = n.prop(Prop::DragFiles) else { return e };
-    let paths: Vec<PathBuf> = paths.iter().filter_map(|p| p.as_str().map(PathBuf::from)).collect();
-    if paths.is_empty() {
+    let Some(Data::List(files)) = n.prop(Prop::DragFiles) else { return e };
+    let files: Vec<DragFile> = files.iter().filter_map(drag_file).collect();
+    if files.is_empty() {
         return e;
     }
-    e = e.drag_out(move |_: &S| Some(paths.iter().cloned().fold(DragItem::new(), DragItem::file)));
+    e = e.drag_out(move |_: &S| Some(drag_item(&files)));
     if n.events & Event::DragOut.bit() != 0 {
         e = e.on_drag_end(move |s: &mut S, o: DragOutcome, tx: &mut Tx| {
             let ui: &mut EffectUi = s.effect_ui_mut();

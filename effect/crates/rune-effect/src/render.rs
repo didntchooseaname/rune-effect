@@ -104,7 +104,12 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     } else if !leaf && !content::is_content(tag) {
         for &child in &n.children {
             if !tree.is_layered(child) && !tree.is_window(child) {
-                e = e.child(node::<S>(tree, ui, child, env, state));
+                let built = node::<S>(tree, ui, child, env, state);
+                // A `portal` child draws in the overlay target it names, owned by this element.
+                e = match tree.get(child).and_then(|c| c.prop(Prop::Portal)?.as_str()) {
+                    Some(target) => e.portal(target.to_owned(), built),
+                    None => e.child(built),
+                };
             }
         }
     }
@@ -114,6 +119,7 @@ fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &E
     e = handlers::<S>(e, id, n, events, tag);
     e = observers::<S>(e, ui, id, n, tag);
     e = crate::watch::attach::<S>(e, id, n, events, tag);
+    e = crate::pointer::attach::<S>(e, ui, id, n, events);
     e = crate::system::clipboard::drag_out::<S>(e, id, n);
     let key = key_of(n, id);
     // Reading the placement makes the memo rebuild when a flip changes it.
@@ -265,16 +271,7 @@ fn observers<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, n: &Node, tag: 
     }
     if has(Event::PointerMove) {
         e = e.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut Tx| {
-            let payload = Data::map([
-                ("x", num(p.x)),
-                ("y", num(p.y)),
-                ("width", num(p.w)),
-                ("height", num(p.h)),
-                ("windowX", num(p.window_x)),
-                ("windowY", num(p.window_y)),
-                ("pressing", Data::Bool(p.pressing)),
-            ]);
-            dispatch(s, id, Event::PointerMove, payload, tx);
+            dispatch(s, id, Event::PointerMove, crate::pointer::pointer_payload(&p), tx);
         });
     }
     if has(Event::Select) && !content::is_content(tag) {

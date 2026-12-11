@@ -140,16 +140,41 @@ pub(crate) fn anim(v: &Data) -> Result<Anim, String> {
     let kind = parts.next().unwrap_or_default();
     let mut args: Vec<&str> = parts.collect();
     let (mut proportional, mut reduced) = (false, false);
+    let (mut rest, mut token) = (None, None);
     while let Some(&flag) = args.last() {
         match flag {
             "proportional" => proportional = true,
             "reduced" => reduced = true,
+            f if f.starts_with("rest=") => rest = Some(flag_num(s, f)?),
+            f if f.starts_with("done=") => token = Some(completion_token(s, f)?),
             _ => break,
         }
         args.pop();
     }
-    let a = curve(s, kind, &args, proportional)?;
+    let mut a = curve(s, kind, &args, proportional)?;
+    if let Some(pos) = rest {
+        a = a.rest_within(pos);
+    }
+    if let Some(token) = token {
+        a = a.completion(token);
+    }
     Ok(if reduced { a.preserve_reduced_easing() } else { a })
+}
+
+/// `rest=<points>`: how near its target a spring settles.
+fn flag_num(s: &str, f: &str) -> Result<f32, String> {
+    match f.split_once('=').and_then(|(_, n)| n.parse::<f32>().ok()) {
+        Some(n) if n.is_finite() && n > 0.0 => Ok(n),
+        _ => Err(format!("{s:?}: {f:?} must be a positive number")),
+    }
+}
+
+/// `done=<token>`: the token `animcomplete` reports when the curve lands or is cut short.
+fn completion_token(s: &str, f: &str) -> Result<u64, String> {
+    match f.split_once('=').and_then(|(_, n)| n.parse::<u64>().ok()) {
+        Some(n) if n > 0 && n < (1 << 53) => Ok(n),
+        _ => Err(format!("{s:?}: {f:?} must be a whole number from 1")),
+    }
 }
 
 fn tween(secs: f32, easing: Easing, proportional: bool) -> Result<Anim, String> {

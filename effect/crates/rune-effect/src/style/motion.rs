@@ -71,7 +71,8 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             None => bad(prop, v, "a transition such as \"fade slide-up:12\""),
         },
         Prop::HoverTransition | Prop::PressTransition => pair(v).map(|_| ()),
-        Prop::ChildExitMotion => values::anim(v).map(|_| ()),
+        Prop::ChildExitMotion | Prop::ChildExitOpacityMotion => values::anim(v).map(|_| ()),
+        Prop::TransitionOpacityMotion => pair(v).map(|_| ()),
         Prop::Slant => match v.as_f32() {
             Some(n) if n.is_finite() && n.abs() < 90.0 => Ok(()),
             _ => bad(prop, v, "degrees between -90 and 90"),
@@ -99,7 +100,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Some(_) => Ok(()),
             None => bad(prop, v, "[x, y]"),
         },
-        Prop::EnterDelay | Prop::TimeScale | Prop::LoopTimes => match v.as_f32() {
+        Prop::EnterDelay | Prop::ExitDelay | Prop::TimeScale | Prop::LoopTimes => match v.as_f32() {
             Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
             _ => bad(prop, v, "a non-negative number"),
         },
@@ -162,6 +163,9 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
             None => e,
         },
         Prop::ChildExitMotion => opt(e, values::anim(v).ok(), |e, a| e.child_exit_motion(kept(a, reduced))),
+        // Rune shortens fades under reduced motion itself.
+        Prop::ChildExitOpacityMotion => opt(e, values::anim(v).ok(), |e, a| e.child_exit_opacity_motion(a)),
+        Prop::TransitionOpacityMotion => opt(e, pair(v).ok(), |e, (a, b)| e.transition_opacity_motion(a, b)),
         Prop::Slant => opt(e, num, |e, n| e.slant(n.to_radians())),
         Prop::Raise if flag => e.raise(),
         Prop::Scale => opt(e, num, |e, n| e.scale(n)),
@@ -181,6 +185,7 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::WidthLeads if flag && !reduced => e.width_leads(),
         Prop::Lead if !reduced => opt(e, lead(v), |e, (a, b)| e.lead(a, b)),
         Prop::EnterDelay => opt(e, num, |e, n| e.enter_delay(n)),
+        Prop::ExitDelay => opt(e, num, |e, n| e.exit_delay(n)),
         Prop::Instant if flag => e.instant_changes(),
         Prop::TimeScale => opt(e, num, |e, n| e.time_scale(n)),
         Prop::Motion => match v {

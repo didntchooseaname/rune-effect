@@ -253,7 +253,10 @@ const ActSchema = Schema.Union([
   Schema.TaggedStruct("scrollCenterUnlessVisible", {
     within: Schema.optional(Schema.String),
     smooth: Schema.optional(Schema.Boolean)
-  })
+  }),
+  Schema.TaggedStruct("forwardWheel", {}),
+  Schema.TaggedStruct("releaseWheel", {}),
+  Schema.TaggedStruct("scrollToAnchor", { key: Schema.String, offset: Schema.Number })
 ])
 
 export const Act: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly act: Rune.Act }, Found> = Command.make(
@@ -264,9 +267,10 @@ export const Act: Command.Factory<{ readonly ref: Renderer.Ref<any>; readonly ac
 
 /**
  * Asks the element `ref` names to scroll (`scrollCenter`, `scrollCenterUnlessVisible`,
- * `scrollToBottom`, `scrollPage`, `stopScroll`, `keepOnScreen`, `releaseStickBottom`), take focus
- * (`focus` with its ring, `focusWhenShown`) or select its text (`selectAll`, `selectText`,
- * `clearSelection`).
+ * `scrollToBottom`, `scrollPage`, `stopScroll`, `keepOnScreen`, `releaseStickBottom`,
+ * `scrollToAnchor`), take focus (`focus` with its ring, `focusWhenShown`), select its text
+ * (`selectAll`, `selectText`, `clearSelection`) or, from a `wheel` handler, take the wheel
+ * gesture (`forwardWheel`) or let it go (`releaseWheel`).
  */
 export const act = <Msg>(ref: Renderer.Ref<any>, act: Rune.Act, f: (result: Found) => Msg) =>
   Command.map(Act.make({ ref, act }), f)

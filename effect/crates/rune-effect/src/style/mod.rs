@@ -8,12 +8,14 @@ use crate::protocol::Prop;
 mod a11y;
 mod effects;
 mod focus;
+pub(crate) mod gestures;
 mod input;
 mod interaction;
 mod layout;
 mod motion;
 mod paint;
 mod sequence;
+pub(crate) mod snap;
 mod text;
 pub(crate) mod values;
 
@@ -125,7 +127,9 @@ pub fn check(prop: Prop, v: &Data) -> Result<(), String> {
         .or_else(|| a11y::check(prop, v))
         .or_else(|| focus::check(prop, v))
         .or_else(|| motion::check(prop, v))
-        .or_else(|| sequence::check(prop, v));
+        .or_else(|| sequence::check(prop, v))
+        .or_else(|| gestures::check(prop, v))
+        .or_else(|| snap::check(prop, v));
     checked.unwrap_or_else(|| match v {
         Data::Num(n) if n.is_finite() => Ok(()),
         _ => bad(prop, v, "a finite number"),
@@ -167,8 +171,8 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "an object"),
         },
         Prop::DragFiles => match v {
-            Data::List(l) if l.iter().all(|x| matches!(x, Data::Str(_))) => Ok(()),
-            _ => bad(prop, v, "a list of file paths"),
+            Data::List(l) if l.iter().all(crate::system::clipboard::is_drag_file) => Ok(()),
+            _ => bad(prop, v, "a list of file paths or { name, bytes, mime }"),
         },
         Prop::Paths => crate::shapes::check_paths(v),
         Prop::ViewBox => match values::nums::<2>(v).or_else(|| v.as_f32().map(|n| [n, n])) {
@@ -229,6 +233,8 @@ fn apply_one(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> El {
         |e| focus::apply(e, cx, prop, v),
         |e| motion::apply(e, &mut p.motion, cx, prop, v),
         |e| sequence::apply(e, prop, v),
+        |e| gestures::apply(e, cx, prop, v),
+        |e| snap::apply(e, cx, prop, v),
     )
 }
 

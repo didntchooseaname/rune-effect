@@ -98,6 +98,8 @@ fn wheel_payload(w: &WheelEvent) -> Data {
         ("alt", Data::Bool(w.mods.alt)),
         ("meta", Data::Bool(w.mods.logo)),
         ("mod", Data::Bool(w.mods.cmd)),
+        ("cancelled", Data::Bool(w.cancelled)),
+        ("time", w.time.filter(|t| t.is_finite()).map_or(Data::Nil, Data::Num)),
     ])
 }
 

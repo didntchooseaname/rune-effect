@@ -70,7 +70,9 @@ export type Transition = string
  * How a change animates: `"instant"`, seconds of a CSS `ease` tween, `"<easing>:<secs>"`
  * (`linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`) or `"spring:<secs>[:<bounce>]"`.
  * A tween ending in `:proportional` takes its time in proportion to how far it moves; one ending
- * in `:reduced` keeps its easing under reduced motion instead of landing at once.
+ * in `:reduced` keeps its easing under reduced motion instead of landing at once. `:rest=<points>`
+ * lets a spring settle that near its target, and `:done=<token>` has the element's
+ * `animcomplete` report the token when the curve lands or is cut short.
  */
 export type Curve = number | "instant" | `${"linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "spring"}:${string}`
 
@@ -460,10 +462,20 @@ export interface Style {
   readonly keyboardFocusOnly?: boolean | undefined
   /** A press focuses it; on a focus group, moving focus selects. */
   readonly focusFollows?: boolean | undefined
-  /** The ring keyboard focus draws, or `false` for none. */
-  readonly focusRing?: false | Ring | undefined
-  /** A ring while focus is anywhere inside; `visible` only for keyboard focus, `flat` drops shadows and hover. */
-  readonly focusWithinRing?: (Ring & { readonly visible?: boolean | undefined; readonly flat?: boolean | undefined }) | undefined
+  /** The ring keyboard focus draws, or `false` for none; `always` draws it on pointer focus too. */
+  readonly focusRing?: false | (Ring & { readonly always?: boolean | undefined }) | undefined
+  /**
+   * A ring while focus is anywhere inside; `visible` only for keyboard focus, `flat` drops
+   * shadows and hover, `except` names elements whose focus draws none.
+   */
+  readonly focusWithinRing?:
+    | (Ring & {
+      readonly visible?: boolean | undefined
+      readonly flat?: boolean | undefined
+      readonly always?: boolean | undefined
+      readonly except?: string | ReadonlyArray<string> | undefined
+    })
+    | undefined
   readonly focusFill?: Color | undefined
   readonly focusBorder?: Color | undefined
   /** A menu or list row's highlight, shared by keyboard focus and the pointer. */
@@ -531,8 +543,11 @@ export interface Style {
    * milliseconds of a caret that fades instead of blinking.
    */
   readonly caretStyle?: CaretStyle | undefined
-  /** Files a drag starting on this element carries out to other apps (`dragout` tells how it ended). */
-  readonly dragFiles?: ReadonlyArray<string> | undefined
+  /**
+   * Files a drag starting on this element carries out to other apps (`dragout` tells how it
+   * ended): paths, or files made where they are dropped.
+   */
+  readonly dragFiles?: ReadonlyArray<string | DragFile> | undefined
   /**
    * Keyframes of its opacity, scale, translate and rotation on the render clock. A finished one
    * replays under a new `id`; it replaces a `loop`.
@@ -632,6 +647,60 @@ export interface Style {
   readonly a11yOmitBounds?: boolean | undefined
   /** `drop` also hears text dragged onto it, as `{ paths: [], text }`. */
   readonly dropText?: boolean | undefined
+  /** Seconds a press is held before `longpress` (0 or left out: the system's, half a second). */
+  readonly longPressDelay?: number | undefined
+  /** `longpress` goes on as a drag once held: `down`, `move` and `up` phases with `drag`'s fields. */
+  readonly longPressDrag?: boolean | undefined
+  /** Points the pointer moves before a press turns into a drag or a selection. */
+  readonly clickSlop?: number | undefined
+  /**
+   * What a keymap binding's `when` (`RuneKeymap`) reads while focus is inside: a tag, tags, or
+   * `{ key: value }`, where `true` sets a tag and `false` unsets one set around it.
+   */
+  readonly keyContext?: string | ReadonlyArray<string> | { readonly [key: string]: string | boolean } | undefined
+  /** The keymap actions it takes while focus is inside: `action` hears them, with `keymap: true`. */
+  readonly keyActions?: ReadonlyArray<string> | undefined
+  /** Seconds before its exit starts. */
+  readonly exitDelay?: number | undefined
+  /** The curves its opacity comes in and leaves on: one, or `[enter, exit]`. */
+  readonly transitionOpacityMotion?: Curve | readonly [Curve, Curve] | undefined
+  /** The curve the opacity of children leaving fades on. */
+  readonly childExitOpacityMotion?: Curve | undefined
+  /** On a scroll view, as CSS `scroll-snap-type`: `"none"`, or an axis and `mandatory` or `proximity` (the default). */
+  readonly scrollSnap?: ScrollSnap | undefined
+  /** Where a child of a snapping view comes to rest in it: one alignment, or `[x, y]`. */
+  readonly scrollSnapAlign?: SnapAlign | readonly [SnapAlign, SnapAlign] | undefined
+  /** `"always"`: a fling or a page scroll stops at this child rather than pass over it. */
+  readonly scrollSnapStop?: "normal" | "always" | undefined
+  /** Room a snapping view keeps at its edges: points, or `[top, right, bottom, left]`. */
+  readonly scrollPadding?: number | readonly [number, number, number, number] | undefined
+  /** Grows a snap child's area (shrinks it when negative): points, or `[top, right, bottom, left]`. */
+  readonly scrollSnapMargin?: number | readonly [number, number, number, number] | undefined
+  /**
+   * On a `stickBottom` view: stops following its end before the element with this id scrolls
+   * past the top, leaving it `offset` points below it.
+   */
+  readonly stickBottomStopAt?: string | { readonly id: string; readonly offset?: number | undefined } | undefined
+  /** Selected text inside keeps what it showed until the selection ends, however its value changes. */
+  readonly freezeWhileSelected?: boolean | undefined
+  /** Children whose `portal` names it draw here, out of the clipping around where they are. */
+  readonly overlayTarget?: string | undefined
+  /** Draws in the `overlayTarget` it names, still its parent's for focus, Escape and lifetime. */
+  readonly portal?: string | undefined
+  /** Its place in the order Escape dismisses in: a band, or a rank (higher goes first). */
+  readonly escapeBand?: "default" | "modal" | "popover" | "tooltip" | number | undefined
+}
+
+/** `scroll-snap-type`: `"none"`, or an axis with `mandatory` or `proximity`. */
+export type ScrollSnap = "none" | "x" | "y" | "both" | `${"x" | "y" | "both"} ${"mandatory" | "proximity"}`
+
+export type SnapAlign = "none" | "start" | "center" | "end"
+
+/** A file a drag carries out, written where it is dropped: its name, contents and MIME type. */
+export interface DragFile {
+  readonly name: string
+  readonly bytes: Uint8Array
+  readonly mime?: string | undefined
 }
 
 /**
@@ -991,6 +1060,8 @@ export interface InputStyle extends TextStyle {
   readonly lineHomeEnd?: boolean | undefined
   /** Scrolls the views around it to show the caret when it takes focus. */
   readonly revealCaretOnFocus?: boolean | undefined
+  /** `[start, end]` ranges (UTF-16 code units) its lines never break inside. */
+  readonly noWrapRanges?: ReadonlyArray<readonly [number, number]> | undefined
   /** Lets layout that depends on it move when its text changes. */
   readonly animateEditLayout?: boolean | undefined
   /** Selects all its text when it takes focus from the keyboard or the app; a click places the caret. */
@@ -1174,6 +1245,104 @@ export interface DragPayload {
   readonly alt?: boolean | undefined
   readonly meta?: boolean | undefined
   readonly mod?: boolean | undefined
+  /** Seconds on the window's steady clock. */
+  readonly time?: number | undefined
+  /** On `up`: it ended without a drop (Escape, focus lost, the pointer taken away). */
+  readonly cancelled?: boolean | undefined
+  /** On `up`: Escape cancelled it. */
+  readonly escaped?: boolean | undefined
+  readonly pointerType?: PointerType | undefined
+  readonly pointerId?: number | undefined
+}
+
+/** The device behind a pointer event. */
+export type PointerType = "mouse" | "touch" | "pen"
+
+/**
+ * A pen's or a finger's readings, when the hardware reports them (never for a mouse): pressure
+ * 0 to 1, tilt and twist in degrees, the contact's size in points and the pen's buttons.
+ */
+export interface PointerTelemetry {
+  readonly pointerType: PointerType
+  readonly pointerId: number
+  readonly pressure?: number | undefined
+  readonly tiltX?: number | undefined
+  readonly tiltY?: number | undefined
+  readonly twist?: number | undefined
+  readonly contactWidth?: number | undefined
+  readonly contactHeight?: number | undefined
+  readonly tangentialPressure?: number | undefined
+  readonly eraser?: boolean | undefined
+  readonly barrel?: boolean | undefined
+}
+
+/**
+ * A press held still (`press`), then with `longPressDrag` the drag that follows it (`down`,
+ * `move` and `up`, with `drag`'s fields).
+ */
+export type LongPressPayload =
+  | (PointerMovePayload & PointerTelemetry & { readonly phase: "press" })
+  | (DragPayload & PointerTelemetry)
+
+/** It is pressed, or no longer is. */
+export interface PressingPayload {
+  readonly pressing: boolean
+}
+
+/**
+ * One finger on it: points from its top-left (`x`, `y`, where it started) and in the window,
+ * `time` in seconds. Preventing the default of a `started` touch claims the finger until it ends.
+ */
+export interface TouchPayload extends PointerTelemetry {
+  readonly phase: "started" | "moved" | "ended" | "cancelled"
+  readonly touchId: number
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+  readonly startX: number
+  readonly startY: number
+  readonly windowX: number
+  readonly windowY: number
+  readonly time: number
+}
+
+/** A curve with `:done=<token>` landed (`finished`) or was cut short. */
+export interface AnimCompletePayload {
+  readonly token: number
+  readonly finished: boolean
+}
+
+/** A snapping scroll view came to rest on the child with this id, or off every snap point. */
+export interface ScrollSnapPayload {
+  readonly id: string | null
+}
+
+/**
+ * A pinch over it: scale by `1 + delta`, around `x`, `y` from its top-left; `wheel` when it came
+ * from Ctrl and the wheel. `smart` is a two-finger double tap (macOS smart magnify), with only
+ * where it landed. Preventing its default takes it, a phased pinch until it ends.
+ */
+export type MagnifyPayload =
+  | {
+    readonly smart?: false | undefined
+    readonly delta: number
+    readonly x: number
+    readonly y: number
+    readonly phase: "began" | "moved" | "ended"
+    /** The system took the pinch away (with `ended`). */
+    readonly cancelled: boolean
+    readonly wheel: boolean
+  }
+  | { readonly smart: true; readonly x: number; readonly y: number }
+
+/** A two-finger rotation over it: degrees since the last, counterclockwise. Preventing its default takes it. */
+export interface RotatePayload {
+  readonly degrees: number
+  readonly x: number
+  readonly y: number
+  readonly phase: "began" | "moved" | "ended"
+  readonly cancelled: boolean
 }
 
 /** A secondary press (right-click, Menu key, Shift+F10) at a window point. */
@@ -1261,6 +1430,8 @@ export interface PointerMovePayload {
   readonly windowY: number
   /** A button is held. */
   readonly pressing: boolean
+  readonly pointerType?: PointerType | undefined
+  readonly pointerId?: number | undefined
 }
 
 /** What happened to a window: its `window` element hears it, and the main window's listeners. */
@@ -1317,9 +1488,10 @@ export interface PastePayload {
   readonly text: string
 }
 
-/** A custom accessibility action (`actions`) was asked for. */
+/** A custom accessibility action (`actions`) was asked for, or a keymap's (`keyActions`, with `keymap`). */
 export interface ActionPayload {
   readonly name: string
+  readonly keymap?: boolean | undefined
 }
 
 /** Half of it came on screen, or it left (as an `IntersectionObserver` at 0.5). */
@@ -1374,6 +1546,10 @@ export interface WheelPayload {
   readonly alt: boolean
   readonly meta: boolean
   readonly mod: boolean
+  /** The system took the gesture away (with `ended`). */
+  readonly cancelled?: boolean | undefined
+  /** Seconds on the window's steady clock. */
+  readonly time?: number | null | undefined
 }
 
 export interface Events {
@@ -1414,6 +1590,14 @@ export interface Events {
   readonly wheel: WheelPayload
   /** A key was let go while it has focus; preventing its default keeps it from what is around. */
   readonly keyup: KeyPayload
+  /** A press held still for `longPressDelay`; it presses nothing when let go. */
+  readonly longpress: LongPressPayload
+  readonly pressing: PressingPayload
+  readonly touch: TouchPayload
+  readonly animcomplete: AnimCompletePayload
+  readonly scrollsnap: ScrollSnapPayload
+  readonly magnify: MagnifyPayload
+  readonly rotate: RotatePayload
 }
 
 /**
@@ -1541,6 +1725,12 @@ export type Act =
    * window when left out), unless it already shows whole.
    */
   | { readonly _tag: "scrollCenterUnlessVisible"; readonly within?: string | undefined; readonly smooth?: boolean | undefined }
+  /** From a `wheel` handler: this scroll view takes the wheel gesture, momentum included. */
+  | { readonly _tag: "forwardWheel" }
+  /** From a `wheel` handler: lets go of the gesture, which goes to what is under the pointer. */
+  | { readonly _tag: "releaseWheel" }
+  /** Puts the row keyed `key` inside this list `offset` points below its top, as `RuneContent.readAnchor` reads it. */
+  | { readonly _tag: "scrollToAnchor"; readonly key: string; readonly offset: number }
 
 declare module "effect/ui/Command" {
   interface FrameworkServices {

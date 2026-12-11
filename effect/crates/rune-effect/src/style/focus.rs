@@ -6,18 +6,29 @@ use super::{Cx, Step, bad, flag, one_of, opt};
 use crate::protocol::Prop;
 
 /// A focus ring: `false` for none, or `{ width, offset, color, radius }`. On a `focusWithinRing`,
-/// `visible` draws it only for keyboard focus and `flat` drops the shadows and hover fill
-/// while it shows.
+/// `visible` draws it only for keyboard focus, `flat` drops the shadows and hover fill while it
+/// shows and `except` names elements whose focus draws no ring. `always` draws a ring on pointer
+/// focus too.
 fn is_ring(v: &Data) -> bool {
     match v {
         Data::Bool(false) => true,
         Data::Map(fields) => fields.iter().all(|(k, x)| match &**k {
             "width" | "offset" | "radius" => matches!(x, Data::Nil) || x.as_f32().is_some_and(|n| n.is_finite()),
             "color" => matches!(x, Data::Nil) || is_color(x),
-            "visible" | "flat" => matches!(x, Data::Nil | Data::Bool(_)),
+            "visible" | "flat" | "always" => matches!(x, Data::Nil | Data::Bool(_)),
+            "except" => matches!(x, Data::Nil | Data::Str(_)) || matches!(x, Data::List(l) if l.iter().all(|k| matches!(k, Data::Str(_)))),
             _ => false,
         }),
         _ => false,
+    }
+}
+
+/// The ids a `focusWithinRing`'s `except` names: one, or a list.
+fn except(v: &Data) -> Vec<&str> {
+    match field(v, "except") {
+        Some(Data::Str(s)) => vec![&**s],
+        Some(Data::List(l)) => l.iter().filter_map(Data::as_str).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -78,12 +89,15 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
             v => {
                 let (w, o, c, r) = ring(cx.env, v);
                 let e = e.focus_ring(w, o, c);
+                let e = if field(v, "always") == Some(&Data::Bool(true)) { e.focus_ring_always() } else { e };
                 opt(e, r, |e, r| e.focus_ring_radius(r))
             }
         },
         Prop::FocusWithinRing if matches!(v, Data::Map(_)) => {
             let (w, o, c, _) = ring(cx.env, v);
             let e = if field(v, "visible") == Some(&Data::Bool(true)) { e.focus_visible_within_ring(w, o, c) } else { e.focus_within_ring(w, o, c) };
+            let e = except(v).into_iter().fold(e, |e, k| e.focus_within_ring_except(k));
+            let e = if field(v, "always") == Some(&Data::Bool(true)) { e.focus_ring_always() } else { e };
             if field(v, "flat") == Some(&Data::Bool(true)) { e.focus_within_flat() } else { e }
         }
         Prop::FocusFill => opt(e, color(), |e, c| e.focus_fill(c)),
