@@ -15,6 +15,6 @@ export const listens = (
       high = (op[3] as number | undefined) ?? 0
     }
   }
-  const id = events[event]
-  return id < 53 ? Math.floor(mask / 2 ** id) % 2 === 1 : Math.floor(high / 2 ** (id - 53)) % 2 === 1
+  const bit = events[event]
+  return bit < 53 ? Math.floor(mask / 2 ** bit) % 2 === 1 : Math.floor(high / 2 ** (bit - 53)) % 2 === 1
 }
