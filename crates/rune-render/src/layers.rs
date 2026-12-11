@@ -1,0 +1,425 @@
+//! Bounded painter scopes. The ordinary path retains its instance buffer, batches and pass;
+//! only scopes requiring isolation acquire a target. Scope records are also compositor fences.
+use super::*;
+
+pub mod affine;
+pub mod bindings;
+pub mod descriptor;
+pub mod encode;
+pub mod mask;
+pub mod motion_blur;
+pub mod scroll_fade_blur;
+pub mod plan;
+pub mod policy;
+mod prepare;
+pub mod rest;
+pub mod scan;
+pub mod slab;
+pub mod tiles;
+pub use policy::*;
+use scan::PlanGuard;
+use bindings::PageBindings;
+use descriptor::DescriptorCommit;
+pub use tiles::{can_tile_cache_bounds, tiled_cache_resident};
+pub use plan::is_scissor_clip;
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub use plan::isolated_surfaces;
+pub use plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools, hide_unclosed};
+
+pub struct Layers {
+    pub plan: Vec<Layer>,
+    /// What each layer does this frame, and the moves the target pools take to get there.
+    pub planner: Planner,
+    pub targets: Vec<Option<Target>>,
+    pub retained: Vec<Target>,
+    pub tiled: tiles::TiledLayers,
+    /// Targets no layer drew into this frame (a menu closed, a layer's place in the plan moved),
+    /// kept for the next layer of their size: opening a menu or a popover again makes no texture.
+    pub spare: Vec<Target>,
+    pub stack: Vec<usize>,
+    pub pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, pub blend_pipelines: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
+    pub affine: Option<affine::AffinePipelines>, pub mask: Option<mask::MaskPipelines>,
+    pub motion_blur: Option<motion_blur::MotionBlurPipelines>,
+    pub scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
+    pub additive: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    pub blur: Option<layer_blur::Pipeline>,
+    pub element_shaders: Option<element_shader::Cache>,
+    pub sync_element_shaders: bool,
+    pub pending_shaders: Vec<element_shader::ElementShaderDraw>, pub pending_masks: Vec<mask::LayerMaskDraw>,
+    pub pending_motion_blurs: Vec<motion_blur::LayerMotionBlurDraw>,
+    pub pending_scroll_fade_blurs: Vec<scroll_fade_blur::LayerScrollFadeBlurDraw>,
+    pub pending_backdrop_filters: Vec<backdrop_blur::BackdropFilterDraw>,
+    pub viewport: (u32, u32),
+    pub slabs: slab::LayerSlabs,
+    pub page_bindings: PageBindings,
+    pub allocations: u64,
+    /// The atlas and outline texture generation: every target's base bind group names the
+    /// generation it was made against, and a parked target is bound again only when a layer takes
+    /// it in a later one.
+    pub bindings: u64,
+    /// Monotonic counters bumped when glyph/outline or image atlas texels mutate, invalidating
+    /// implicit frame-to-frame reuse of unchanged isolated layer targets.
+    pub atlas_content_gen: u64,
+    pub image_content_gen: u64,
+    /// Per-encoder layer encode tracker confirming only targets encoded into the
+    /// exact `CommandEncoder` passed to `Renderer::before_submit`.
+    pub encode_tracker: encode::EncodeTracker,
+    pub cache_budget: u64,
+    pub budget_sync: BudgetSync,
+    pub frame_stamp: u64,
+    /// Set by `prepare_layers` when any isolated layer has `Disposition::Render { cache: Some(_), .. }`
+    /// and cleared once `encode_layers_timed` populates it.
+    pub cache_render_pending: std::sync::atomic::AtomicBool,
+    /// Formats explicitly registered via `add_format` / `set_format` (separate from internal layers).
+    pub explicit_formats: Vec<wgpu::TextureFormat>,
+    /// True once a non-8-bit (HDR / 10-bit) secondary format was registered via `add_format`.
+    pub secondary_hdr: bool,
+    /// Prepared non-in-place layer hazards for spatial GPU partial-damage checks.
+    pub hazards: super::damaged::LayerHazards,
+    /// Sorted, disjoint inclusive `(begin, end)` ranges of top-level (`parent.is_none()`) layer
+    /// scopes from the last well-formed `prepare_layers` scan.
+    pub top_scopes: Vec<(u32, u32)>,
+    /// Snapshot of renderer/stream inputs `plan` was built against (`None` if empty or unclosed).
+    pub plan_guard: Option<PlanGuard>,
+    pub descriptor_commit: DescriptorCommit,
+    /// Test-only: the most bytes of live targets and their blur scratches a frame has held at once.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub peak: u64,
+    /// Test-only: how many times a target's base bind group has been made again.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub binds: u64,
+    /// Test-only: how many per-target image or secondary glyph page bind groups were created.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub page_binds: u64,
+    /// Test-only: how many times `prepare_layers` ran.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub prepares: u64,
+    /// Test-only: how many times `prepare_layers` scanned only cached top-level layer scopes.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub scoped_scans: u64,
+}
+
+impl Layers {
+    #[inline]
+    pub fn has_targets(&self) -> bool {
+        !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn has_any_targets(&self) -> bool {
+        self.has_targets() || !self.spare.is_empty()
+    }
+
+    /// Drops retained `wgpu::ShaderModule` handles held by lazy layer effect pipeline caches
+    /// while keeping compiled `RenderPipeline`s and uniform slabs warm.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_effect_shader_modules(&mut self) {
+        if let Some(a) = &mut self.affine { a.drop_shader_module(); }
+        if let Some(m) = &mut self.mask { m.drop_shader_module(); }
+        if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
+        if let Some(sfb) = &mut self.scroll_fade_blur.pipelines { sfb.drop_shader_modules(); }
+    }
+
+    #[inline]
+    pub fn plan_is_empty(&self) -> bool { self.plan.is_empty() }
+
+    pub fn binding_generation(&self) -> u64 {
+        self.bindings
+    }
+
+    pub fn note_explicit_format(&mut self, f: wgpu::TextureFormat) { if !self.explicit_formats.contains(&f) { self.explicit_formats.push(f); } }
+    #[inline]
+    pub fn is_explicit_format(&self, f: wgpu::TextureFormat) -> bool { self.explicit_formats.contains(&f) }
+
+    /// Advances `frame_stamp` on loop-only frames that skip `prepare_layers`, so unshown
+    /// `El::cache` targets in `retained` and parked targets in `spare` still age out during
+    /// sustained animation while live targets keep a fresh stamp and receive their full grace if
+    /// hidden later.
+    #[inline]
+    pub fn tick_retained_age(&mut self) {
+        if !self.retained.is_empty() || !self.tiled.retained.is_empty() || !self.spare.is_empty() {
+            self.frame_stamp += 1;
+            for t in self.targets.iter_mut().flatten().chain(self.tiled.active_targets_mut()) {
+                t.last_used = self.frame_stamp;
+            }
+        }
+    }
+
+    /// Whether every group of the frame lands where its instances say: drawn straight into its
+    /// parent's pass, or into a target composited back at its own place, neither turned, blurred,
+    /// nor shaded by a custom element shader, so a changed instance changes only the pixels its
+    /// bounds cover (`Renderer::redraws_in_place`).
+    pub fn in_place(&self) -> bool {
+        self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
+            Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
+            Some(Disposition::ScrollFadeBlur { .. }) => false,
+            Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
+                l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none()
+            }
+        })
+    }
+
+    /// Whether a newly allocated `El::cache` target (`Disposition::Render { cache: Some(_), .. }`)
+    /// is still awaiting its initial `encode_layers_timed` pass this frame.
+    pub fn has_pending_cache_renders(&self) -> bool {
+        self.cache_render_pending.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Cached top-level `(begin, end)` layer scopes when `plan` matches `instance_len` and is live.
+    #[inline]
+    pub fn top_scopes_for(&self, instance_len: usize) -> Option<&[(u32, u32)]> {
+        (!self.plan.is_empty() && self.plan_guard.is_some_and(|g| g.instance_len == instance_len))
+            .then_some(self.top_scopes.as_slice())
+    }
+
+    /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
+    /// alike, so a test can pin it against the peak dev held.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn watch_peak(&mut self) {
+        let bytes: u64 = self.targets.iter().flatten().chain(&self.retained).chain(&self.spare).chain(self.tiled.all_targets())
+            .map(Renderer::target_bytes).sum();
+        self.peak = self.peak.max(bytes);
+    }
+
+    /// Test-only: the most live target bytes the last frame held at once.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn peak_bytes(&self) -> u64 { self.peak }
+
+    /// Test-only: the planned edges `[x0, y0, x1, y1]` of layer `index`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn plan_edges(&self, index: usize) -> [f32; 4] { self.plan[index].edges }
+
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self {
+            plan: Vec::new(),
+            planner: Planner::default(),
+            targets: Vec::new(),
+            retained: Vec::new(),
+            tiled: tiles::TiledLayers::default(),
+            spare: Vec::new(),
+            stack: Vec::new(),
+            pipelines: Vec::new(),
+            blend_pipelines: Vec::new(),
+            affine: None,
+            mask: None,
+            motion_blur: None,
+            scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState::default(),
+            additive: None,
+            blur: None,
+            element_shaders: None,
+            sync_element_shaders: false,
+            pending_shaders: Vec::new(),
+            pending_masks: Vec::new(),
+            pending_motion_blurs: Vec::new(),
+            pending_scroll_fade_blurs: Vec::new(),
+            pending_backdrop_filters: Vec::new(),
+            viewport: (0, 0),
+            slabs: slab::LayerSlabs::default(),
+            page_bindings: PageBindings::default(),
+            allocations: 0,
+            bindings: 0,
+            atlas_content_gen: 1,
+            image_content_gen: 1,
+            encode_tracker: encode::EncodeTracker::default(),
+            cache_budget: DEFAULT_CACHE_BUDGET,
+            budget_sync: BudgetSync::Default(DEFAULT_CACHE_BUDGET),
+            frame_stamp: 0,
+            cache_render_pending: std::sync::atomic::AtomicBool::new(false),
+            explicit_formats: Vec::new(),
+            secondary_hdr: false,
+            hazards: super::damaged::LayerHazards::default(),
+            top_scopes: Vec::new(),
+            plan_guard: None,
+            descriptor_commit: DescriptorCommit::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            peak: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            binds: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            page_binds: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            prepares: 0,
+            #[cfg(any(test, feature = "test-hooks"))]
+            scoped_scans: 0,
+        }
+    }
+}
+
+pub struct Target {
+    pub identity: u64,
+    pub composite_parent: Option<(u64, u32)>,
+    pub composite_slab_gen: u64,
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub slab_slot: slab::SlabSlot,
+    pub slab_gen: u64,
+    pub composite: wgpu::BindGroup,
+    pub base: wgpu::BindGroup,
+    /// On-demand bind groups for the image pages this target's own instances draw, indexed by page;
+    /// pages not drawn by this target stay `None`.
+    pub images: Vec<Option<wgpu::BindGroup>>,
+    /// On-demand bind groups for secondary glyph atlas pages (`page - 1`) this target's own
+    /// instances draw, indexed by secondary page; unused pages stay `None`.
+    pub glyphs: Vec<Option<wgpu::BindGroup>>,
+    /// Sparse `(page_index, version)` pairs for every currently `Some` slot in `images`.
+    pub bound_images: Vec<(usize, u64)>,
+    /// Sparse `(page_index, version)` pairs for every currently `Some` slot in `glyphs`.
+    pub bound_glyphs: Vec<(usize, u64)>,
+    /// Deduplicated image page indices drawn directly into this target in the current frame.
+    pub needed_images: Vec<usize>,
+    /// Deduplicated secondary glyph page indices drawn directly into this target in the current frame.
+    pub needed_glyphs: Vec<usize>,
+    /// Deduplicated image page indices baked into this target's cached raster (`cache.is_some()`).
+    pub cached_images: Vec<usize>,
+    pub blur: Option<layer_blur::Scratch>,
+    pub shader: Option<element_shader::Scratch>,
+    /// The node and signature of the cached content, if this target is kept.
+    pub cache: Option<(u64, u64)>,
+    pub last_used: u64,
+    pub content_size: [f32; 2],
+    /// The `Layers::bindings` generation the base bind group was made against.
+    pub binding: u64,
+    /// Content fingerprint of this target's last uncached render, whether `encode_layers_timed`
+    /// has encoded it, its submission/loss/error epochs and image-page bitmask, and whether the
+    /// current frame may reuse it without re-rendering.
+    pub rendered_sig: Option<scan::LayerRenderSig>,
+    pub rendered_image_mask: u64,
+    pub encoded_lost_gen: u64,
+    pub encoded_error_gen: u64,
+    pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
+    pub skip_render: bool,
+    /// Test-only: the outline texture's height the base bind group was made against.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub outline_rows: u32,
+}
+
+impl Describe for Target {
+    /// What the plan reads about it: its size, what it keeps and what it costs, with no handle.
+    fn held(&self) -> Held {
+        Held {
+            size: [self.texture.width(), self.texture.height()],
+            bytes: Renderer::target_bytes(self),
+            cache: self.cache,
+            last_used: self.last_used,
+            content: self.content_size,
+        }
+    }
+}
+
+/// Resource/pass counters for diagnostics. The ordinary path creates no layer resources.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayerStats {
+    pub targets: usize,
+    pub bytes: u64,
+    pub extra_passes: usize,
+    pub allocations: u64,
+}
+
+pub fn union(a: &mut [f32; 4], b: [f32; 4]) {
+    if b[2] <= b[0] || b[3] <= b[1] { return; }
+    a[0] = a[0].min(b[0]); a[1] = a[1].min(b[1]);
+    a[2] = a[2].max(b[2]); a[3] = a[3].max(b[3]);
+}
+
+impl Renderer {
+    pub fn target_bytes(t: &Target) -> u64 {
+        let mut bytes = u64::from(t.texture.width()) * u64::from(t.texture.height())
+            * u64::from(t.texture.format().block_copy_size(None).unwrap());
+        if let Some(blur) = &t.blur {
+            bytes += blur.bytes();
+        }
+        if let Some(shader) = &t.shader {
+            bytes += shader.bytes();
+        }
+        bytes
+    }
+
+    /// A target of `size`, backed by a slot in the shared projection and quad buffer slabs.
+    fn make_target(&mut self, device: &wgpu::Device, size: [u32; 2]) -> Target {
+        let (width, height) = (size[0], size[1]);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("isolated group"), size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: self.layer_format(), usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let slab_slot = self.layers.slabs.alloc_slot(device);
+        let slab_gen = self.layers.slabs.generation();
+        let proj_binding = self.layers.slabs.projection_binding(slab_slot.index());
+        let base = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.atlas, &self.image_sampler, proj_binding);
+        let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
+        self.layers.allocations += 1;
+        Target { texture, view, slab_slot, slab_gen,
+            identity: self.layers.allocations, composite_parent: None, composite_slab_gen: slab_gen,
+            base, composite, images: Vec::new(), glyphs: Vec::new(),
+            bound_images: Vec::new(), bound_glyphs: Vec::new(), needed_images: Vec::new(), needed_glyphs: Vec::new(), cached_images: Vec::new(),
+            blur: None, shader: None,
+            cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
+            rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
+            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
+    }
+
+    /// Whether layer `index` needs a target of its own to draw as asked, while planning.
+    pub fn isolates(&self, index: usize) -> bool {
+        let l = &self.layers.plan[index];
+        let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
+        !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+    }
+
+    pub fn add_layer_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.layers.pipelines.iter().any(|(f, _)| *f == format) { return; }
+        // With the standard `"vs"` vertex entry, the layer composite pipeline for `format` is
+        // identical to the renderer's own main or `extra` uber pipeline; clone instead of
+        // compiling a duplicate.
+        let pipeline = if self.vertex_entry == "vs" {
+            if format == self.format {
+                Some(self.pipeline.clone())
+            } else {
+                self.extra.iter().find(|(f, _)| *f == format).map(|(_, p)| p.clone())
+            }
+        } else {
+            None
+        };
+        let pipeline = pipeline.unwrap_or_else(|| {
+            self.cached_uber_pipeline(device, format, "vs", Blend::SourceOver)
+        });
+        self.layers.pipelines.push((format, pipeline));
+        if let Some(a) = &mut self.layers.affine { a.ensure_for_format(device, format); }
+        if let Some(m) = &mut self.layers.mask { m.ensure_for_format(device, format); }
+        if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
+        if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
+        self.ensure_blend_modes_for_format(device, format);
+    }
+
+    fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
+        while let Some(index) = layer {
+            if self.layers.targets[index].is_some() { return Some(index); }
+            layer = self.layers.plan[index].parent;
+        }
+        None
+    }
+
+    pub fn layer_blend(&self, target: Option<usize>) -> Blend {
+        target.map_or(Blend::SourceOver, |p| self.layers.plan[p].blend)
+    }
+
+    pub fn position_layer_surfaces(&self, queue: &wgpu::Queue) {
+        let Some(s) = &self.surfaces else { return };
+        for index in 0..s.len() {
+            let before = s.before_instance(index);
+            let layer = self.layers.plan.iter().rposition(|l| before > l.begin && before <= l.end);
+            let bounds = self.layer_target(layer).map_or(
+                [0.0, 0.0, self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
+                |p| self.layers.planner.dispositions.get(p).map_or([0.0; 4], |d| d.rect()));
+            // prepare_surfaces may precede prepare on the first frame.
+            if bounds[2] > 0.0 && bounds[3] > 0.0 { s.target(queue, index, bounds); }
+        }
+    }
+}

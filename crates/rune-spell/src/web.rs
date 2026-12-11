@@ -17,7 +17,7 @@ pub(crate) enum Dict<T> {
 /// Pure dictionary registry and per-dictionary waiter table shared by the wasm32 backend and
 /// native unit tests.
 pub(crate) struct DictStore<T> {
-    dicts: Vec<(String, Dict<T>)>,
+    dicts: Vec<(Box<str>, Dict<T>)>,
 }
 
 impl<T> Default for DictStore<T> {
@@ -66,7 +66,7 @@ impl<T> DictStore<T> {
                     if let Some(w) = wake {
                         waiters.push(Arc::downgrade(w));
                     }
-                    self.dicts.push((tag.clone(), Dict::Loading(waiters)));
+                    self.dicts.push((Box::<str>::from(tag.as_str()), Dict::Loading(waiters)));
                     to_load.push(tag.clone());
                     ready = false;
                 }
@@ -93,7 +93,7 @@ impl<T> DictStore<T> {
     }
 
     /// Ready dictionaries matching `active`.
-    #[cfg_attr(not(all(target_arch = "wasm32", feature = "hunspell")), allow(dead_code))]
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")), allow(dead_code))]
     pub(crate) fn active_ready(&self, active: &[String]) -> Vec<&T> {
         super::active_dicts(&self.dicts, active)
             .into_iter()
@@ -105,7 +105,7 @@ impl<T> DictStore<T> {
     }
 
     /// Applies `f` to every ready dictionary matching `active`.
-    #[cfg_attr(not(all(target_arch = "wasm32", feature = "hunspell")), allow(dead_code))]
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")), allow(dead_code))]
     pub(crate) fn for_each_active_ready_mut(&mut self, active: &[String], mut f: impl FnMut(&mut T)) {
         for (tag, d) in &mut self.dicts {
             if active.iter().any(|wanted| super::tags_match(tag, wanted))
@@ -117,7 +117,7 @@ impl<T> DictStore<T> {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 mod wasm {
     use std::cell::RefCell;
     use std::sync::{Arc, Weak};
@@ -126,11 +126,17 @@ mod wasm {
 
     use super::DictStore;
 
+    /// Maximum byte size accepted for a single web `.aff` or `.dic` file (matching Linux).
+    const MAX_DICT_FILE_BYTES: u32 = 32 * 1024 * 1024;
+    /// Timeout for fetching a web Hunspell dictionary file (milliseconds).
+    const FETCH_TIMEOUT_MS: u32 = 30_000;
+
     #[wasm_bindgen(module = "/src/web.js")]
     extern "C" {
-        /// Resolves to the `Uint8Array` body of `url`, relative to the page.
+        /// Resolves to the `Uint8Array` body of `url`, relative to the page, bounded to
+        /// `max_bytes` and aborted after `timeout_ms` ms.
         #[wasm_bindgen(js_name = fetchBytes)]
-        fn fetch_bytes(url: &str) -> js_sys::Promise;
+        fn fetch_bytes(url: &str, max_bytes: f64, timeout_ms: u32) -> js_sys::Promise;
     }
 
     pub(in crate) const OFF_THREAD: bool = false;
@@ -163,8 +169,9 @@ mod wasm {
 
     /// Fetches `tag`'s dictionary; once it's in, windows waiting on `tag` check again.
     fn load(tag: String) {
-        let aff = fetch_bytes(&format!("spell/{tag}.aff"));
-        let dic = fetch_bytes(&format!("spell/{tag}.dic"));
+        // Exact-size joins: no `format!` machinery for a fixed three-part path.
+        let aff = fetch_bytes(&["spell/", tag.as_str(), ".aff"].concat(), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
+        let dic = fetch_bytes(&["spell/", tag.as_str(), ".dic"].concat(), f64::from(MAX_DICT_FILE_BYTES), FETCH_TIMEOUT_MS);
         wasm_bindgen_futures::spawn_local(async move {
             let text = |v: Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>| {
                 v.ok().and_then(|b| String::from_utf8(js_sys::Uint8Array::new(&b).to_vec()).ok())
@@ -175,12 +182,12 @@ mod wasm {
                 (Some(aff), Some(dic)) => match spellbook::Dictionary::new(&aff, &dic) {
                     Ok(d) => Some(Box::new(d)),
                     Err(e) => {
-                        web_sys::console::warn_1(&format!("rune: the {tag} dictionary didn't parse: {e}").into());
+                        warn_failed(&tag, Some(&e));
                         None
                     }
                 },
                 _ => {
-                    web_sys::console::warn_1(&format!("rune: the {tag} dictionary didn't load").into());
+                    warn_failed(&tag, None);
                     None
                 }
             };
@@ -190,6 +197,18 @@ mod wasm {
                 w.notify();
             }
         });
+    }
+
+    /// Warns that `tag`'s dictionary didn't parse (`error`) or didn't load; outlined, as the
+    /// formatting only runs on the failure path.
+    #[cold]
+    #[inline(never)]
+    fn warn_failed(tag: &str, error: Option<&dyn std::fmt::Display>) {
+        let message = match error {
+            Some(e) => format!("rune: the {tag} dictionary didn't parse: {e}"),
+            None => format!("rune: the {tag} dictionary didn't load"),
+        };
+        web_sys::console::warn_1(&message.into());
     }
 
     /// Calls `f` with the active loaded dictionaries, if any.
@@ -242,7 +261,7 @@ mod wasm {
     pub(in crate) fn sort_in<T>(_: &mut [(String, T)], _: &str) -> bool { false }
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "hunspell"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 pub(super) use wasm::{
     OFF_THREAD, available, english_name, learn, misspelled, name_in, preferred, prepare, set_tags,
     sort_in, suggest,

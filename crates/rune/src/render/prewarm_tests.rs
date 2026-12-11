@@ -7,6 +7,32 @@ fn prewarm_gpu_on_chooses_before_it_starts() {
     assert_eq!(*log.borrow(), ["choose Metal", "start"]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_prewarm_guard_skips_when_cpu_only_or_no_metal_device() {
+    use crate::gpu::fallback::Policy;
+
+    let mut probes = 0usize;
+    // RUNE_CPU_FIRST=only skips without probing Metal.
+    assert!(super::device::should_skip_macos_prewarm(Some("only"), Policy::Automatic, || { probes += 1; true }));
+    assert!(super::device::should_skip_macos_prewarm(Some("only"), Policy::Pinned, || { probes += 1; true }));
+    assert_eq!(probes, 0);
+
+    // RUNE_CPU_FIRST=off never skips and does not probe Metal.
+    assert!(!super::device::should_skip_macos_prewarm(Some("off"), Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(Some("0"), Policy::Automatic, || { probes += 1; false }));
+    assert_eq!(probes, 0);
+
+    // Auto + Pinned never skips and does not probe Metal.
+    assert!(!super::device::should_skip_macos_prewarm(None, Policy::Pinned, || { probes += 1; false }));
+    assert_eq!(probes, 0);
+
+    // Auto + Automatic skips when no Metal device exists and runs when Metal exists.
+    assert!(super::device::should_skip_macos_prewarm(None, Policy::Automatic, || { probes += 1; false }));
+    assert!(!super::device::should_skip_macos_prewarm(Some("auto"), Policy::Automatic, || { probes += 1; true }));
+    assert_eq!(probes, 2);
+}
+
 static PREWARM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serializes tests that touch the process-global GPU prewarm / warm-up slot and resets it to an
@@ -276,5 +302,61 @@ mod macos {
         prepared.add(Box::new(move |gpu| sent.send(gpu.key()).unwrap()));
         prepared.forget(true);
         assert_eq!(got.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// Dropping an unclaimed `Prewarmed` cancels and joins `WarmRenderer::pinned_building`
+    /// before `Gpu` (`DevicePipelineGuard`, `wgpu::Device`) tears down.
+    #[test]
+    fn prewarmed_drop_joins_pinned_state_before_dropping_gpu() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let device = gpu.device.clone();
+        let had_cache = super::super::pipelines::cache::is_registered(&device);
+        let lease_after = Arc::downgrade(&gpu.lease);
+        let lease_worker = Arc::downgrade(&gpu.lease);
+        let device_worker = gpu.device.clone();
+
+        let Ok(mut renderer) = Renderer::try_new_warm(&gpu.device, wgpu::TextureFormat::Bgra8Unorm) else {
+            return;
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let gpu_alive_on_cancel = Arc::new(AtomicBool::new(false));
+        let cache_alive_on_cancel = Arc::new(AtomicBool::new(false));
+        let alive_flag = Arc::clone(&gpu_alive_on_cancel);
+        let cache_flag = Arc::clone(&cache_alive_on_cancel);
+
+        assert!(renderer.pinned_building.spawn(wgpu::TextureFormat::Bgra8Unorm, move |cancel, _sent| {
+            entered_tx.send(()).ok();
+            while !cancel.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            alive_flag.store(lease_worker.strong_count() > 0, Ordering::Release);
+            cache_flag.store(
+                !had_cache || super::super::pipelines::cache::is_registered(&device_worker),
+                Ordering::Release,
+            );
+        }));
+        entered_rx.recv().expect("pinned worker entered");
+
+        let prewarmed = super::super::prewarm::Prewarmed { renderer, gpu };
+        drop(prewarmed);
+
+        assert!(
+            gpu_alive_on_cancel.load(Ordering::Acquire),
+            "Prewarmed drop must cancel and join PinnedState before dropping Gpu",
+        );
+        assert!(
+            cache_alive_on_cancel.load(Ordering::Acquire),
+            "Prewarmed drop must keep DevicePipelineGuard registered until PinnedState joins",
+        );
+        assert_eq!(lease_after.strong_count(), 0, "Gpu must drop after WarmRenderer");
+        assert!(
+            !super::super::pipelines::cache::is_registered(&device),
+            "DevicePipelineGuard must evict after Prewarmed drops",
+        );
     }
 }

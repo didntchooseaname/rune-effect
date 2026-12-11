@@ -27,6 +27,7 @@ use crate::render::cpu_boot::NeedsGpu;
 #[cfg(target_os = "windows")]
 use crate::render::{Gpu, Renderer, SurfaceSetupError, format_window_setup_error, with_wine_hwnd_hint};
 use crate::window::CpuFirst;
+pub(crate) use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
 use crate::time::Instant;
 #[cfg(target_os = "windows")]
 pub(in crate::window::win32) use crate::window::warm_frame::{warm_frame, warm_instances};
@@ -35,7 +36,7 @@ use crate::window::WakeEvent;
 #[cfg(target_os = "windows")]
 use crate::window::host::{CompositorFrame, Host};
 #[cfg(target_os = "windows")]
-use crate::window::surface::{Win, acquire, configure_checked, drawable_size, is_wide_color_config, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config_with};
+use crate::window::surface::{Win, acquire, configure_checked, drawable_size, effective_srgb_blend_for_config, is_wide_color_config, max_surface_dim, reblend_core, rebuild_renderer_core, surface_config_with_blend};
 #[cfg_attr(not(any(target_os = "windows", test)), allow(unused_imports))]
 use waiting::{WaitingTurn, waiting_turn};
 #[path = "handover/waiting.rs"]
@@ -79,18 +80,13 @@ pub(crate) enum IdleHandover {
     Start { defer_software: bool },
 }
 
-/// Pure decision on how to respond when `CpuPainter` refuses a frame with `NeedsGpu`.
+/// Combined decision for a Windows CPU-first `NeedsGpu` frame, including whether an unprobed
+/// `Waiting` window just confirmed software-only DXGI adapters and should transition to
+/// `GpuJob::SoftwareDeferred`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NeedsGpuFrameAction {
-    /// First frame (`!first_frame.ready()`): keep the window cloaked until the GPU draws it.
-    WaitForGpu,
-    /// Mid-session degradable feature while still on the CPU (`SurfaceMode::Cpu`): paint live
-    /// without the GPU-only modifier while the GPU builds off the UI thread.
-    PaintDegraded,
-    /// Mid-session non-degradable feature (`SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
-    /// or any `NeedsGpu` feature while `SurfaceMode::HandingOver` is already drawing this frame
-    /// on the GPU: keep the previous CPU frame on screen until the GPU commits.
-    KeepPreviousFrame,
+pub(crate) struct Win32NeedsGpuDecision {
+    pub(crate) policy: NeedsGpuPolicy,
+    pub(crate) defer_software_now: bool,
 }
 
 /// Outcome of the CPU painter's most recent `prepare_render` attempt.
@@ -138,6 +134,47 @@ pub(crate) const fn should_defer_prepared_adapter(
     defer_software && matches!(device_type, wgpu::DeviceType::Cpu)
 }
 
+/// Whether an automatic Windows `Cpu -> Gpu` handover (or opaque `Software` reattach without a
+/// committed DirectComposition visual) should use a plain HWND swap chain (`DxgiFromHwnd`) when
+/// resolving to software WARP instead of DirectComposition (`DxgiFromVisual`).
+///
+/// Only applies under `Policy::Automatic` (leaving `WGPU_ADAPTER_NAME`-pinned adapters and
+/// `pick_software`'s refusal under `Policy::Pinned` unchanged) and honors an explicit
+/// `WGPU_DX12_PRESENTATION_SYSTEM=visual` override.
+pub(crate) const fn should_prefer_warp_hwnd_handover(
+    policy: Policy,
+    env_override: Option<wgpu::Dx12SwapchainKind>,
+) -> bool {
+    matches!(policy, Policy::Automatic)
+        && rune_gpu::present_policy::warp_handover_prefers_hwnd(env_override)
+}
+
+/// Whether `prepare` should start directly on `Gpu::wgpu_dx12_hwnd_instance()` without opening an
+/// uncommitted DirectComposition `Handover` (mid-session escalation from `SoftwareDeferred`).
+pub(crate) const fn should_start_warp_hwnd_directly(
+    from_software_deferred: bool,
+    swapchain_kind: wgpu::Dx12SwapchainKind,
+    policy: Policy,
+    env_override: Option<wgpu::Dx12SwapchainKind>,
+) -> bool {
+    from_software_deferred
+        && matches!(swapchain_kind, wgpu::Dx12SwapchainKind::DxgiFromVisual)
+        && should_prefer_warp_hwnd_handover(policy, env_override)
+}
+
+/// Whether `prepare` (having opened an uncommitted DirectComposition `Handover`) should drop the
+/// visual before configuring a swap chain and rebuild on a plain HWND swap chain because the
+/// selected adapter is DX12 WARP.
+pub(crate) fn should_retry_warp_on_hwnd(
+    has_dcomp_handover: bool,
+    prefer_warp_hwnd: bool,
+    info: &wgpu::AdapterInfo,
+) -> bool {
+    has_dcomp_handover
+        && prefer_warp_hwnd
+        && rune_gpu::present_policy::is_dx12_warp(info)
+}
+
 /// Whether `gpu_ready` should defer attaching an already-built GPU while the view animates.
 /// Handovers started or escalated by `NeedsGpu` (`urgent == true`) bypass `QUIET_WAIT` (0 ms).
 pub(crate) fn should_defer_quiet_wait(
@@ -158,32 +195,42 @@ pub(crate) const fn should_count_drift(shown_copied: bool, last_frame: CpuLastFr
     shown_copied && matches!(last_frame, CpuLastFrame::Exact)
 }
 
-/// How `prepare_render` handles a `NeedsGpu` error from `CpuPainter`.
-///
-/// While handing over (`handing_over == true`), the GPU already exists and draws this same frame
-/// into its uncommitted DirectComposition visual before committing within a frame or two. Keeping
-/// the previous CPU frame avoids flashing degraded pixels (such as blank compositor effect slots)
-/// during the handover window.
-pub(crate) const fn needs_gpu_frame_action(
+/// Pure Windows `NeedsGpu` decision sharing [`CpuFirst::needs_gpu_policy`] and running the
+/// zero-device DXGI hardware pre-check when a cosmetic modifier arrives while `GpuJob::Waiting`
+/// under `CpuFirst::Auto` + `Policy::Automatic`.
+pub(crate) fn win32_needs_gpu_decision(
+    mode: CpuFirst,
+    policy: Policy,
+    gpu_state: CpuGpuState,
     first_frame_ready: bool,
-    handing_over: bool,
     reason: NeedsGpu,
-) -> NeedsGpuFrameAction {
-    if !first_frame_ready {
-        NeedsGpuFrameAction::WaitForGpu
-    } else if reason.is_degradable() && !handing_over {
-        NeedsGpuFrameAction::PaintDegraded
+    probe_hardware_dxgi: impl FnOnce() -> Option<bool>,
+) -> Win32NeedsGpuDecision {
+    let defer_software_now = reason.is_cosmetic_modifier()
+        && matches!(gpu_state, CpuGpuState::Waiting)
+        && mode == CpuFirst::Auto
+        && policy == Policy::Automatic
+        && probe_hardware_dxgi() == Some(false);
+    let effective_state = if defer_software_now {
+        CpuGpuState::SoftwareDeferred
     } else {
-        NeedsGpuFrameAction::KeepPreviousFrame
+        gpu_state
+    };
+    Win32NeedsGpuDecision {
+        policy: mode.needs_gpu_policy(policy, effective_state, first_frame_ready, reason),
+        defer_software_now,
     }
 }
 
 /// Formats a caught panic payload from the background GPU preparation worker.
+#[cold]
+#[inline(never)]
 pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    // Exact-size `concat` instead of `format!`'s growing buffer.
     if let Some(msg) = payload.downcast_ref::<&str>() {
-        format!("the GPU thread panicked: {msg}")
+        ["the GPU thread panicked: ", *msg].concat()
     } else if let Some(msg) = payload.downcast_ref::<String>() {
-        format!("the GPU thread panicked: {msg}")
+        ["the GPU thread panicked: ", msg.as_str()].concat()
     } else {
         "the GPU thread panicked".to_owned()
     }

@@ -41,7 +41,7 @@ pub(crate) fn call(op: Op, args: &Data, token: u32, inbox: &Arc<Inbox>) {
         let outcome = match (op, secret) {
             (Op::CredentialWrite, Some(secret)) => store.write(&service, &account, &secret).map(|()| Data::Nil).map_err(failure),
             (Op::CredentialWrite, None) => Err(Failure::Failed("`secret` must be text or bytes".into())),
-            (Op::CredentialDelete, _) => store.delete(&service).map(|()| Data::Nil).map_err(failure),
+            (Op::CredentialDelete, _) => store.delete(&service).map(Data::Bool).map_err(failure),
             _ => store.read(&service).map(|c| c.map_or(Data::Nil, found)).map_err(failure),
         };
         inbox.reply(token, outcome);

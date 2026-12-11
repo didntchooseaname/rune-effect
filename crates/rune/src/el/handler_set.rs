@@ -2,8 +2,8 @@
 //! `Cold<Handlers>`, so elements without callbacks pay one pointer.
 use crate::cold::Empty;
 use crate::el::{
-    A11yActionFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
-    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, SelectionChangeFn,
+    A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
+    LayoutTxFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
     SelectionCopy, VirtualDocumentCopy, VisibleRowsFn, WindowFocusFn,
 };
 
@@ -82,6 +82,9 @@ pub(crate) struct Handlers {
     pub on_any_press: Option<AnyPressFn>,
     pub on_hover: Option<PressFn>,
     pub on_hover_change: Option<WindowFocusFn>,
+    /// `El::on_pressing_change`: passive press-ownership observer (`true` on press begin,
+    /// `false` on release, cancellation, loss of ownership, or unmount).
+    pub on_pressing_change: Option<WindowFocusFn>,
     /// `El::on_focus_change`: this element gained (`true`) or lost (`false`) focus.
     pub on_focus_change: Option<WindowFocusFn>,
     /// `El::on_focus_within_change`: focus entered (`true`) or left (`false`) this element or a descendant.
@@ -100,6 +103,8 @@ pub(crate) struct Handlers {
     pub on_drag: Option<DragFn>,
     pub drag_out: Option<DragOutFn>,
     pub drag_threshold: Option<f32>,
+    /// `El::click_slop`: per-axis mouse/pen click drift slop in points (`None` keeps `CLICK_SLOP`).
+    pub click_slop: Option<f32>,
     /// `El::touch_drags_at_once`.
     pub touch_at_once: bool,
     /// `El::touch_drag_axis`: `Some(true)` drags horizontally on touch, `Some(false)` vertically.
@@ -108,6 +113,10 @@ pub(crate) struct Handlers {
     pub claims_drag_axis: Option<bool>,
     /// `El::on_edge_drag`: per-edge registrations (boxed so elements without one pay 8 bytes).
     pub edge_drags: Option<Box<EdgeDrags>>,
+    /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` (boxed so elements without one pay 8 bytes).
+    pub long_press: Option<Box<LongPressSpec>>,
+    /// `El::key_context*` / `El::on_action*` (boxed so elements without keymap data pay 8 bytes).
+    pub keymap: Option<Box<crate::el::handlers::keymap::KeymapElSpec>>,
     /// `El::press_on_down`.
     pub press_on_down: bool,
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
@@ -118,12 +127,17 @@ pub(crate) struct Handlers {
     pub app_drag: Option<Box<crate::app_drag::AppDragSourceSpec>>,
     pub app_drop: Option<Box<crate::app_drag::AppDropSpec>>,
     pub on_at_bottom: Option<AtBottomFn>,
+    pub on_scroll_snap: Option<ScrollSnapFn>,
     pub on_growth_settled: Option<PressFn>,
+    /// `El::on_anim_complete`: runs when an animation tagged with `AnimExt::completion(token)` settles or cancels.
+    pub on_anim_complete: Option<AnimCompleteFn>,
     /// `on_far_from_bottom` / `on_scroll_tail_gap`: its distance threshold in points, whether it
     /// clamps against the viewport/frame height or stays fixed, and its handler.
     pub on_far_from_bottom: Option<(f32, FarFromBottomBasis, AtBottomFn)>,
     pub on_visible_rows: Option<VisibleRowsFn>,
     pub on_layout: Option<LayoutTxFn>,
+    /// `El::on_layout_any_exact`: report any laid-out rect change without the half-point deadband.
+    pub on_layout_exact: bool,
     pub on_screen_layout: Option<LayoutTxFn>,
     pub on_drawn_layout: Option<LayoutTxFn>,
     /// `El::on_visible`: the element came on screen (`true`) or left it.
@@ -134,6 +148,8 @@ pub(crate) struct Handlers {
     pub on_mount: Option<PressFn>,
     /// `El::drawn_rect_into`: where each frame draws the element.
     pub drawn_rect: Option<crate::Live<[f32; 4]>>,
+    /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
+    pub reveal_caret: Option<crate::Live<[f32; 4]>>,
     pub on_scroll_offset: Option<ScrollOffsetFn>,
     pub selection_copy: Option<SelectionCopy>,
     pub selection_copy_html: Option<SelectionCopy>,
@@ -191,7 +207,49 @@ impl EdgeDrags {
     }
 }
 
+/// First-class long-press configuration and callbacks (`El::on_long_press`,
+/// `El::on_long_press_drag`, `El::long_press_delay`), boxed inside `Cold<Handlers>`.
+#[derive(Clone, Default)]
+pub(crate) struct LongPressSpec {
+    pub on_press: Option<PointerFn>,
+    pub on_drag: Option<DragFn>,
+    /// Positive finite hold duration override in seconds; `None` uses `Runtime::touch_long_press()`.
+    pub delay: Option<f64>,
+}
+
+impl LongPressSpec {
+    #[inline]
+    pub(crate) fn has_handler(&self) -> bool {
+        self.on_press.is_some() || self.on_drag.is_some()
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let same_press = match (&self.on_press, &other.on_press) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let same_drag = match (&self.on_drag, &other.on_drag) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        same_press && same_drag && self.delay.map(f64::to_bits) == other.delay.map(f64::to_bits)
+    }
+
+    pub(crate) fn same_shape(&self, other: &Self) -> bool {
+        self.on_press.is_some() == other.on_press.is_some()
+            && self.on_drag.is_some() == other.on_drag.is_some()
+            && self.delay.map(f64::to_bits) == other.delay.map(f64::to_bits)
+    }
+}
+
 impl Handlers {
+    #[inline]
+    pub(crate) fn has_long_press(&self) -> bool {
+        self.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+    }
+
     #[inline]
     pub(crate) fn has_primary(&self) -> bool {
         self.on_press.is_some()
@@ -201,6 +259,7 @@ impl Handlers {
             || self.drag_out.is_some()
             || self.app_drag.is_some()
             || self.pointer_lock.is_some()
+            || self.has_long_press()
     }
 
     #[inline]
@@ -216,6 +275,7 @@ impl Handlers {
             || self.on_drag.is_some()
             || self.drag_out.is_some()
             || self.app_drag.is_some()
+            || self.has_long_press()
             || self.modal.is_some()
             || self.control_click_presses
             || self.gestures.as_ref().is_some_and(|g| g.takes_gestures())
@@ -242,6 +302,7 @@ impl Empty for Handlers {
         on_any_press: None,
         on_hover: None,
         on_hover_change: None,
+        on_pressing_change: None,
         on_focus_change: None,
         on_focus_within_change: None,
         hover_delay: [0.0; 2],
@@ -253,10 +314,13 @@ impl Empty for Handlers {
         on_drag: None,
         drag_out: None,
         drag_threshold: None,
+        click_slop: None,
         touch_at_once: false,
         touch_drag_axis: None,
         claims_drag_axis: None,
         edge_drags: None,
+        long_press: None,
+        keymap: None,
         press_on_down: false,
         control_click_presses: false,
         on_drag_start: None,
@@ -265,16 +329,20 @@ impl Empty for Handlers {
         app_drag: None,
         app_drop: None,
         on_at_bottom: None,
+        on_scroll_snap: None,
         on_growth_settled: None,
+        on_anim_complete: None,
         on_far_from_bottom: None,
         on_visible_rows: None,
         on_layout: None,
+        on_layout_exact: false,
         on_screen_layout: None,
         on_drawn_layout: None,
         on_visible: None,
         on_intersection: None,
         on_mount: None,
         drawn_rect: None,
+        reveal_caret: None,
         on_scroll_offset: None,
         selection_copy: None,
         selection_copy_html: None,

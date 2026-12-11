@@ -16,8 +16,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut out = Vec::new();
-    for raw in languages {
+    let iter = languages.into_iter();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for raw in iter {
         push_tag(&mut out, raw.as_ref());
     }
     out
@@ -57,17 +58,37 @@ pub fn parse_wide_multi_sz(units: &[u16]) -> Vec<String> {
 /// `LANGUAGE` comes first because it is the user's message-language preference list; the other
 /// three each name one locale and only one of them is normally set.
 pub fn posix_languages(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    posix_languages_dyn(&var)
+}
+
+/// Non-generic body of [`posix_languages`], so each `var` lookup type only instantiates the thin
+/// shell above.
+fn posix_languages_dyn(var: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let names = var("LANGUAGE").unwrap_or_default();
     let singles = ["LC_ALL", "LC_MESSAGES", "LANG"].map(|name| var(name).unwrap_or_default());
     for value in names.split(':').chain(singles.iter().map(String::as_str)) {
-        let tag = value.split(['.', '@']).next().unwrap_or("").trim().replace('_', "-");
-        if tag.is_empty() || tag == "C" || tag == "POSIX" || out.contains(&tag) {
+        let head = value.split(['.', '@']).next().unwrap_or("").trim();
+        if head.is_empty() || head == "C" || head == "POSIX" {
             continue;
         }
-        out.push(tag);
+        if head.contains('_') {
+            // Compare with `_` read as `-` first, so a repeated locale allocates nothing.
+            if !out.iter().any(|existing| eq_underscore_as_dash(existing, head)) {
+                out.push(head.replace('_', "-"));
+            }
+        } else if !out.iter().any(|existing| existing == head) {
+            out.push(head.to_owned());
+        }
     }
     out
+}
+
+/// Whether `existing` equals `head` with every `_` in `head` read as `-`: the same answer as
+/// `existing == head.replace('_', "-")`, since both are one ASCII byte, without the allocation.
+fn eq_underscore_as_dash(existing: &str, head: &str) -> bool {
+    existing.len() == head.len()
+        && existing.bytes().zip(head.bytes()).all(|(e, h)| e == if h == b'_' { b'-' } else { h })
 }
 
 #[cfg(test)]

@@ -4,21 +4,30 @@ use super::*;
 
 /// Updates pending frame pacing flags before dispatching a `WakeEvent`.
 ///
-/// `DisplayTick` draws the timer's own frame, `FrameSlot` signals swap-chain readiness for an
-/// already-scheduled frame, and `Flash` only updates OS user-attention hints without mutating
-/// app state or requesting a redraw.
+/// `DisplayTick` draws the timer's own frame, `FrameSlot` defers its quiet-timer decision until
+/// `Slot::came_back` resolves the wait outcome, and `Flash` only updates OS user-attention hints
+/// without mutating app state or requesting a redraw.
 pub(in crate::window) fn note_wake_pacing(
     event: &WakeEvent,
     timer_frame: &mut crate::window::surface::TimerFrame,
     loop_frame: &mut crate::window::surface::LoopFrame,
 ) {
-    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::Flash(_, _)) {
+    if !matches!(event, WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_, _) | WakeEvent::Flash(_, _)) {
         timer_frame.no_longer_quiet();
     }
     // App wakes decide after draining/polling whether they changed anything.
-    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_) | WakeEvent::Flash(_, _)) {
+    if !matches!(event, WakeEvent::App(_) | WakeEvent::DisplayTick(_) | WakeEvent::FrameSlot(_, _) | WakeEvent::Flash(_, _)) {
         loop_frame.touched();
     }
+}
+
+/// Marks a validated macOS `FrameSlot` retry non-quiet before redraw while keeping `LoopFrame`
+/// untouched. Stale macOS `FrameSlot` wakes return before touching pacing flags.
+#[cfg(any(target_os = "macos", test))]
+pub(in crate::window) fn note_validated_macos_slot_wake(
+    timer_frame: &mut crate::window::surface::TimerFrame,
+) {
+    timer_frame.no_longer_quiet();
 }
 
 impl Host {
@@ -56,11 +65,37 @@ impl Host {
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
                     WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+                    WakeEvent::Opacity(_, req) => self.set_window_opacity_immediate(req),
 
                     _ => {}
                 },
                 crate::window::host::gpu_loss::LatchedWakeAction::Drop => {}
             }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let WakeEvent::FrameSlot(_, ticket) = event {
+            // An off-thread Metal completion wake fired once a contended in-flight frame retired
+            // its drawable. Validate the monotonic ticket BEFORE touching `timer_frame` or
+            // `loop_frame` so stale wakes are pure no-ops.
+            let Some(retry) = self.win.as_mut().and_then(|w| w.native.slot_wake.take_wake(ticket)) else {
+                return;
+            };
+            if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
+                return;
+            }
+            if let Some(w) = self.win.as_mut() {
+                note_validated_macos_slot_wake(&mut w.timer_frame);
+                if !w.paced() && w.backoff.deadline().is_some() {
+                    w.backoff_step(crate::window::surface::BackoffEvent::Lapsed);
+                }
+                w.native.slot_wake.stage_active_retry(retry);
+            }
+            self.redraw();
+            if let Some(w) = self.win.as_mut() {
+                w.native.slot_wake.clear_active_retry();
+            }
+            self.shell(event_loop);
             return;
         }
         if let Some(w) = &mut self.win {
@@ -70,6 +105,16 @@ impl Host {
             WakeEvent::App(_) => {
                 self.app_woken.clear();
                 super::super::render::poll_subtree_captures(self);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if self.drain_native_view_focus() {
+                    self.reset_frame_hold();
+                    if let Some(w) = self.win.as_mut() {
+                        crate::window::Presented::invalidate(&mut w.presented);
+                        w.timer_frame.no_longer_quiet();
+                        w.loop_frame.touched();
+                        w.request_redraw();
+                    }
+                }
                 self.drain(event_loop, true);
             }
             // `Windows::user_event` coalesces and defers `DisplayTick` to `about_to_wait` so
@@ -84,7 +129,7 @@ impl Host {
                 #[cfg(not(target_os = "macos"))]
                 let fallback_draw = false;
                 if fallback_draw || self.win.as_ref().is_some_and(Win::paced) {
-                    self.redraw();
+                    self.redraw_display_tick();
                     self.shell(event_loop);
                 } else {
                     #[cfg(target_os = "macos")]
@@ -94,9 +139,10 @@ impl Host {
                 }
             }
             WakeEvent::Live(_) => {
-                if (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
-                    && self.win.as_ref().is_some_and(|_| self.life.uncovered())
-                {
+                let opacity_wake = self.handle_opacity_live_wake();
+                let rt_wake = (self.app.rt().live_pending() || self.app.rt().text.async_fallbacks_ready())
+                    && self.life.uncovered();
+                if (opacity_wake || rt_wake) && self.win.is_some() {
                     self.reset_frame_hold();
                     if let Some(w) = self.win.as_ref() { w.request_redraw(); }
                 }
@@ -121,10 +167,12 @@ impl Host {
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
             WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::Opacity(_, req) => self.queue_opacity_request(req),
+            WakeEvent::BindOpacity(_, bound) => self.bind_window_opacity(*bound),
 
             WakeEvent::Frame(_, mut request) => {
                 let rt = self.app.rt_mut();
-                request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
+                request.spring = request.resolve_handle_spring(rt.reduced_motion);
                 rt.host.window_frame = Some(rt.host.window_frame.unwrap_or_default().merge(request));
                 if self.shown_win().is_some() {
                     self.reset_frame_hold();
@@ -134,14 +182,18 @@ impl Host {
             }
             WakeEvent::A11y(_) => self.a11y_receive(event_loop),
             #[cfg(target_os = "windows")]
-            WakeEvent::FrameSlot(_) => {
+            WakeEvent::FrameSlot(_, ticket) => {
                 // The frame that waited for room in the swap chain draws when signalled, or
                 // re-checks swap-chain and GPU liveness after a timeout (keeping backpressure
                 // while still full). When a wait times out while user input is still queued (such
                 // as Escape closing a modal menu behind a slow WARP or saturated-GPU frame), drain
                 // the input with a zero-draw step so app state, focus, and UI Automation update in
                 // this turn without queueing extra GPU frames.
-                let Some(outcome) = self.win.as_mut().map(|w| w.native.slot.came_back()) else {
+                let Some(outcome) = self.win.as_mut().map(|w| {
+                    let outcome = w.native.slot.came_back(ticket);
+                    outcome.apply_quiet_timer(&mut w.timer_frame);
+                    outcome
+                }) else {
                     return;
                 };
                 if outcome.should_drain_input() && self.run_immediate_dispatch(event_loop) {
@@ -157,7 +209,7 @@ impl Host {
                 }
             }
             #[cfg(not(target_os = "windows"))]
-            WakeEvent::FrameSlot(_) => {}
+            WakeEvent::FrameSlot(_, _) => {}
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             WakeEvent::GpuReady(_) => {
                 self.gpu_ready();
@@ -169,11 +221,43 @@ impl Host {
             WakeEvent::ResizeSync(_) => self.handle_resize_sync_wake(),
             #[cfg(not(target_os = "windows"))]
             WakeEvent::ResizeSync(_) => {}
+            #[cfg(target_os = "macos")]
+            WakeEvent::EdrChanged(_) => self.handle_edr_changed_wake(),
+            #[cfg(not(target_os = "macos"))]
+            WakeEvent::EdrChanged(_) => {}
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             WakeEvent::MaterialPolicyChanged => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::SessionRevalidate => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
-            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::InspectSocket => {}
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            WakeEvent::InspectSocket => {}
+            WakeEvent::Reopen | WakeEvent::Turn | WakeEvent::Quit(_) | WakeEvent::QuitRequest | WakeEvent::QuitCleanup | WakeEvent::FileDrop | WakeEvent::LayerPending | WakeEvent::SessionLock | WakeEvent::AppColorScheme | WakeEvent::DisplaysChanged | WakeEvent::Power(_) | WakeEvent::ClipboardChange => {}
         }
+    }
+
+    /// Drains inbound focus events (`Entered`, `Refused`, `ClickedIn`, `TabbedOut`) emitted by
+    /// hosted `El::native_view` containers, applies them to `RuntimeCore`, and immediately
+    /// schedules any resulting deferred `Enter` / `Reclaim` responder command.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(super) fn drain_native_view_focus(&mut self) -> bool {
+        let events = self
+            .win
+            .as_ref()
+            .map(|w| w.native.native_views.take_focus_events())
+            .unwrap_or_default();
+        if events.is_empty() {
+            return false;
+        }
+        let changed = self
+            .app
+            .driver(|rt, app| rt.apply_native_view_focus_events(app, events));
+        if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command()
+            && let Some(w) = self.win.as_ref()
+        {
+            w.native.native_views.schedule_focus(cmd);
+        }
+        changed
     }
 }

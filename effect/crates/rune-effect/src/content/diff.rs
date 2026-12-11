@@ -8,7 +8,7 @@ use rune::{El, KeyEvent, TextHighlight, Tx};
 use rune_effect_js::Data;
 use rune_kit::FindHighlightColors;
 use rune_kit::diff::{DiffLook, DiffMode, DiffState, DiffView, FileDiff, LineRange, LineRef, Side, parse};
-use rune_kit::syntax::{Highlighter, builtin};
+use rune_kit::syntax::Highlighter;
 
 use super::props::{byte_of, flag, str};
 use super::search::matches;
@@ -59,7 +59,7 @@ pub(crate) fn sync(content: &mut Content, id: NodeId, n: &Node) {
         // A language names the lexer for every file, whatever their paths say.
         if let Some(lang) = str(n, Prop::Language) {
             let name = lang.to_owned();
-            d.state.set_highlighter(Highlighter::new(move |_, code| builtin(Some(&name), code)).key(lang.to_owned()));
+            d.state.set_highlighter(Highlighter::new(move |_, code| Highlighter::builtin().highlight(Some(&name), code).to_vec()).key(lang.to_owned()));
         }
         d.source = source;
     }

@@ -3,6 +3,7 @@
 //! `PageUp`/`PageDown`, empty-query `Home`/`End`, composition-safe `Enter`/`Escape`, and
 //! disabled-option skipping) without any default visual chrome.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::rc::Rc;
 
@@ -118,8 +119,13 @@ impl ComboboxState {
                 Effects::none()
             }
             (ComboboxPhase::Open { highlight }, ComboboxEvent::Highlight { id, reveal }) => {
-                *highlight = Some(id.clone());
-                if reveal { Effects::one(ComboboxEffect::Reveal(id)) } else { Effects::none() }
+                if reveal {
+                    *highlight = Some(id.clone());
+                    Effects::one(ComboboxEffect::Reveal(id))
+                } else {
+                    *highlight = Some(id);
+                    Effects::none()
+                }
             }
             (ComboboxPhase::Closed, _) => Effects::none(),
         }
@@ -181,16 +187,15 @@ impl ComboboxFilter {
             Self::External => (0..options.len()).collect(),
             Self::Custom(f) => {
                 let mut seen = vec![false; options.len()];
-                f(options, query)
-                    .into_iter()
-                    .filter(|&i| match seen.get_mut(i) {
-                        Some(slot) if !*slot => {
-                            *slot = true;
-                            true
-                        }
-                        _ => false,
-                    })
-                    .collect()
+                let mut out = f(options, query);
+                out.retain(|&i| match seen.get_mut(i) {
+                    Some(slot) if !*slot => {
+                        *slot = true;
+                        true
+                    }
+                    _ => false,
+                });
+                out
             }
         }
     }
@@ -198,39 +203,80 @@ impl ComboboxFilter {
 
 /// Standard option element key inside a [`Combobox`]: `{key}-option-{option_id}`.
 pub fn combobox_option_key(key: &str, option_id: &str) -> String {
-    format!("{key}-option-{option_id}")
+    let mut out = String::with_capacity(key.len() + "-option-".len() + option_id.len());
+    out.push_str(key);
+    out.push_str("-option-");
+    out.push_str(option_id);
+    out
 }
 
 /// Case-insensitive subsequence match score; contiguous runs and word-boundary matches rank first.
 ///
 /// Expects `query` to already be lowercased (see [`filter_combobox_options`]).
 pub fn score_combobox_match(query: &str, value: &str) -> Option<i32> {
-    let needle: Vec<_> = query.chars().collect();
-    let mut n = 0;
+    if query.is_ascii() && value.is_ascii() {
+        let needle = query.as_bytes();
+        let mut n = 0;
+        let mut score = 0;
+        let mut previous = false;
+        let mut boundary = true;
+        for &b in value.as_bytes() {
+            let c = b.to_ascii_lowercase();
+            if n < needle.len() && c == needle[n] {
+                score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
+                previous = true;
+                n += 1;
+            } else {
+                previous = false;
+                score -= 1;
+            }
+            boundary = !c.is_ascii_alphanumeric();
+        }
+        return (n == needle.len()).then_some(score);
+    }
+    let mut needle = query.chars();
+    let mut expected = needle.next();
     let mut score = 0;
     let mut previous = false;
     let mut boundary = true;
-    for c in value.to_lowercase().chars() {
-        if n < needle.len() && c == needle[n] {
+    let mut step = |c: char| {
+        if expected == Some(c) {
             score += 10 + if previous { 12 } else { 0 } + if boundary { 8 } else { 0 };
             previous = true;
-            n += 1;
+            expected = needle.next();
         } else {
             previous = false;
             score -= 1;
         }
         boundary = !c.is_alphanumeric();
+    };
+    // Context-sensitive final sigma (`Σ` -> `ς`) is the only case where `str::to_lowercase`
+    // differs from per-character `char::to_lowercase`; stream without allocation otherwise.
+    if value.contains('\u{03A3}') {
+        for c in value.to_lowercase().chars() {
+            step(c);
+        }
+    } else {
+        for c in value.chars().flat_map(char::to_lowercase) {
+            step(c);
+        }
     }
-    (n == needle.len()).then_some(score)
+    expected.is_none().then_some(score)
 }
 
 /// Filters and ranks `options` using [`score_combobox_match`] over `label` and `detail`.
 /// Blank queries return all indices in original order; ties preserve slice order.
 pub fn filter_combobox_options(options: &[ComboboxOption], query: &str) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return (0..options.len()).collect();
     }
+    let query: Cow<'_, str> =
+        if trimmed.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            Cow::Borrowed(trimmed)
+        } else {
+            Cow::Owned(trimmed.to_lowercase())
+        };
     let mut matches: Vec<_> = options
         .iter()
         .enumerate()
@@ -242,7 +288,7 @@ pub fn filter_combobox_options(options: &[ComboboxOption], query: &str) -> Vec<u
                 .map(|s| (i, s))
         })
         .collect();
-    matches.sort_by_key(|(i, s)| (Reverse(*s), *i));
+    matches.sort_unstable_by_key(|&(i, s)| (Reverse(s), i));
     matches.into_iter().map(|(i, _)| i).collect()
 }
 
@@ -320,8 +366,8 @@ pub fn handle_combobox_search_key(
         }
         return ComboboxKeyOutcome::Handled;
     }
-    let choices = filter.apply(options, &state.search.text);
-    let enabled: Vec<_> = choices.into_iter().filter(|&i| !options[i].disabled).collect();
+    let mut enabled = filter.apply(options, &state.search.text);
+    enabled.retain(|&i| !options[i].disabled);
     let active = state.active_index(options, &enabled);
     match action {
         NavAction::Activate => {

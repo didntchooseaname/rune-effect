@@ -2,6 +2,19 @@
 //! helpers, column resize/reorder math, treegrid horizontal expand/collapse key decoding, and
 //! WAI-ARIA `table` / `grid` / `treegrid` / `row` / `columnheader` / `gridcell` / `cell` wiring.
 
+mod builder;
+mod state;
+
+#[cfg(test)]
+#[path = "table/tests.rs"]
+mod builder_tests;
+
+pub use builder::{
+    Table, TableHeaderRender, TableHeaderRenderState, TableRowIdFn, TableRowNestingFn,
+    TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
+};
+pub use state::{TableColumnSpec, TableState};
+
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -201,17 +214,18 @@ pub fn target_column_slot(widths: &[f32], from: usize, dx: f32) -> usize {
     if widths.is_empty() || from >= widths.len() {
         return from;
     }
+    let from_x: f32 = widths[..from].iter().sum();
+    let dropped = from_x + widths[from] / 2.0 + dx;
     let mut x = 0.0;
-    let middles: Vec<f32> = widths
-        .iter()
-        .map(|w| {
-            let m = x + w / 2.0;
-            x += w;
-            m
-        })
-        .collect();
-    let dropped = middles[from] + dx;
-    middles.iter().enumerate().filter(|&(i, &m)| i != from && m < dropped).count()
+    let mut count = 0;
+    for (i, &w) in widths.iter().enumerate() {
+        let m = x + w / 2.0;
+        x += w;
+        if i != from && m < dropped {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Returns indices into `declared_ids` ordered by `order` (skipping unknown or duplicate IDs),
@@ -238,18 +252,18 @@ pub fn reorder_visible_columns(
     if from == to || from >= visible.len() || to >= visible.len() {
         return None;
     }
-    let mut vis = visible.to_vec();
-    let mut all = all_ordered.to_vec();
-    let id = vis.remove(from);
-    all.retain(|c| *c != id);
-    let at = match vis.get(to) {
+    // Reads `visible` with `from` removed in place instead of cloning every visible ID.
+    let rest = |k: usize| visible.get(k + usize::from(k >= from));
+    let id = &visible[from];
+    let mut all = Vec::with_capacity(all_ordered.len() + 1);
+    all.extend(all_ordered.iter().filter(|c| *c != id).cloned());
+    let at = match rest(to) {
         Some(next) => all.iter().position(|c| c == next),
-        None => vis
-            .last()
+        None => rest(visible.len() - 2)
             .and_then(|last| all.iter().position(|c| c == last))
             .map(|i| i + 1),
     };
-    all.insert(at.unwrap_or(all.len()), id);
+    all.insert(at.unwrap_or(all.len()), id.clone());
     Some(all)
 }
 
@@ -581,7 +595,7 @@ pub fn aria_cell(
 
 /// Decorates a column-edge resize handle with `role="separator"` and `"Resize {column_label}"`.
 pub fn aria_resize_handle(el: El, column_label: &str) -> El {
-    el.role("separator").label(format!("Resize {column_label}"))
+    el.role("separator").label(["Resize ", column_label].concat())
 }
 
 #[cfg(test)]

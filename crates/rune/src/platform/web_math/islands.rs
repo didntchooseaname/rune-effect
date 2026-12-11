@@ -136,7 +136,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
     ) -> Self {
         let text = TextSystem::for_window(defaults.fonts, defaults.families);
         let mut rt = Runtime::with_text((), |_, _| crate::el(), viewport, env, text);
-        rt.motion.enable_motion_needs_cause();
+        rt.core_mut().enable_motion_needs_cause();
         rt.set_live_waker(live_wake);
         let (mut core, _, _, _, _) = rt.into_parts();
         core.set_window_key(Some(&island.canvas_id));
@@ -320,7 +320,7 @@ impl IslandRegistry {
     pub(crate) fn register(&mut self, island_id: u64, canvas_id: &str) -> Result<(), String> {
         Self::validate_canvas_id(canvas_id)?;
         if self.has_canvas(canvas_id) {
-            return Err(format!("canvas #{canvas_id} is already mounted by a Rune island"));
+            return Err(already_mounted(canvas_id));
         }
         self.islands.push((island_id, canvas_id.to_owned()));
         Ok(())
@@ -370,10 +370,18 @@ impl IslandRegistry {
         };
         Self::validate_canvas_id(id)?;
         if self.has_canvas(id) {
-            return Err(format!("canvas #{id} is already mounted by a Rune island"));
+            return Err(already_mounted(id));
         }
         Ok(true)
     }
+}
+
+/// The duplicate-canvas rejection, outlined so `register` and `can_attach_inline_app` keep
+/// their formatting machinery off the success path.
+#[cold]
+#[inline(never)]
+fn already_mounted(canvas_id: &str) -> String {
+    format!("canvas #{canvas_id} is already mounted by a Rune island")
 }
 
 #[cfg(test)]

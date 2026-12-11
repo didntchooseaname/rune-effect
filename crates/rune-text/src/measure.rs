@@ -13,12 +13,22 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::fonts::script_fonts::ScriptFallbackMap;
-use super::{InlineBox, InlineBoxRun, RichLayoutOptions, Span, SpanStyle, TextSystem};
+use super::TextSystem;
+// For `tests`, which take this module's names with `use super::*`.
+#[cfg(test)]
+use super::{RichLayoutOptions, Span};
 
-mod ink;
+pub(crate) mod ink;
 mod middle;
+mod widths;
 pub use ink::{TextInk, ink};
 pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub use widths::line_starts;
+pub use widths::{
+    advance, content_widths, content_widths_styled, content_widths_with, measure, measure_inline, measure_inline_with,
+    measure_lines, measure_lines_with, measure_styled, measure_with,
+};
 use rune_core::tok::TextStyle;
 
 /// The primary font's `(ascent, descent)` per em for `style`, or `None` if unavailable.
@@ -64,7 +74,10 @@ fn next_fonts_generation() -> u64 {
 }
 
 /// Layouts kept between evictions (each eviction keeps those used since the one before).
-const EVICT_EVERY: u32 = 512;
+const EVICT_EVERY: u32 = 64;
+/// Calls between periodic `trim_unused_local` passes on the thread-local fallback `MEASURER`
+/// (bounds cache growth on both worker threads and main-thread fallback calls).
+const TRIM_EVERY: u32 = 256;
 
 struct Measurer {
     generation: u64,
@@ -83,15 +96,15 @@ thread_local! {
     static LENT: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
 }
 
-/// Trims this thread's fallback measurement `TextSystem` (when one was created) at rest.
+/// Drops this thread's fallback measurement `TextSystem` (when one was created) at rest.
+/// The underlying font collection stays `Arc`-shared in `SharedDefaultFonts`, so a subsequent
+/// out-of-view measurement rebuilds cheaply without re-parsing font files.
 pub(crate) fn rest() {
-    MEASURER.try_with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut()
-            && let Some(m) = slot.as_mut()
-        {
-            m.text.rest();
-        }
-    }).ok();
+    let dropped = MEASURER
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    drop(dropped);
 }
 
 /// Runs `f` (a window's or overlay's `setup` or view) with [`measure`] and the rest using
@@ -198,6 +211,16 @@ fn apply_fonts(
     fonts_generation
 }
 
+/// Returns a read-only snapshot of `(fonts, (sans, mono), emoji_family)` currently active on
+/// this thread (override -> thread-local -> process-wide), falling back to default families
+/// without mutating global or thread-local state or bumping [`font_epoch`].
+pub(crate) fn active_fonts_snapshot() -> (Vec<&'static [u8]>, (String, String), Option<String>) {
+    with_state(|slot| match slot.as_ref() {
+        Some(f) => (f.fonts.clone(), f.families.clone(), f.emoji_family.clone()),
+        None => (Vec::new(), ("Inter".to_owned(), "ui-monospace".to_owned()), None),
+    })
+}
+
 /// Called by every [`TextSystem::new`]; the next measurement uses these fonts.
 pub(crate) fn note_fonts(fonts: &[&'static [u8]], families: (&str, &str)) {
     let (_, scripts) = super::fonts::script_fonts::chosen_snapshot();
@@ -300,6 +323,18 @@ pub(crate) fn note_script_fallbacks(map: &ScriptFallbackMap) {
 /// guard has an epoch in its own scope, distinct from the process-wide epoch and from other
 /// guards, so caches keyed on it never mix scopes or invalidate on another thread's `TextSystem`.
 pub fn font_epoch() -> u64 {
+    if OVERRIDE.with_borrow(Option::is_none)
+        && let Some(lent_epoch) = LENT.with(|cell| {
+            cell.try_borrow().ok().and_then(|slot| {
+                let t = slot.as_ref()?;
+                (t.is_isolated() || t.has_measurer()).then(|| {
+                    (3u64 << 62) | ((t.instance_id & 0x3FFF_FFFF) << 32) | (t.text_epoch() & 0xFFFF_FFFF)
+                })
+            })
+        })
+    {
+        return lent_epoch;
+    }
     let faces = crate::fonts::full_faces::count() as u64;
     let base = OVERRIDE.with_borrow(|o| match o {
         Some(f) => epoch_of(f),
@@ -309,6 +344,30 @@ pub fn font_epoch() -> u64 {
         }),
     });
     combine_face_epoch(base, faces)
+}
+
+/// Cache stamp for [`ink`], combining [`font_epoch`] with the active lent [`TextSystem`]'s
+/// identity and `text_epoch` so async fallback arrival invalidates live non-isolated windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct InkEpoch {
+    font: u64,
+    instance: u64,
+    text: u64,
+}
+
+pub(super) fn ink_epoch() -> InkEpoch {
+    let font = font_epoch();
+    let (instance, text) = if OVERRIDE.with_borrow(Option::is_none) {
+        LENT.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|t| (t.instance_id, t.text_epoch())))
+                .unwrap_or((0, 0))
+        })
+    } else {
+        (0, 0)
+    };
+    InkEpoch { font, instance, text }
 }
 
 fn epoch_of(f: &Fonts) -> u64 {
@@ -450,195 +509,6 @@ pub fn with_fonts(fonts: &[&'static [u8]], families: (&str, &str)) -> FontsGuard
     FontsGuard { previous, _not_send: PhantomData }
 }
 
-/// The size in points of `text` (with `spans`, as `rune::rich` takes them) set in `style`,
-/// wrapped at `max_width` points when given, as the runtime will lay it out. Widths round up
-/// to a 64th of a point, as Chromium keeps a text run's width; heights are the lines' own, as a text lays out unless it asks for
-/// `El::rounded_lines`. `max_width: Some(0.0)` gives the widest unbreakable run (CSS min-content).
-///
-/// The first call on a thread loads the fonts (a few milliseconds); later calls cost a hash
-/// lookup when the same text was measured recently, or one shaping pass when not.
-pub fn measure(text: &str, spans: &[Span], style: TextStyle, max_width: Option<f32>) -> (f32, f32) {
-    measure_with(text, spans, style, max_width, RichLayoutOptions::default())
-}
-
-/// Visual lines of `text` laid out in `style` at `max_width` points: each line's UTF-8 byte
-/// range (without trailing line-break characters) and its baseline offset from the top in points.
-#[doc(hidden)]
-pub fn measure_lines(
-    text: &str,
-    style: TextStyle,
-    max_width: Option<f32>,
-) -> Vec<(std::ops::Range<usize>, f32)> {
-    measure_lines_with(text, style, max_width, RichLayoutOptions::default())
-}
-
-/// Like [`measure_lines`], laid out with [`RichLayoutOptions`] (such as
-/// [`RichLayoutOptions::wrap_anywhere`]).
-#[doc(hidden)]
-pub fn measure_lines_with(
-    text: &str,
-    style: TextStyle,
-    max_width: Option<f32>,
-    options: RichLayoutOptions,
-) -> Vec<(std::ops::Range<usize>, f32)> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    with_text(|t| {
-        let l = t.layout_rich_with(text, &[], style, 1.0, max_width, options);
-        l.lines()
-            .map(|line| {
-                let mut r = line.text_range();
-                let bytes = text.as_bytes();
-                while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
-                    r.end -= 1;
-                }
-                (r, line.metrics().baseline)
-            })
-            .collect()
-    })
-}
-
-/// [`measure`] laid out with [`RichLayoutOptions`], so text that an `El` draws with
-/// `wrap_anywhere` measures to the lines it will actually take:
-/// `measure_with(text, &[], style, Some(w), RichLayoutOptions::new().wrap_anywhere())`.
-pub fn measure_with(
-    text: &str,
-    spans: &[Span],
-    style: TextStyle,
-    max_width: Option<f32>,
-    options: RichLayoutOptions,
-) -> (f32, f32) {
-    measure_styled(text, spans, &[], style, max_width, options)
-}
-
-/// Like [`measure_with`], applying per-range [`SpanStyle`] font family and OpenType feature
-/// overrides (matching `El::span_family` / `El::span_features` / `El::span_style`).
-pub fn measure_styled(
-    text: &str,
-    spans: &[Span],
-    span_styles: &[SpanStyle],
-    style: TextStyle,
-    max_width: Option<f32>,
-    options: RichLayoutOptions,
-) -> (f32, f32) {
-    with_text(|t| {
-        let l = t.layout_rich_styled(text, spans, span_styles, style, 1.0, max_width, options);
-        // Spaces hanging past a wrapped line's end take no room, as the runtime measures them.
-        let w = if max_width.is_some() { l.width() } else { l.full_width() };
-        (crate::text_width(w), super::line_metrics::spec_height_with_mode(&l, style, 1.0, true, options.line_height_mode_value()))
-    })
-}
-
-/// Like [`measure`], reserving fixed-size in-flow [`InlineBox`] slots at UTF-8 byte offsets
-/// `boxes`, matching `El::inline`.
-///
-/// ```
-/// use rune_core::tok::TextStyle;
-/// use rune_text::{InlineAlign, InlineBox, measure_inline};
-///
-/// let style = TextStyle::new(14.0, 400.0);
-/// let slot = InlineBox::new(40.0, 16.0).align(InlineAlign::TextCenter);
-/// let (w, h) = measure_inline("Open  and edit it.", &[], &[(5, slot)], style, Some(240.0));
-/// assert!(w > 40.0 && h >= 16.0);
-/// ```
-pub fn measure_inline(
-    text: &str,
-    spans: &[Span],
-    boxes: &[(usize, InlineBox)],
-    style: TextStyle,
-    max_width: Option<f32>,
-) -> (f32, f32) {
-    measure_inline_with(text, spans, boxes, style, max_width, RichLayoutOptions::default())
-}
-
-/// Like [`measure_inline`], laid out with [`RichLayoutOptions`] (alignment, `wrap_anywhere`,
-/// base direction).
-///
-/// ```
-/// use rune_core::tok::TextStyle;
-/// use rune_text::{InlineBox, RichLayoutOptions, measure_inline_with};
-///
-/// let style = TextStyle::new(14.0, 400.0);
-/// let slot = InlineBox::new(32.0, 16.0);
-/// let (w, h) = measure_inline_with(
-///     "Open  now",
-///     &[],
-///     &[(5, slot)],
-///     style,
-///     Some(120.0),
-///     RichLayoutOptions::new().wrap_anywhere(),
-/// );
-/// assert!(w > 0.0 && h >= 16.0);
-/// ```
-pub fn measure_inline_with(
-    text: &str,
-    spans: &[Span],
-    boxes: &[(usize, InlineBox)],
-    style: TextStyle,
-    max_width: Option<f32>,
-    options: RichLayoutOptions,
-) -> (f32, f32) {
-    if boxes.is_empty() {
-        return measure_with(text, spans, style, max_width, options);
-    }
-    let runs: Vec<InlineBoxRun> = boxes
-        .iter()
-        .map(|&(at, slot)| InlineBoxRun {
-            at: at.min(u32::MAX as usize) as u32,
-            slot,
-            child: 0,
-        })
-        .collect();
-    with_text(|t| {
-        let l = t.layout_inline_with(text, spans, &runs, style, 1.0, max_width, options);
-        let w = if max_width.is_some() { l.width() } else { l.full_width() };
-        (crate::text_width(w), super::line_metrics::spec_height_with_mode(&l, style, 1.0, true, options.line_height_mode_value()))
-    })
-}
-
-/// CSS's min-content and max-content widths of `text` (with `spans`) in `style`, in points and
-/// unrounded, as a browser's automatic table layout reads a cell: its widest unbreakable run,
-/// and its width on one line, neither counting the spaces that end a line.
-pub fn content_widths(text: &str, spans: &[Span], style: TextStyle) -> (f32, f32) {
-    with_text(|t| t.content_widths(text, spans, style))
-}
-
-/// Like [`content_widths`], laid out with [`RichLayoutOptions`] (for example `wrap_anywhere`,
-/// `direction`, or `mono_tab_columns`).
-pub fn content_widths_with(text: &str, spans: &[Span], style: TextStyle, options: RichLayoutOptions) -> (f32, f32) {
-    with_text(|t| t.content_widths_with(text, spans, style, options))
-}
-
-/// Like [`content_widths_with`], applying per-range [`SpanStyle`] overrides.
-pub fn content_widths_styled(
-    text: &str,
-    spans: &[Span],
-    span_styles: &[SpanStyle],
-    style: TextStyle,
-    options: RichLayoutOptions,
-) -> (f32, f32) {
-    with_text(|t| t.content_widths_styled(text, spans, span_styles, style, options))
-}
-
-/// The advance in points of `text` set on one line in `style`, unrounded: how much wider a row
-/// of `El::advance_in` cells gets for it, to within a device pixel.
-pub fn advance(text: &str, style: TextStyle) -> f32 {
-    with_text(|t| t.layout_rich(text, &[], style, 1.0, None).full_width())
-}
-
-/// Where each line of `text` starts (byte offsets), set in the sans family at `size` points and
-/// `weight` and wrapped at `width` points, as the runtime lays it out: for a page's harness to
-/// compare with the browser's own lines (`platform/web.rs`, `__runeLines`).
-#[cfg(target_arch = "wasm32")]
-#[doc(hidden)]
-pub fn line_starts(text: &str, size: f32, weight: f32, width: f32) -> Vec<usize> {
-    with_text(|t| {
-        let l = t.layout_rich_with(text, &[], TextStyle::new(size, weight), 1.0, Some(width), RichLayoutOptions::default());
-        l.lines().map(|line| line.text_range().start).collect()
-    })
-}
-
 /// Runs `f` on this thread's text system, built from the fonts the app was given.
 pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
     // A view's measures use its window's text system, unless a `with_families` or `with_fonts`
@@ -688,10 +558,9 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
             }
         }
         let m = m.as_mut().expect("set above");
-        m.calls += 1;
-        if m.calls % EVICT_EVERY == 0 {
-            m.text.end_commit();
-        }
+        m.calls = m.calls.wrapping_add(1);
+        if m.calls.is_multiple_of(EVICT_EVERY) { m.text.end_commit(); }
+        if m.calls.is_multiple_of(TRIM_EVERY) { m.text.trim_unused_local(); }
         f(&mut m.text)
     })
 }

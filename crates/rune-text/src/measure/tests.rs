@@ -465,3 +465,80 @@ fn dropping_override_guards_at_thread_exit_after_override_destroyed_does_not_abo
     .join()
     .expect("thread with TLS FontsGuard exited cleanly");
 }
+
+#[test]
+fn rest_drops_fallback_measurer_and_rebuilds_cleanly() {
+    assert_eq!(EVICT_EVERY, 64);
+    let style = TextStyle::new(14.0, 400.0);
+
+    std::thread::spawn(move || {
+        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+        assert!(MEASURER.with_borrow(Option::is_none));
+        let before = measure("Fallback measurer rest drop check", &[], style, None);
+        assert!(before.0 > 50.0 && before.1 > 0.0);
+        assert!(MEASURER.with_borrow(Option::is_some), "measure populates thread-local MEASURER");
+
+        rest();
+        assert!(MEASURER.with_borrow(Option::is_none), "measure::rest drops fallback MEASURER");
+
+        let after = measure("Fallback measurer rest drop check", &[], style, None);
+        assert_eq!(after.0.to_bits(), before.0.to_bits());
+        assert_eq!(after.1.to_bits(), before.1.to_bits());
+        assert!(MEASURER.with_borrow(Option::is_some), "subsequent measure rebuilds MEASURER");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
+    assert_eq!(TRIM_EVERY, 256);
+    let run = || {
+        let style = TextStyle::new(14.0, 400.0);
+        let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+        rest();
+        assert!(MEASURER.with_borrow(Option::is_none));
+
+        // 255 distinct short measurements fit well below STALE_BYTES so end_commit() alone keeps all 255.
+        for i in 0..255 {
+            let _ = measure(&format!("worker item {i}"), &[], style, None);
+        }
+        let (count_before, calls_before) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer initialized");
+            (m.text.cached_layout_count(), m.calls)
+        });
+        assert_eq!(count_before, 255, "all 255 fallback layouts accumulate before the 256th call");
+        assert_eq!(calls_before, 255);
+
+        // Call 256 runs end_commit() + trim_unused_local(), dropping prior commits' 191 layouts and
+        // keeping only the latest 64-call commit plus call 256 itself (65 total).
+        let _ = measure("worker item 255", &[], style, None);
+        let (count_after, calls_after, shapes_valid) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer stays live across trim_unused_local");
+            (
+                m.text.cached_layout_count(),
+                m.calls,
+                m.text.shapes.values().all(|k| m.text.layouts.contains_key(k)),
+            )
+        });
+        assert_eq!(calls_after, 256);
+        assert_eq!(count_after, 65, "256th call trims prior commits down to latest window + current");
+        assert!(shapes_valid, "shapes map stays consistent with surviving layouts");
+
+        // Another 256 distinct measurements remain bounded to 65 at call 512.
+        for i in 256..512 {
+            let _ = measure(&format!("worker item {i}"), &[], style, None);
+        }
+        let (count_second, calls_second) = MEASURER.with_borrow(|m| {
+            let m = m.as_ref().expect("measurer stays live");
+            (m.text.cached_layout_count(), m.calls)
+        });
+        assert_eq!(calls_second, 512);
+        assert_eq!(count_second, 65, "subsequent 256-call window stays bounded");
+        rest();
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(run).join().unwrap();
+    #[cfg(target_arch = "wasm32")]
+    run();
+}

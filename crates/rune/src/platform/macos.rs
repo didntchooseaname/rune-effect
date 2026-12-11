@@ -11,35 +11,41 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 #[doc(hidden)]
 pub mod appearance;
 pub(crate) mod aspect_ratio;
+pub(crate) mod background;
 pub(crate) mod cursor;
 pub(crate) mod display_link_recovery;
 pub(crate) mod document;
+pub(crate) mod dot_cycle;
 pub(crate) mod drop;
+pub(crate) mod edr;
 mod geometry;
 pub(crate) mod haptics;
 mod hold;
 pub(crate) mod help;
 pub(crate) mod launch;
 pub(crate) mod launch_policy;
+pub(crate) mod lookup;
 #[doc(hidden)]
 pub mod panel_bridge;
 mod pointer;
+pub(crate) mod popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
 pub(crate) mod services;
 mod surface;
 pub(crate) mod tabbing;
+pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;
 pub(crate) mod window_shape;
 
-pub(crate) use geometry::{backing_scale, content_origin, current_outer_size, display_bounds, display_wide_color, display_work_area, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, screen_bounds, set_outer_frame, set_window_frame, window_geometry};
+pub(crate) use geometry::{backing_scale, content_origin, content_rect_for_outer, current_outer_size, display_bounds, display_wide_color, display_work_area, outer_rect_for_content, outer_size, overlay_rect, overlay_screen_area, place_window, pointer_display, screen_bounds, set_outer_frame, set_window_frame, visible_area_for_rect, window_geometry};
 pub(crate) use aspect_ratio::AspectRatio;
 pub(crate) use pointer::PointerState;
 pub(crate) use presentation::Prewarm;
 #[cfg(test)]
 pub(crate) use surface::layer_occluded;
-pub(crate) use surface::{PresumeShown, disable_layer_actions, flush_while_launching, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
+pub(crate) use surface::{PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_while_launching, has_metal_device, launching, pin_contents, pin_contents_top_left, present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity, surface_occluded, sync_contents_scale, window_occluded};
 use geometry::{overlay_rect_on, overlay_rect_on_sized, screen_id};
 use pointer::MouseMonitors;
 use presence::Presence;
@@ -297,6 +303,8 @@ pub(crate) fn set_exclude_from_capture(window: &winit::window::Window, exclude: 
 
 /// Orders a window front without making it key or activating the app.
 pub(crate) fn show_without_focus(window: &winit::window::Window) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     w.orderFrontRegardless();
 }
@@ -304,6 +312,8 @@ pub(crate) fn show_without_focus(window: &winit::window::Window) {
 /// Orders an initially hidden window front after deferred setup (such as
 /// `MacWindowOptions::restorable_state`), matching winit's `create_window` ordering.
 pub(crate) fn order_front(window: &winit::window::Window, focus: bool) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.cancel_pending_hide();
     let Some(w) = ns_window(window) else { return };
     if focus {
         w.makeKeyAndOrderFront(None);
@@ -320,6 +330,7 @@ pub(crate) fn is_visible(window: &winit::window::Window) -> bool {
 /// Sets `NSWindow.alphaValue` on `window` (or its adopting `NSPanel`). Returns `false` when
 /// `window` has no native `NSWindow`.
 pub(crate) fn set_alpha(window: &winit::window::Window, alpha: f64) -> bool {
+    let Some(_mtm) = MainThreadMarker::new() else { return false };
     let Some(w) = ns_window(window) else { return false };
     w.setAlphaValue(alpha);
     true
@@ -583,31 +594,6 @@ impl Drop for Panel {
         self.panel.orderOut(None);
         self.panel.setContentView(None);
         self.window.setContentView(Some(&self.view));
-    }
-}
-
-thread_local! {
-    /// Each window's count (`WindowHandle::set_taskbar`); the Dock shows their sum.
-    static BADGES: std::cell::RefCell<std::collections::HashMap<u64, u32>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// `window`'s count for the Dock icon's badge, which is the app's: the sum over its windows, none
-/// at 0. Main thread.
-#[allow(unsafe_code)]
-pub(crate) fn dock_badge(window: &winit::window::Window, count: u32) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let total: u32 = BADGES.with_borrow_mut(|b| {
-        b.insert(u64::from(window.id()), count);
-        b.values().sum()
-    });
-    let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: AppKit's Dock tile, on the main thread; nil clears the badge.
-    unsafe {
-        let tile: *mut objc2::runtime::AnyObject = msg_send![&app, dockTile];
-        if tile.is_null() { return; }
-        let label = (total > 0).then(|| objc2_foundation::NSString::from_str(&total.to_string()));
-        let label: *const objc2::runtime::AnyObject = label.as_deref().map_or(std::ptr::null(), |l| (l as *const objc2_foundation::NSString).cast());
-        let _: () = msg_send![tile, setBadgeLabel: label];
     }
 }
 

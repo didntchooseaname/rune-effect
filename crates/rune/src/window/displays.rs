@@ -13,6 +13,8 @@ use winit::window::Window;
 
 use crate::windows::Display;
 
+#[path = "displays/edr.rs"]
+pub(crate) mod edr;
 #[path = "displays/watch.rs"]
 mod watch;
 pub use watch::DisplayEvent;
@@ -44,7 +46,15 @@ pub(crate) fn track(window: &Arc<Window>) {
 
 /// Keeps `displays` as the displays last read (the headless run's virtual desktop).
 pub(crate) fn remember(displays: &[Display]) {
-    LAST.with(|last| *last.borrow_mut() = displays.to_vec());
+    // Reuses `LAST`'s buffer (as `Vec::clone_from` does) instead of allocating a fresh one on
+    // every display change.
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        last.truncate(displays.len());
+        let (head, tail) = displays.split_at(last.len());
+        last.clone_from_slice(head);
+        last.extend_from_slice(tail);
+    });
 }
 
 /// Saves and restores the thread-local `LAST` display list on drop (including during unwind) so

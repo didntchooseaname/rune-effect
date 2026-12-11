@@ -8,7 +8,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use skrifa::instance::NormalizedCoord;
 use skrifa::{FontRef, MetadataProvider, Tag};
@@ -21,6 +21,9 @@ use crate::{Atlas, AtlasGlyph, Rasterized};
 /// Faces (a font at one set of variation coordinates), and font sources, kept before the cache
 /// starts over.
 const MAX_FACES: usize = 256;
+/// Soft-trim threshold above which active `TextSystem::trim_unused` calls also retire cached
+/// DirectWrite faces/sources so long sessions never accumulate up to `MAX_FACES`.
+const SOFT_TRIM_MAX_FACES: usize = 64;
 
 /// One glyph to rasterise: `key` names the face (font blob id, index, coordinates hash).
 pub(crate) struct Job<'a> {
@@ -52,7 +55,9 @@ pub(crate) struct DirectWrite {
     faces: HashMap<(u64, u32, u64), Option<IDWriteFontFace>>,
     /// Per font blob and index: its resource and the `gasp` facts the rendering mode needs.
     sources: HashMap<(u64, u32), Option<Source>>,
-    loader: IDWriteInMemoryFontFileLoader,
+    /// Retired (unregistered and dropped) when sources clear so DirectWrite releases in-memory
+    /// font file entries and their `Owner` blob references, then lazily recreated on the next miss.
+    loader: Option<IDWriteInMemoryFontFileLoader>,
     /// The same factory as IDWriteFactory2, whose glyph analysis takes a grid-fit mode.
     factory2: IDWriteFactory2,
     factory: IDWriteFactory6,
@@ -63,10 +68,13 @@ pub(crate) struct DirectWrite {
 struct Source {
     resource: IDWriteFontResource,
     /// The `gasp` ranges (max ppem, behaviour) when its version is 1 or later.
-    gasp: Option<Vec<(u16, u16)>>,
+    gasp: Option<Box<[(u16, u16)]>>,
     /// The font has TrueType bytecode (`maxp.maxSizeOfInstructions` above zero).
     hinted: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Source>() <= 32);
 
 impl DirectWrite {
     /// The shared DirectWrite factory, or None where the system lacks variable-font support
@@ -78,7 +86,7 @@ impl DirectWrite {
             let factory2 = factory.cast().ok()?;
             let loader = factory.CreateInMemoryFontFileLoader().ok()?;
             factory.RegisterFontFileLoader(&loader).ok()?;
-            Some(DirectWrite { faces: HashMap::new(), sources: HashMap::new(), loader, factory2, factory, tables: Default::default(), scratch: Vec::new() })
+            Some(DirectWrite { faces: HashMap::default(), sources: HashMap::default(), loader: Some(loader), factory2, factory, tables: Default::default(), scratch: Vec::new() })
         }
     }
 
@@ -156,14 +164,13 @@ impl DirectWrite {
         if (self.faces.len() >= MAX_FACES && !self.faces.contains_key(&job.key))
             || (self.sources.len() >= MAX_FACES && !self.sources.contains_key(&source_key))
         {
-            self.faces.clear();
-            self.sources.clear();
+            self.retire_loader();
         }
-        if !self.sources.contains_key(&source_key) {
-            let source = self.source(job.font, job.blob, job.key.1);
-            self.sources.insert(source_key, source);
-        }
-        let source = self.sources.get(&source_key)?.as_ref()?;
+        let source = self
+            .sources
+            .entry(source_key)
+            .or_insert_with(|| Self::make_source(&self.factory, &mut self.loader, job.font, job.blob, job.key.1))
+            .as_ref()?;
         let (mode, em) = rendering_mode(source, job.ppem);
         let face = self.faces.entry(job.key).or_insert_with(|| {
             let axes = axis_values(job.font, job.coords);
@@ -173,21 +180,81 @@ impl DirectWrite {
         Some((face.clone()?, mode, em))
     }
 
-    pub(crate) fn trim(&mut self) {
+    /// Drops faces, sources, and the registered in-memory loader so DirectWrite releases every
+    /// in-memory font file reference and its `Owner` blob instead of accumulating them across resets.
+    fn retire_loader(&mut self) {
+        // Faces and sources reference files the loader serves: release them first.
+        self.faces.clear();
+        self.sources.clear();
+        if let Some(loader) = self.loader.take() {
+            // SAFETY: `loader` was registered with `self.factory` in `new` or `source`.
+            unsafe { self.factory.UnregisterFontFileLoader(&loader) }.ok();
+        }
+    }
+
+    pub(crate) fn trim(&mut self, idle_rest: bool) {
         self.scratch.clear();
         if self.scratch.capacity() > 4096 {
             self.scratch.shrink_to(4096);
         }
+        if idle_rest
+            || self.faces.len() > SOFT_TRIM_MAX_FACES
+            || self.sources.len() > SOFT_TRIM_MAX_FACES
+        {
+            if !self.faces.is_empty() || !self.sources.is_empty() || self.loader.is_some() {
+                self.retire_loader();
+            }
+            if self.faces.capacity() > 16 {
+                self.faces.shrink_to(0);
+            }
+            if self.sources.capacity() > 16 {
+                self.sources.shrink_to(0);
+            }
+        }
     }
 
-    fn source(&self, font: &FontRef<'_>, blob: &parley::fontique::Blob<u8>, index: u32) -> Option<Source> {
+    #[cfg(test)]
+    pub(crate) fn cached_counts(&self) -> (usize, usize) {
+        (self.faces.len(), self.sources.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_dummy_faces_for_test(&mut self, count: usize) {
+        for i in 0..count {
+            self.faces.insert((u64::MAX - i as u64, 0, 0), None);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loader_file_count(&self) -> u32 {
+        // SAFETY: `GetFileCount` is a read-only COM query on a live `IDWriteInMemoryFontFileLoader`.
+        self.loader.as_ref().map_or(0, |l| unsafe { l.GetFileCount() })
+    }
+
+    fn make_source(
+        factory: &IDWriteFactory6,
+        loader_slot: &mut Option<IDWriteInMemoryFontFileLoader>,
+        font: &FontRef<'_>,
+        blob: &parley::fontique::Blob<u8>,
+        index: u32,
+    ) -> Option<Source> {
+        if loader_slot.is_none() {
+            // SAFETY: plain COM loader creation and registration on `factory`.
+            let loader = unsafe {
+                let loader = factory.CreateInMemoryFontFileLoader().ok()?;
+                factory.RegisterFontFileLoader(&loader).ok()?;
+                loader
+            };
+            *loader_slot = Some(loader);
+        }
+        let loader = loader_slot.as_ref()?;
         let data = blob.as_ref();
         // SAFETY: the owner keeps `data` alive for as long as DirectWrite holds the reference,
         // so it reads the bytes in place instead of copying them.
         let resource = unsafe {
             let owner = owner::new(blob.clone());
-            let file = self.loader.CreateInMemoryFontFileReference(&self.factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
-            self.factory.CreateFontResource(&file, index).ok()?
+            let file = loader.CreateInMemoryFontFileReference(factory, data.as_ptr().cast(), data.len() as u32, &owner).ok()?;
+            factory.CreateFontResource(&file, index).ok()?
         };
         Some(Source { resource, gasp: gasp(font), hinted: hinted(font) })
     }
@@ -195,11 +262,7 @@ impl DirectWrite {
 
 impl Drop for DirectWrite {
     fn drop(&mut self) {
-        // The faces and sources reference files the loader serves: release them first.
-        self.faces.clear();
-        self.sources.clear();
-        // SAFETY: the loader was registered with this factory in `new`.
-        unsafe { self.factory.UnregisterFontFileLoader(&self.loader) }.ok();
+        self.retire_loader();
     }
 }
 
@@ -218,7 +281,7 @@ fn rendering_mode(source: &Source, ppem: f32) -> (DWRITE_RENDERING_MODE, f32) {
     if ppem > 20.0 || !source.hinted { (DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, ppem) } else { (DWRITE_RENDERING_MODE_NATURAL, gdi) }
 }
 
-fn gasp(font: &FontRef<'_>) -> Option<Vec<(u16, u16)>> {
+fn gasp(font: &FontRef<'_>) -> Option<Box<[(u16, u16)]>> {
     let t = font.table_data(Tag::new(b"gasp"))?;
     let t = t.as_bytes();
     let u16_at = |i: usize| t.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));

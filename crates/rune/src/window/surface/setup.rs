@@ -4,19 +4,24 @@
 
 use crate::render::{Gpu, Renderer, SurfaceSetupError};
 
-use super::{blend_target, configure_checked, is_wide_color_config, surface_config_with};
+use super::{
+    WideColorBlend, blend_target, configure_checked, effective_srgb_blend_for_config,
+    surface_config_with_latency,
+};
 
 /// What a host asks of every surface it configures and the renderer that draws into it.
 #[derive(Clone, Copy)]
-pub(crate) struct SurfaceParams {
+pub(crate) struct SurfaceParams<'a> {
     pub(crate) srgb_blend: bool,
     /// The host gates each present on a compositor frame callback (Wayland).
     pub(crate) frame_callback_paced: bool,
     pub(crate) wide_color: bool,
+    pub(crate) wide_color_blend: WideColorBlend,
     pub(crate) vsync: bool,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     pub(crate) frame_latency: u32,
     pub(crate) prewarm_effects: crate::PrewarmEffects,
+    pub(crate) prewarm_shaders: &'a [crate::ShaderSpec],
 }
 
 /// Configures `surface` on `gpu` at `size`. `adjust` sets what the host decides from the
@@ -27,16 +32,16 @@ pub(crate) fn configure_surface<T>(
     gpu: &Gpu,
     surface: &wgpu::Surface<'_>,
     size: (u32, u32),
-    params: &SurfaceParams,
+    params: &SurfaceParams<'_>,
     unsupported: &str,
     adjust: impl FnOnce(&mut wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>) -> Result<T, SurfaceSetupError>,
     refused: impl FnOnce() -> String,
 ) -> Result<(wgpu::SurfaceConfiguration, T), SurfaceSetupError> {
-    let (mut config, translucent) = surface_config_with(
-        surface, &gpu.adapter, size, params.srgb_blend, params.frame_callback_paced, params.wide_color, params.vsync,
+    let (mut config, translucent) = surface_config_with_latency(
+        surface, &gpu.adapter, size, params.srgb_blend, params.frame_callback_paced,
+        params.wide_color, params.wide_color_blend, params.vsync, params.frame_latency,
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
-    config.desired_maximum_frame_latency = params.frame_latency;
     let answer = adjust(&mut config, translucent)?;
     // A refused configuration (the driver's, or a device that is gone) leaves a surface wgpu
     // panics on its next drawable; on a live device with an automatic pick, the fallback chain
@@ -52,11 +57,11 @@ pub(crate) fn build_renderer(
     gpu: &Gpu,
     config: &wgpu::SurfaceConfiguration,
     existing: Option<Renderer>,
-    params: &SurfaceParams,
+    params: &SurfaceParams<'_>,
     marks: bool,
 ) -> Result<Renderer, SurfaceSetupError> {
     if marks { crate::marks::mark("gpu.surface"); }
-    let effective_srgb_blend = if is_wide_color_config(config) { false } else { params.srgb_blend };
+    let effective_srgb_blend = effective_srgb_blend_for_config(config, params.srgb_blend);
     let target_format = blend_target(config.format, effective_srgb_blend);
     if marks { crate::marks::mark("renderer.begin"); }
     let mut renderer = match existing {
@@ -73,6 +78,7 @@ pub(crate) fn build_renderer(
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(effective_srgb_blend);
     renderer.set_prewarm_effects(params.prewarm_effects);
+    renderer.set_prewarm_shaders(params.prewarm_shaders.iter().cloned());
     Ok(renderer)
 }
 

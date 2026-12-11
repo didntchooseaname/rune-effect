@@ -125,11 +125,17 @@ fn build_deferred(
     }
     set_defer_links(device, true);
     let guard = DeferGuard(device);
-    let built = if classic {
-        Renderer::try_new_classic(device, format)
-    } else {
-        Renderer::try_new(device, format)
-    };
+    // While deferred linking is active (`KHR_parallel_shader_compile`), `create_render_pipeline`
+    // returns before `LINK_STATUS` is checked. Bypass the per-device pipeline cache so unverified
+    // Windfoil (or Classic) shaders and pipelines cannot poison it or stay strongly retained after
+    // `GlLinkEffect::BuildClassic` drops the rejected Windfoil renderer.
+    let built = crate::render::without_pipeline_cache(|| {
+        if classic {
+            Renderer::try_new_classic(device, format)
+        } else {
+            Renderer::try_new(device, format)
+        }
+    });
     drop(guard);
     match built {
         Ok(renderer) => Ok((renderer, pending_links(device))),
@@ -197,8 +203,14 @@ pub(super) async fn warm_webgl2(
                     });
                 }
                 GlLinkEffect::BuildClassic => {
-                    web_sys::console::warn_1(
-                        &"rune: WebGL2 rejected Windfoil shader; falling back to Classic".into(),
+                    let msg = "WebGL2 rejected Windfoil shader; falling back to Classic";
+                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+                        None,
+                        msg,
                     );
                     renderer = None;
                     if quitting.load(Ordering::Acquire) {
@@ -206,7 +218,12 @@ pub(super) async fn warm_webgl2(
                         break;
                     }
                     next_event = Some(match build_deferred(device, format, true) {
-                        Ok((built, pending)) => {
+                        Ok((mut built, pending)) => {
+                            // `try_new_classic` starts in `Uber::Classic` (`Support::Untried`);
+                            // mark Windfoil `Unavailable` because deferred linking just rejected
+                            // it, preventing later frames with `atlas.outlines.has_records()` from
+                            // retrying Windfoil or adopting a cached Windfoil pipeline.
+                            built.mark_windfoil_unavailable();
                             renderer = Some(built);
                             GlLinkEvent::Submitted {
                                 phase: LinkPhase::Classic,
