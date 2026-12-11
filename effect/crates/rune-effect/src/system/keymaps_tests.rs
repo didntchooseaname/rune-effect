@@ -49,7 +49,7 @@ fn a_keymap_sends_its_action_to_the_element_that_takes_it() {
     key(&mut rt, Key::Function(5));
     assert_eq!(js(&rt, &last("action", "name")), "refresh");
     assert_eq!(js(&rt, &last("action", "keymap")), "true");
-    eval(&mut rt, &format!("r.call({}, {{ action: \"refresh\" }})", Call::KeymapDispatch as u32));
+    eval(&mut rt, &format!("globalThis.__rune.call({}, {{ action: \"refresh\" }})", Call::KeymapDispatch as u32));
     assert_eq!(js(&rt, "log.filter((e) => e.event === 'action').length"), "2");
 }
 
