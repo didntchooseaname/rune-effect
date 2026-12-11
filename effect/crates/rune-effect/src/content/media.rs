@@ -1,10 +1,11 @@
-//! `video` and `audio`: Rune's `Player`, controlled by `playing`, `loop`, `muted`, `volume` and
-//! `rate`, seeked through `RuneContent.seek`, reporting `load`, `timeupdate`, `ended` and `error`.
+//! `video` and `audio`: Rune's `Player` (a path, a URL or bytes in memory), controlled by
+//! `playing`, `loop`, `muted`, `volume` and `rate`, seeked through `RuneContent.seek`, reporting
+//! `load`, `timeupdate`, `ended` and `error`.
 
 use std::time::Duration;
 
 use rune::machine::Effects;
-use rune::{El, Player, PlayerState, SurfaceFit, Tx, el};
+use rune::{El, MediaStream, Player, PlayerState, SurfaceFit, Tx, el};
 use rune_effect_js::Data;
 
 use super::props::{flag, num, str};
@@ -137,7 +138,16 @@ pub(crate) fn sync(content: &mut Content, id: NodeId, n: &Node, tag: Tag) {
     let play = flag(n, Prop::Playing);
     let src = n.prop(Prop::Src).cloned();
     if src != m.src {
-        m.player = str(n, Prop::Src).map(|s| if tag == Tag::Audio { Player::audio(s) } else { Player::new(s.into()) });
+        let audio = tag == Tag::Audio;
+        m.player = match &src {
+            Some(Data::Str(s)) => Some(if audio { Player::audio(&**s) } else { Player::new((&**s).into()) }),
+            Some(Data::Bytes(b)) => {
+                let (mime, ext) = container(b, audio);
+                let stream = MediaStream::from_bytes(b.clone(), mime, ext);
+                Some(if audio { Player::audio_stream(stream) } else { Player::stream(stream) })
+            }
+            _ => None,
+        };
         if let (Some(p), Some(w)) = (&m.player, waker) {
             p.set_waker(w);
         }
@@ -155,6 +165,46 @@ pub(crate) fn sync(content: &mut Content, id: NodeId, n: &Node, tag: Tag) {
         player.set_rate(rate);
     }
     apply(player, step(&mut m.playback, Input::Want(play)), &mut m.pending);
+}
+
+/// The MIME type and extension of media bytes, from their container's signature; the platform's
+/// decoder picks its demuxer by them.
+pub(crate) fn container(b: &[u8], audio: bool) -> (&'static str, &'static str) {
+    let at = |i: usize, sig: &[u8]| b.get(i..i + sig.len()) == Some(sig);
+    if at(4, b"ftyp") {
+        return if at(8, b"qt  ") {
+            ("video/quicktime", "mov")
+        } else if at(8, b"M4A ") || at(8, b"M4B ") || audio {
+            ("audio/mp4", "m4a")
+        } else {
+            ("video/mp4", "mp4")
+        };
+    }
+    if at(0, &[0x1a, 0x45, 0xdf, 0xa3]) {
+        return if audio { ("audio/webm", "webm") } else { ("video/webm", "webm") };
+    }
+    if at(0, b"RIFF") && at(8, b"WAVE") {
+        return ("audio/wav", "wav");
+    }
+    if at(0, b"RIFF") && at(8, b"AVI ") {
+        return ("video/x-msvideo", "avi");
+    }
+    if at(0, b"FORM") && (at(8, b"AIFF") || at(8, b"AIFC")) {
+        return ("audio/aiff", "aiff");
+    }
+    if at(0, b"OggS") {
+        return ("audio/ogg", "ogg");
+    }
+    if at(0, b"fLaC") {
+        return ("audio/flac", "flac");
+    }
+    if at(0, b"ID3") || matches!(b, [0xff, x, ..] if x & 0xe0 == 0xe0 && x & 0x06 != 0) {
+        return ("audio/mpeg", "mp3");
+    }
+    if matches!(b, [0xff, x, ..] if x & 0xf6 == 0xf0) {
+        return ("audio/aac", "aac");
+    }
+    if audio { ("audio/mpeg", "mp3") } else { ("video/mp4", "mp4") }
 }
 
 fn observe(player: &Player, playback: &Playback) -> Option<Input> {
@@ -268,7 +318,11 @@ pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {
     if b.n.tag() == Some(Tag::Audio) {
         return el();
     }
-    let fit = if str(b.n, Prop::Fit) == Some("cover") { SurfaceFit::Fill } else { SurfaceFit::Fit };
+    let fit = match str(b.n, Prop::Fit) {
+        Some("cover") => SurfaceFit::Fill,
+        Some("fill") => SurfaceFit::Stretch,
+        _ => SurfaceFit::Fit,
+    };
     el().video(player, fit)
 }
 

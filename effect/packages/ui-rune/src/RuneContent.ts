@@ -89,6 +89,35 @@ export const ProbeMedia: Command.Factory<{ readonly src: string }, Outcome<Media
 /** The length, size and tracks of the file or URL `src` (macOS, Windows; fails elsewhere). */
 export const probeMedia = <Msg>(src: string, f: (info: Outcome<MediaInfo>) => Msg) => Command.map(ProbeMedia.make({ src }), f)
 
+/** A picture's size, read from its header without decoding its pixels. */
+export interface ImageInfo {
+  /** As stored. */
+  readonly width: number
+  readonly height: number
+  /** As drawn, once its orientation is applied (as stored when `orientationKnown` is false). */
+  readonly uprightWidth: number
+  readonly uprightHeight: number
+  /** The header says how it is turned; otherwise only decoding it can tell (WebP, AVIF, ICO). */
+  readonly orientationKnown: boolean
+}
+
+/** A picture to probe: its bytes, or a file path. */
+export type ImageSource = { readonly bytes: Uint8Array } | { readonly path: string }
+
+export const ProbeImage: Command.Factory<{ readonly source: ImageSource }, Outcome<ImageInfo>> = Command.make(
+  "RuneContent.probeImage",
+  { args: { source: Schema.Union([Schema.Struct({ bytes: Schema.Uint8Array }), Schema.Struct({ path: Schema.String })]) } },
+  ({ source }) => call<ImageInfo>("probeImage", undefined, source)
+)
+
+/**
+ * The size of a PNG, JPEG, WebP, GIF, BMP, ICO, AVIF or JPEG XL picture from its header, to lay
+ * out its place before it loads. Fails for anything else (SVG included), or a header past the
+ * image limits.
+ */
+export const probeImage = <Msg>(source: ImageSource, f: (info: Outcome<ImageInfo>) => Msg) =>
+  Command.map(ProbeImage.make({ source }), f)
+
 export type FormatAction =
   | "bold"
   | "italic"

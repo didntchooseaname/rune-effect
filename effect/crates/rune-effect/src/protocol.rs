@@ -69,6 +69,7 @@ vocabulary! {
         Skeleton = "skeleton",
         Callout = "callout",
         DescriptionList = "descriptionList",
+        Lottie = "lottie",
     }
 }
 
@@ -495,6 +496,7 @@ vocabulary! {
         ReturnInsertsNewline = "returnInsertsNewline",
         CaretStyle = "caretStyle",
         LineLayouts = "lineLayouts",
+        Marker = "marker",
     }
 }
 

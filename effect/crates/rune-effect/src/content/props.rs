@@ -22,7 +22,8 @@ pub(crate) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::Text
         | Prop::Title
         | Prop::Description
-        | Prop::ZoomLevel => match v {
+        | Prop::ZoomLevel
+        | Prop::Marker => match v {
             Data::Str(_) | Data::Num(_) => Some(Ok(())),
             _ => bad("a string"),
         },

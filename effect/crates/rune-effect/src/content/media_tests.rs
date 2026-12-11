@@ -77,6 +77,22 @@ fn picture_in_picture_needs_a_video_with_a_source() {
     assert!(floated.starts_with("failed: "), "{floated}");
 }
 
+#[test]
+fn bytes_in_memory_name_their_container() {
+    use super::container;
+    let mp4 = [0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm'];
+    assert_eq!(container(&mp4, false), ("video/mp4", "mp4"));
+    assert_eq!(container(&mp4, true), ("audio/mp4", "m4a"));
+    assert_eq!(container(b"RIFF\0\0\0\0WAVEfmt ", true), ("audio/wav", "wav"));
+    assert_eq!(container(&[0x1a, 0x45, 0xdf, 0xa3, 0x01], false), ("video/webm", "webm"));
+    assert_eq!(container(b"OggS\0", true), ("audio/ogg", "ogg"));
+    assert_eq!(container(b"ID3\x04", true), ("audio/mpeg", "mp3"));
+    assert_eq!(container(&[0xff, 0xfb, 0x90], true), ("audio/mpeg", "mp3"));
+    assert_eq!(container(&[0xff, 0xf1, 0x50], true), ("audio/aac", "aac"));
+    assert_eq!(container(b"fLaC", true), ("audio/flac", "flac"));
+    assert_eq!(container(b"", false), ("video/mp4", "mp4"));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn probing_a_missing_file_fails() {

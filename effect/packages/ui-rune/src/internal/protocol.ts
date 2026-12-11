@@ -47,6 +47,7 @@ export const tags = {
   skeleton: 41,
   callout: 42,
   descriptionList: 43,
+  lottie: 44,
 } as const
 
 /** Element props by id. */
@@ -472,6 +473,7 @@ export const props = {
   returnInsertsNewline: 418,
   caretStyle: 419,
   lineLayouts: 420,
+  marker: 421,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */

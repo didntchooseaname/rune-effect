@@ -37,7 +37,8 @@ export const contentVoidTags = [
   "imagePreview",
   "thumbnail",
   "skeleton",
-  "descriptionList"
+  "descriptionList",
+  "lottie"
 ] as const
 
 /**
@@ -350,8 +351,8 @@ export interface RichTextStyle extends TextStyle {
 }
 
 export interface MediaStyle extends Style {
-  /** A file path or URL. */
-  readonly src?: string | undefined
+  /** A file path, a URL, or the file's bytes in memory (played without a temporary file). */
+  readonly src?: string | Uint8Array | undefined
   readonly playing?: boolean | undefined
   readonly loop?: boolean | undefined
   readonly muted?: boolean | undefined
@@ -361,8 +362,34 @@ export interface MediaStyle extends Style {
 }
 
 export interface VideoStyle extends MediaStyle {
-  /** `contain` letterboxes (the default), `cover` crops. */
-  readonly fit?: "contain" | "cover" | undefined
+  /** `contain` letterboxes (the default), `cover` crops, `fill` stretches to the element. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
+}
+
+/**
+ * A Lottie animation (Bodymovin `.json`) or a dotLottie archive (`.lottie`), drawn as vector
+ * shapes that repaint each frame without rebuilding the view. Its accessible name is the
+ * composition's unless `label` says; `a11yHidden` for a decorative one.
+ */
+export interface LottieStyle extends Style {
+  /** A file path, an `https:` URL (on the web; natively, fetch it and pass the bytes), or the bytes. */
+  readonly src?: string | Uint8Array | undefined
+  /** `false` pauses it where it is; on by default. */
+  readonly playing?: boolean | undefined
+  /** `false` plays it once and sends `ended`; on by default. */
+  readonly loop?: boolean | undefined
+  /** Speed: 1 by default. */
+  readonly rate?: number | undefined
+  /** The most frames a second it samples (the display's rate by default). */
+  readonly fps?: number | undefined
+  /** Plays only the composition's marker of this name (`load` lists them). */
+  readonly marker?: string | undefined
+  /** Seeks to this fraction of its length (0 to 1) whenever the value changes: a scrubber. */
+  readonly progress?: number | undefined
+  /** Seeks to these seconds whenever the value changes. */
+  readonly time?: number | undefined
+  /** `contain` fits it (the default), `cover` crops, `fill` stretches. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
 }
 
 export interface BadgeStyle extends Style {
@@ -486,6 +513,7 @@ export interface ContentStyleMap {
   readonly skeleton: SkeletonStyle
   readonly callout: CalloutStyle
   readonly descriptionList: DescriptionListStyle
+  readonly lottie: LottieStyle
 }
 
 /** A link was pressed. It opens unless the handler prevents its default. */
@@ -620,6 +648,21 @@ export interface ThumbnailLoadPayload {
   readonly time: number
 }
 
+/** A Lottie animation parsed. */
+export interface LottieLoadPayload {
+  readonly status: "loaded"
+  /** The composition's canvas, in its own units. */
+  readonly width: number
+  readonly height: number
+  /** Seconds. */
+  readonly duration: number
+  readonly frames: number
+  readonly frameRate: number
+  /** Its markers' names, for `marker`. */
+  readonly markers: ReadonlyArray<string>
+  readonly name?: string | undefined
+}
+
 /** A press on a rich text pill. */
 export interface PillPressPayload extends PressPayload {
   readonly pill: string
@@ -687,4 +730,5 @@ export interface ContentEvents {
   readonly skeleton: {}
   readonly callout: { readonly dismiss: CloseDismissPayload }
   readonly descriptionList: {}
+  readonly lottie: { readonly load: LottieLoadPayload; readonly error: ErrorPayload; readonly ended: EndedPayload }
 }
