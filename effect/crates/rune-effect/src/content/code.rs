@@ -3,7 +3,7 @@
 
 use rune::{El, TextHighlight, Tx};
 use rune_effect_js::Data;
-use rune_kit::{CodeEditor, CodeView};
+use rune_kit::{CodeEditor, CodeView, FoldRange};
 
 use super::props::{byte_of, flag, flag_or, num, points, str, text as text_prop};
 use super::search::matches;
@@ -11,6 +11,34 @@ use super::{Build, editor, emit, prevented};
 use crate::HostState;
 use crate::protocol::{Event, Prop};
 use crate::style::values::{color, field, field_num};
+use crate::tree::{Node, NodeId};
+
+/// The most `folds` a code view takes.
+const MAX_FOLDS: usize = 4096;
+
+/// `folds`: lines that fold under their first, `{ start, end, collapsed }` counted as the numbers
+/// are (from `first`), `end` the last line hidden.
+fn folds(n: &Node, first: usize) -> Vec<FoldRange> {
+    let Some(Data::List(l)) = n.prop(Prop::Folds) else { return Vec::new() };
+    let line = |v: &Data, k: &str| field_num(v, k).map(|l| (l.max(0.0) as usize).saturating_sub(first));
+    l.iter()
+        .take(MAX_FOLDS)
+        .filter_map(|v| {
+            let (start, end) = (line(v, "start")?, line(v, "end")?);
+            let collapsed = field(v, "collapsed").and_then(Data::as_bool) == Some(true);
+            if end > start { Some(FoldRange::new(start, end, collapsed)) } else { None }
+        })
+        .collect()
+}
+
+/// A press on a fold's arrow: `toggle` with its first line and whether it asks to open.
+fn on_fold<S: HostState>(id: NodeId, folds: &[FoldRange], first: usize) -> impl Fn(&mut S, usize, &mut Tx) + 'static {
+    let folds = folds.to_vec();
+    move |s: &mut S, line: usize, tx: &mut Tx| {
+        let open = folds.iter().any(|f| f.start_line == line && f.collapsed);
+        emit(s, id, Event::Toggle, Data::map([("line", Data::Num((line + first) as f64)), ("open", Data::Bool(open))]), tx);
+    }
+}
 
 /// `code`: rune-kit's read-only `CodeView`, without its card.
 pub(crate) fn view<S: HostState>(b: &Build<S>) -> El {
@@ -55,6 +83,10 @@ pub(crate) fn view<S: HostState>(b: &Build<S>) -> El {
     let marks = highlights(b, &source);
     if !marks.is_empty() {
         code = code.text_highlights(marks);
+    }
+    let folded = folds(n, first);
+    if !folded.is_empty() {
+        code = code.folds(&folded).on_fold_toggle(on_fold::<S>(b.id, &folded, first));
     }
     code.build(b.kit())
 }
@@ -132,6 +164,10 @@ pub(crate) fn editor<S: HostState>(b: &Build<S>) -> El {
     }
     if let Some(h) = points(n, Prop::H) {
         ed = ed.height(h);
+    }
+    let folded = folds(n, 1);
+    if !folded.is_empty() {
+        ed = ed.folds(&folded).on_fold_toggle(on_fold::<S>(id, &folded, 1));
     }
     ed.build(b.kit())
 }

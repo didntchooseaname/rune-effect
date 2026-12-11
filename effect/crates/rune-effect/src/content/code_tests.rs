@@ -21,6 +21,21 @@ fn code_numbers_lines_from_its_first_line_and_wraps_anywhere() {
     assert!(drawn.contains("let b = 2;"), "{drawn}");
 }
 
+#[test]
+fn code_folds_lines_and_reports_a_press_on_the_arrow() {
+    let mut rt = runtime(
+        r#"el(1, "code", 0, { id: "snippet", w: 300, source: "fn main() {\n    one();\n    two();\n}", lineNumbers: true, folds: [{ start: 1, end: 3, collapsed: true }] }, ["toggle"]);"#,
+    );
+    let arrow = rt.elements().into_iter().find(|e| e.label.as_deref().is_some_and(|l| l.starts_with("Expand fold at line"))).expect("a fold arrow").rect;
+    let (x, y) = (arrow[0] + arrow[2] / 2.0, arrow[1] + arrow[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(js(&rt, &last("toggle", "line")), "1");
+    assert_eq!(js(&rt, &last("toggle", "open")), "true");
+    assert!(crate::style::check(crate::protocol::Prop::Folds, &rune_effect_js::Data::List(vec![rune_effect_js::Data::Nil])).is_err());
+}
+
 const EDITOR: &str = r#"el(1, "codeEditor", 0, { id: "src", w: 300, h: 120, value: "let a = 1", language: "ts", label: "Source" }, ["input", "select", "submit"]);"#;
 
 #[test]
@@ -132,6 +147,27 @@ mod markdown {
         assert!(texts(&rt).contains("<kbd>q</kbd>"), "{}", texts(&rt));
         call(&mut rt, "findMarkdown", -1, &format!("{{ source: {source:?}, query: 'kbd', dialect: {{ htmlAsText: true }} }}"));
         assert_eq!(answer(&rt), "[[[7,10]],[[14,17]]]");
+    }
+
+    #[test]
+    fn chosen_links_draw_as_pills_and_stay_links() {
+        let rt = runtime(
+            r##"el(1, "markdown", 0, { id: "doc", w: 400, source: "Ask [Gmail](plugin:gmail) or [site](https://example.com)", linkPills: [{ prefix: "plugin:", fill: "#e8f0fe", color: "#1a73e8", ring: "#1a73e8", radius: 999 }] }, ["link"]);"##,
+        );
+        let drawn = texts(&rt);
+        assert!(drawn.contains("Gmail") && drawn.contains("site"), "{drawn}");
+        assert!(crate::style::check(crate::protocol::Prop::LinkPills, &rune_effect_js::Data::List(vec![rune_effect_js::Data::Nil])).is_err());
+    }
+
+    #[test]
+    fn streaming_without_motion_reveals_characters_and_keeps_shortcuts_as_code() {
+        for keycaps in [true, false] {
+            let rt = runtime(&format!(
+                r#"el(1, "markdown", 0, {{ id: "doc", w: 400, source: "Press `Ctrl+K` to search", streaming: true, streamingMotion: false, reveal: 0.2, revealUnit: "grapheme", shortcutKeycaps: {keycaps} }}, []);"#
+            ));
+            assert!(texts(&rt).contains("search"), "{}", texts(&rt));
+        }
+        assert!(crate::style::check(crate::protocol::Prop::RevealUnit, &rune_effect_js::Data::str("line")).is_err());
     }
 
     #[test]

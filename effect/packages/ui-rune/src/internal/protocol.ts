@@ -47,6 +47,10 @@ export const tags = {
   skeleton: 41,
   callout: 42,
   descriptionList: 43,
+  lottie: 44,
+  ansiLog: 45,
+  numberPad: 46,
+  wheelPicker: 47,
 } as const
 
 /** Element props by id. */
@@ -504,6 +508,15 @@ export const props = {
   equalRows: 450,
   stickyRight: 451,
   pixelSnapOffset: 452,
+  marker: 453,
+  streamingMotion: 454,
+  revealUnit: 455,
+  shortcutKeycaps: 456,
+  linkPills: 457,
+  markedLines: 458,
+  lineCursor: 459,
+  folds: 460,
+  routeToFocus: 461,
 } as const
 
 /** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */

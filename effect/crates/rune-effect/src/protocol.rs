@@ -69,6 +69,10 @@ vocabulary! {
         Skeleton = "skeleton",
         Callout = "callout",
         DescriptionList = "descriptionList",
+        Lottie = "lottie",
+        AnsiLog = "ansiLog",
+        NumberPad = "numberPad",
+        WheelPicker = "wheelPicker",
     }
 }
 
@@ -527,6 +531,15 @@ vocabulary! {
         EqualRows = "equalRows",
         StickyRight = "stickyRight",
         PixelSnapOffset = "pixelSnapOffset",
+        Marker = "marker",
+        StreamingMotion = "streamingMotion",
+        RevealUnit = "revealUnit",
+        ShortcutKeycaps = "shortcutKeycaps",
+        LinkPills = "linkPills",
+        MarkedLines = "markedLines",
+        LineCursor = "lineCursor",
+        Folds = "folds",
+        RouteToFocus = "routeToFocus",
     }
 }
 

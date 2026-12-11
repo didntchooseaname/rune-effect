@@ -3527,6 +3527,7 @@ dependencies = [
  "rune-effect-js",
  "rune-i18n",
  "rune-kit",
+ "rune-media",
  "rune-notify",
  "wasm-bindgen",
 ]

@@ -91,3 +91,19 @@ fn a_clip_needs_a_sound() {
     assert!(ask(&mut rt, "audioClipOpen", r#"{ silent: true }"#).starts_with("failed: "));
     assert!(ask(&mut rt, "audioClipOpen", r#"{ bytes: new Uint8Array(16), silent: true }"#).starts_with("failed: "));
 }
+
+#[test]
+fn a_silent_voice_session_takes_speaker_samples_and_reads_its_microphone() {
+    let mut rt = runtime("");
+    let opened = ask(&mut rt, "voiceOpen", r#"{ sampleRate: 48000, channels: 1, bufferMs: 500, silent: true }"#);
+    assert!(opened.starts_with("content: ") && opened.contains("\"handle\":1") && opened.contains("\"channels\":1"), "{opened}");
+    let pushed = ask(&mut rt, "audioPush", r#"{ handle: 1, bytes: new Uint8Array(new Float32Array(480).buffer) }"#);
+    assert!(pushed.contains("\"accepted\":1920"), "{pushed}");
+    assert!(ask(&mut rt, "audioPush", r#"{ handle: 1, bytes: new Uint8Array(3) }"#).starts_with("failed: "), "whole frames only");
+    let read = ask(&mut rt, "audioRead", r#"{ handle: 1 }"#);
+    assert!(read.starts_with("content: ") && read.contains("\"count\":"), "{read}");
+    let muted = ask(&mut rt, "audioControl", r#"{ handle: 1, muted: true, echoCancellation: false }"#);
+    assert!(muted.contains("\"muted\":true") && muted.contains("\"echoCancellation\":false"), "{muted}");
+    assert!(ask(&mut rt, "audioControl", r#"{ handle: 1, action: "spin" }"#).starts_with("failed: "), "an unknown action");
+    assert_eq!(ask(&mut rt, "audioClose", r#"{ handle: 1 }"#), "content: null");
+}

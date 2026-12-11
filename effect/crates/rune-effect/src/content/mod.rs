@@ -5,8 +5,11 @@
 // Without the kit, much of what the content elements share has no user.
 #![cfg_attr(not(all(feature = "kit", feature = "media", feature = "spell")), allow(dead_code, unused_variables, irrefutable_let_patterns))]
 
+#[cfg(feature = "kit")]
+mod ansi;
 mod calls;
 mod editor;
+mod lottie;
 mod props;
 mod rich_text;
 
@@ -27,6 +30,8 @@ mod mermaid;
 #[cfg(feature = "media")]
 mod pcm;
 #[cfg(feature = "kit")]
+mod pickers;
+#[cfg(feature = "kit")]
 mod preview;
 #[cfg(feature = "media")]
 mod recording;
@@ -40,6 +45,8 @@ mod table;
 mod thumbnail;
 #[cfg(feature = "kit")]
 mod tree_view;
+#[cfg(feature = "media")]
+mod voice;
 #[cfg(feature = "kit")]
 mod widgets;
 #[cfg(feature = "kit")]
@@ -96,6 +103,10 @@ pub(crate) fn is_content(tag: Tag) -> bool {
             | Tag::Skeleton
             | Tag::Callout
             | Tag::DescriptionList
+            | Tag::Lottie
+            | Tag::AnsiLog
+            | Tag::NumberPad
+            | Tag::WheelPicker
     )
 }
 
@@ -138,6 +149,11 @@ pub(crate) enum Entry {
     Preview(Box<preview::PreviewEntry>),
     #[cfg(feature = "media")]
     Thumb(thumbnail::ThumbEntry),
+    Lottie(Box<lottie::LottieEntry>),
+    #[cfg(feature = "kit")]
+    Ansi(Box<ansi::AnsiEntry>),
+    #[cfg(feature = "kit")]
+    Wheel(Box<pickers::WheelEntry>),
 }
 
 #[derive(Default)]
@@ -157,6 +173,7 @@ pub(crate) struct Content {
     recording: recording::Recording,
     #[cfg(feature = "media")]
     pcm: pcm::Pcm,
+    lottie: Option<rune::LottieCache>,
 }
 
 /// What a lens reads for a node that is gone: rows still mounted can ask once after it's freed.
@@ -174,6 +191,10 @@ pub(crate) struct Fallback {
     pub(crate) preview: rune_kit::ImageZoom,
     #[cfg(feature = "code")]
     pub(crate) diff: rune_kit::diff::DiffState,
+    #[cfg(feature = "kit")]
+    pub(crate) ansi: rune_kit::AnsiLog,
+    #[cfg(feature = "kit")]
+    pub(crate) wheel: rune_kit::WheelPickerState,
 }
 
 impl Content {
@@ -297,6 +318,13 @@ pub(crate) fn element<S: HostState>(b: &Build<S>, children: Vec<El>) -> El {
     let Some(tag) = b.n.tag() else { return rune::el() };
     match tag {
         Tag::RichText => rich_text::build(b),
+        Tag::Lottie => lottie::build(b),
+        #[cfg(feature = "kit")]
+        Tag::AnsiLog => ansi::build(b),
+        #[cfg(feature = "kit")]
+        Tag::NumberPad => pickers::number_pad(b),
+        #[cfg(feature = "kit")]
+        Tag::WheelPicker => pickers::wheel(b),
         #[cfg(feature = "markdown")]
         Tag::Markdown | Tag::Math | Tag::Note => markdown::build(b, tag),
         #[cfg(feature = "code")]
@@ -377,6 +405,11 @@ pub(crate) fn sync(ui: &mut EffectUi, id: NodeId) {
     let Some(tag) = n.tag() else { return };
     match tag {
         Tag::CodeEditor | Tag::RichText => editor::sync(ui, id, n, tag),
+        Tag::Lottie => lottie::sync(&mut ui.content, id, n),
+        #[cfg(feature = "kit")]
+        Tag::AnsiLog => ansi::sync(&mut ui.content, id, n),
+        #[cfg(feature = "kit")]
+        Tag::WheelPicker => pickers::sync_wheel(&mut ui.content, id, n),
         #[cfg(feature = "kit")]
         Tag::Table => table::sync(&mut ui.content, id, n),
         #[cfg(feature = "kit")]
@@ -411,11 +444,14 @@ pub(crate) fn poll(ui: &mut EffectUi, now: f64, tx: &mut Tx) -> bool {
     let observed: Vec<(NodeId, Event, Data)> = media::poll(&mut ui.content, tx).into_iter().chain(thumbnail::poll(&mut ui.content)).collect();
     #[cfg(not(feature = "media"))]
     let observed: Vec<(NodeId, Event, Data)> = Vec::new();
+    let reduced_motion = ui.seen.get().is_some_and(|s| s.reduced_motion);
+    let (played, started) = lottie::poll(&mut ui.content, &ui.bridge.tree.borrow(), now, reduced_motion, tx);
+    stale.extend(started);
     let reports = ui.content.reports.take();
     for id in &stale {
         ui.bridge.tree.borrow_mut().touch(*id);
     }
-    for (id, event, payload) in observed.into_iter().chain(reports) {
+    for (id, event, payload) in observed.into_iter().chain(played).chain(reports) {
         if ui.wants(id, event) {
             ui.dispatch(id, event, payload, tx);
         }

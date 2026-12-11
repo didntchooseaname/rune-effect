@@ -37,7 +37,11 @@ export const contentVoidTags = [
   "imagePreview",
   "thumbnail",
   "skeleton",
-  "descriptionList"
+  "descriptionList",
+  "lottie",
+  "ansiLog",
+  "numberPad",
+  "wheelPicker"
 ] as const
 
 /**
@@ -84,6 +88,30 @@ export interface MarkdownStyle extends Style {
   readonly linkTargets?: ReadonlyArray<string> | undefined
   /** Links found in the text outside code, links and math; a press sends `link` with the target. */
   readonly textLinks?: ReadonlyArray<TextLinkPattern> | undefined
+  /**
+   * While `streaming`, whether it moves as it grows (cards, diagrams and table columns glide,
+   * new blocks fade in); `false` keeps the streaming layout without the motion. On by default.
+   */
+  readonly streamingMotion?: boolean | undefined
+  /** What `reveal` fades in one at a time: words (the default) or characters as written. */
+  readonly revealUnit?: "word" | "grapheme" | undefined
+  /** Inline code that names only a keyboard shortcut (`⌘⇧K`, `Ctrl+Shift+P`) draws as keycaps; on by default. */
+  readonly shortcutKeycaps?: boolean | undefined
+  /** Links drawn as chips, by destination prefix (the first that matches), any scheme. */
+  readonly linkPills?: ReadonlyArray<LinkPill> | undefined
+}
+
+/** How a link whose destination starts with `prefix` draws as a chip; it stays a link. */
+export interface LinkPill {
+  readonly prefix: string
+  readonly fill?: Color | undefined
+  readonly color?: Color | undefined
+  readonly ring?: Color | undefined
+  /** In points, 1 by default. */
+  readonly ringWidth?: number | undefined
+  readonly radius?: number | undefined
+  /** A picture at the chip's start: a URL or a file path, such as a service's logo. */
+  readonly image?: string | undefined
 }
 
 export interface MarkdownDialect {
@@ -140,6 +168,21 @@ export interface CodeStyle extends Style {
   readonly lineNumbers?: boolean | undefined
   /** Wraps long lines instead of scrolling sideways. */
   readonly softWrap?: boolean | undefined
+  /** Lines that fold under their first, with an arrow by its number; a press sends `toggle`. */
+  readonly folds?: ReadonlyArray<CodeFold> | undefined
+}
+
+/** Lines `start` to `end`, counted as the numbers are: `start` stays, the rest hide when `collapsed`. */
+export interface CodeFold {
+  readonly start: number
+  readonly end: number
+  readonly collapsed?: boolean | undefined
+}
+
+/** A press on a fold's arrow: its first line, and whether it asks to open (else to fold). */
+export interface FoldTogglePayload {
+  readonly line: number
+  readonly open: boolean
 }
 
 /** A range of a text in UTF-16 code units, marked in the kit's find colours unless it says. */
@@ -207,6 +250,32 @@ export interface DiffStyle extends Style {
     | undefined
   /** The diff's colours over the kit's. */
   readonly diffColors?: DiffColors | undefined
+  /** Whole lines to mark, such as those with comments; `file` is 0 by default. */
+  readonly markedLines?:
+    | ReadonlyArray<{ readonly file?: number | undefined; readonly side: "old" | "new"; readonly line: number }>
+    | undefined
+  /**
+   * A keyboard line cursor: the diff takes focus, arrows, Home, End and the page keys move a
+   * line at a time, Shift extends the selection, Space selects a line and Enter sends `submit`
+   * for the lines (as the "+" a `submit` handler shows by the hovered line does).
+   */
+  readonly lineCursor?: boolean | undefined
+}
+
+/** The rows a diff draws, as it scrolls: file headers, lines and folds, `length` in all. */
+export interface DiffRowsPayload {
+  readonly start: number
+  readonly end: number
+  readonly length: number
+}
+
+/** A file of a diff edited in place (`RuneContent.editDiff`). */
+export interface DiffEditPayload {
+  readonly file: number
+  /** `started` by a press in a file not edited yet, `changed` as it is typed, `left` for another file, `stopped` by Escape. */
+  readonly phase: "started" | "changed" | "left" | "stopped"
+  /** The file's whole new side, with its own line endings. */
+  readonly text: string | null
 }
 
 export interface DiffColors {
@@ -350,8 +419,8 @@ export interface RichTextStyle extends TextStyle {
 }
 
 export interface MediaStyle extends Style {
-  /** A file path or URL. */
-  readonly src?: string | undefined
+  /** A file path, a URL, or the file's bytes in memory (played without a temporary file). */
+  readonly src?: string | Uint8Array | undefined
   readonly playing?: boolean | undefined
   readonly loop?: boolean | undefined
   readonly muted?: boolean | undefined
@@ -361,8 +430,95 @@ export interface MediaStyle extends Style {
 }
 
 export interface VideoStyle extends MediaStyle {
-  /** `contain` letterboxes (the default), `cover` crops. */
-  readonly fit?: "contain" | "cover" | undefined
+  /** `contain` letterboxes (the default), `cover` crops, `fill` stretches to the element. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
+}
+
+/** A key of a `numberPad`: a digit, or one of its other keys. */
+export type PadKey = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "decimal" | "sign" | "backspace" | "clear" | "action"
+
+/**
+ * An on-screen numeric keypad that keeps focus where it is. Each press sends `input` with its
+ * key; the draft lives in the app's Model.
+ */
+export interface NumberPadStyle extends Style {
+  /** `neutral` raised keys (the default), `subtle` flat tinted keys, `ghost` keys drawn only when pressed. */
+  readonly variant?: "neutral" | "subtle" | "ghost" | undefined
+  /** The keys beside the digits (backspace alone by default). `letters` puts ABC under 2 to 9. */
+  readonly keys?: ReadonlyArray<"decimal" | "sign" | "clear" | "backspace" | "letters"> | undefined
+  /** Adds an action key with this label; pressing it also sends `submit`. */
+  readonly title?: string | undefined
+  /** Also types each key into the focused field. */
+  readonly routeToFocus?: boolean | undefined
+}
+
+export interface PadKeyPayload {
+  readonly key: PadKey
+}
+
+export interface WheelOption {
+  readonly value: string | number
+  /** Drawn on the wheel; the value by default. */
+  readonly label?: string | undefined
+  readonly disabled?: boolean | undefined
+}
+
+/** A touch scroll wheel over its options, as on a phone: drag, fling, press a row, or use the arrow keys. */
+export interface WheelPickerStyle extends Style {
+  readonly items?: ReadonlyArray<WheelOption> | undefined
+  /** The option centred while the wheel rests. */
+  readonly value?: string | number | undefined
+  /** Wraps around from the last option to the first. */
+  readonly loop?: boolean | undefined
+}
+
+/** The option the wheel settled on. */
+export interface WheelPickPayload {
+  readonly value: string
+  readonly index: number
+}
+
+/**
+ * A terminal's output with its ANSI colours and styles (16, 256 and 24-bit colours, bold, dim,
+ * italic, underlines, inverse; other escapes are dropped), selectable, drawing only the lines in
+ * view and following new output while scrolled to the end.
+ */
+export interface AnsiLogStyle extends Style {
+  /** The output so far. Appending to it parses only what was added, so a growing log stays cheap. */
+  readonly source?: string | undefined
+  readonly lineNumbers?: boolean | undefined
+  /** The number of the first line (1 by default). */
+  readonly firstLine?: number | undefined
+  /** Wraps long lines instead of scrolling sideways. */
+  readonly softWrap?: boolean | undefined
+  /** Marks every match, ignoring case unless `case` is `sensitive`. */
+  readonly highlightText?: string | { readonly text: string; readonly case?: "insensitive" | "sensitive" | undefined } | undefined
+}
+
+/**
+ * A Lottie animation (Bodymovin `.json`) or a dotLottie archive (`.lottie`), drawn as vector
+ * shapes that repaint each frame without rebuilding the view. Its accessible name is the
+ * composition's unless `label` says; `a11yHidden` for a decorative one.
+ */
+export interface LottieStyle extends Style {
+  /** A file path, an `https:` URL (on the web; natively, fetch it and pass the bytes), or the bytes. */
+  readonly src?: string | Uint8Array | undefined
+  /** `false` pauses it where it is; on by default. */
+  readonly playing?: boolean | undefined
+  /** `false` plays it once and sends `ended`; on by default. */
+  readonly loop?: boolean | undefined
+  /** Speed: 1 by default. */
+  readonly rate?: number | undefined
+  /** The most frames a second it samples (the display's rate by default). */
+  readonly fps?: number | undefined
+  /** Plays only the composition's marker of this name (`load` lists them). */
+  readonly marker?: string | undefined
+  /** Seeks to this fraction of its length (0 to 1) whenever the value changes: a scrubber. */
+  readonly progress?: number | undefined
+  /** Seeks to these seconds whenever the value changes. */
+  readonly time?: number | undefined
+  /** `contain` fits it (the default), `cover` crops, `fill` stretches. */
+  readonly fit?: "contain" | "cover" | "fill" | undefined
 }
 
 export interface BadgeStyle extends Style {
@@ -486,6 +642,10 @@ export interface ContentStyleMap {
   readonly skeleton: SkeletonStyle
   readonly callout: CalloutStyle
   readonly descriptionList: DescriptionListStyle
+  readonly lottie: LottieStyle
+  readonly ansiLog: AnsiLogStyle
+  readonly numberPad: NumberPadStyle
+  readonly wheelPicker: WheelPickerStyle
 }
 
 /** A link was pressed. It opens unless the handler prevents its default. */
@@ -620,6 +780,21 @@ export interface ThumbnailLoadPayload {
   readonly time: number
 }
 
+/** A Lottie animation parsed. */
+export interface LottieLoadPayload {
+  readonly status: "loaded"
+  /** The composition's canvas, in its own units. */
+  readonly width: number
+  readonly height: number
+  /** Seconds. */
+  readonly duration: number
+  readonly frames: number
+  readonly frameRate: number
+  /** Its markers' names, for `marker`. */
+  readonly markers: ReadonlyArray<string>
+  readonly name?: string | undefined
+}
+
 /** A press on a rich text pill. */
 export interface PillPressPayload extends PressPayload {
   readonly pill: string
@@ -640,14 +815,22 @@ interface MarkdownEvents {
 /** The events each content element adds to the common ones. */
 export interface ContentEvents {
   readonly markdown: MarkdownEvents
-  readonly code: {}
+  readonly code: { readonly toggle: FoldTogglePayload }
   readonly codeEditor: {
+    readonly toggle: FoldTogglePayload
     readonly input: CodeInputPayload
     readonly select: SelectionPayload
     /** Ctrl or Command with Return. */
     readonly submit: ValuePayload
   }
-  readonly diff: { readonly select: LineRangePayload; readonly toggle: FileTogglePayload }
+  readonly diff: {
+    readonly select: LineRangePayload
+    readonly toggle: FileTogglePayload
+    /** The "+" by a line, or Enter on the line cursor: the lines to comment on. */
+    readonly submit: LineRangePayload
+    readonly rows: DiffRowsPayload
+    readonly input: DiffEditPayload
+  }
   readonly mermaid: { readonly error: ErrorPayload }
   readonly math: MarkdownEvents
   readonly note: {}
@@ -687,4 +870,8 @@ export interface ContentEvents {
   readonly skeleton: {}
   readonly callout: { readonly dismiss: CloseDismissPayload }
   readonly descriptionList: {}
+  readonly lottie: { readonly load: LottieLoadPayload; readonly error: ErrorPayload; readonly ended: EndedPayload }
+  readonly ansiLog: {}
+  readonly numberPad: { readonly input: PadKeyPayload; readonly submit: {} }
+  readonly wheelPicker: { readonly input: WheelPickPayload }
 }

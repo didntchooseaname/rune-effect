@@ -1,8 +1,43 @@
+use rune_effect_js::Data;
 use rune_kit::diff::Side;
 
 use crate::content::Entry;
-use crate::content::tests::texts;
-use crate::tests::runtime;
+use crate::content::tests::{answer, call, count, texts};
+use crate::protocol::Prop;
+use crate::tests::{js, last, runtime, settle};
+
+const EDIT: &str = r#"el(1, "diff", 0, { id: "change", w: 400, h: 200, path: "a.rs", before: "let a = 1;\n", after: "let a = 2;\n", markedLines: [{ side: "new", line: 1 }], lineCursor: true }, ["select", "submit", "rows", "input"]);"#;
+
+#[test]
+fn a_diff_with_a_line_cursor_reports_the_rows_it_draws() {
+    let mut rt = runtime(EDIT);
+    for _ in 0..20 {
+        if count(&rt, "rows") != "0" {
+            break;
+        }
+        settle(&mut rt);
+    }
+    assert_ne!(count(&rt, "rows"), "0", "the visible rows are reported");
+    let length: f64 = js(&rt, &last("rows", "length")).parse().expect("a length");
+    assert!(length >= 2.0, "a file header and its lines: {length}");
+    assert!(texts(&rt).contains("let a = 2;"), "{}", texts(&rt));
+    assert!(crate::style::check(Prop::MarkedLines, &Data::List(vec![Data::str("1")])).is_err());
+}
+
+#[test]
+fn a_file_is_edited_in_place_and_stops_with_its_text() {
+    let mut rt = runtime(EDIT);
+    call(&mut rt, "editDiff", 1, "{ action: 'start', file: 0, line: 1 }");
+    assert_eq!(answer(&rt), r#""let a = 2;\n""#);
+    let Some(Entry::Diff(d)) = rt.state.content.entries.get(&1) else { panic!("a diff entry") };
+    assert_eq!(d.state.editing(), Some(0));
+    call(&mut rt, "editDiff", 1, "{ action: 'stop' }");
+    assert_eq!(answer(&rt), r#""let a = 2;\n""#);
+    call(&mut rt, "editDiff", 1, "{ action: 'start', file: 3, line: 1 }");
+    assert_eq!(count(&rt, "failed"), "1", "a file the diff doesn't have");
+    call(&mut rt, "editDiff", 1, "{ action: 'cancel' }");
+    assert_eq!(answer(&rt), "null");
+}
 
 const CHANGE: &str = r#"el(1, "diff", 0, { id: "change", w: 400, h: 200, path: "a.rs", before: "let a = 1;\n", after: "let a = 2;\n", PROPS }, ["select", "toggle"]);"#;
 
