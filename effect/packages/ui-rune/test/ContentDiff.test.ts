@@ -52,6 +52,11 @@ const Review = Rune.component({ name: "Review", model: Schema.Array(Schema.Strin
       h.code.style({ id: "code", source: "fn a() {\n  b()\n}", lineNumbers: true, folds: [{ start: 1, end: 2, collapsed: true }] })
         .on("toggle", (p) => Heard.Answered({ value: `fold:${p.line}:${p.open}` })),
       h.ansiLog.style({ id: "out", h: 120, source: "\u001b[32mok\u001b[0m build\n", lineNumbers: true, highlightText: { text: "ok" } }),
+      h.numberPad.style({ id: "pad", keys: ["decimal", "backspace"], title: "Done", routeToFocus: true })
+        .on("input", (p) => Heard.Answered({ value: `key:${p.key}` }))
+        .on("submit", Heard.Answered({ value: "done" })),
+      h.wheelPicker.style({ id: "wheel", value: "m", loop: true, items: [{ value: "s", label: "Small" }, { value: "m" }] })
+        .on("input", (p) => Heard.Answered({ value: `wheel:${p.value}:${p.index}` })),
       h.row.style({ id: "edit" }).on("press", Heard.PressedEdit()),
       h.row.style({ id: "stop" }).on("press", Heard.PressedStop()),
       h.text.style({ id: "log" }).children(log.join(" "))
@@ -72,7 +77,12 @@ describe("diff review", () => {
       expect(t.ops.some(([op, , made]) => op === "create" && made === tags.ansiLog)).toBe(true)
       expect(t.prop("out", "source")).toBe("\u001b[32mok\u001b[0m build\n")
       yield* t.emitTo(t.find("code")!, "toggle", { line: 1, open: true })
-      expect(t.text("log")).toBe("comment:0:2 rows:0/4 changed:a|d| fold:1:true")
+      expect(t.prop("pad", "routeToFocus")).toBe(true)
+      expect(t.prop("wheel", "items")).toEqual([{ value: "s", label: "Small" }, { value: "m" }])
+      yield* t.emitTo(t.find("pad")!, "input", { key: "7" })
+      yield* t.emitTo(t.find("pad")!, "submit", {})
+      yield* t.emitTo(t.find("wheel")!, "input", { value: "s", index: 0 })
+      expect(t.text("log")).toBe("comment:0:2 rows:0/4 changed:a|d| fold:1:true key:7 done wheel:s:0")
     }).pipe(Effect.scoped))
 
   it.effect("starts and stops editing in place through content calls", () =>

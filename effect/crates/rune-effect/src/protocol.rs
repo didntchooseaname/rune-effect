@@ -71,6 +71,8 @@ vocabulary! {
         DescriptionList = "descriptionList",
         Lottie = "lottie",
         AnsiLog = "ansiLog",
+        NumberPad = "numberPad",
+        WheelPicker = "wheelPicker",
     }
 }
 
@@ -505,6 +507,7 @@ vocabulary! {
         MarkedLines = "markedLines",
         LineCursor = "lineCursor",
         Folds = "folds",
+        RouteToFocus = "routeToFocus",
     }
 }
 

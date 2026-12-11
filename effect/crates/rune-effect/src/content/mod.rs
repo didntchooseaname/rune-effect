@@ -30,6 +30,8 @@ mod mermaid;
 #[cfg(feature = "media")]
 mod pcm;
 #[cfg(feature = "kit")]
+mod pickers;
+#[cfg(feature = "kit")]
 mod preview;
 #[cfg(feature = "media")]
 mod recording;
@@ -103,6 +105,8 @@ pub(crate) fn is_content(tag: Tag) -> bool {
             | Tag::DescriptionList
             | Tag::Lottie
             | Tag::AnsiLog
+            | Tag::NumberPad
+            | Tag::WheelPicker
     )
 }
 
@@ -148,6 +152,8 @@ pub(crate) enum Entry {
     Lottie(Box<lottie::LottieEntry>),
     #[cfg(feature = "kit")]
     Ansi(Box<ansi::AnsiEntry>),
+    #[cfg(feature = "kit")]
+    Wheel(Box<pickers::WheelEntry>),
 }
 
 #[derive(Default)]
@@ -187,6 +193,8 @@ pub(crate) struct Fallback {
     pub(crate) diff: rune_kit::diff::DiffState,
     #[cfg(feature = "kit")]
     pub(crate) ansi: rune_kit::AnsiLog,
+    #[cfg(feature = "kit")]
+    pub(crate) wheel: rune_kit::WheelPickerState,
 }
 
 impl Content {
@@ -313,6 +321,10 @@ pub(crate) fn element<S: HostState>(b: &Build<S>, children: Vec<El>) -> El {
         Tag::Lottie => lottie::build(b),
         #[cfg(feature = "kit")]
         Tag::AnsiLog => ansi::build(b),
+        #[cfg(feature = "kit")]
+        Tag::NumberPad => pickers::number_pad(b),
+        #[cfg(feature = "kit")]
+        Tag::WheelPicker => pickers::wheel(b),
         #[cfg(feature = "markdown")]
         Tag::Markdown | Tag::Math | Tag::Note => markdown::build(b, tag),
         #[cfg(feature = "code")]
@@ -396,6 +408,8 @@ pub(crate) fn sync(ui: &mut EffectUi, id: NodeId) {
         Tag::Lottie => lottie::sync(&mut ui.content, id, n),
         #[cfg(feature = "kit")]
         Tag::AnsiLog => ansi::sync(&mut ui.content, id, n),
+        #[cfg(feature = "kit")]
+        Tag::WheelPicker => pickers::sync_wheel(&mut ui.content, id, n),
         #[cfg(feature = "kit")]
         Tag::Table => table::sync(&mut ui.content, id, n),
         #[cfg(feature = "kit")]

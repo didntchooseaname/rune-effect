@@ -53,6 +53,7 @@ pub(crate) fn build<S: HostState>(b: &Build<S>) -> El {
         .plain()
         .line_numbers(flag(n, Prop::LineNumbers))
         .wrap(flag(n, Prop::SoftWrap))
+        .wrap_anywhere(str(n, Prop::SoftWrap) == Some("anywhere"))
         .stick_bottom(true)
         .label(str(n, Prop::Label).unwrap_or("Log").to_owned());
     if let Some(first) = num(n, Prop::FirstLine) {

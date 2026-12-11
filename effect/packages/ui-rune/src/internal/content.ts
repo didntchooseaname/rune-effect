@@ -39,7 +39,9 @@ export const contentVoidTags = [
   "skeleton",
   "descriptionList",
   "lottie",
-  "ansiLog"
+  "ansiLog",
+  "numberPad",
+  "wheelPicker"
 ] as const
 
 /**
@@ -432,6 +434,50 @@ export interface VideoStyle extends MediaStyle {
   readonly fit?: "contain" | "cover" | "fill" | undefined
 }
 
+/** A key of a `numberPad`: a digit, or one of its other keys. */
+export type PadKey = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "decimal" | "sign" | "backspace" | "clear" | "action"
+
+/**
+ * An on-screen numeric keypad that keeps focus where it is. Each press sends `input` with its
+ * key; the draft lives in the app's Model.
+ */
+export interface NumberPadStyle extends Style {
+  /** `neutral` raised keys (the default), `subtle` flat tinted keys, `ghost` keys drawn only when pressed. */
+  readonly variant?: "neutral" | "subtle" | "ghost" | undefined
+  /** The keys beside the digits (backspace alone by default). `letters` puts ABC under 2 to 9. */
+  readonly keys?: ReadonlyArray<"decimal" | "sign" | "clear" | "backspace" | "letters"> | undefined
+  /** Adds an action key with this label; pressing it also sends `submit`. */
+  readonly title?: string | undefined
+  /** Also types each key into the focused field. */
+  readonly routeToFocus?: boolean | undefined
+}
+
+export interface PadKeyPayload {
+  readonly key: PadKey
+}
+
+export interface WheelOption {
+  readonly value: string | number
+  /** Drawn on the wheel; the value by default. */
+  readonly label?: string | undefined
+  readonly disabled?: boolean | undefined
+}
+
+/** A touch scroll wheel over its options, as on a phone: drag, fling, press a row, or use the arrow keys. */
+export interface WheelPickerStyle extends Style {
+  readonly items?: ReadonlyArray<WheelOption> | undefined
+  /** The option centred while the wheel rests. */
+  readonly value?: string | number | undefined
+  /** Wraps around from the last option to the first. */
+  readonly loop?: boolean | undefined
+}
+
+/** The option the wheel settled on. */
+export interface WheelPickPayload {
+  readonly value: string
+  readonly index: number
+}
+
 /**
  * A terminal's output with its ANSI colours and styles (16, 256 and 24-bit colours, bold, dim,
  * italic, underlines, inverse; other escapes are dropped), selectable, drawing only the lines in
@@ -598,6 +644,8 @@ export interface ContentStyleMap {
   readonly descriptionList: DescriptionListStyle
   readonly lottie: LottieStyle
   readonly ansiLog: AnsiLogStyle
+  readonly numberPad: NumberPadStyle
+  readonly wheelPicker: WheelPickerStyle
 }
 
 /** A link was pressed. It opens unless the handler prevents its default. */
@@ -824,4 +872,6 @@ export interface ContentEvents {
   readonly descriptionList: {}
   readonly lottie: { readonly load: LottieLoadPayload; readonly error: ErrorPayload; readonly ended: EndedPayload }
   readonly ansiLog: {}
+  readonly numberPad: { readonly input: PadKeyPayload; readonly submit: {} }
+  readonly wheelPicker: { readonly input: WheelPickPayload }
 }
