@@ -3,11 +3,18 @@
 //! and shares identical rules with `loop_step` rigid scroll patching.
 
 use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
-use crate::runtime::paint::inh::{Inh, InhCold};
+use crate::runtime::paint::inh::Inh;
+#[cfg(debug_assertions)]
+use crate::runtime::paint::inh::InhCold;
+#[cfg(debug_assertions)]
 use crate::runtime::paint::keep::PaintRec;
 
-use super::super::reclip::{OPEN_EDGE, near_rect, patch_inh_clips, patch_instance_clip};
-use super::{INNER_CLIP, SELF_LAYER, ShiftPlan, ShiftRec, shift_hit};
+use super::super::reclip::{OPEN_EDGE, patch_inh_clips, patch_instance_clip};
+#[cfg(debug_assertions)]
+use super::super::reclip::near_rect;
+use super::{INNER_CLIP, ShiftPlan};
+#[cfg(debug_assertions)]
+use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
 
 /// True when a `KIND_LAYER` record carries only translation-invariant unblurred scope metadata
 /// (no layer blur, no cache key, no element shader, upright, and no circular cutout hole).
@@ -175,6 +182,7 @@ pub(super) fn patch_visible_inh_clips(h: &mut Inh, plan: &ShiftPlan, has_clip: b
 
 /// Debug check: verifies every visible shifted descendant's `clip` and `paint_clip` match
 /// `patch_visible_inh_clips` with isolated-layer nesting tracked via `SELF_LAYER`.
+#[cfg(debug_assertions)]
 pub(super) fn visible_inh_clips_differ(
     now_inh: &[Inh],
     prev_inh: &[Inh],
@@ -202,6 +210,7 @@ pub(super) fn visible_inh_clips_differ(
 
 /// Debug check: compares freshly painted instances byte-for-byte against shifted kept instances
 /// without allocating a temporary `Vec`.
+#[cfg(debug_assertions)]
 pub(super) fn instances_match_shifted(painted: &[Instance], kept: &[Instance], plan: &ShiftPlan) -> bool {
     if painted.len() != kept.len() {
         return false;
@@ -217,12 +226,14 @@ pub(super) fn instances_match_shifted(painted: &[Instance], kept: &[Instance], p
 }
 
 /// Debug check: verifies translated `El::hit()` overlay hit rectangles match fresh paint.
+#[cfg(debug_assertions)]
 pub(super) fn overlay_hits_differ(now: &[[f32; 4]], was: &[[f32; 4]], plan: &ShiftPlan, pow2: bool) -> bool {
     now.len() != was.len()
         || now.iter().zip(was).any(|(&r1, &r2)| !near_rect(r1, shift_hit(r2, plan), r2, pow2))
 }
 
 /// Debug check: verifies subtree-internal `InhCold::rounded` masks shifted bit-for-bit.
+#[cfg(debug_assertions)]
 pub(super) fn visible_rounded_differ(
     now_inh: &[Inh],
     now_cold: &[InhCold],
@@ -246,6 +257,64 @@ pub(super) fn visible_rounded_differ(
             _ => true,
         }
     })
+}
+
+/// Debug check: verifies shifted descendants' `InhCold::group_rect`, `fade_origin`,
+/// `paint_fade_origin`, and offscreen `rounded` match what `copy_shifted` produces.
+#[cfg(debug_assertions)]
+pub(super) fn shifted_inh_cold_differ(
+    nodes: &[crate::runtime::types::Node],
+    r: usize,
+    (now_inh, now_cold): (&[Inh], &[InhCold]),
+    (prev_inh, prev_cold): (&[Inh], &[InhCold]),
+    plan: &ShiftPlan,
+    pow2: bool,
+) -> bool {
+    fn cold_of<'a>(h: &Inh, table: &'a [InhCold]) -> &'a InhCold {
+        h.cold.checked_sub(1).and_then(|c| table.get(c as usize)).unwrap_or(&InhCold::DEFAULT)
+    }
+    let check_group = (plan.flags & INNER_HOVER) != 0 || plan.group_rect_moved;
+    let check_off_round = plan.mode == ShiftMode::Offscreen;
+    for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
+        let cc = cold_of(cur, now_cold);
+        let wc = cold_of(was, prev_cold);
+        let (exp_fo, exp_pfo) = if plan.fade_origin_changed {
+            (plan.outer_fade_origin, plan.outer_paint_fade_origin)
+        } else {
+            (wc.fade_origin, wc.paint_fade_origin)
+        };
+        if cc.fade_origin.map(f32::to_bits) != exp_fo.map(f32::to_bits)
+            || cc.paint_fade_origin.map(f32::to_bits) != exp_pfo.map(f32::to_bits)
+        {
+            return true;
+        }
+        if check_group {
+            let n = &nodes[r + d];
+            let hover_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
+            let exp_gr = if hover_owner {
+                shift_hit(wc.group_rect, plan)
+            } else if d == 0 {
+                plan.outer_group_rect
+            } else {
+                let p = n.parent().unwrap() - r;
+                cold_of(&now_inh[p], now_cold).group_rect
+            };
+            let gr_ok = cc.group_rect.map(f32::to_bits) == exp_gr.map(f32::to_bits)
+                || (hover_owner && near_rect(cc.group_rect, exp_gr, wc.group_rect, pow2));
+            if !gr_ok {
+                return true;
+            }
+        } else if cc.group_rect.map(f32::to_bits) != wc.group_rect.map(f32::to_bits) {
+            return true;
+        }
+        if check_off_round {
+            let rbits = |rd: Option<([f32; 4], [f32; 4])>| rd.map(|(m, rad)| (m.map(f32::to_bits), rad.map(f32::to_bits)));
+            if rbits(cc.rounded) != rbits(wc.rounded) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True when any edge in `clip` is an open `NO_CLIP` sentinel (`|edge| >= OPEN_EDGE`).

@@ -1,5 +1,7 @@
 //! Matching preferred languages to supported locales.
 
+use std::borrow::Cow;
+
 use icu_locale::{LanguageIdentifier, Locale, LocaleExpander, subtags::Language};
 
 struct ParsedTag {
@@ -22,10 +24,16 @@ struct ParsedTag {
 ///    (only after exact `nb`/`nn`/`no` matches fail).
 ///
 /// Returns the index into `supported`, or `None` when nothing matches.
+#[inline]
 pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[&str]) -> Option<usize> {
+    negotiate_inner(&mut preferred.into_iter(), supported)
+}
+
+/// Non-generic body of [`negotiate`], compiled once for every caller's iterator.
+fn negotiate_inner<'a>(preferred: &mut dyn Iterator<Item = &'a str>, supported: &[&str]) -> Option<usize> {
     let expander = LocaleExpander::new_extended();
     let parse = |tag: &str| {
-        let raw = Locale::try_from_str(&tag.replace('_', "-")).ok()?.id;
+        let raw = Locale::try_from_str(&normalize_tag_sep(tag)).ok()?.id;
         let mut max = raw.clone();
         expander.maximize(&mut max);
         Some(ParsedTag { raw, max })
@@ -33,7 +41,7 @@ pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[
     let targets: Vec<Option<ParsedTag>> = supported.iter().map(|tag| parse(tag)).collect();
     let find = |pred: &dyn Fn(&ParsedTag) -> bool| targets.iter().position(|t| t.as_ref().is_some_and(pred));
 
-    preferred.into_iter().filter_map(parse).find_map(|source| {
+    preferred.filter_map(parse).find_map(|source| {
         let same_lang_script = |t: &ParsedTag| t.max.language == source.max.language && t.max.script == source.max.script;
         find(&|t| {
             same_lang_script(t)
@@ -49,6 +57,13 @@ pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>, supported: &[
                 .flatten()
         })
     })
+}
+
+fn normalize_tag_sep(tag: &str) -> Cow<'_, str> {
+    match tag.contains('_') {
+        true => Cow::Owned(tag.replace('_', "-")),
+        false => Cow::Borrowed(tag),
+    }
 }
 
 fn is_norwegian(language: Language) -> bool {

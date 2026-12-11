@@ -19,6 +19,7 @@ pub(in crate::runtime) struct IdlePaintStamp {
     node_count: usize,
     build_gen: u64,
     live_text_gen: u64,
+    live_layout_gen: u64,
     composition_gen: u64,
     touch_selection_rev: u64,
     scale_bits: u32,
@@ -27,11 +28,20 @@ pub(in crate::runtime) struct IdlePaintStamp {
     text_emit_key: u64,
     atlas_rasterized: u64,
     atlas_resets: u64,
+    outlines_gen: u64,
     icon_swap_id: u64,
     image_max_side: u32,
+    image_layout_gen: u64,
     active_shape_hash: u64,
     caret_blink_stamp: u64,
     state_hash: u64,
+}
+
+impl IdlePaintStamp {
+    #[inline]
+    fn matches_ignoring_active_shapes(self, other: Self) -> bool {
+        Self { active_shape_hash: 0, ..self } == Self { active_shape_hash: 0, ..other }
+    }
 }
 
 impl RuntimeCore {
@@ -59,13 +69,15 @@ impl RuntimeCore {
         };
         self.tree.built
             && self.tree.built_matches()
+            && !self.text.atlas.missed_this_frame()
             && self.paint.idle_paint_state_ready()
             && !self.tracing()
             && !raster_check::on()
-            && self.motion.rewind().is_none()
+            && self.motion.rewind_can_record_unchanged(self.viewport)
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
             && !self.motion.loops_active()
+            && !self.motion.has_fading_reveals(&self.scene)
             && loop_wake_ok
             && !self.motion.launches().placeholder_fading(self.t, self.reduced_motion)
             && !self.scene.store().running()
@@ -116,6 +128,7 @@ impl RuntimeCore {
         )
             .hash(&mut h);
         (
+            self.time_scale.to_bits(),
             self.text.font_smoothing(),
             self.host.page.is_some(),
             self.images.animated_images_paused(),
@@ -204,20 +217,7 @@ impl RuntimeCore {
             bh.write_u8(0);
         }
 
-        let mut active_shape_hash = 0u64;
-        if self.tree.has_versioned_shapes() {
-            let mut sh = rune_motion::Fx::default();
-            for &i in &self.tree.versioned_shape_nodes {
-                if let Some(n) = self.tree.nodes.get(i)
-                    && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
-                    && sb.is_active()
-                {
-                    sh.write_u64(n.id.0);
-                    sh.write_u64(sb.current_rev());
-                }
-            }
-            active_shape_hash = sh.finish();
-        }
+        let active_shape_hash = self.active_shape_hash(false);
 
         IdlePaintStamp {
             commits: self.commit.commits,
@@ -225,6 +225,7 @@ impl RuntimeCore {
             node_count: self.tree.nodes.len(),
             build_gen: self.tree.build_gen,
             live_text_gen: self.frame.live_text_gen,
+            live_layout_gen: self.frame.live_layout_gen,
             composition_gen: self.edit.composition_gen,
             touch_selection_rev: self.edit.touch_selection_rev,
             scale_bits: self.env.scale.to_bits(),
@@ -233,45 +234,141 @@ impl RuntimeCore {
             text_emit_key: self.text.emit_key(),
             atlas_rasterized: self.text.atlas.rasterized(),
             atlas_resets: self.text.atlas.resets(),
+            outlines_gen: self.text.atlas.outlines.generation(),
             icon_swap_id: crate::text::icon::swap_id() as u64,
             image_max_side: crate::pixels::max_side(),
+            image_layout_gen: self.images.layout_gen(),
             active_shape_hash,
             caret_blink_stamp: bh.finish(),
             state_hash: h.finish(),
         }
     }
 
-    /// Attempts to skip [`RuntimeCore::build`] during a quiet resting timer step
-    /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is identical
-    /// to the last completed build.
+    fn active_shape_hash(&self, painted: bool) -> u64 {
+        if !self.tree.has_versioned_shapes() {
+            return 0;
+        }
+        let mut sh = rune_motion::Fx::default();
+        for &i in &self.tree.versioned_shape_nodes {
+            if let Some(n) = self.tree.nodes.get(i)
+                && let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref())
+                && sb.is_active()
+            {
+                sh.write_u64(n.id.0);
+                if painted {
+                    match self.shape_painted_rev(n.id, n.epoch) {
+                        Some(rev) => {
+                            sh.write_u8(1);
+                            sh.write_u64(rev);
+                        }
+                        None => sh.write_u8(0),
+                    }
+                } else {
+                    sh.write_u8(1);
+                    sh.write_u64(sb.current_rev());
+                }
+            }
+        }
+        sh.finish()
+    }
+
+    /// Attempts to skip [`RuntimeCore::build`] either during a quiet resting timer step
+    /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is unchanged, or
+    /// during a content-only same-size/same-format `Pixels` update where every shown atlas slot
+    /// refreshes in place without changing any emitted instances.
     pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> bool {
-        if self.paint.passive_shape_mode != crate::el::PassiveShapeMode::Hold
-            || !self.paint.fast.frame_quiet
+        if self.paint.is_snapshot()
             || !motion_clean
             || !self.frame.queue.is_empty()
             || !self.scene.changed().is_empty()
-            || self.has_dirty_active_shape()
         {
             return false;
         }
         let Some(prev) = self.paint.fast.idle_stamp else {
             return false;
         };
-        if !self.idle_paint_eligible()
-            || self.text.has_pending_smoothing_change()
-            || !self.images.all_shown_current()
-        {
+        if !self.idle_paint_eligible() || self.text.has_pending_smoothing_change() {
+            return false;
+        }
+        let all_images_current = self.images.all_shown_current();
+        let dirty_active_shape = self.has_dirty_active_shape();
+        let idle_quiet = self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
+            && self.paint.fast.frame_quiet
+            && !dirty_active_shape
+            && all_images_current;
+        let pixels_in_place = !all_images_current
+            && self.paint.fast.frame_pixels_candidate
+            && !self.has_dirty_shape_for_mode();
+        let active_shape_only = dirty_active_shape
+            && all_images_current
+            && self.paint.fast.frame_active_shape_candidate
+            && !self.needs_commit()
+            && !self.commit.relayout
+            && !self.text.async_fallbacks_ready()
+            && !self.frame.live_size_springs
+            && self.frame.live_size_patches.is_empty()
+            && self.frame.live_text_reflows.is_empty()
+            && matches!(
+                self.paint.passive_shape_mode,
+                crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold
+            )
+            && (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
+                || !self.has_dirty_passive_shape());
+        if !idle_quiet && !pixels_in_place && !active_shape_only {
             return false;
         }
         let cur = self.compute_idle_paint_stamp();
+        if active_shape_only {
+            if !cur.matches_ignoring_active_shapes(prev) {
+                return false;
+            }
+            if !self.try_splice_active_shapes() {
+                return false;
+            }
+            if let Some(after) = self.text.mask_cache_frame(false) {
+                self.schedule_wakes([after]);
+            }
+            self.motion.set_anim_sources(0);
+            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            let mut next_stamp = cur;
+            next_stamp.active_shape_hash = self.active_shape_hash(true);
+            self.paint.fast.idle_stamp = Some(next_stamp);
+            #[cfg(test)]
+            {
+                self.paint.fast.active_shape_splices += 1;
+            }
+            return true;
+        }
         if cur != prev {
             return false;
+        }
+        if pixels_in_place {
+            let Some(updated) = self.images.try_refresh_shown_in_place() else {
+                return false;
+            };
+            for held in &mut self.paint.keep.images {
+                for &(id, generation) in &updated {
+                    held.refresh_generation(id, generation);
+                }
+            }
+            if let Some(after) = self.text.mask_cache_frame(false) {
+                self.schedule_wakes([after]);
+            }
+            self.paint.record_idle_skip_hits(self.tree.nodes.len());
+            self.motion.set_anim_sources(0);
+            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            #[cfg(test)]
+            {
+                self.paint.fast.pixels_build_skips += 1;
+            }
+            return true;
         }
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         self.motion.set_anim_sources(0);
+        self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
         #[cfg(test)]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -281,7 +378,8 @@ impl RuntimeCore {
 
     /// Updates the cached [`IdlePaintStamp`] after a full [`RuntimeCore::build`] completes.
     pub(in crate::runtime) fn record_idle_paint_stamp(&mut self, animating: bool, build_anim: bool) {
-        self.paint.fast.idle_stamp = if !animating
+        self.paint.fast.idle_stamp = if !self.paint.is_snapshot()
+            && !animating
             && !build_anim
             && self.frame.queue.is_empty()
             && !self.has_dirty_active_shape()
@@ -294,8 +392,20 @@ impl RuntimeCore {
             None
         };
     }
+
+    #[cfg(test)]
+    pub(crate) fn idle_skip_counts(&self) -> (u64, u64, u64) {
+        (
+            self.paint.fast.idle_build_skips,
+            self.paint.fast.pixels_build_skips,
+            self.paint.fast.active_shape_splices,
+        )
+    }
 }
 
 #[cfg(test)]
 #[path = "idle_paint_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "pixels_fast_tests.rs"]
+mod pixels_fast_tests;

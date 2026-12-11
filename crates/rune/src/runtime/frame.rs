@@ -3,6 +3,7 @@ use super::*;
 
 pub(in crate::runtime) mod drain;
 mod hidden;
+mod host_bridge;
 pub(in crate::runtime) mod idle_paint;
 mod latch;
 mod motion;
@@ -20,18 +21,22 @@ pub(in crate::runtime) struct EndOfFrameRequests {
 }
 
 impl EndOfFrameRequests {
+    #[inline]
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
+        let Some(cold) = tx.cold.as_deref_mut() else { return Self::default() };
         Self {
-            open_urls: tx.take_cold(|cold| &mut cold.open_urls),
-            open_paths: tx.take_cold(|cold| &mut cold.open_paths),
-            haptics: tx.take_cold(|cold| &mut cold.haptics),
+            open_urls: std::mem::take(&mut cold.open_urls),
+            open_paths: std::mem::take(&mut cold.open_paths),
+            haptics: std::mem::take(&mut cold.haptics),
         }
     }
 
+    #[inline]
     pub(in crate::runtime) fn extend_from(&mut self, tx: &mut Tx) {
-        self.open_urls.extend(tx.take_cold(|cold| &mut cold.open_urls));
-        self.open_paths.extend(tx.take_cold(|cold| &mut cold.open_paths));
-        self.haptics.extend(tx.take_cold(|cold| &mut cold.haptics));
+        let Some(cold) = tx.cold.as_deref_mut() else { return };
+        self.open_urls.extend(std::mem::take(&mut cold.open_urls));
+        self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
 
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
@@ -53,7 +58,7 @@ impl RuntimeCore {
     /// The last committed frame is out of date: state changed (an update, poll or handler), or
     /// one asked for a scroll or text flight that waits for the next frame.
     pub(crate) fn needs_commit(&self) -> bool {
-        self.commit.dirty || self.frame.pending.frame_work() || self.patch_pending()
+        self.commit.dirty || self.frame.pending.frame_work() || self.patch_pending() || self.commit.retained.has_pending_live()
     }
 
     /// The last frame no longer shows the window: state, its size or queued input changed since.
@@ -80,7 +85,9 @@ impl RuntimeCore {
                     | Action::Intersection(..)
                     | Action::VisibleRows(..)
                     | Action::AtBottom(..)
+                    | Action::ScrollSnap(..)
                     | Action::GrowthSettled(..)
+                    | Action::AnimComplete { .. }
                     | Action::FarFromBottom(..)
             ))
     }
@@ -108,10 +115,34 @@ impl RuntimeCore {
     pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
         self.paint.element_shaders()
     }
+    /// Linear-gradient alpha masks emitted for the current frame's `instances`.
+    #[inline]
+    pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] {
+        self.paint.layer_masks()
+    }
+    pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] {
+        self.paint.layer_motion_blurs()
+    }
+    pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
+        self.paint.layer_scroll_fade_blurs()
+    }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
+        self.paint.backdrop_filters()
+    }
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
         self.commit.dirty = true;
+    }
+
+    /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
+    /// runtime instances when GPU-backed outlines had to reset.
+    pub(crate) fn invalidate_text_atlas(&mut self) {
+        let outlines_before = self.text.atlas.outlines.generation();
+        self.text.atlas.invalidate();
+        if self.text.atlas.outlines.generation() != outlines_before {
+            self.invalidate();
+        }
     }
 
     /// Lands every track before the next frame: growth, reveals and follow-the-end (guarantee 8,
@@ -163,11 +194,12 @@ impl RuntimeCore {
             for q in std::mem::take(&mut self.frame.queue) {
                 if matches!(
                     q.action,
-                    Action::HoverChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
+                    Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..) | Action::HoverFocus(..)
                         | Action::Layout(..) | Action::ScreenLayout(..) | Action::DrawnLayout(..)
                         | Action::Visible(..) | Action::Intersection(..) | Action::VisibleRows(..)
-                        | Action::AtBottom(..) | Action::FarFromBottom(..)
+                        | Action::AtBottom(..) | Action::ScrollSnap(..) | Action::FarFromBottom(..)
                         | Action::SelectionChange(..)
+                        | Action::AnimComplete { .. }
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))
                 {
                     self.frame.queue.push_queued(q);
@@ -243,6 +275,7 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
+        self.motion.landed.begin_frame();
         // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
         // and animation time so the two compare one instant.
         let check_t = self.paint.take_cycle_check_t();
@@ -275,17 +308,24 @@ impl RuntimeCore {
         if catch_up > 0.0 { self.catch_up_motion(catch_up); }
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
-        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock);
+        let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
+        let due_arena = self.pointer.gesture_arena_deadline().is_some_and(|d| d <= self.clock);
         let due_help = self.pointer.help_wait_due(self.clock);
         let due_repeat = self.pointer.press_repeat_due(self.clock);
-        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_help || due_repeat, live_woke);
+        let due_keymap = self.kbd.keymap.pending_due(self.clock);
+        let due_paste = self.edit.paste_queue.pending_due(self.clock);
+        self.frame.idle_frame_begins(self.animating, polled || due.any() || due_touch || due_arena || due_help || due_repeat || due_keymap || due_paste, live_woke);
         self.frame.drain_due_wakes(due);
         self.fire_hover_delays();
         self.fire_press_repeat();
         self.fire_edge_scroll();
         self.fire_drag_edge_scroll();
         self.fire_autoscroll();
+        self.fire_gesture_arena_clock(app);
         self.fire_touch_hold(app);
+        self.fire_mouse_long_press();
+        self.fire_keymap_timeout();
+        self.fire_paste_timeout();
         // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
         // the checker brought back show without the view running again.
         let (wake, spell_marked) = crate::spell::pause::tick(&mut self.edit.spell_watch, self.clock);
@@ -388,7 +428,7 @@ impl RuntimeCore {
         if !self.host.popup_fallback.is_active() && self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
             for queued in std::mem::take(&mut self.frame.queue) {
-                if !matches!(queued.action, Action::HoverChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
+                if !matches!(queued.action, Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
                 let res = self.run_action(app, queued.action, queued.press_activation, &mut tx);
@@ -429,6 +469,7 @@ impl RuntimeCore {
         if self.tree.has_pixel_aspect && self.pixel_aspect_changed() { self.commit.relayout = true; }
         let settling = self.commit.is_settling();
         let has_scroll_request = tx.scroll_asked() || self.edit.caret_follow;
+        let retained_dirty = self.commit.retained.prune_and_has_live();
         let shifted = !(self.commit.dirty || self.commit.relayout || settling) && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
@@ -436,7 +477,7 @@ impl RuntimeCore {
         if ran_shared {
             app.notify_state_changed();
         }
-        let besides = self.commit.dirty || self.commit.relayout || settling || (shifted && !defer_shift);
+        let besides = self.commit.dirty || self.commit.relayout || settling || retained_dirty || (shifted && !defer_shift);
         let other = ran || besides;
         self.count_layout_echo(ran_layout || read_moved, other);
         if other || ran_layout || read_moved {
@@ -453,7 +494,7 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved { self.frame.clear_live_check(); }
             let tracing = self.tracing();
-            self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
+            self.motion.capture_flights(&self.tree.nodes, &self.tree.tables, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, &mut tx);
             self.capture_highlight_read_anchors(&mut tx);
             self.capture_keeps(&mut tx);
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
@@ -471,7 +512,7 @@ impl RuntimeCore {
                 }
             }
             self.commit_for(app, &tx, why | flag(self.commit.dirty, CommitWhy::DIRTY) | flag(self.commit.relayout, CommitWhy::RELAYOUT) | flag(settling, CommitWhy::SETTLE)
-                | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
+                | flag(retained_dirty, CommitWhy::RETAINED) | flag(shifted, CommitWhy::VIRTUAL) | flag(ran_layout, CommitWhy::LAYOUT) | flag(read_moved, CommitWhy::READ));
             #[cfg(debug_assertions)]
             { let check = self.frame.take_live_check(); self.compare_live_check(check); }
             self.apply_keeps(app);
@@ -540,13 +581,19 @@ impl RuntimeCore {
         }
         if let Some(request) = tx.take_cold(|cold| &mut cold.select) {
             let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
+            self.edit.selectable.unfroze_dirty = false;
             self.apply_select_request(app, request, from_change);
+            if self.take_unfroze_dirty() {
+                self.commit_for(app, &Tx { commit: Commit::Instant, ..Tx::default() }, CommitWhy::DIRTY);
+            }
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.
         let changes = self.selection_changes(app);
         self.frame.queue.extend(changes);
         if self.needs_frame_interaction() {
             self.update_interaction(None);
+        } else {
+            self.land_carried_interaction();
         }
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
@@ -559,6 +606,7 @@ impl RuntimeCore {
         if !self.tree.has_pixel_aspect && !self.text.async_fallbacks_ready() { live_woke |= self.take_live_wake(); }
         let live_pending = live_woke || self.live_pending();
         let live_animating = self.latch_live(live_pending);
+        let live_mutated = self.frame.last_latch_mutated;
         let live_size = self.apply_live_sizes(app);
         if live_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
@@ -570,11 +618,23 @@ impl RuntimeCore {
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
-        self.paint.fast.frame_quiet = !ran && !handler_ran && !pointer_hover && !drag_cancelled
-            && !ran_layout && !read_moved && !spell_marked && !live_woke && !live_pending
-            && !live_animating && !live_size.relaid_out && !self.settled && self.commit.commits == commits0;
+        let frame_no_commit = !ran && !handler_ran && !pointer_hover && !drag_cancelled
+            && !ran_layout && !read_moved && !spell_marked
+            && !live_animating && !live_size.relaid_out && !live_size.layout_reads_moved
+            && !self.settled && self.commit.commits == commits0;
+        self.paint.fast.frame_quiet = frame_no_commit && !live_woke && !live_pending;
+        self.paint.fast.frame_pixels_candidate = frame_no_commit && !live_mutated;
+        self.paint.fast.frame_active_shape_candidate = frame_no_commit
+            && !frame_had_input
+            && !live_mutated
+            && !self.needs_commit()
+            && !self.commit.relayout
+            && !self.text.async_fallbacks_ready();
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
+        if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
         self.paint.fast.frame_quiet = false;
+        self.paint.fast.frame_pixels_candidate = false;
+        self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true);
         }
@@ -589,21 +649,21 @@ impl RuntimeCore {
         self.stats.shaped = self.text.shaped - shaped0;
         let (memo_hits1, memo_misses1) = self.commit.memo_counts();
         let (paint_hits, paint_misses) = self.paint.keep_frame_counts();
-        self.frame.cache_counts = crate::FrameCacheCounts {
-            memo_hits: memo_hits1.saturating_sub(memo_hits0).min(u64::from(u32::MAX)) as u32,
-            memo_misses: memo_misses1.saturating_sub(memo_misses0).min(u64::from(u32::MAX)) as u32,
+        self.frame.cache_counts = crate::FrameCacheCounts::new(
+            memo_hits1.saturating_sub(memo_hits0).min(u64::from(u32::MAX)) as u32,
+            memo_misses1.saturating_sub(memo_misses0).min(u64::from(u32::MAX)) as u32,
             paint_hits,
             paint_misses,
-        };
+        );
         let filling = self.virtual_filling();
         if live_animating { self.motion.add_anim_sources(AnimSource::LIVE); }
         if self.time_scale <= 0.0 { self.motion.set_anim_sources(0); }
         if filling { self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL); }
         self.animating = (animating && self.time_scale > 0.0) || filling;
         #[cfg(debug_assertions)]
-        {
+        if !self.paint.is_snapshot() {
             let clear = self.clear_color();
-            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active();
+            let opaque = !self.surfaces.is_empty() || !self.paint.materials().is_empty() || self.paint.videos_active() || self.paint.animated_icons() || self.paint.shader_clocks_active() || self.paint.has_active_retained_layers();
             let title = self.host.window_title.current();
             self.frame.idle_frame_ends(self.clock, self.animating, clear, self.viewport, self.env.scale, self.paint.srgb_blend(), self.transparent, self.images.copies, &self.instances, opaque, title);
         }
@@ -639,10 +699,15 @@ impl RuntimeCore {
         handler_ran: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) -> bool {
-        if !tx.take_cold(|cold| &mut cold.cancel_pointer) { return false; }
+        if !tx.take_cold(|cold| &mut cold.cancel_pointer) {
+            self.flush_handoff_drag_out(app, tx, ran, ran_shared, why, handler_ran, #[cfg(debug_assertions)] ran_other);
+            return false;
+        }
+        drop(tx.take_cold(|cold| &mut cold.handoff_drag_out));
         let had_drag = self.pointer.press_held().is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
         self.cancel_pointer();
+        self.pointer.mark_gesture_arena_cancelled_through();
         let queued = self.frame.queue.split_off(start);
         for q in queued {
             let _input = crate::input::time::scope(q.at);
@@ -675,7 +740,7 @@ impl RuntimeCore {
         self.latch_requests(app, tx);
         deferred.restore_into(tx);
         let tracing = self.tracing();
-        self.motion.capture_flights(&self.tree.nodes, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
+        self.motion.capture_flights(&self.tree.nodes, &self.tree.tables, &mut self.paint, &mut self.text, self.env.scale, self.viewport, self.t, tracing, tx);
         match self.commit.pending_settle() {
             commit::PendingSettle::PinBottom => tx.settle(),
             commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
@@ -704,8 +769,8 @@ impl RuntimeCore {
     /// The next commit lays those pictures out at once, whatever else it animates.
     pub(super) fn pixel_aspect_changed(&mut self) -> bool {
         for n in &mut self.tree.nodes {
-            if let Some(cold) = n.cold.get_mut_if_some()
-                && let (Some(ratio), Some(pixels)) = (&mut cold.pixel_aspect, &n.vis.pixels)
+            if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+                && let (Some(ratio), Some(pixels)) = (&mut rare.pixel_aspect, &n.vis.pixels)
             {
                 let now = pixel_ratio(pixels);
                 if now != *ratio { self.tree.aspect_snap.push(n.id); }

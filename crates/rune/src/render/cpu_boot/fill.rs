@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::text::{ATLAS_SIZE, Atlas, QueuedFill, outline};
+use crate::text::{Atlas, QueuedFill, outline};
 
 /// Tells the text system its masks will be filled from outlines, as a Windfoil renderer's
 /// `attach_text` does, so the first frame's glyphs queue fills for [`fill_masks`] instead of
@@ -43,13 +43,18 @@ pub(super) const TEXELS_PER_THREAD: u64 = 1_500;
 /// `fill_masks` on the threads `exec` gives for this many.
 pub(super) fn fill_with<E: super::raster::Exec>(atlas: &mut Atlas, exec: &dyn Fn(usize) -> E) -> FillReport {
     let started = crate::time::now();
-    let fills: Vec<(usize, QueuedFill)> = atlas.take_cpu_fills().into_iter().flat_map(|(page, f)| f.into_iter().map(move |q| (page, q))).collect();
+    let pages = atlas.take_cpu_fills();
+    let total_fills: usize = pages.iter().map(|(_, f)| f.len()).sum();
+    let mut fills: Vec<(usize, QueuedFill)> = Vec::with_capacity(total_fills);
+    for (page, f) in pages {
+        fills.extend(f.into_iter().map(|q| (page, q)));
+    }
     let queued: Vec<QueuedFill> = fills.iter().map(|f| f.1).collect();
     // Masks of one glyph at several x phases share their rows (`outline::share_rows`): a group is
     // one piece of work. The biggest first, so the last ones a thread picks up are small.
     let mut groups = outline::share_rows(&queued);
     let size = |g: &Vec<u32>| g.iter().map(|&i| u64::from(queued[i as usize].rect[2] * queued[i as usize].rect[3])).sum::<u64>();
-    groups.sort_by_key(|g| std::cmp::Reverse(size(g)));
+    groups.sort_unstable_by_key(|g| std::cmp::Reverse(size(g)));
     let texels: u64 = groups.iter().map(size).sum();
     let next = AtomicUsize::new(0);
     let done: Vec<Mutex<Vec<Vec<u8>>>> = groups.iter().map(|_| Mutex::new(Vec::new())).collect();
@@ -68,16 +73,7 @@ pub(super) fn fill_with<E: super::raster::Exec>(atlas: &mut Atlas, exec: &dyn Fn
     for (group, masks) in groups.iter().zip(done) {
         for (&i, mask) in group.iter().zip(masks.into_inner().unwrap_or_else(|e| e.into_inner())) {
             let (page, q) = &fills[i as usize];
-            let data = if *page == 0 { &mut atlas.data } else {
-                let Some(p) = atlas.pages.get_mut(page - 1) else { continue };
-                &mut p.data
-            };
-            let [x, y, w, h] = q.rect;
-            for row in 0..h {
-                let at = ((y + row) * ATLAS_SIZE + x) as usize;
-                data[at..at + w as usize].copy_from_slice(&mask[(row * w) as usize..((row + 1) * w) as usize]);
-            }
-            atlas.mark_dirty_rect(*page, (x - 1, y - 1, x + w + 1, y + h + 1));
+            atlas.write_cpu_fill(*page, q.rect, &mask);
         }
     }
     let end = crate::time::now();

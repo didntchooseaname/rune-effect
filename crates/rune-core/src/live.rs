@@ -3,10 +3,12 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Weak, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use portable_atomic::AtomicU128;
-use rune_motion::{Anim, Spring};
-use crate::shape::Shape;
+use rune_motion::{Anim, AnimExt, Spring};
 use crate::sync::lock_unpoisoned;
 use crate::{Color, Waker};
+
+mod handles;
+pub use handles::{LiveRev, LiveShape};
 
 /// A linear, render-time track. Keep it in app state and bind it like a `Live` value.
 /// Starts on first attachment to each runtime; rebuilds and remounts retain elapsed time.
@@ -26,7 +28,7 @@ impl<T: LiveValue> Tween<T> {
     }
 }
 impl<T: LiveValue> From<&Tween<T>> for Binding<T> {
-    fn from(tween: &Tween<T>) -> Self { Self { live: tween.live.clone(), enter: None, leave: None } }
+    fn from(tween: &Tween<T>) -> Self { Self { live: tween.live.clone(), enter: None, leave: None, rest_within: None } }
 }
 
 struct Linear {
@@ -66,8 +68,9 @@ impl Linear {
 
 mod sealed { pub trait Sealed {} }
 
-/// Latest-wins text for a fixed layout box. Equal strings do not wake subscribers.
-/// Unlike numeric Live publication, text publication takes a short mutex and may allocate.
+/// Latest-wins text for a fixed (`El::live_text`) or reflowing (`El::live_text_reflow`) box.
+/// Equal strings do not wake subscribers. Unlike numeric `Live` publication, text publication
+/// takes a short mutex and may allocate.
 #[derive(Clone)]
 pub struct LiveText { text: Arc<Mutex<Arc<str>>>, #[doc(hidden)] pub source: Arc<Source> }
 impl std::fmt::Debug for LiveText {
@@ -77,15 +80,29 @@ impl std::fmt::Debug for LiveText {
 }
 impl LiveText {
     pub fn new(text: impl Into<Arc<str>>) -> Self {
-        Self { text: Arc::new(Mutex::new(text.into())), source: Source::new(0) }
+        let source = Source::new(0);
+        source.seq.store(KIND_SNAP, Ordering::Relaxed);
+        Self { text: Arc::new(Mutex::new(text.into())), source }
     }
     pub fn get(&self) -> Arc<str> { lock_unpoisoned(&self.text).clone() }
     pub fn set(&self, text: impl Into<Arc<str>>) -> bool {
-        let text = text.into();
+        self.write(text.into(), false)
+    }
+    /// Replaces the text without motion: an `El::live_text_reflow` binding lands its new layout
+    /// in the next frame instead of running its layout spring (and snaps an in-flight spring if
+    /// the previous write used [`Self::set`]). Plain fixed-box `El::live_text` bindings treat
+    /// this identically to [`Self::set`]. Equal strings do not wake subscribers once instant.
+    pub fn set_instant(&self, text: impl Into<Arc<str>>) -> bool {
+        self.write(text.into(), true)
+    }
+    fn write(&self, text: Arc<str>, instant: bool) -> bool {
+        let kind = if instant { KIND_SNAP } else { KIND_SET };
         {
             let mut current = lock_unpoisoned(&self.text);
-            if *current == text { return false; }
+            let same_kind = (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == kind;
+            if *current == text && (!instant || same_kind) { return false; }
             *current = text;
+            self.source.bump_seq(kind);
             self.source.value.fetch_add(1, Ordering::Release);
         }
         self.source.notify();
@@ -96,161 +113,19 @@ impl LiveText {
     pub fn is_dirty(&self, seen: Option<u128>) -> bool { seen != Some(self.source.value.load(Ordering::Acquire)) }
     #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
+        self.read_mode(seen).map(|(text, _)| text)
+    }
+    /// Reads the latest text when dirty alongside whether a reflowing binding should land
+    /// immediately (`true` on initial attach or after [`Self::set_instant`]).
+    #[doc(hidden)]
+    pub fn read_mode(&self, seen: &mut Option<u128>) -> Option<(Arc<str>, bool)> {
         if *seen == Some(self.source.value.load(Ordering::Acquire)) { return None; }
+        let initial = seen.is_none();
         let text = lock_unpoisoned(&self.text);
-        *seen = Some(self.source.value.load(Ordering::Acquire));
-        Some(text.clone())
-    }
-}
-
-struct LiveShapeState {
-    current: Shape,
-    spare: Shape,
-    rev: u64,
-}
-
-struct LiveShapeInner {
-    state: Mutex<LiveShapeState>,
-    rev: AtomicU64,
-}
-
-fn stash_spare_shape(slot: &mut Shape, mut recycled: Shape) {
-    recycled.clear();
-    if recycled.ops.capacity() >= slot.ops.capacity() {
-        *slot = recycled;
-    }
-}
-
-/// Latest-wins vector [`Shape`] handle backed by an active wake source.
-///
-/// Bind with `canvas_live` or `El::live_shape` to update geometry from `Tx::live_only` handlers
-/// or background threads without rebuilding or laying out the view. Equal shapes do not wake
-/// subscribers. Use [`Self::update`] to rebuild geometry in a cleared, capacity-recycled [`Shape`]
-/// buffer without holding the internal lock while the closure runs.
-#[derive(Clone)]
-pub struct LiveShape {
-    inner: Arc<LiveShapeInner>,
-    #[doc(hidden)]
-    pub source: Arc<Source>,
-}
-
-impl Default for LiveShape {
-    fn default() -> Self {
-        Self::new(Shape::new())
-    }
-}
-
-impl std::fmt::Debug for LiveShape {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LiveShape").finish_non_exhaustive()
-    }
-}
-
-impl LiveShape {
-    /// Creates a new live shape holding `shape`.
-    pub fn new(shape: Shape) -> Self {
-        Self {
-            inner: Arc::new(LiveShapeInner {
-                state: Mutex::new(LiveShapeState { current: shape, spare: Shape::new(), rev: 0 }),
-                rev: AtomicU64::new(0),
-            }),
-            source: Source::new(0),
-        }
-    }
-
-    /// Returns a clone of the current [`Shape`].
-    pub fn get(&self) -> Shape {
-        lock_unpoisoned(&self.inner.state).current.clone()
-    }
-
-    /// Replaces the stored [`Shape`]. Returns `false` without waking subscribers when `shape`
-    /// equals the current one.
-    pub fn set(&self, shape: Shape) -> bool {
-        {
-            let mut inner = lock_unpoisoned(&self.inner.state);
-            if inner.current == shape {
-                stash_spare_shape(&mut inner.spare, shape);
-                return false;
-            }
-            let prev = std::mem::replace(&mut inner.current, shape);
-            stash_spare_shape(&mut inner.spare, prev);
-            inner.rev = inner.rev.wrapping_add(1);
-            self.inner.rev.store(inner.rev, Ordering::Release);
-        }
-        self.source.notify();
-        true
-    }
-
-    /// Rebuilds the stored [`Shape`] from a cleared, capacity-recycled buffer without holding the
-    /// internal lock while `f` runs. Returns `false` without waking subscribers when the returned
-    /// shape equals the current one.
-    pub fn update(&self, f: impl FnOnce(Shape) -> Shape) -> bool {
-        let mut buf = {
-            let mut inner = lock_unpoisoned(&self.inner.state);
-            std::mem::take(&mut inner.spare)
-        };
-        buf.clear();
-        let next = f(buf);
-        self.set(next)
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    pub fn rev(&self) -> u64 {
-        self.inner.rev.load(Ordering::Acquire)
-    }
-
-    #[doc(hidden)]
-    pub fn read_into(&self, dst: &mut Shape) -> u64 {
-        let inner = lock_unpoisoned(&self.inner.state);
-        dst.ops.clone_from(&inner.current.ops);
-        dst.view_box = inner.current.view_box;
-        inner.rev
-    }
-}
-
-/// Thread-safe active invalidation counter backed by an active wake source.
-///
-/// Pair with `canvas_with_live` or `El::shape_with_live` when paint-time geometry depends on
-/// laid-out `[width, height]` and device `scale`. Calling [`Self::bump`] advances the revision
-/// and wakes idle windows and overlays without rebuilding or laying out the view.
-#[derive(Clone)]
-pub struct LiveRev {
-    rev: Arc<AtomicU64>,
-    #[doc(hidden)]
-    pub source: Arc<Source>,
-}
-
-impl Default for LiveRev {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for LiveRev {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LiveRev").field("rev", &self.get()).finish_non_exhaustive()
-    }
-}
-
-impl LiveRev {
-    /// Creates a new counter starting at revision `0`.
-    pub fn new() -> Self {
-        Self { rev: Arc::new(AtomicU64::new(0)), source: Source::new(0) }
-    }
-
-    /// Returns the current revision counter.
-    #[inline]
-    pub fn get(&self) -> u64 {
-        self.rev.load(Ordering::Acquire)
-    }
-
-    /// Advances the revision counter by one (wrapping on overflow), wakes subscribed windows, and
-    /// returns the new revision.
-    pub fn bump(&self) -> u64 {
-        let next = self.rev.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        self.source.notify();
-        next
+        let rev = self.source.value.load(Ordering::Acquire);
+        let instant = initial || (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == KIND_SNAP;
+        *seen = Some(rev);
+        Some((text.clone(), instant))
     }
 }
 
@@ -383,6 +258,14 @@ impl<T: LiveValue> Live<T> {
         self.source.notify();
         true
     }
+    /// Stores `value` into the latest value slot without bumping `seq` or waking windows.
+    /// Used when declarative scroll-chrome synchronization already landed the frame in `Scene`.
+    #[doc(hidden)]
+    pub fn store_quiet(&self, value: T) {
+        if let Some(bits) = value.encode() {
+            self.source.value.store(bits, Ordering::Release);
+        }
+    }
     pub fn get(&self) -> T { T::decode(self.source.value.load(Ordering::Acquire)) }
     /// Smooth this binding with an interruptible rune-motion spring; the source stays 1:1.
     pub fn smooth(&self, spring: Spring) -> Binding<T> {
@@ -391,7 +274,7 @@ impl<T: LiveValue> Live<T> {
     /// [`Self::smooth`] with any rune-motion animation, such as a CSS transition's
     /// `Curve::tween(0.2, Easing::EASE)`.
     pub fn smooth_with(&self, anim: impl Into<Anim>) -> Binding<T> {
-        Binding { live: self.clone(), enter: Some(anim.into()), leave: None }
+        Binding { live: self.clone(), enter: Some(anim.into()), leave: None, rest_within: None }
     }
 }
 
@@ -399,6 +282,7 @@ pub struct Binding<T: LiveValue> {
     live: Live<T>,
     enter: Option<Anim>,
     leave: Option<Anim>,
+    rest_within: Option<f32>,
 }
 impl<T: LiveValue> Binding<T> {
     /// Use `leave` when returning to a [`Live::pulse`]'s resting value or moving downward.
@@ -407,12 +291,24 @@ impl<T: LiveValue> Binding<T> {
     }
     /// [`Self::rest`] with any rune-motion animation.
     pub fn rest_with(mut self, leave: impl Into<Anim>) -> Self {
-        self.leave = Some(leave.into());
+        let mut anim = leave.into();
+        if anim.rest_within.is_none() { anim.rest_within = self.rest_within; }
+        self.leave = Some(anim);
+        self
+    }
+    /// Set the settle position threshold in property units (position-only future envelope; never
+    /// snaps early on overshoots or zero-crossings). Applies to `enter` and `leave` regardless of
+    /// order relative to [`Self::rest`]; invalid values restore the default. No-op if unsmoothed.
+    pub fn rest_within(mut self, pos: f32) -> Self {
+        let threshold = Anim::INSTANT.rest_within(pos).rest_within;
+        self.rest_within = threshold;
+        if let Some(a) = &mut self.enter { a.rest_within = threshold; }
+        if let Some(a) = &mut self.leave { a.rest_within = threshold; }
         self
     }
 }
 impl<T: LiveValue> From<&Live<T>> for Binding<T> {
-    fn from(live: &Live<T>) -> Self { Self { live: live.clone(), enter: None, leave: None } }
+    fn from(live: &Live<T>) -> Self { Self { live: live.clone(), enter: None, leave: None, rest_within: None } }
 }
 
 const KIND_MASK: u64 = 0b11;
@@ -433,7 +329,7 @@ pub enum LatchOp {
 
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Property { Opacity, Offset, Scale, Rotation, Fill, Rect, Blur, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress, WidthFrac, HeightFrac, Width, Height }
+pub enum Property { Opacity, Offset, Scale, Rotation, RotateY, Fill, Rect, Blur, MotionBlur, MotionBlurAffine, Trim, TextColor, Border, Shadow, GradientTop, GradientBottom, RangeValue, IconProgress, WidthFrac, HeightFrac, Width, Height }
 impl Property {
     /// A colour: it moves paint only, never geometry.
     pub fn is_color(self) -> bool {
@@ -688,94 +584,12 @@ impl Drop for Source {
 }
 
 #[cfg(test)]
+#[path = "live/rest_within_tests.rs"]
+mod rest_within_tests;
+#[cfg(test)]
 #[path = "live/wake_tests.rs"]
 mod wake_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn concurrent_producers_never_tear_color_lanes() {
-        let live = Live::new(Color::WHITE);
-        std::thread::scope(|scope| {
-            for writer in 0..4 {
-                let live = &live;
-                scope.spawn(move || {
-                    for i in 0..20_000 {
-                        let n = (i * 4 + writer) as f32;
-                        live.set(Color { r: n, g: n, b: n, a: n });
-                    }
-                });
-            }
-            for _ in 0..80_000 {
-                let c = live.get();
-                assert_eq!([c.r; 3], [c.g, c.b, c.a]);
-            }
-        });
-    }
-
-    #[test]
-    fn subscriptions_coalesce_and_respect_visibility_and_lifetime() {
-        let live = Live::new(0.0);
-        let count = Arc::new(AtomicUsize::new(0));
-        let c = count.clone();
-        let wake = Wake::new(Arc::new(move || { c.fetch_add(1, Ordering::Relaxed); }));
-        let subscription = live.source.subscribe(&wake);
-        assert!(Arc::ptr_eq(&subscription, &live.source.subscribe(&wake)));
-        assert!(!live.set(0.0));
-        for n in 1..100 { live.set(n as f32); }
-        assert_eq!(count.load(Ordering::Relaxed), 1);
-        wake.take_visible();
-        wake.visible(false);
-        live.set(100.0);
-        assert_eq!(count.load(Ordering::Relaxed), 1);
-        wake.visible(true);
-        assert_eq!(count.load(Ordering::Relaxed), 2);
-        wake.take_visible();
-        subscription.active.store(false, Ordering::Release);
-        live.set(101.0);
-        assert!(!wake.visible_pending());
-        subscription.active.store(true, Ordering::Release);
-        drop(wake);
-        live.set(102.0);
-        assert_eq!(count.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn lock_free_policy_allows_wasm_fallback_and_requires_native_lock_free() {
-        assert!(supports_live_atomics(true, false));
-        assert!(supports_live_atomics(true, true));
-        assert!(!supports_live_atomics(false, false));
-        assert!(supports_live_atomics(false, true));
-        assert!(supports_live_atomics(
-            cfg!(target_family = "wasm"),
-            AtomicU128::is_lock_free(),
-        ));
-    }
-
-    #[test]
-    fn non_finite_values_never_panic() {
-        let v = Live::new(0.5f32);
-        assert!(!v.set(f32::NAN));
-        assert_eq!(v.get(), 0.5);
-        assert!(v.set(f32::INFINITY));
-        assert_eq!(v.get(), f32::MAX);
-        assert!(v.set(f32::NEG_INFINITY));
-        assert_eq!(v.get(), -f32::MAX);
-        assert!(v.set(0.0));
-        assert!(!v.set(-0.0), "-0.0 equals 0.0 and must not wake");
-        assert_eq!(v.get().to_bits(), 0.0f32.to_bits());
-        assert_eq!(Live::new(f32::NAN).get(), 0.0);
-        let p = Live::new([1.0f32, 2.0]);
-        assert!(!p.set([f32::NAN, 3.0]), "a NaN lane rejects the whole value");
-        assert_eq!(p.get(), [1.0, 2.0]);
-        let r = Live::new([0.0f32; 4]);
-        assert!(r.set([0.0, 0.0, f32::INFINITY, 1.0]));
-        assert_eq!(r.get(), [0.0, 0.0, f32::MAX, 1.0]);
-        let c = Live::new(Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 });
-        assert!(!c.set(Color { r: f32::NAN, g: 0.0, b: 0.0, a: 1.0 }));
-        assert_eq!(c.get().r, 1.0);
-    }
-}
+#[path = "live/tests.rs"]
+mod tests;

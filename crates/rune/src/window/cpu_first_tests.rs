@@ -159,23 +159,253 @@ fn linux_transparent_gpu_fallback_decision_matrix() {
         }
     }
 
-    // Degraded CPU paint on Linux applies only after the GPU job has permanently failed, and only
-    // for degradable NeedsGpu reasons.
+    // Once GPU startup has permanently failed (e.g. Linux transparent fallback with no Vulkan):
+    // - Cosmetic modifiers paint degraded cleanly with StayOnCpu.
+    // - Visibly-degradable hard blockers still paint degraded (preserving transparent fallback UI)
+    //   but surface GpuUnavailable so diagnostics are never silently swallowed.
+    // - NativeSurface never silently paints blank forever: frame 1 returns Unavailable (so Linux
+    //   gives up the surface) and mid-session holds KeepPreviousFrame, both with GpuUnavailable.
+    // - Non-degradable hard blockers return Unavailable on frame 1 and KeepPreviousFrame mid-session,
+    //   both with GpuUnavailable.
     for reason in [
         NeedsGpu::LayerBlur,
-        NeedsGpu::ElementShader,
+        NeedsGpu::LayerMotionBlur,
+        NeedsGpu::ScrollFadeBlur,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
-        NeedsGpu::Effect,
-        NeedsGpu::NativeSurface,
-        NeedsGpu::LinearBlend,
     ] {
-        assert!(CpuFirst::linux_degraded_when_gpu_failed(true, reason));
-        assert!(!CpuFirst::linux_degraded_when_gpu_failed(false, reason));
+        for first_frame_ready in [false, true] {
+            let p = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, first_frame_ready, reason);
+            assert_eq!(p.paint, super::NeedsGpuPaint::PaintDegraded, "{reason:?} ready={first_frame_ready}");
+            assert_eq!(p.escalation, super::NeedsGpuEscalation::StayOnCpu, "{reason:?} ready={first_frame_ready}");
+        }
     }
-    for reason in [NeedsGpu::SlugText, NeedsGpu::OutlineGlyph, NeedsGpu::UnknownKind, NeedsGpu::Target] {
-        assert!(!CpuFirst::linux_degraded_when_gpu_failed(true, reason));
-        assert!(!CpuFirst::linux_degraded_when_gpu_failed(false, reason));
+    for reason in [NeedsGpu::ElementShader, NeedsGpu::LayerMask, NeedsGpu::Effect, NeedsGpu::LinearBlend] {
+        for first_frame_ready in [false, true] {
+            let p = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, first_frame_ready, reason);
+            assert_eq!(p.paint, super::NeedsGpuPaint::PaintDegraded, "{reason:?} ready={first_frame_ready}");
+            assert_eq!(p.escalation, super::NeedsGpuEscalation::GpuUnavailable, "{reason:?} ready={first_frame_ready}");
+        }
+    }
+    for reason in [
+        NeedsGpu::NativeSurface,
+        NeedsGpu::SlugText,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ] {
+        let f1 = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, false, reason);
+        assert_eq!(f1.paint, super::NeedsGpuPaint::Unavailable, "{reason:?}");
+        assert_eq!(f1.escalation, super::NeedsGpuEscalation::GpuUnavailable, "{reason:?}");
+        let mid = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, true, reason);
+        assert_eq!(mid.paint, super::NeedsGpuPaint::KeepPreviousFrame, "{reason:?}");
+        assert_eq!(mid.escalation, super::NeedsGpuEscalation::GpuUnavailable, "{reason:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_surface_after_gpu_failure_refuses_silent_blank_degraded_paint() {
+    use super::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
+    use crate::gpu::fallback::Policy;
+    use crate::render::cpu_boot::NeedsGpu;
+
+    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+        for policy in [Policy::Automatic, Policy::Pinned] {
+            // Frame 1: must NOT paint a blank degraded frame or silently StayOnCpu.
+            assert_eq!(
+                mode.needs_gpu_policy(policy, CpuGpuState::Failed, false, NeedsGpu::NativeSurface),
+                NeedsGpuPolicy {
+                    paint: NeedsGpuPaint::Unavailable,
+                    escalation: NeedsGpuEscalation::GpuUnavailable,
+                },
+                "{mode:?} {policy:?} frame 1",
+            );
+            // Mid-session: must keep the previous frame and report GpuUnavailable, never blank forever.
+            assert_eq!(
+                mode.needs_gpu_policy(policy, CpuGpuState::Failed, true, NeedsGpu::NativeSurface),
+                NeedsGpuPolicy {
+                    paint: NeedsGpuPaint::KeepPreviousFrame,
+                    escalation: NeedsGpuEscalation::GpuUnavailable,
+                },
+                "{mode:?} {policy:?} mid-session",
+            );
+        }
+    }
+
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::NativeSurface, Some("player/video"), true, false),
+        "rune: the first frame needs the GPU (NativeSurface, element \"player/video\"); no GPU handover is available on this CPU-only window",
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::NativeSurface, Some("player/video"), false, false),
+        "rune: a frame needs the GPU (NativeSurface, element \"player/video\"); holding the previous CPU frame (no GPU handover)",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_unavailable_log_gate_is_not_suppressed_by_earlier_fallback_log() {
+    use super::{NeedsGpuEscalation, NeedsGpuLogGate};
+
+    // An earlier handover/fallback log on the window must NOT suppress a later GpuUnavailable log.
+    let mut gate = NeedsGpuLogGate::default();
+    assert!(gate.take(NeedsGpuEscalation::EscalateAllowSoftware));
+    assert!(!gate.take(NeedsGpuEscalation::EscalateAllowSoftware));
+    assert!(!gate.take(NeedsGpuEscalation::ProbeHardwareOnly));
+    assert!(
+        gate.take(NeedsGpuEscalation::GpuUnavailable),
+        "earlier fallback log must not suppress GpuUnavailable",
+    );
+    assert!(
+        !gate.take(NeedsGpuEscalation::GpuUnavailable),
+        "GpuUnavailable must still log at most once per window",
+    );
+
+    // Dedicated flags remain independent in the reverse order as well.
+    let mut reverse = NeedsGpuLogGate::default();
+    assert!(reverse.take(NeedsGpuEscalation::GpuUnavailable));
+    assert!(!reverse.take(NeedsGpuEscalation::GpuUnavailable));
+    assert!(reverse.take(NeedsGpuEscalation::EscalateAllowSoftware));
+    assert!(!reverse.take(NeedsGpuEscalation::EscalateAllowSoftware));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn needs_gpu_policy_keeps_cosmetic_on_cpu_for_software_and_only_while_preserving_hard_and_hardware() {
+    use super::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
+    use crate::gpu::fallback::Policy;
+    use crate::render::cpu_boot::NeedsGpu;
+
+    let cosmetic = [
+        NeedsGpu::LayerBlur,
+        NeedsGpu::LayerMotionBlur,
+        NeedsGpu::ScrollFadeBlur,
+        NeedsGpu::TurnedLayer,
+        NeedsGpu::BackdropBlur,
+    ];
+    let hard_degradable = [
+        NeedsGpu::NativeSurface,
+        NeedsGpu::LayerMask,
+        NeedsGpu::ElementShader,
+        NeedsGpu::Effect,
+        NeedsGpu::LinearBlend,
+    ];
+    let hard_non_degradable = [
+        NeedsGpu::SlugText,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ];
+
+    // 1. Confirmed software-only window (SoftwareDeferred) + cosmetic modifiers:
+    // paint degraded on BOTH frame 1 and mid-session with ZERO escalation to WARP/lavapipe.
+    for reason in cosmetic {
+        for first_frame_ready in [false, true] {
+            assert_eq!(
+                CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, first_frame_ready, reason),
+                NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
+                "SoftwareDeferred {reason:?} ready={first_frame_ready}",
+            );
+        }
+    }
+
+    // 2. Explicit CpuFirst::Only + cosmetic modifiers (Waiting or Building, Automatic or Pinned):
+    // paint degraded on BOTH frame 1 and mid-session with ZERO GPU escalation.
+    for reason in cosmetic {
+        for policy in [Policy::Automatic, Policy::Pinned] {
+            for state in [CpuGpuState::Waiting, CpuGpuState::Building] {
+                for first_frame_ready in [false, true] {
+                    assert_eq!(
+                        CpuFirst::Only.needs_gpu_policy(policy, state, first_frame_ready, reason),
+                        NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
+                        "Only {policy:?} {state:?} {reason:?} ready={first_frame_ready}",
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Hard degradable blockers (NativeSurface, LayerMask, ElementShader, Effect, LinearBlend):
+    // still escalate under Auto (SoftwareDeferred/Waiting/Building) AND Only; frame 1 waits so we
+    // never silently draw a blank browser/video/shader pane, while mid-session paints degraded live.
+    for reason in hard_degradable {
+        for (mode, state) in [
+            (CpuFirst::Auto, CpuGpuState::SoftwareDeferred),
+            (CpuFirst::Auto, CpuGpuState::Waiting),
+            (CpuFirst::Auto, CpuGpuState::Building),
+            (CpuFirst::Only, CpuGpuState::Waiting),
+        ] {
+            assert_eq!(
+                mode.needs_gpu_policy(Policy::Automatic, state, false, reason),
+                NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
+                "{mode:?} {state:?} {reason:?} frame 1",
+            );
+            assert_eq!(
+                mode.needs_gpu_policy(Policy::Automatic, state, true, reason),
+                NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
+                "{mode:?} {state:?} {reason:?} mid-session",
+            );
+        }
+    }
+
+    // 4. Hard non-degradable blockers always escalate and hold previous frame mid-session.
+    for reason in hard_non_degradable {
+        for (mode, state) in [
+            (CpuFirst::Auto, CpuGpuState::SoftwareDeferred),
+            (CpuFirst::Auto, CpuGpuState::Waiting),
+            (CpuFirst::Only, CpuGpuState::Waiting),
+        ] {
+            assert_eq!(
+                mode.needs_gpu_policy(Policy::Automatic, state, false, reason),
+                NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
+            );
+            assert_eq!(
+                mode.needs_gpu_policy(Policy::Automatic, state, true, reason),
+                NeedsGpuPolicy { paint: NeedsGpuPaint::KeepPreviousFrame, escalation: NeedsGpuEscalation::EscalateAllowSoftware },
+            );
+        }
+    }
+
+    // 5. Pending hardware probe (Auto + Automatic, Waiting or Building) on cosmetic modifiers:
+    // probes hardware only (never overrides software deferral, but hardware GPUs still promote).
+    for reason in cosmetic {
+        for state in [CpuGpuState::Waiting, CpuGpuState::Building] {
+            assert_eq!(
+                CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, state, false, reason),
+                NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::ProbeHardwareOnly },
+                "pending probe frame 1 {state:?} {reason:?}",
+            );
+            assert_eq!(
+                CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, state, true, reason),
+                NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::ProbeHardwareOnly },
+                "pending probe mid-session {state:?} {reason:?}",
+            );
+        }
+    }
+
+    // 6. Pinned adapter (WGPU_ADAPTER_NAME) and CpuFirst::Off preserve immediate escalation.
+    for reason in cosmetic {
+        assert_eq!(
+            CpuFirst::Auto.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, false, reason).escalation,
+            NeedsGpuEscalation::EscalateAllowSoftware,
+        );
+        assert_eq!(
+            CpuFirst::Off.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, false, reason).escalation,
+            NeedsGpuEscalation::EscalateAllowSoftware,
+        );
+    }
+
+    // 7. HandingOver keeps previous CPU frame (never flashes degraded right before DComp commit).
+    for reason in cosmetic.into_iter().chain(hard_degradable).chain(hard_non_degradable) {
+        assert_eq!(
+            CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::HandingOver, false, reason),
+            NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::StayOnCpu },
+        );
+        assert_eq!(
+            CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::HandingOver, true, reason),
+            NeedsGpuPolicy { paint: NeedsGpuPaint::KeepPreviousFrame, escalation: NeedsGpuEscalation::StayOnCpu },
+        );
     }
 }
 
@@ -246,4 +476,268 @@ fn macos_opens_on_cpu_decision_matrix() {
     for reason in [NeedsGpu::SlugText, NeedsGpu::OutlineGlyph, NeedsGpu::UnknownKind, NeedsGpu::Target] {
         assert!(!CpuFirst::macos_degraded_paint(reason), "{reason:?}");
     }
+}
+
+#[test]
+fn needs_gpu_names_cover_all_variants() {
+    use crate::render::cpu_boot::NeedsGpu;
+
+    let cases = [
+        (NeedsGpu::LinearBlend, "LinearBlend"),
+        (NeedsGpu::NativeSurface, "NativeSurface"),
+        (NeedsGpu::SlugText, "SlugText"),
+        (NeedsGpu::LayerBlur, "LayerBlur"),
+        (NeedsGpu::ElementShader, "ElementShader"),
+        (NeedsGpu::LayerMask, "LayerMask"),
+        (NeedsGpu::LayerMotionBlur, "LayerMotionBlur"),
+        (NeedsGpu::ScrollFadeBlur, "ScrollFadeBlur"),
+        (NeedsGpu::TurnedLayer, "TurnedLayer"),
+        (NeedsGpu::BackdropBlur, "BackdropBlur"),
+        (NeedsGpu::Effect, "Effect"),
+        (NeedsGpu::OutlineGlyph, "OutlineGlyph"),
+        (NeedsGpu::UnknownKind, "UnknownKind"),
+        (NeedsGpu::Target, "Target"),
+    ];
+    for (reason, expected) in cases {
+        assert_eq!(reason.name(), expected);
+    }
+}
+
+#[test]
+fn needs_gpu_log_env_gate_matches_gpu_log_and_perf_warn() {
+    use std::ffi::OsStr;
+
+    let os = OsStr::new;
+    assert!(!super::needs_gpu_log_enabled_for(None, None));
+    assert!(!super::needs_gpu_log_enabled_for(Some(os("")), Some(os(""))));
+    assert!(!super::needs_gpu_log_enabled_for(Some(os("0")), Some(os("0"))));
+    assert!(!super::needs_gpu_log_enabled_for(Some(os("0")), None));
+    assert!(!super::needs_gpu_log_enabled_for(None, Some(os("0"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("1")), None));
+    assert!(super::needs_gpu_log_enabled_for(None, Some(os("1"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("0")), Some(os("1"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("1")), Some(os("0"))));
+    assert!(super::needs_gpu_log_enabled_for(Some(os("true")), None));
+}
+
+#[test]
+fn format_needs_gpu_log_includes_reason_and_optional_element() {
+    use crate::render::cpu_boot::NeedsGpu;
+
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::ElementShader, Some("logout/head"), true, true),
+        "rune: the first frame needs the GPU (ElementShader, element \"logout/head\"); it waits for the GPU instead of showing a CPU frame"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::ElementShader, None, true, true),
+        "rune: the first frame needs the GPU (ElementShader); it waits for the GPU instead of showing a CPU frame"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::LayerBlur, Some(""), true, true),
+        "rune: the first frame needs the GPU (LayerBlur); it waits for the GPU instead of showing a CPU frame"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::LayerBlur, Some("modal/sheet"), false, true),
+        "rune: a frame needs the GPU (LayerBlur, element \"modal/sheet\"); starting GPU handover"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::SlugText, None, true, false),
+        "rune: the first frame needs the GPU (SlugText); no GPU handover is available on this CPU-only window"
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::OutlineGlyph, Some("badge/glyph"), false, false),
+        "rune: a frame needs the GPU (OutlineGlyph, element \"badge/glyph\"); holding the previous CPU frame (no GPU handover)"
+    );
+}
+
+#[test]
+fn record_needs_gpu_marks_preserves_mark_and_records_first_reason_and_element() {
+    use crate::render::cpu_boot::NeedsGpu;
+
+    {
+        let _scope = crate::marks::test_scope();
+        super::record_needs_gpu_marks(NeedsGpu::ElementShader, Some("logout/head"));
+        // Subsequent events must not overwrite either the mark or the paired notes.
+        super::record_needs_gpu_marks(NeedsGpu::LayerBlur, Some("other/node"));
+
+        let marks = crate::marks::marks();
+        let count = marks.iter().filter(|(name, _)| *name == "cpu_first.needs_gpu").count();
+        assert_eq!(count, 1, "existing cpu_first.needs_gpu mark name must be recorded verbatim once");
+
+        let notes = crate::marks::notes();
+        assert!(notes.contains(&("cpu_first.needs_gpu", "ElementShader")), "notes: {notes:?}");
+        assert!(notes.contains(&("cpu_first.needs_gpu.element", "logout/head")), "notes: {notes:?}");
+    }
+
+    // An unkeyed/scene-wide first event must not inherit a later event's element path.
+    {
+        let _scope = crate::marks::test_scope();
+        super::record_needs_gpu_marks(NeedsGpu::LayerBlur, None);
+        super::record_needs_gpu_marks(NeedsGpu::ElementShader, Some("card/fx"));
+
+        let marks = crate::marks::marks();
+        assert!(marks.iter().any(|(name, _)| *name == "cpu_first.needs_gpu"));
+
+        let notes = crate::marks::notes();
+        assert!(notes.contains(&("cpu_first.needs_gpu", "LayerBlur")), "notes: {notes:?}");
+        assert!(
+            !notes.iter().any(|(k, _)| *k == "cpu_first.needs_gpu.element"),
+            "unkeyed first event must omit element note: {notes:?}"
+        );
+    }
+
+    // Characters that break unescaped note consumers (quotes, backslashes, newlines) are sanitized.
+    {
+        let _scope = crate::marks::test_scope();
+        super::record_needs_gpu_marks(NeedsGpu::BackdropBlur, Some("row\"a\\b\nc"));
+
+        let notes = crate::marks::notes();
+        assert!(notes.contains(&("cpu_first.needs_gpu", "BackdropBlur")), "notes: {notes:?}");
+        assert!(notes.contains(&("cpu_first.needs_gpu.element", "row'a/b c")), "notes: {notes:?}");
+    }
+}
+
+#[test]
+fn scene_needs_gpu_cause_maps_keyed_and_unkeyed_elements() {
+    use crate::render::cpu_boot::{NeedsGpu, Scene};
+    use crate::{Color, ElementShader, Env, Runtime, el};
+
+    const SHADER_WGSL: &str = "\
+@fragment
+fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
+    let c = rune_sample_srgb(in.uv);
+    return rune_from_srgb(vec4<f32>(1.0 - c.rgb, c.a));
+}
+";
+
+    // Keyed `El::shader` element (not a turned plain box).
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0).child(
+                el().key("logout").child(
+                    el().key("head")
+                        .size(32.0, 32.0)
+                        .fill(Color::WHITE)
+                        .shader(ElementShader::new(SHADER_WGSL)),
+                ),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (120, 120), rt.clear_color());
+    let (why, idx) = scene.needs_gpu_cause().expect("shader must require GPU");
+    assert_eq!(why, NeedsGpu::ElementShader);
+    assert!(idx.is_some());
+    assert_eq!(rt.core().needs_gpu_element_label(why, idx).as_deref(), Some("logout/head"));
+
+    // Keyed `El::blur` layer with a keyed child blames the layer owner, not its child.
+    let mut rt_blur = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0).child(
+                el().key("card").child(
+                    el().key("halo")
+                        .size(48.0, 48.0)
+                        .blur(6.0)
+                        .child(el().key("inner").size(16.0, 16.0).fill(Color::WHITE)),
+                ),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_blur.frame(0.0);
+    let scene_blur = Scene::new(
+        &rt_blur.instances,
+        &rt_blur.text.atlas,
+        &rt_blur.images,
+        (120, 120),
+        rt_blur.clear_color(),
+    );
+    let (why, idx) = scene_blur.needs_gpu_cause().expect("blur must require GPU");
+    assert_eq!(why, NeedsGpu::LayerBlur);
+    assert_eq!(rt_blur.core().needs_gpu_element_label(why, idx).as_deref(), Some("card/halo"));
+
+    // Nested `El::backdrop_blur` inside an enclosing opacity layer.
+    let mut rt_bg = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0).child(
+                el().key("panel")
+                    .size(120.0, 120.0)
+                    .opacity(0.5)
+                    .child(el().size(16.0, 16.0).fill(Color::WHITE))
+                    .child(el().key("glass").size(32.0, 32.0).backdrop_blur(8.0)),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_bg.frame(0.0);
+    let scene_bg = Scene::new(
+        &rt_bg.instances,
+        &rt_bg.text.atlas,
+        &rt_bg.images,
+        (120, 120),
+        rt_bg.clear_color(),
+    );
+    let (why, idx) = scene_bg.needs_gpu_cause().expect("nested backdrop blur must require GPU");
+    assert_eq!(why, NeedsGpu::BackdropBlur);
+    assert_eq!(rt_bg.core().needs_gpu_element_label(why, idx).as_deref(), Some("panel/glass"));
+
+    // Unkeyed leaf inside a keyed ancestor reports the ancestor scope.
+    let mut rt_anc = Runtime::new(
+        (),
+        |_, _| {
+            el().size(120.0, 120.0)
+                .child(el().key("toolbar").child(el().size(32.0, 32.0).fill(Color::WHITE).blur(6.0)))
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_anc.frame(0.0);
+    let scene_anc = Scene::new(
+        &rt_anc.instances,
+        &rt_anc.text.atlas,
+        &rt_anc.images,
+        (120, 120),
+        rt_anc.clear_color(),
+    );
+    let (why, idx) = scene_anc.needs_gpu_cause().expect("blur must require GPU");
+    assert_eq!(why, NeedsGpu::LayerBlur);
+    assert_eq!(rt_anc.core().needs_gpu_element_label(why, idx).as_deref(), Some("toolbar"));
+
+    // Completely unkeyed element yields `None` cleanly.
+    let mut rt_unkeyed = Runtime::new(
+        (),
+        |_, _| el().size(120.0, 120.0).child(el().size(32.0, 32.0).fill(Color::WHITE).blur(6.0)),
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_unkeyed.frame(0.0);
+    let scene_unkeyed = Scene::new(
+        &rt_unkeyed.instances,
+        &rt_unkeyed.text.atlas,
+        &rt_unkeyed.images,
+        (120, 120),
+        rt_unkeyed.clear_color(),
+    );
+    let (why, idx) = scene_unkeyed.needs_gpu_cause().expect("blur must require GPU");
+    assert_eq!(why, NeedsGpu::LayerBlur);
+    assert_eq!(rt_unkeyed.core().needs_gpu_element_label(why, idx), None);
+
+    // Scene-wide `LinearBlend` yields `None` instance index and `None` element label.
+    let scene_linear = scene_unkeyed.srgb_blend(false);
+    assert_eq!(scene_linear.needs_gpu_cause(), Some((NeedsGpu::LinearBlend, None)));
+    assert_eq!(rt_unkeyed.core().needs_gpu_element_label(NeedsGpu::LinearBlend, None), None);
+}
+
+#[test]
+fn needs_gpu_diagnostics_preserve_core_type_sizes() {
+    assert_eq!(std::mem::size_of::<crate::render::Instance>(), 128);
+    assert_eq!(std::mem::size_of::<crate::El>(), 160);
+    assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }

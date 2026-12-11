@@ -38,6 +38,22 @@ pub(crate) struct Faces {
     files: usize,
 }
 
+impl Faces {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let table = self.map.capacity() * (std::mem::size_of::<((u64, u32), CachedSiblings)>() + 1);
+        // Faces of one family share one `Rc` slice: count each once by address (an O(1) set
+        // probe per face, not a linear scan of the families seen so far).
+        let mut seen: rune_core::HashSet<usize> = rune_core::HashSet::default();
+        let mut slices = 0usize;
+        for (sibs, _) in self.map.values().filter_map(|v| v.as_ref()) {
+            if seen.insert(Rc::as_ptr(sibs).cast::<Sibling>().addr()) {
+                slices += std::mem::size_of_val(sibs.as_ref());
+            }
+        }
+        table + slices
+    }
+}
+
 /// The runs of `layout` in a system face DirectWrite wouldn't pick for the weight they ask for
 /// (`wanted` at a byte), each with the weight of the face it would.
 pub(crate) fn corrections(

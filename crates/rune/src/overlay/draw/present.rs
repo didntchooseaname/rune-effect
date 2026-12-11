@@ -16,6 +16,9 @@ impl OverlayFrame<'_> {
             return false;
         };
         let ok = crate::window::reblend_core(&live.surface, gpu, &mut live.config, renderer, &mut live.alpha, self.app.rt_mut(), Some(&mut self.core.meter));
+        if ok && crate::window::is_wide_color_config(&live.config) {
+            self.core.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
+        }
         live.reset_damage();
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);
@@ -61,7 +64,15 @@ impl OverlayFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not reconfigure an overlay Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                    Some(self.core.name),
+                    &msg,
+                );
                 false
             }
         }
@@ -88,7 +99,15 @@ impl OverlayFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not upgrade an overlay Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                    Some(self.core.name),
+                    &msg,
+                );
                 false
             }
         }
@@ -289,10 +308,10 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     // has room, built from what changed by then (`slot`). A lost GPU never signals its waitable
     // object, so clear any wait and let `acquire` drop the dead surface.
     #[cfg(target_os = "windows")]
-    if let Some(wake) = overlay.core.slot_wake.clone() && let Some(live) = overlay.core.surface.live_mut() {
+    if overlay.core.slot_wake.is_some() && let Some(live) = overlay.core.surface.live_mut() {
         if overlay.core.gpu.as_ref().is_some_and(|gpu| gpu.is_lost()) {
             live.slot.reset();
-        } else if live.slot.take_surface(&live.surface, move || wake()) == Take::Later {
+        } else if live.slot.take_surface(&live.surface) == Take::Later {
             // The registered wait asks for this frame (`WakeEvent::FrameSlot`): not a miss,
             // and no timer of its own to turn the loop with (`waits_for_slot`).
             return Gate::Skip;
@@ -344,7 +363,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     }
     let first_surface_frame = !live.presented_once;
     #[cfg(target_os = "macos")]
-    let native_blocking = overlay.presume || live.materials.native();
+    let native_blocking = overlay.presume || live.materials.native() || live.native_views.requires_sync();
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     let native_blocking = live.materials.native();
     #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]

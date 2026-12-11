@@ -474,6 +474,14 @@ mod spec {
         synthesize_theme_index(theme_roots)
     }
 
+    fn entry_is_dir(entry: &std::fs::DirEntry) -> bool {
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+            _ => false,
+        }
+    }
+
     /// Fallback when a theme directory (such as a minimal `hicolor` fixture) has no `index.theme`.
     fn synthesize_theme_index(theme_roots: Vec<PathBuf>) -> ThemeIndex {
         let mut seen = HashSet::new();
@@ -481,10 +489,10 @@ mod spec {
         for root in &theme_roots {
             let Ok(entries) = std::fs::read_dir(root) else { continue };
             for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() { continue; }
                 let label = entry.file_name().to_string_lossy().into_owned();
                 let Some((dir_type, size, scale, min_size, max_size)) = parse_dir_label(&label) else { continue };
+                if !entry_is_dir(&entry) { continue; }
+                let path = entry.path();
                 let mut push = |rel: String| {
                     if is_safe_rel_subdir(&rel) && seen.insert(rel.clone()) {
                         dirs.push(ThemeDir { rel_path: rel, size, scale, dir_type, min_size, max_size, threshold: 0, context: None });
@@ -492,7 +500,7 @@ mod spec {
                 };
                 let mut found_sub = false;
                 if let Ok(subs) = std::fs::read_dir(&path) {
-                    for sub in subs.flatten().filter(|s| s.path().is_dir()) {
+                    for sub in subs.flatten().filter(entry_is_dir) {
                         found_sub = true;
                         push(format!("{label}/{}", sub.file_name().to_string_lossy()));
                     }
@@ -500,7 +508,9 @@ mod spec {
                 if !found_sub { push(label); }
             }
         }
-        dirs.sort_by(|a, b| {
+        // `seen` keeps every `rel_path` unique, so the key is a total order and an unstable sort
+        // is exact.
+        dirs.sort_unstable_by(|a, b| {
             let rank = |t: DirType| match t { DirType::Fixed | DirType::Threshold => 0u8, DirType::Scalable => 1u8 };
             (rank(a.dir_type), a.size.saturating_mul(a.scale), &a.rel_path).cmp(&(rank(b.dir_type), b.size.saturating_mul(b.scale), &b.rel_path))
         });
@@ -547,11 +557,13 @@ mod spec {
 
     fn lookup_in_theme(index: &ThemeIndex, stem: &str, size: u32, scale: u32) -> Option<PathBuf> {
         if index.theme_roots.is_empty() || index.directories.is_empty() { return None; }
+        // Both file names are built once per lookup, not once per directory and root probed.
+        let files = [[stem, ".png"].concat(), [stem, ".svg"].concat()];
         let check_dir = |dir: &ThemeDir| -> Option<PathBuf> {
             for root in &index.theme_roots {
                 let base = root.join(&dir.rel_path);
-                for ext in ["png", "svg"] {
-                    let candidate = base.join(format!("{stem}.{ext}"));
+                for file in &files {
+                    let candidate = base.join(file);
                     if candidate.is_file() { return Some(candidate); }
                 }
             }
@@ -561,7 +573,8 @@ mod spec {
             if dir.matches_size(size, scale) && let Some(found) = check_dir(dir) { return Some(found); }
         }
         let mut ranked: Vec<usize> = (0..index.directories.len()).collect();
-        ranked.sort_by_key(|&i| {
+        // The trailing index `i` makes every key unique, so an unstable sort is exact.
+        ranked.sort_unstable_by_key(|&i| {
             let d = &index.directories[i];
             (d.size_distance(size, scale), !d.covers(size, scale), d.scale != scale, i)
         });
@@ -647,17 +660,16 @@ mod spec {
             let (w, h, intrinsic, rgba) = svg_rgba_with_size(&bytes, raster_px).map_err(DecodeFailure::from)?;
             return Ok((w, h, Some(intrinsic), rgba));
         }
-        let error = |e: image::ImageError| DecodeFailure::from(ImageError(format!("{}: {e}", file.display())));
         let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format().map_err(|e| DecodeFailure::from(ImageError(format!("{}: {e}", file.display()))))?;
+            .with_guessed_format().map_err(|e| path_error(file, &e))?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_ICON_SIDE);
         limits.max_image_height = Some(MAX_ICON_SIDE);
         limits.max_alloc = Some(MAX_ICON_FILE_BYTES);
         reader.limits(limits);
-        let img = reader.decode().map_err(error)?.into_rgba8();
+        let img = reader.decode().map_err(|e| path_error(file, &e))?.into_rgba8();
         if img.width() > MAX_ICON_SIDE || img.height() > MAX_ICON_SIDE {
-            return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", file.display()))));
+            return Err(too_large_icon(file));
         }
         Ok((img.width(), img.height(), None, img.into_raw()))
     }
@@ -691,6 +703,20 @@ mod spec {
         }
     }
 
+    /// `<path>: <e>` as a decode failure, built out of line since only failed loads reach it.
+    #[cold]
+    #[inline(never)]
+    fn path_error(path: &Path, e: &dyn std::fmt::Display) -> DecodeFailure {
+        DecodeFailure::from(ImageError(format!("{}: {e}", path.display())))
+    }
+
+    /// `<path> is too large for an icon` as a decode failure.
+    #[cold]
+    #[inline(never)]
+    fn too_large_icon(path: &Path) -> DecodeFailure {
+        DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))
+    }
+
     fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, DecodeFailure> {
         let map_io = |e: std::io::Error| {
             let msg = format!("{}: {e}", path.display());
@@ -698,14 +724,14 @@ mod spec {
         };
         let meta = std::fs::metadata(path).map_err(map_io)?;
         if !meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
-        if meta.len() > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
+        if meta.len() > max_bytes { return Err(too_large_icon(path)); }
         let file = std::fs::File::open(path).map_err(map_io)?;
         let handle_meta = file.metadata().map_err(map_io)?;
         if !handle_meta.is_file() { return Err(DecodeFailure::from(ImageError(format!("{}: not a regular file", path.display())))); }
         let cap = handle_meta.len().min(max_bytes) as usize;
         let mut out = Vec::with_capacity(cap.min(64 * 1024));
         file.take(max_bytes + 1).read_to_end(&mut out).map_err(map_io)?;
-        if out.len() as u64 > max_bytes { return Err(DecodeFailure::from(ImageError(format!("{} is too large for an icon", path.display())))); }
+        if out.len() as u64 > max_bytes { return Err(too_large_icon(path)); }
         Ok(out)
     }
 
