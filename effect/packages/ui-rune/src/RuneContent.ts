@@ -660,7 +660,7 @@ export const controlAudio = <Msg>(
   f: (status: Outcome<AudioOutputStatus>) => Msg
 ) => Command.map(ControlAudio.make({ handle, action: control.action, volume: control.volume, muted: control.muted }), f)
 
-export type AnyAudioStatus = AudioOutputStatus | AudioInputStatus | AudioClipStatus
+export type AnyAudioStatus = AudioOutputStatus | AudioInputStatus | AudioClipStatus | VoiceStatus
 
 export const AudioStatus: Command.Factory<{ readonly handle: number }, Outcome<AnyAudioStatus>> = Command.make(
   "RuneContent.audioStatus",
@@ -771,3 +771,78 @@ export const CloseAudio: Command.Factory<{ readonly handle: number }, Found> = C
 
 /** Stops a stream and lets its device go. */
 export const closeAudio = <Msg>(handle: number, f: (result: Found) => Msg) => Command.map(CloseAudio.make({ handle }), f)
+
+export interface VoiceOptions {
+  /** 48000 Hz by default. */
+  readonly sampleRate?: number | undefined
+  /** 1 by default. */
+  readonly channels?: number | undefined
+  /** On by default: the microphone doesn't hear what the speaker plays. */
+  readonly echoCancellation?: boolean | undefined
+  /** Starts with the microphone sending silence. */
+  readonly muted?: boolean | undefined
+  /** Milliseconds each way keeps (500 ms of microphone and 2 s of speaker by default). */
+  readonly bufferMs?: number | undefined
+  /** A session on stand-in devices that hear and play nothing: for tests, and other platforms. */
+  readonly silent?: boolean | undefined
+}
+
+export type VoiceEvent =
+  | "started"
+  | "stopped"
+  | "deviceChanged"
+  | "interrupted"
+  | "interruptionEnded"
+  | "mediaServerReset"
+  | "failed"
+  | "unknown"
+
+export interface VoiceStatus {
+  readonly state: "stopped" | "starting" | "running" | "rebuilding" | "interrupted" | "failed" | "unknown"
+  readonly error?: string | undefined
+  readonly muted: boolean
+  readonly echoCancellation: boolean
+  /** Microphone samples waiting to be read, and dropped because nothing read them in time. */
+  readonly available: number
+  readonly dropped: number
+  /** Speaker frames queued and not yet played, and frames played so far. */
+  readonly queued: number
+  readonly played: number
+  /** Bytes the next push can take. */
+  readonly free: number
+  /** What happened since the last status. */
+  readonly events: ReadonlyArray<VoiceEvent>
+}
+
+export const OpenVoice: Command.Factory<{ readonly options: unknown }, Outcome<AudioStream>> = Command.make(
+  "RuneContent.openVoice",
+  { args: { options: Schema.Unknown } },
+  ({ options }) => call<AudioStream>("voiceOpen", undefined, options as object)
+)
+
+/**
+ * Opens echo-cancelled two-way audio, for calls and voice assistants, and starts it: `pushAudio`
+ * queues `f32` samples on its speaker, `readAudio` takes what the microphone heard without the
+ * speaker's sound, `controlVoice` starts, stops or mutes it, `closeAudio` ends it. macOS and iOS;
+ * elsewhere it fails unless `silent`.
+ */
+export const openVoice = <Msg>(options: VoiceOptions, f: (stream: Outcome<AudioStream>) => Msg) =>
+  Command.map(OpenVoice.make({ options }), f)
+
+export interface VoiceControl {
+  /** `clear` drops what the speaker still had queued, when the person talks over it. */
+  readonly action?: "start" | "stop" | "clear" | undefined
+  readonly muted?: boolean | undefined
+  readonly echoCancellation?: boolean | undefined
+}
+
+export const ControlVoice: Command.Factory<{ readonly handle: number; readonly control: unknown }, Outcome<VoiceStatus>> =
+  Command.make(
+    "RuneContent.controlVoice",
+    { args: { handle: Schema.Number, control: Schema.Unknown } },
+    ({ control, handle }) => call<VoiceStatus>("audioControl", undefined, { ...(control as object), handle })
+  )
+
+/** Starts, stops or mutes a voice session, or drops its queued speech; answers the status after. */
+export const controlVoice = <Msg>(handle: number, control: VoiceControl, f: (status: Outcome<VoiceStatus>) => Msg) =>
+  Command.map(ControlVoice.make({ handle, control }), f)

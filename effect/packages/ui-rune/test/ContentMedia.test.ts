@@ -11,6 +11,8 @@ const Heard = UiSchema.TaggedEnum({
   Failed: { message: Schema.String },
   PressedProbe: {},
   PressedProbeFile: {},
+  PressedVoice: {},
+  PressedMute: {},
   Answered: { value: Schema.String }
 })
 
@@ -34,6 +36,21 @@ const Media = Rune.component({ name: "Media", model: Schema.Array(Schema.String)
       $.run(
         RuneContent.probeImage({ path: "photo.jpg" }, (o) => Heard.Answered({ value: o._tag === "Done" ? "done" : o.message }))
       ),
+    PressedVoice: ($) =>
+      $.run(
+        RuneContent.openVoice(
+          { silent: true, echoCancellation: true },
+          (o) => Heard.Answered({ value: o._tag === "Done" ? `voice:${o.value.handle}` : o.message })
+        )
+      ),
+    PressedMute: ($) =>
+      $.run(
+        RuneContent.controlVoice(
+          1,
+          { action: "clear", muted: true },
+          (o) => Heard.Answered({ value: o._tag === "Done" ? `${o.value.state}:${o.value.muted}` : o.message })
+        )
+      ),
     Answered: ($, m) => [...$.model, m.value]
   },
   view: (h, log) =>
@@ -55,6 +72,8 @@ const Media = Rune.component({ name: "Media", model: Schema.Array(Schema.String)
       }),
       h.row.style({ id: "probe" }).on("press", Heard.PressedProbe()),
       h.row.style({ id: "probeFile" }).on("press", Heard.PressedProbeFile()),
+      h.row.style({ id: "voice" }).on("press", Heard.PressedVoice()),
+      h.row.style({ id: "mute" }).on("press", Heard.PressedMute()),
       h.text.style({ id: "log" }).children(log.join(" "))
     )
 })
@@ -113,6 +132,24 @@ describe("Lottie, media bytes and image headers", () => {
       expect(calls).toEqual([
         ["probeImage", -1, { bytes: new Uint8Array([137, 80, 78, 71]) }],
         ["probeImage", -1, { path: "photo.jpg" }]
+      ])
+    }).pipe(Effect.scoped))
+
+  it.effect("opens and mutes a voice session through content calls", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Media, {})
+      t.answerContent((op) =>
+        op === "voiceOpen"
+          ? { handle: 1, sampleRate: 48000, channels: 1 }
+          : { state: "running", muted: true, echoCancellation: true, available: 0, dropped: 0, queued: 0, played: 0, free: 0, events: [] }
+      )
+      yield* t.press("voice")
+      yield* t.press("mute")
+      expect(t.text("log")).toBe("voice:1 running:true")
+      const calls = t.ops.filter(([op]) => op === "content").map(([, name, node, args]) => [name, node, args])
+      expect(calls).toEqual([
+        ["voiceOpen", -1, { silent: true, echoCancellation: true }],
+        ["audioControl", -1, { action: "clear", muted: true, handle: 1 }]
       ])
     }).pipe(Effect.scoped))
 })

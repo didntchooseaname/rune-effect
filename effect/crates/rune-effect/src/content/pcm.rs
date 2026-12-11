@@ -14,14 +14,14 @@ use rune::{
 use rune_effect_js::Data;
 
 use super::calls::blocking;
-use super::clip;
+use super::{clip, voice};
 use crate::js::Completer;
 
 /// The most streams open at once, outputs and inputs together.
 const MAX_STREAMS: usize = 16;
 
 /// The most samples one read answers: a second of 48 kHz stereo.
-const MAX_READ: usize = 96_000;
+pub(super) const MAX_READ: usize = 96_000;
 
 /// The longest buffer a stream asks for; rune-media holds at most 10 s.
 const MAX_BUFFER_MS: f64 = 10_000.0;
@@ -32,6 +32,7 @@ enum Slot {
     Output(AudioOutput),
     Input(AudioInputStream),
     Clip(AudioClipPlayer),
+    Voice(Box<voice::VoiceSlot>),
 }
 
 type Slots = Arc<Mutex<HashMap<u32, Slot>>>;
@@ -54,7 +55,7 @@ pub(super) fn num(args: &Data, key: &str) -> Option<f64> {
     }
 }
 
-fn buffer(args: &Data) -> Option<Duration> {
+pub(super) fn buffer(args: &Data) -> Option<Duration> {
     num(args, "bufferMs").filter(|ms| *ms > 0.0).map(|ms| Duration::from_secs_f64(ms.min(MAX_BUFFER_MS) / 1000.0))
 }
 
@@ -100,6 +101,7 @@ enum Want {
     Input(AudioInputConfig),
     /// The `audioClipOpen` arguments.
     Clip(Data),
+    Voice(rune_media::VoiceSpec),
 }
 
 pub(crate) fn run(pcm: &mut Pcm, op: &str, args: &Data, done: Completer) {
@@ -111,6 +113,7 @@ pub(crate) fn run(pcm: &mut Pcm, op: &str, args: &Data, done: Completer) {
         },
         "audioInputOpen" => open(pcm, Want::Input(input_config(args)), args, done),
         "audioClipOpen" => open(pcm, Want::Clip(args.clone()), args, done),
+        "voiceOpen" => open(pcm, Want::Voice(voice::spec(args)), args, done),
         "audioClose" => close(pcm, handle, done),
         _ => done.settle(handle.ok_or_else(|| format!("{op} needs a `handle`")).and_then(|h| act(&pcm.slots, h, op, args))),
     }
@@ -139,6 +142,7 @@ fn open(pcm: &mut Pcm, want: Want, args: &Data, done: Completer) {
                 input.map(|i| (info(handle, i.sample_rate(), i.channels(), None), Slot::Input(i))).map_err(|e| e.to_string())
             }
             Want::Clip(args) => clip::open(&args).map(|p| (clip::info(handle, &p), Slot::Clip(p))),
+            Want::Voice(spec) => voice::open(spec, silent).map(|(rate, channels, v)| (info(handle, rate, channels, None), Slot::Voice(Box::new(v)))),
         };
         let mut open = lock(&slots);
         let still_wanted = matches!(open.get(&handle), Some(Slot::Opening));
@@ -175,18 +179,22 @@ fn close(pcm: &mut Pcm, handle: Option<u32>, done: Completer) {
         Some(Slot::Opening) => done.settle(Ok(Data::Nil)),
         // Its last clone stops the device, which may wait on the system's audio service.
         Some(slot) => blocking(done, move || {
-            if let Slot::Input(input) = &slot {
-                input.stop();
+            match slot {
+                Slot::Input(input) => {
+                    input.stop();
+                }
+                Slot::Voice(v) => voice::close(*v),
+                _ => drop(slot),
             }
-            drop(slot);
             Ok(Data::Nil)
         }),
     }
 }
 
 fn act(slots: &Slots, handle: u32, op: &str, args: &Data) -> Result<Data, String> {
-    let slots = lock(slots);
-    match (slots.get(&handle), op) {
+    let mut slots = lock(slots);
+    match (slots.get_mut(&handle), op) {
+        (Some(Slot::Voice(v)), op) => voice::act(v, op, args),
         (Some(Slot::Output(out)), "audioPush") => push(out, args),
         (Some(Slot::Output(out)), "audioControl") => {
             control(out, args)?;

@@ -5,6 +5,8 @@
 // Without the kit, much of what the content elements share has no user.
 #![cfg_attr(not(all(feature = "kit", feature = "media", feature = "spell")), allow(dead_code, unused_variables, irrefutable_let_patterns))]
 
+#[cfg(feature = "kit")]
+mod ansi;
 mod calls;
 mod editor;
 mod lottie;
@@ -41,6 +43,8 @@ mod table;
 mod thumbnail;
 #[cfg(feature = "kit")]
 mod tree_view;
+#[cfg(feature = "media")]
+mod voice;
 #[cfg(feature = "kit")]
 mod widgets;
 #[cfg(feature = "kit")]
@@ -98,6 +102,7 @@ pub(crate) fn is_content(tag: Tag) -> bool {
             | Tag::Callout
             | Tag::DescriptionList
             | Tag::Lottie
+            | Tag::AnsiLog
     )
 }
 
@@ -141,6 +146,8 @@ pub(crate) enum Entry {
     #[cfg(feature = "media")]
     Thumb(thumbnail::ThumbEntry),
     Lottie(Box<lottie::LottieEntry>),
+    #[cfg(feature = "kit")]
+    Ansi(Box<ansi::AnsiEntry>),
 }
 
 #[derive(Default)]
@@ -178,6 +185,8 @@ pub(crate) struct Fallback {
     pub(crate) preview: rune_kit::ImageZoom,
     #[cfg(feature = "code")]
     pub(crate) diff: rune_kit::diff::DiffState,
+    #[cfg(feature = "kit")]
+    pub(crate) ansi: rune_kit::AnsiLog,
 }
 
 impl Content {
@@ -302,6 +311,8 @@ pub(crate) fn element<S: HostState>(b: &Build<S>, children: Vec<El>) -> El {
     match tag {
         Tag::RichText => rich_text::build(b),
         Tag::Lottie => lottie::build(b),
+        #[cfg(feature = "kit")]
+        Tag::AnsiLog => ansi::build(b),
         #[cfg(feature = "markdown")]
         Tag::Markdown | Tag::Math | Tag::Note => markdown::build(b, tag),
         #[cfg(feature = "code")]
@@ -383,6 +394,8 @@ pub(crate) fn sync(ui: &mut EffectUi, id: NodeId) {
     match tag {
         Tag::CodeEditor | Tag::RichText => editor::sync(ui, id, n, tag),
         Tag::Lottie => lottie::sync(&mut ui.content, id, n),
+        #[cfg(feature = "kit")]
+        Tag::AnsiLog => ansi::sync(&mut ui.content, id, n),
         #[cfg(feature = "kit")]
         Tag::Table => table::sync(&mut ui.content, id, n),
         #[cfg(feature = "kit")]

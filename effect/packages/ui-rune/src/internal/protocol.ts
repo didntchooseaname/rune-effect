@@ -48,6 +48,7 @@ export const tags = {
   callout: 42,
   descriptionList: 43,
   lottie: 44,
+  ansiLog: 45,
 } as const
 
 /** Element props by id. */

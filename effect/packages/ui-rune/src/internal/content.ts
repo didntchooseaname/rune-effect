@@ -38,7 +38,8 @@ export const contentVoidTags = [
   "thumbnail",
   "skeleton",
   "descriptionList",
-  "lottie"
+  "lottie",
+  "ansiLog"
 ] as const
 
 /**
@@ -432,6 +433,23 @@ export interface VideoStyle extends MediaStyle {
 }
 
 /**
+ * A terminal's output with its ANSI colours and styles (16, 256 and 24-bit colours, bold, dim,
+ * italic, underlines, inverse; other escapes are dropped), selectable, drawing only the lines in
+ * view and following new output while scrolled to the end.
+ */
+export interface AnsiLogStyle extends Style {
+  /** The output so far. Appending to it parses only what was added, so a growing log stays cheap. */
+  readonly source?: string | undefined
+  readonly lineNumbers?: boolean | undefined
+  /** The number of the first line (1 by default). */
+  readonly firstLine?: number | undefined
+  /** Wraps long lines instead of scrolling sideways. */
+  readonly softWrap?: boolean | undefined
+  /** Marks every match, ignoring case unless `case` is `sensitive`. */
+  readonly highlightText?: string | { readonly text: string; readonly case?: "insensitive" | "sensitive" | undefined } | undefined
+}
+
+/**
  * A Lottie animation (Bodymovin `.json`) or a dotLottie archive (`.lottie`), drawn as vector
  * shapes that repaint each frame without rebuilding the view. Its accessible name is the
  * composition's unless `label` says; `a11yHidden` for a decorative one.
@@ -579,6 +597,7 @@ export interface ContentStyleMap {
   readonly callout: CalloutStyle
   readonly descriptionList: DescriptionListStyle
   readonly lottie: LottieStyle
+  readonly ansiLog: AnsiLogStyle
 }
 
 /** A link was pressed. It opens unless the handler prevents its default. */
@@ -804,4 +823,5 @@ export interface ContentEvents {
   readonly callout: { readonly dismiss: CloseDismissPayload }
   readonly descriptionList: {}
   readonly lottie: { readonly load: LottieLoadPayload; readonly error: ErrorPayload; readonly ended: EndedPayload }
+  readonly ansiLog: {}
 }

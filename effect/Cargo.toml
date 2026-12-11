@@ -13,6 +13,7 @@ repository = "https://github.com/didntchooseaname/rune-effect"
 rune = { path = "../crates/rune" }
 rune-i18n = { path = "../crates/rune-i18n" }
 rune-kit = { path = "../crates/rune-kit", default-features = false }
+rune-media = { path = "../crates/rune-media", default-features = false }
 rune-notify = { path = "../crates/rune-notify" }
 rquickjs = { version = "0.15", default-features = false, features = ["std", "array-buffer", "classes", "properties", "macro", "loader"] }
 

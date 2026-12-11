@@ -70,6 +70,7 @@ vocabulary! {
         Callout = "callout",
         DescriptionList = "descriptionList",
         Lottie = "lottie",
+        AnsiLog = "ansiLog",
     }
 }
 

@@ -45,7 +45,7 @@ pub(crate) fn run(ui: &mut EffectUi, call: Call, tx: &mut Tx) {
         #[cfg(feature = "media")]
         "recordStart" | "recordStop" | "recordCancel" | "recordStatus" => return super::recording::run(&mut ui.content, &op, &args, done),
         #[cfg(feature = "media")]
-        "audioOpen" | "audioInputOpen" | "audioClipOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
+        "audioOpen" | "audioInputOpen" | "audioClipOpen" | "voiceOpen" | "audioPush" | "audioControl" | "audioStatus" | "audioRead" | "audioClose" => {
             return super::pcm::run(&mut ui.content.pcm, &op, &args, done);
         }
         #[cfg(feature = "kit")]
