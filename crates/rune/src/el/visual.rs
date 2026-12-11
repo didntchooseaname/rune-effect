@@ -8,7 +8,7 @@ pub(crate) use crate::el::visuals::slot::{VisualBox, VisualColdSlot};
 use crate::shape::Shape;
 
 mod cold;
-pub use cold::VisualCold;
+pub use cold::{VisualCold, VisualRare};
 
 /// Default element-local perspective distance in logical points when `El::perspective` is
 /// unset, non-positive, or non-finite.
@@ -256,6 +256,13 @@ impl Visual {
             Some(c) => c.screen_units.resolve(inherited),
             None => inherited,
         }
+    }
+
+    /// Whether this element cancels inherited ancestor user scale while preserving its own scale
+    /// ([`El::screen_box`](crate::El::screen_box)).
+    #[inline]
+    pub(crate) fn screen_box(&self) -> bool {
+        self.cold.rare_get().is_some_and(|r| r.screen_box)
     }
 
     #[inline]

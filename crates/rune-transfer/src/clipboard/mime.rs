@@ -13,6 +13,26 @@ pub const MIME_HTML: &str = "text/html";
 pub const MIME_RTF: &str = "text/rtf";
 pub const MIME_PNG: &str = "image/png";
 pub const MIME_URI_LIST: &str = "text/uri-list";
+/// macOS / iOS Uniform Type Identifier for a web or generic URL (`NSPasteboardTypeURL`).
+pub const UTI_URL: &str = "public.url";
+/// macOS / iOS pasteboard type carrying an optional display title alongside `public.url`.
+pub const UTI_URL_NAME: &str = "public.url-name";
+
+/// Maps an Apple pasteboard UTI (`public.utf8-plain-text`, `public.html`, `public.rtf`, raster
+/// image UTIs, `public.file-url`, `public.url`) to its canonical Rune MIME type, passing custom
+/// or unrecognized type identifiers through unchanged.
+pub fn apple_uti_to_mime(uti: &str) -> String {
+    match uti {
+        "public.utf8-plain-text" | "public.plain-text" | "public.text" => MIME_TEXT_UTF8.to_owned(),
+        "public.html" => MIME_HTML.to_owned(),
+        "public.rtf" => MIME_RTF.to_owned(),
+        "public.png" | "public.jpeg" | "public.heic" | "com.compuserve.gif" | "public.tiff" => {
+            MIME_PNG.to_owned()
+        }
+        "public.file-url" | UTI_URL => MIME_URI_LIST.to_owned(),
+        _ => uti.to_owned(),
+    }
+}
 
 /// Plain-text MIME aliases in preference order: the UTF-8 form first, then the X11 text targets.
 pub const TEXT_ALIASES: [&str; 5] =
@@ -23,10 +43,51 @@ pub fn media_type(mime: &str) -> &str {
     mime.split(';').next().unwrap_or_default().trim_ascii()
 }
 
+/// Splits RFC 2045 `;`-delimited parameters while respecting quoted parameter values (`"..."`),
+/// including `\` escapes inside quotes, so semicolons inside quotes are not treated as separators.
+fn split_params(mut rest: &str) -> impl Iterator<Item = &str> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Key,
+        ValueStart,
+        Quoted { escaped: bool },
+        Unquoted,
+    }
+
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut state = State::Key;
+        for (i, b) in rest.bytes().enumerate() {
+            match state {
+                State::Quoted { escaped: true } => state = State::Quoted { escaped: false },
+                State::Quoted { escaped: false } => match b {
+                    b'\\' => state = State::Quoted { escaped: true },
+                    b'"' => state = State::Unquoted,
+                    _ => {}
+                },
+                State::Key | State::ValueStart | State::Unquoted if b == b';' => {
+                    let part = &rest[..i];
+                    rest = &rest[i + 1..];
+                    return Some(part);
+                }
+                State::Key if b == b'=' => state = State::ValueStart,
+                State::ValueStart if b == b'"' => state = State::Quoted { escaped: false },
+                State::ValueStart if !b.is_ascii_whitespace() => state = State::Unquoted,
+                _ => {}
+            }
+        }
+        let part = rest;
+        rest = "";
+        Some(part)
+    })
+}
+
 /// The `charset` parameter of `mime` (RFC 2045), unquoted and trimmed.
 pub fn charset(mime: &str) -> Option<&str> {
     let (_, params) = mime.split_once(';')?;
-    for param in params.split(';') {
+    for param in split_params(params) {
         let Some((key, value)) = param.split_once('=') else { continue };
         if !key.trim_ascii().eq_ignore_ascii_case("charset") {
             continue;

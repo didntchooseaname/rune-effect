@@ -126,6 +126,10 @@ impl RuntimeCore {
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] {
         self.paint.layer_scroll_fade_blurs()
     }
+    #[inline]
+    pub(crate) fn layer_drop_shadows(&self) -> &[crate::render::LayerDropShadowDraw] {
+        self.paint.layer_drop_shadows()
+    }
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.paint.backdrop_filters()
     }
@@ -173,11 +177,16 @@ impl RuntimeCore {
     /// frame or a sleeping host's gap belongs to old tracks, never to targets first observed
     /// on this frame.
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
-        self.motion.clear_handovers();
-        let _ = self.take_share_answers();
         // Like a native shell: the logical clock follows host time (timers, poll), while
         // animations step by the frame's own dt, so idle time never lands on a fresh commit.
         let elapsed = catch_up + dt;
+        // Preserve decode duration across zero-delta settle passes within the same frame; only
+        // clear unconsumed decode time when advancing to a fresh non-zero time step.
+        if elapsed > 0.0 {
+            self.paint.video_decode_ms = 0.0;
+        }
+        self.motion.clear_handovers();
+        let _ = self.take_share_answers();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an
         // idle window wakes for them. Like a window's timer floor (`window::timer_deadline`),
         // a poll comes at most once a frame interval and takes every deadline due by then, so
@@ -285,9 +294,12 @@ impl RuntimeCore {
             dt = (target_t - self.t).max(0.0) / f64::from(self.time_scale);
         }
         if self.wall_start.is_none() {
-            crate::video::headless_frame(self.clock);
-            // Fake recorders publish this frame's level to bound meters, drawn this frame.
-            crate::recorder::headless_frame(self.clock);
+            #[cfg(feature = "media")]
+            {
+                crate::video::headless_frame(self.clock);
+                // Fake recorders publish this frame's level to bound meters, drawn this frame.
+                crate::recorder::headless_frame(self.clock);
+            }
             live_woke |= self.take_live_wake();
         }
         if let Some((deadline, animation_time)) = self.motion.loop_wake()
@@ -394,7 +406,7 @@ impl RuntimeCore {
         for action in self.selection_changes(app) {
             #[cfg(debug_assertions)]
             let checks = self.frame.live_checks();
-            let res = self.run_action(app, action, None, &mut tx);
+            let res = self.run_action(app, action, None, None, &mut tx);
             #[cfg(debug_assertions)]
             let non_live = res.ran && checks == self.frame.live_checks();
             #[cfg(not(debug_assertions))]
@@ -431,7 +443,7 @@ impl RuntimeCore {
                 if !matches!(queued.action, Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)) { self.frame.queue.push_queued(queued); continue; }
                 #[cfg(debug_assertions)]
                 let checks = self.frame.live_checks();
-                let res = self.run_action(app, queued.action, queued.press_activation, &mut tx);
+                let res = self.run_action(app, queued.action, queued.press_activation, queued.mods_snapshot, &mut tx);
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
                 #[cfg(not(debug_assertions))]
@@ -555,7 +567,7 @@ impl RuntimeCore {
         }
         // Those scrolls moved the caret or field selection after the commit a view placed from it saw.
         if (self.edit.caret_watch && self.caret_moved(None)) || self.field_selection_read_moved() {
-            self.commit(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            self.commit(app, &Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() });
         }
         self.deliver_visible_rows(app, &tx, commits0, pointer_hover);
         if self.commit.commits != commits_before_scroll && mount_rounds < mount::MAX_MOUNT_ROUNDS {
@@ -584,17 +596,18 @@ impl RuntimeCore {
             self.edit.selectable.unfroze_dirty = false;
             self.apply_select_request(app, request, from_change);
             if self.take_unfroze_dirty() {
-                self.commit_for(app, &Tx { commit: Commit::Instant, ..Tx::default() }, CommitWhy::DIRTY);
+                self.commit_for(app, &Tx { preserve_scroll_slack: true, ..Tx::default() }, CommitWhy::DIRTY);
             }
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.
         let changes = self.selection_changes(app);
         self.frame.queue.extend(changes);
-        if self.needs_frame_interaction() {
-            self.update_interaction(None);
+        let interaction_changed = if self.needs_frame_interaction() {
+            self.update_interaction(None)
         } else {
             self.land_carried_interaction();
-        }
+            false
+        };
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
         // Poll and input can publish after the initial wake read without committing. When no
@@ -618,7 +631,7 @@ impl RuntimeCore {
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
-        let frame_no_commit = !ran && !handler_ran && !pointer_hover && !drag_cancelled
+        let frame_no_commit = !ran && !handler_ran && !interaction_changed && !drag_cancelled
             && !ran_layout && !read_moved && !spell_marked
             && !live_animating && !live_size.relaid_out && !live_size.layout_reads_moved
             && !self.settled && self.commit.commits == commits0;
@@ -632,7 +645,7 @@ impl RuntimeCore {
             && !self.text.async_fallbacks_ready();
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
         if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
-        self.paint.fast.frame_quiet = false;
+        self.paint.fast.frame_quiet = false; self.pointer.moved_for_frame = false;
         self.paint.fast.frame_pixels_candidate = false;
         self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
@@ -675,6 +688,7 @@ impl RuntimeCore {
             let now = self.clock;
             self.host.haptics.push_at(end_of_frame.haptics, now);
         }
+        self.pointer.hover_hold_frame_ends();
         self.animating
     }
 
@@ -713,7 +727,7 @@ impl RuntimeCore {
             let _input = crate::input::time::scope(q.at);
             #[cfg(debug_assertions)]
             let checks = self.frame.live_checks();
-            let res = self.run_action(app, q.action, q.press_activation, tx);
+            let res = self.run_action(app, q.action, q.press_activation, q.mods_snapshot, tx);
             #[cfg(debug_assertions)]
             let non_live = res.ran && checks == self.frame.live_checks();
             #[cfg(not(debug_assertions))]

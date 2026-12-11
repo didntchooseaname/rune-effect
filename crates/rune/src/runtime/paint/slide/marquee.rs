@@ -187,9 +187,9 @@ impl paint_state::PaintState {
         reduced_motion: bool,
         i: usize,
     ) -> bool {
-        if cfg!(target_arch = "wasm32") || reduced_motion { return false; }
+        if cfg!(target_arch = "wasm32") { return false; }
         let n = &nodes[i];
-        if !sideways(n.looping.as_deref()) || !motion.has_loop(n.id) { return false; }
+        if !sideways(n.looping.as_deref()) || !motion.has_loop(n.id) || motion.loop_held(n.id, reduced_motion) { return false; }
         if Self::slide_pair(nodes, motion, i)
             || n.parent().is_some_and(|p| p + 1 == i && Self::slide_pair(nodes, motion, p))
         {
@@ -297,7 +297,7 @@ impl paint_state::PaintState {
                 return Err("a marquee over input");
             }
             if m.vis_flags.cache() || m.vis_flags.no_pixel_snap() || m.vis.effect.is_some()
-                || m.vis.backdrop_blur > 0.0 || m.material.is_some() || m.native_view.is_some() || m.vis.surface.is_some()
+                || m.vis.backdrop_blur > 0.0 || m.material.is_some() || m.native_view.is_some() || m.vis.has_surface()
                 || m.vis.web_image.is_some() || m.vis.pixels.is_some() || m.vis.pixels_wrap.is_some()
                 || m.vis.icon.is_some() || !m.vis.shadows.is_empty() || motion.has_retreating_shadows(m.id)
                 || m.vis.outline.is_some() || m.vis.has_shape() || m.vis.grid.is_some()
@@ -339,6 +339,7 @@ impl paint_state::PaintState {
                 || m.static_scale != 1.0 || m.scale_track()
                 || crate::runtime::paint::build::pose::size_frac(scene, m)[0].is_some()
                 || m.vis.resolve_screen_units(pcold.screen_units).screen_text
+                || m.vis.screen_box()
                 || (!m.hidden() && scene.exact_x_f64(m.id).is_none())
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)

@@ -270,12 +270,31 @@ impl RuntimeCore {
         let Some(target_box) = self.node_visible_box(target_idx, &target_p, vp) else {
             return Vec::new();
         };
-        let target_vis = target_box.vis;
+        self.drawn_above_node(target_idx, target_box.vis)
+    }
 
+    /// Paint-order surface occluders drawn strictly above node `target_idx` that intersect its
+    /// visible view-point bounds `target_vis` (`[x0, y0, x1, y1]`), including `El::help` tooltips
+    /// and any active in-app drag preview.
+    pub(in crate::runtime) fn drawn_above_node(
+        &self,
+        target_idx: usize,
+        target_vis: [f32; 4],
+    ) -> Vec<Occluder> {
+        let vp = [0.0, 0.0, self.viewport.0.max(0.0), self.viewport.1.max(0.0)];
+        if !vp[2].is_finite() || !vp[3].is_finite() || vp[2] <= 0.0 || vp[3] <= 0.0 {
+            return Vec::new();
+        }
+        if !target_vis.iter().all(|v| v.is_finite())
+            || target_vis[2] <= target_vis[0]
+            || target_vis[3] <= target_vis[1]
+        {
+            return Vec::new();
+        }
         let n_nodes = self.tree.nodes.len();
         let order = self.paint.layer_paint_order();
         let count = if order.is_empty() { n_nodes } else { order.len() };
-        let at = |k: usize| if order.is_empty() { k } else { order[k] };
+        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
         let Some(target_pos) = (0..count).find(|&k| at(k) == target_idx) else {
             return Vec::new();
         };
@@ -654,7 +673,7 @@ impl RuntimeCore {
                 min_a = max_a;
             }
         }
-        if n.vis.surface.is_some()
+        if n.vis.has_surface()
             || cold.is_some_and(|c| c.web_image.is_some() || c.shader.is_some() || c.mask.is_some() || c.motion_blur.is_some() || c.grid.is_some() || !c.blend_mode.is_normal())
             || n.vis.effect.is_some()
         {

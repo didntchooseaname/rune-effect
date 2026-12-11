@@ -28,7 +28,7 @@ impl RuntimeCore {
             // in-window `hits` stay gated on `modal_member(i)`.
             let modal_ok = self.modal_member(i);
             if modal_ok || takes_overlay {
-                let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
+                let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
                 let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
                     let [ax, ay] = press_anchor;
                     [ax + (rect_pt[0] - ax) / press_k, ay + (rect_pt[1] - ay) / press_k,
@@ -38,7 +38,7 @@ impl RuntimeCore {
                     [rect_pt[0] - press_off[0], rect_pt[1] - press_off[1],
                         rect_pt[2] - press_off[0], rect_pt[3] - press_off[1]]
                 } else { rect_pt };
-                let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() {
+                let rect_pt = if (self.tree.has_hover_scale || self.tree.has_group_scale) && n.above.is_none() && !n.vis.screen_box() {
                     let turn_k = self.paint.inh_scratch.get(i).map_or(0, |h| h.turn);
                     self.unscale_hover_rect_from(n.parent(), rect_pt, turn_k)
                 } else { rect_pt };
@@ -76,7 +76,7 @@ impl RuntimeCore {
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
             && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
         {
-            let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_scratch[0].clip };
+            let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
             let r = if n.parent().is_some() {
                 [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)]
             } else { rect_pt };
@@ -146,7 +146,7 @@ impl RuntimeCore {
                     ];
                 }
             }
-            if pn.above.is_some() {
+            if pn.above.is_some() || pn.vis.screen_box() {
                 break;
             }
             cur = pn.parent();

@@ -134,7 +134,7 @@ pub use event_loop::run;
 pub(crate) use event_loop::run_windows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
-pub use handle::WindowHandle;
+pub use handle::{Attention, WindowHandle};
 pub use keyboard_dispatch::KeyboardDispatch;
 #[cfg(target_os = "macos")]
 pub(crate) use keyboard_dispatch::should_redraw_after_polled_keys;
@@ -187,7 +187,7 @@ pub(crate) use state::{
 pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::COPY_SRC_IDLE_FRAMES;
-pub use surface::WideColorBlend;
+pub use surface::{WideColorBlend, WideColorDepth};
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
 #[cfg(target_arch = "wasm32")]
@@ -222,7 +222,7 @@ pub(crate) use surface::surface_config;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::surface_config_with;
 #[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
-pub(crate) use surface::surface_config_with_blend;
+pub(crate) use surface::{apply_wide_color_depth, surface_config_with_blend};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface::{
     Backoff, BackoffEffect, BackoffEvent, ConfigureError, HiddenPace, acquire_checked,
@@ -266,7 +266,7 @@ use chrome::uses_drag_regions;
 #[cfg(not(target_arch = "wasm32"))]
 use host::Host;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use host::app::{TypedWindowApp, WindowApp};
+pub(crate) use host::app::{TypedWindowApp, WindowApp, memory_warning_app};
 #[cfg(test)]
 use host::setup_waker;
 #[cfg(test)]

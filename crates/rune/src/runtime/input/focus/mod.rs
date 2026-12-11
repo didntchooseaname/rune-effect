@@ -5,10 +5,15 @@ use crate::edit::Key;
 
 pub(in crate::runtime) mod access_keys;
 mod keys;
+mod link_focus;
+mod magic_tap;
+#[cfg(test)]
+mod magic_tap_tests;
 mod query;
 mod set;
 mod sync;
 
+pub(in crate::runtime) use link_focus::ReportedLinkFocus;
 pub(in crate::runtime) use query::is_menu_modal_node;
 
 /// Groups whose items stack vertically: only Up and Down move between them.
@@ -554,7 +559,7 @@ impl ModalScope {
     fn build(
         nodes: &[Node],
         nodes_gen: u64,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -565,7 +570,7 @@ impl ModalScope {
         nodes: &[Node],
         nodes_gen: u64,
         candidates: impl Iterator<Item = usize>,
-        paint_order: &[usize],
+        paint_order: &[u32],
         is_exiting: impl Fn(usize) -> bool,
         is_unmounted: impl Fn(usize) -> bool,
     ) -> Option<Self> {
@@ -579,7 +584,7 @@ impl ModalScope {
         if all.is_empty() { return None; }
         let paint_ranks: Vec<(usize, usize)> = if all.len() >= 2 && !paint_order.is_empty() {
             all.iter()
-                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p == idx).unwrap_or(idx)))
+                .map(|&(idx, _)| (idx, paint_order.iter().position(|&p| p as usize == idx).unwrap_or(idx)))
                 .collect()
         } else {
             Vec::new()
@@ -713,7 +718,13 @@ fn count_focus_input_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
 mod disabled_request_tests;
 
 #[cfg(test)]
+mod follows_tests;
+
+#[cfg(test)]
 mod keyboard_only_tests;
+
+#[cfg(test)]
+mod landmark_entry_tests;
 
 
 #[cfg(test)]

@@ -151,7 +151,18 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn set_focus_notifying_with_select(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, select_all: bool) -> (bool, bool) {
-        let (changed, cb_changed, cb_tx) = self.set_focus_collecting(app, path, keyboard, select_all);
+        self.set_focus_notifying_with_links(app, path, keyboard, select_all, link_focus::LinkFocusEntry::None)
+    }
+
+    pub(super) fn set_focus_notifying_with_links(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: Option<String>,
+        keyboard: bool,
+        select_all: bool,
+        link_entry: link_focus::LinkFocusEntry,
+    ) -> (bool, bool) {
+        let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, path, keyboard, select_all, link_entry);
         if let Some(mut cb_tx) = cb_tx {
             self.finish_focus_tx(app, &mut cb_tx);
         }
@@ -162,17 +173,37 @@ impl RuntimeCore {
     /// transaction instead of latching and merging it into `self.frame.pending`, so callers with
     /// an active `Tx` (such as [`Self::focus_and_reveal`]) can inspect and fold it into the same
     /// frame.
-    pub(super) fn set_focus_collecting(
+    pub(super) fn set_focus_collecting_with_links(
         &mut self,
         app: &mut dyn AppDriver,
         path: Option<String>,
         keyboard: bool,
         select_all: bool,
+        link_entry: link_focus::LinkFocusEntry,
     ) -> (bool, bool, Option<Tx>) {
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != path.as_deref();
         let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle, select_all);
-        if moved && let Some((dirty, cb_shared, cb_tx)) = self.notify_focus_change(app, old_path.as_deref(), None) {
+        match link_entry {
+            link_focus::LinkFocusEntry::None => {}
+            link_focus::LinkFocusEntry::Enter { backward } => {
+                if let Some(i) = self.focused_index() && self.tree.nodes[i].input.is_none() {
+                    self.edit.enter_links(&self.tree.nodes[i], backward);
+                }
+            }
+            link_focus::LinkFocusEntry::Index(k) => self.edit.set_link_focus(k),
+        }
+        let focus_cb = if moved { self.notify_focus_change(app, old_path.as_deref(), None) } else { None };
+        let link_cb = self.notify_link_focus_change(app, None);
+        let combined = match (focus_cb, link_cb) {
+            (None, None) => None,
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (Some((d1, s1, mut tx1)), Some((d2, s2, tx2))) => {
+                merge(&mut tx1, tx2);
+                Some((d1 || d2, s1 || s2, tx1))
+            }
+        };
+        if let Some((dirty, cb_shared, cb_tx)) = combined {
             if dirty { self.commit.dirty = true; }
             if cb_shared { app.notify_state_changed(); }
             return (changed, dirty, Some(cb_tx));
@@ -265,7 +296,8 @@ impl RuntimeCore {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
-        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app));
+        let had_empty_preedit = moved && std::mem::take(&mut self.edit.ime_empty_preedit);
+        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app) || had_empty_preedit);
         // A field left mid-composition keeps what it showed, as a browser's does (Tab the input
         // method let through, a click on another control, `Tx::focus`).
         if had_composition && self.focused_input().is_some() {
@@ -408,16 +440,12 @@ impl RuntimeCore {
                     self.on_focus_moved_keymap();
                     self.cancel_pending_pastes();
                     self.ime_area = None;
-                    // Only ask the host to cancel/restart IME when leaving an active composition,
-                    // on Android (InputMethodManager caches the prior field's buffer), or on
-                    // Linux/Unix (Wayland `zwp_text_input_v3` requires disable/enable/commit on
-                    // field-to-field focus moves even when idle).
-                    if had_composition
-                        || cfg!(any(
-                            target_os = "android",
-                            all(unix, not(target_os = "macos"), not(target_os = "ios")),
-                        ))
-                    {
+                    // Only ask the host to cancel/restart IME when leaving an active composition
+                    // or on Android (InputMethodManager caches the prior field's buffer). On Linux
+                    // (Wayland `zwp_text_input_v3` and X11 XIM), toggling disable/enable on an
+                    // idle field-to-field focus move deactivates fcitx5 and resets the active
+                    // input method back to the default layout.
+                    if had_composition || cfg!(target_os = "android") {
                         self.edit.ime_reset = true;
                     }
                     self.edit.caret_blink.activity();

@@ -69,6 +69,7 @@ impl IslandManager {
                     continue;
                 }
             };
+            canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
             canvas.set_attribute("data-rune-canvas", "").ok();
             if !canvas.has_attribute("tabindex") {
                 canvas.set_attribute("tabindex", "0").ok();
@@ -112,22 +113,53 @@ impl IslandManager {
             {
                 *pending_gpu.borrow_mut() = Some(share_webgpu_canvas(shared_gpu, &canvas));
             } else {
-                let (gpu_slot, gpu_proxy, features, shared_core) = (
+                let (gpu_slot, gpu_proxy, features, srgb_blend, shared_core, control) = (
                     pending_gpu.clone(),
                     proxy.clone(),
                     pending.compositor_features,
+                    pending.srgb_blend,
                     pending.shared.clone(),
+                    pending.control.clone(),
                 );
+                let gpu_canvas = canvas.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let res = gpu::gpu(canvas, features, &shared_core.quitting, false)
-                        .await
-                        .map(|(gpu, surface)| gpu::ReadyGpu { gpu, surface, renderer: None });
+                    let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false).await {
+                        Ok((gpu, surface)) => {
+                            let backend = gpu.adapter.get_info().backend;
+                            if backend == wgpu::Backend::BrowserWebGpu
+                                && let Some(format) = super::super::pipelines::surface_render_format(&gpu, &surface, srgb_blend)
+                                && super::super::pipelines::warm(&gpu.device, format).await.is_some()
+                            {
+                                crate::marks::mark("web.gpu.warmed");
+                            }
+                            if shared_core.quitting.load(std::sync::atomic::Ordering::Acquire)
+                                || control.unmount_requested()
+                            {
+                                gpu.device.destroy();
+                                // Mark the cancelled slot unmounted and wake `Wake::Islands` so
+                                // `IslandManager` removes the slot, unregisters its canvas ID from
+                                // `IslandRegistry`, and restores borrowed canvas styles.
+                                crate::app::IslandHandle { inner: control }.unmount();
+                                gpu_proxy.send_event(Wake::Islands).ok();
+                                return;
+                            }
+                            Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
+                        }
+                        Err(err) => Err(err),
+                    };
                     *gpu_slot.borrow_mut() = Some(res);
                     gpu_proxy.send_event(Wake::Islands).ok();
                 });
             }
             let window_id = window.id();
             let resize_redraw = frame::ResizeRedraw::new_event(proxy.clone(), Wake::IslandResizeRedraw(window_id));
+            let running: Rc<RefCell<Option<Running>>> = Rc::default();
+            let panic_target = super::super::panic_hook::register_target(
+                false,
+                Some(canvas.clone()),
+                pending.shared.clone(),
+                Rc::downgrade(&running),
+            );
             self.slots.push(IslandSlot {
                 id: pending.id,
                 control: pending.control.clone(),
@@ -137,12 +169,13 @@ impl IslandManager {
                 shared: pending.shared.clone(),
                 independent_shared: pending.independent_shared,
                 independent_quit_unmounts: pending.independent_quit_unmounts,
-                running: Rc::default(),
+                running,
                 resize_redraw,
                 fonts,
                 pending_gpu,
                 pending: Some(pending),
                 lost: Rc::default(),
+                _panic_target: panic_target,
             });
             for sub in extra {
                 if let Err(err) = self.enqueue(sub) {
@@ -163,6 +196,12 @@ impl IslandManager {
         let mut spawned_sub_islands = Vec::new();
         for slot in &mut self.slots {
             if slot.running.borrow().is_some() || slot.pending.is_none() {
+                continue;
+            }
+            if slot.control.unmount_requested()
+                || slot.shared.quitting.load(std::sync::atomic::Ordering::Acquire)
+            {
+                failed_ids.push(slot.id);
                 continue;
             }
             if slot.fonts.borrow().is_none() || slot.pending_gpu.borrow().is_none() {
@@ -190,6 +229,7 @@ impl IslandManager {
             let dev_state_key = pending.dev_state_key.take();
             let fit_height = pending.fit_height;
             let keep_awake = pending.keep_awake;
+            let confirm_leave = pending.confirm_leave;
             let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
@@ -283,6 +323,7 @@ impl IslandManager {
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
+            let lifecycle = super::super::lifecycle::Guard::install(confirm_leave, Rc::downgrade(&slot.running));
             #[cfg(debug_assertions)]
             let _dev_state = dev_state_key.map(|key| super::super::dev_state::install(key, Rc::downgrade(&slot.running)));
             let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
@@ -300,6 +341,7 @@ impl IslandManager {
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
+                lifecycle,
                 #[cfg(debug_assertions)]
                 _dev_state,
                 _font_watch, _menus: menus, shortcuts, input,

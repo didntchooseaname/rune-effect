@@ -351,23 +351,29 @@ impl Dib {
     }
 
     /// Copies what `blit` says of the buffer to the window's client area of `client` pixels, at
-    /// the same place, in at most one visible `BitBlt`. Returns `true` if nothing needed copying
-    /// or the single `BitBlt` succeeded, and `false` if acquiring the window DC or `BitBlt` failed.
-    pub(crate) fn present(&self, hwnd: HWND, client: (u32, u32), blit: Blit<'_>) -> bool {
+    /// the same place, in at most one visible `BitBlt`. Returns [`PresentOutcome::Blitted`] when
+    /// `GetDC` and a non-empty `BitBlt` succeeded, [`PresentOutcome::Empty`] when a dirty-rect
+    /// blit had no in-bounds pixels to copy, and [`PresentOutcome::Failed`] when acquiring the
+    /// window DC or `BitBlt` failed or a `Blit::All` target had zero area.
+    pub(crate) fn present(&self, hwnd: HWND, client: (u32, u32), blit: Blit<'_>) -> PresentOutcome {
         let size = (client.0.min(self.width), client.1.min(self.height));
         let plan = match blit {
             Blit::Rects(rects) => damage::plan_damage(rects, size),
             Blit::All => damage::plan_all(size),
         };
+        let empty = match blit {
+            Blit::Rects(_) => PresentOutcome::Empty,
+            Blit::All => PresentOutcome::Failed,
+        };
         if plan == damage::BlitPlan::Empty {
-            return true;
+            return empty;
         }
         // SAFETY: `hwnd` is a window this thread owns; `WindowDc` releases it before returning.
         let Some(window) = (unsafe { WindowDc::get(hwnd) }) else {
-            return false;
+            return PresentOutcome::Failed;
         };
-        match plan {
-            damage::BlitPlan::Empty => true,
+        let blitted = match plan {
+            damage::BlitPlan::Empty => return empty,
             damage::BlitPlan::Bounds(bounds) => {
                 // SAFETY: `window` and `self.dc` are valid DCs and `bounds` fits inside `self`.
                 unsafe { blit_rect(window.dc(), self.dc, bounds) != 0 }
@@ -385,8 +391,22 @@ impl Dib {
                     }
                 }
             }
-        }
+        };
+        if blitted { PresentOutcome::Blitted } else { PresentOutcome::Failed }
     }
+}
+
+/// Outcome of presenting a CPU DIB frame to a window via GDI (`Dib::present`).
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    /// A non-empty region was copied via `BitBlt`.
+    Blitted,
+    /// A dirty-rect blit had no in-bounds pixels to copy; not a failure.
+    Empty,
+    /// Acquiring the window DC or `BitBlt` failed, or a `Blit::All` target had zero area;
+    /// caller must keep state uncopied and retry.
+    Failed,
 }
 
 /// What a frame copies to the window (`Dib::present`).

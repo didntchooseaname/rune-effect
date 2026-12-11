@@ -77,6 +77,10 @@ pub(super) trait IosApp {
     fn scroll_to_top(&mut self) -> bool;
     fn will_terminate(&mut self);
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry);
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool;
+    fn pointer_leave(&mut self) -> bool;
+    fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget;
+    fn current_pointer_target(&self) -> crate::runtime::PointerTarget;
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool);
     fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState);
     fn keys_lost(&mut self);
@@ -104,6 +108,8 @@ pub(super) trait IosApp {
     fn runtime_core_mut(&mut self) -> Option<(&mut RuntimeCore, &str)>;
     #[cfg(feature = "accessibility")]
     fn send_escape(&mut self) -> bool;
+    #[cfg(feature = "accessibility")]
+    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool;
     fn take_file_dialog(&mut self) -> Option<IosModalPick>;
     fn answer_file_dialog(&mut self, id: u64, outcome: DialogOutcome);
     fn cancel_file_dialogs(&mut self);
@@ -125,6 +131,7 @@ pub(super) struct BoxedApp<S: 'static> {
     color_scheme: ColorScheme,
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
+    wide_color_depth: crate::WideColorDepth,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -152,6 +159,7 @@ pub(super) struct BoxedApp<S: 'static> {
     edr_headroom: crate::EdrHeadroom,
     incoming: Listeners,
     remote_notifications: RemoteNotificationHost<S>,
+    menus: Option<crate::native_menu::MenuGuard>,
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -161,6 +169,7 @@ impl<S: 'static> BoxedApp<S> {
         let color_scheme = app.color_scheme;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
+        let wide_color_depth = app.wide_color_depth;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -171,6 +180,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_quit = app.on_quit;
         let on_edr_headroom = app.on_edr_headroom;
         let (spec, state, shared, runtime_config) = app.into_parts(None);
+        let menus = Some(crate::native_menu::MenuGuard::attach(&shared, false));
         #[cfg(feature = "accessibility")]
         let root_name = spec.title.to_owned();
         Box::new(Self {
@@ -184,6 +194,7 @@ impl<S: 'static> BoxedApp<S> {
             color_scheme,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             compositor,
             on_window,
             on_window_released,
@@ -211,6 +222,7 @@ impl<S: 'static> BoxedApp<S> {
             edr_headroom: crate::EdrHeadroom::SDR,
             incoming,
             remote_notifications,
+            menus,
         })
     }
 
@@ -304,6 +316,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 Some(pending.runtime_config),
                 self.wide_color,
                 self.wide_color_blend,
+                self.wide_color_depth,
             )
         }?
         .with_system_clipboard();
@@ -313,6 +326,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
+            rt.set_wide_color_depth(self.wide_color_depth);
             picker::enable_host_file_dialogs(rt.core_mut());
             rt.core_mut().host.share_sheets = true;
             rt.set_live_visible(true);
@@ -322,6 +336,10 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.shared.set_visible(true);
         self.apply_env(scale);
         self.announce_created();
+        if let Some(menus) = &mut self.menus {
+            menus.drain();
+        }
+        crate::native_menu::ios::request_rebuild();
         Ok(())
     }
 
@@ -437,6 +455,11 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         if let Some(host) = &mut self.host {
             host.runtime_mut().window_focus(active);
         }
+        if active
+            && let Some(menus) = &mut self.menus
+        {
+            menus.claim();
+        }
     }
 
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool {
@@ -478,8 +501,36 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
         if let Some(host) = &mut self.host {
-            host.runtime_mut().dispatch_platform_pointer(id, phase, x, y, time_secs, telemetry);
+            host.runtime_mut().dispatch_window_platform_pointer(id, phase, x, y, time_secs, telemetry);
         }
+    }
+
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|host| host.runtime_mut().dispatch_window_hover(x, y, telemetry))
+    }
+
+    fn pointer_leave(&mut self) -> bool {
+        self.host
+            .as_mut()
+            .is_some_and(|host| host.runtime_mut().core_mut().observe_pointer_leave())
+    }
+
+    fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget {
+        self.host
+            .as_ref()
+            .map_or_else(crate::runtime::PointerTarget::default, |host| {
+                host.runtime().pointer_target_at_window(x, y)
+            })
+    }
+
+    fn current_pointer_target(&self) -> crate::runtime::PointerTarget {
+        self.host
+            .as_ref()
+            .map_or_else(crate::runtime::PointerTarget::default, |host| {
+                host.runtime().core().current_pointer_target()
+            })
     }
 
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool) {
@@ -623,7 +674,13 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let host = self.host.as_mut()?;
         let _ = host.receive_clipboard();
         let _ = self.remote_notifications.drain(host.runtime_mut());
+        if let Some(menus) = &mut self.menus {
+            menus.drain();
+        }
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
+        if let Some(menus) = &mut self.menus {
+            menus.drain();
+        }
         let out = host.frame_at(at);
         if out.drew && !self.ready_notified {
             self.ready_notified = true;
@@ -682,6 +739,21 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         true
     }
 
+    #[cfg(feature = "accessibility")]
+    fn perform_magic_tap(&mut self, target: Option<accesskit::NodeId>) -> bool {
+        let Some(host) = &mut self.host else {
+            return false;
+        };
+        let handled = match target {
+            Some(node_id) => host.runtime_mut().perform_magic_tap_node(node_id),
+            None => host.runtime_mut().perform_magic_tap(),
+        };
+        if handled {
+            host.flush_clipboard();
+        }
+        handled
+    }
+
     fn take_file_dialog(&mut self) -> Option<IosModalPick> {
         let host = self.host.as_mut()?;
         picker::take_modal_pick(host.runtime_mut().core_mut())
@@ -713,6 +785,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn shutdown(&mut self) {
+        self.menus = None;
         self.incoming = Listeners::default();
         self.remote_notifications.shutdown();
         self.cancel_file_dialogs();

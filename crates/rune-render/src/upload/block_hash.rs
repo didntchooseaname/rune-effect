@@ -82,8 +82,7 @@ pub fn index_in_scopes(idx: u32, scopes: &[(u32, u32)]) -> bool {
 
 /// Quiet duration after the last UI upload before `Renderer::trim_unused` demotes
 /// `Baseline::Shadow` (`128 B/instance`) to compact `Baseline::Hashes` (`24 B` / 64 instances).
-#[cfg(not(target_arch = "wasm32"))]
-pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+pub const SHADOW_QUIET_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Explicit CPU tracking state for what the GPU instance buffer currently holds.
 ///
@@ -101,7 +100,6 @@ pub enum Baseline {
     Shadow {
         instances: Vec<Instance>,
         held_paint: Option<u64>,
-        #[cfg(not(target_arch = "wasm32"))]
         last_used: rune_core::time::Instant,
     },
     /// Compact per-64-instance digests of what the GPU instance buffer holds (`0 B` shadow).
@@ -113,7 +111,6 @@ impl Baseline {
         Self::Shadow {
             instances,
             held_paint,
-            #[cfg(not(target_arch = "wasm32"))]
             last_used: rune_core::time::now(),
         }
     }
@@ -146,7 +143,6 @@ impl Baseline {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_digests(&mut self) -> bool {
         let Self::Hashes { digests, .. } = self else { return false };
         if digests.is_empty() {
@@ -161,15 +157,20 @@ impl Baseline {
     }
 
     /// Shrinks active `Shadow`/`Hashes` during sustained drawing: frees empty vecs and trims
-    /// shadow slack past `max(50%, 256)` over `len.max(256)` down to 25% warm headroom.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// shadow slack past 15% over `len.max(256)` down to 6.25% (`1.0625×`) warm headroom.
     pub fn shrink_if_oversized(&mut self) -> bool {
         match self {
-            Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => { *instances = Vec::new(); true }
+            Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => {
+                *instances = Vec::new();
+                true
+            }
             Self::Shadow { instances, .. } if !instances.is_empty() => {
                 let target = instances.len().max(256);
-                if instances.capacity() <= target.saturating_add((target / 2).max(256)) { return false; }
-                instances.shrink_to(target.saturating_add(target / 4));
+                let max_cap = target.saturating_add(target.saturating_mul(3) / 20);
+                if instances.capacity() <= max_cap {
+                    return false;
+                }
+                instances.shrink_to(target.saturating_add(target >> 4));
                 true
             }
             Self::Hashes { .. } => self.shrink_digests(),
@@ -179,7 +180,6 @@ impl Baseline {
 
     /// Demotes `Shadow` -> `Hashes` when no UI upload has touched the shadow for at least
     /// [`SHADOW_QUIET_AFTER`], leaving active streaming or animating frames untouched.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn demote_if_quiet(&mut self, now: rune_core::time::Instant) -> bool {
         let quiet = matches!(
             self,
@@ -246,7 +246,7 @@ pub fn diff_with_shadow_from_with(
     occ_valid: bool, layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut write_span: impl FnMut(u64, &[u8]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, &mut |span, scan| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &mut |span, scan| {
         image_fast::write_promoted_with_scan_dyn(scratch, span.start, &instances[span], scan, &mut write_span);
     })
 }
@@ -258,7 +258,20 @@ pub fn diff_shadow_with(
     layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
     mut emit_span: impl FnMut(usize, &[Instance]),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, &mut |span, _| {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, 0, &mut |span, _| {
+        emit_span(span.start, &instances[span]);
+    })
+}
+
+/// Like [`diff_shadow_with`], also skipping a certified unchanged same-offset trailing suffix
+/// `[len - skip_suffix .. len)` when `instances.len() == held.len()`.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_shadow_with_edges(
+    held: &mut Vec<Instance>, instances: &[Instance], occ_valid: bool,
+    layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
+    mut emit_span: impl FnMut(usize, &[Instance]),
+) -> (DiffOutcome, u64) {
+    diff_shadow_spans_from(held, instances, occ_valid, false, layer_scopes, skip_prefix, skip_suffix, &mut |span, _| {
         emit_span(span.start, &instances[span]);
     })
 }
@@ -278,10 +291,10 @@ pub fn diff_with_shadow_from(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn diff_with_shadow_from_occ_spans(
     held: &mut Vec<Instance>, instances: &[Instance], occ_valid: bool, occ_empty_valid: bool,
-    layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize,
+    layer_scopes: Option<&[(u32, u32)]>, skip_prefix: usize, skip_suffix: usize,
     mut flush_span: impl FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, &mut flush_span)
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, skip_suffix, &mut flush_span)
 }
 
 /// Diffs `instances` against a live `Baseline::Shadow` with zero block hashing, writing exact
@@ -315,12 +328,19 @@ fn diff_shadow_spans_from(
     occ_empty_valid: bool,
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
+    skip_suffix: usize,
     flush_span: &mut dyn FnMut(std::ops::Range<usize>, SpanImageScan),
 ) -> (DiffOutcome, u64) {
     let prev_len = held.len();
     let shared = instances.len().min(prev_len);
     let prefix = skip_prefix.min(shared);
     let same_len = instances.len() == prev_len;
+    let suffix = if same_len {
+        skip_suffix.min(shared - prefix)
+    } else {
+        0
+    };
+    let scan_end = shared - suffix;
     let mut outcome = DiffOutcome {
         rebatch: !same_len,
         layer_structure_changed: !same_len || layer_scopes.is_none(),
@@ -360,16 +380,18 @@ fn diff_shadow_spans_from(
         join_shadow_span(held, instances, &mut open, first..last, scopes, &mut outcome, compared, flush_span);
     };
 
-    let aligned_block = (prefix / BLOCK) * BLOCK;
-    let first_full_block = if prefix > aligned_block {
-        let block_end = (aligned_block + BLOCK).min(shared);
-        scan_subblock(prefix, block_end, &mut compared);
-        aligned_block + BLOCK
-    } else {
-        aligned_block
-    };
-    for start in (first_full_block..shared).step_by(BLOCK) {
-        scan_subblock(start, (start + BLOCK).min(shared), &mut compared);
+    if prefix < scan_end {
+        let aligned_block = (prefix / BLOCK) * BLOCK;
+        let first_full_block = if prefix > aligned_block {
+            let block_end = (aligned_block + BLOCK).min(scan_end);
+            scan_subblock(prefix, block_end, &mut compared);
+            aligned_block + BLOCK
+        } else {
+            aligned_block
+        };
+        for start in (first_full_block..scan_end).step_by(BLOCK) {
+            scan_subblock(start, (start + BLOCK).min(scan_end), &mut compared);
+        }
     }
     if !same_len {
         note_first_changed(shared, prev_len, held, instances, &mut outcome, &mut keep_empty_occ);
@@ -505,5 +527,5 @@ pub(super) fn diff_shadow_with_occ(
     layer_scopes: Option<&[(u32, u32)]>,
     skip_prefix: usize,
 ) -> (DiffOutcome, u64) {
-    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, &mut |_, _| {})
+    diff_shadow_spans_from(held, instances, occ_valid, occ_empty_valid, layer_scopes, skip_prefix, 0, &mut |_, _| {})
 }

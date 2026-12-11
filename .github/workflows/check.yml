@@ -41,6 +41,10 @@ jobs:
         run: |
           cargo check -p rune-perf-monitor --features ui --all-targets
           cargo check -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
+      - name: Check rune-highlights on wasm32-unknown-unknown
+        run: cargo check --locked -p rune-highlights --target wasm32-unknown-unknown --lib
+      - name: Check browser wasm32 without svg feature
+        run: cargo check --locked -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
       - name: Check hot feature
         run: cargo check -p rune --features hot --lib --tests
       - name: Check test-support feature
@@ -49,6 +53,11 @@ jobs:
         run: |
           cargo check -p rune --no-default-features --lib --tests
           cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
+      - name: Test rune-psychoscript feature matrix (no-compiler, compiler-only, stripped .psbc)
+        run: |
+          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
+          cargo test --locked -p rune-psychoscript --all-features --no-fail-fast -- sources::tests::precompile_module_stripped
 
   windows-check:
     runs-on: windows-latest

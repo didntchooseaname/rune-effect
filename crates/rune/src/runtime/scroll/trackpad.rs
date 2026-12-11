@@ -450,6 +450,7 @@ impl RuntimeCore {
                 };
                 if in_bounds {
                     *self.pointer.touch_scroll_mut() = None;
+                    self.paint.pixel_snap.settle_rigid(id);
                 }
             }
             Some((id, horizontal)) => {
@@ -464,6 +465,15 @@ impl RuntimeCore {
                         }
                     }
                     *self.pointer.touch_scroll_mut() = None;
+                    if self.reduced_motion || self.settled || !self.scroll.trackpad_momentum() {
+                        if horizontal {
+                            self.paint.pixel_snap.snap_rigid_x(id);
+                        } else {
+                            self.paint.pixel_snap.snap_rigid_y(id);
+                        }
+                    } else {
+                        self.paint.pixel_snap.settle_rigid(id);
+                    }
                 }
                 if self.scroll.trackpad_state().panning() == Some((id, horizontal)) {
                     *self.scroll.trackpad_mut() = State::Idle;
@@ -597,7 +607,12 @@ impl RuntimeCore {
                     st.offset < 0.0 || st.offset > st.max
                 }
             });
-            if overscrolled && self.scroll.trackpad_momentum() && !self.reduced_motion && !self.settled {
+            if overscrolled
+                && self.scroll.trackpad_momentum()
+                && self.allows_rubber_band(id, horizontal)
+                && !self.reduced_motion
+                && !self.settled
+            {
                 *self.pointer.touch_scroll_mut() = Some(scroll_touch::TouchScroll::Coasting { id, horizontal });
             } else {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {

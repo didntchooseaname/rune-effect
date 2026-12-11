@@ -3,7 +3,21 @@
 
 use std::path::PathBuf;
 
-use super::offer::{MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST};
+use super::html;
+use super::mime;
+use super::offer::{MIME_HTML, MIME_PNG, MIME_RTF, MIME_TEXT_PLAIN, MIME_URI_LIST};
+use super::uri_list;
+
+/// Registered Windows clipboard format name for `text/html` (`CF_HTML`).
+pub(crate) const WIN_FORMAT_HTML: &str = "HTML Format";
+/// Registered Windows clipboard format name for `text/rtf` and `application/rtf`.
+pub(crate) const WIN_FORMAT_RTF: &str = "Rich Text Format";
+/// Registered Windows clipboard format name for `image/png`.
+pub(crate) const WIN_FORMAT_PNG: &str = "PNG";
+/// Registered Windows clipboard format name for Unicode URLs (`CFSTR_INETURLW`).
+pub(crate) const WIN_FORMAT_URL_W: &str = "UniformResourceLocatorW";
+/// Registered Windows clipboard format name for ANSI/ASCII URLs (`CFSTR_INETURLA`).
+pub(crate) const WIN_FORMAT_URL_A: &str = "UniformResourceLocator";
 
 /// Standard Windows clipboard format IDs (`WinUser.h`).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -36,17 +50,24 @@ pub(crate) enum WinFormatKind<'a> {
     Registered(&'a str),
 }
 
-/// Maps a MIME type to its Windows clipboard format representation.
+/// Maps a MIME type to its Windows clipboard format representation, ignoring ASCII case and
+/// RFC 2045 `; ...` parameters (for example `text/html; charset=utf-8` -> [`WinFormatKind::HtmlFormat`]).
+///
+/// A `text/plain` type advertising a non-UTF-8 charset (such as `text/plain; charset=iso-8859-1`)
+/// stays [`WinFormatKind::Registered`] so non-UTF-8 bytes are not misinterpreted as UTF-8.
 pub(crate) fn mime_to_win_format(mime: &str) -> WinFormatKind<'_> {
-    if mime.eq_ignore_ascii_case(MIME_TEXT_UTF8) || mime.eq_ignore_ascii_case(MIME_TEXT_PLAIN) {
+    let base = mime::media_type(mime);
+    let utf8_or_unspecified =
+        mime::charset(mime).is_none_or(|cs| cs.eq_ignore_ascii_case("utf-8"));
+    if base.eq_ignore_ascii_case(MIME_TEXT_PLAIN) && utf8_or_unspecified {
         WinFormatKind::UnicodeText
-    } else if mime.eq_ignore_ascii_case(MIME_HTML) {
+    } else if base.eq_ignore_ascii_case(MIME_HTML) {
         WinFormatKind::HtmlFormat
-    } else if mime.eq_ignore_ascii_case(MIME_RTF) || mime.eq_ignore_ascii_case("application/rtf") {
+    } else if base.eq_ignore_ascii_case(MIME_RTF) || base.eq_ignore_ascii_case("application/rtf") {
         WinFormatKind::Rtf
-    } else if mime.eq_ignore_ascii_case(MIME_PNG) {
+    } else if base.eq_ignore_ascii_case(MIME_PNG) {
         WinFormatKind::Png
-    } else if mime.eq_ignore_ascii_case(MIME_URI_LIST) {
+    } else if base.eq_ignore_ascii_case(MIME_URI_LIST) {
         WinFormatKind::HDrop
     } else {
         WinFormatKind::Registered(mime)
@@ -56,14 +77,189 @@ pub(crate) fn mime_to_win_format(mime: &str) -> WinFormatKind<'_> {
 /// Maps a registered Windows clipboard format name back to its canonical MIME type (passing
 /// custom MIME names registered verbatim through unchanged).
 pub(crate) fn win_format_name_to_mime(name: &str) -> String {
-    if name == "HTML Format" {
+    if name == WIN_FORMAT_HTML {
         MIME_HTML.to_owned()
-    } else if name == "Rich Text Format" {
+    } else if name == WIN_FORMAT_RTF {
         MIME_RTF.to_owned()
-    } else if name == "PNG" {
+    } else if name == WIN_FORMAT_PNG {
         MIME_PNG.to_owned()
+    } else if name == WIN_FORMAT_URL_W || name == WIN_FORMAT_URL_A {
+        MIME_URI_LIST.to_owned()
     } else {
         name.to_owned()
+    }
+}
+
+/// Encodes a non-file URL as NUL-terminated UTF-16LE bytes for Windows
+/// `UniformResourceLocatorW` (`CFSTR_INETURLW`).
+pub(crate) fn encode_url_w(url: &str) -> Option<Vec<u8>> {
+    let clean = uri_list::sanitize_url(url)?;
+    Some(encode_utf16_nul(clean))
+}
+
+/// Encodes a pure-ASCII non-file URL as NUL-terminated ASCII bytes for Windows
+/// `UniformResourceLocator` (`CFSTR_INETURLA`). Returns `None` for non-ASCII URLs so ANSI
+/// consumers do not misdecode raw UTF-8 bytes under the active Windows code page.
+pub(crate) fn encode_url_a(url: &str) -> Option<Vec<u8>> {
+    let clean = uri_list::sanitize_url(url)?;
+    if !clean.is_ascii() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() + 1);
+    out.extend_from_slice(clean.as_bytes());
+    out.push(0);
+    Some(out)
+}
+
+/// Decodes a Windows `UniformResourceLocatorW` (NUL-terminated UTF-16LE) payload into a
+/// validated non-file URL.
+pub(crate) fn decode_url_w(raw: &[u8]) -> Option<String> {
+    let text = decode_utf16_nul(raw)?;
+    uri_list::sanitize_url(&text).map(str::to_owned)
+}
+
+/// Decodes a Windows `UniformResourceLocator` (NUL-terminated ASCII/UTF-8) payload into a
+/// validated non-file URL.
+pub(crate) fn decode_url_a(raw: &[u8]) -> Option<String> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let text = std::str::from_utf8(&raw[..end]).ok()?;
+    uri_list::sanitize_url(text).map(str::to_owned)
+}
+
+/// Encodes UTF-8 HTML bytes as a NUL-terminated Windows `CF_HTML` (`HTML Format`) buffer,
+/// avoiding double-wrapping when the payload already begins with a `CF_HTML` header.
+pub(crate) fn encode_cf_html(bytes: &[u8]) -> Option<Vec<u8>> {
+    let html_str = std::str::from_utf8(bytes).ok()?;
+    let trimmed = html_str.trim_end_matches('\0');
+    let mut cf = html::pack_cf_html(trimmed).into_bytes();
+    cf.push(0);
+    Some(cf)
+}
+
+/// Target Windows clipboard format identifier for an encoded drag-out MIME payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WinClipboardTarget<'a> {
+    /// Standard Win32 `CF_UNICODETEXT` (`13`).
+    UnicodeText,
+    /// Registered `"HTML Format"` (`CF_HTML`).
+    HtmlFormat,
+    /// Registered `"Rich Text Format"`.
+    Rtf,
+    /// Registered `"PNG"`.
+    Png,
+    /// Registered `"UniformResourceLocatorW"` (UTF-16LE NUL-terminated URL).
+    UrlW,
+    /// Registered `"UniformResourceLocator"` (ANSI/ASCII NUL-terminated URL).
+    UrlA,
+    /// Custom clipboard format registered verbatim via `RegisterClipboardFormatW`.
+    Custom(&'a str),
+}
+
+impl WinClipboardTarget<'_> {
+    /// Registered Windows clipboard format name for this target, or `None` for standard
+    /// predefined numeric formats (`CF_UNICODETEXT`).
+    #[cfg(test)]
+    pub(crate) fn registered_name(&self) -> Option<&str> {
+        match *self {
+            Self::UnicodeText => None,
+            Self::HtmlFormat => Some(WIN_FORMAT_HTML),
+            Self::Rtf => Some(WIN_FORMAT_RTF),
+            Self::Png => Some(WIN_FORMAT_PNG),
+            Self::UrlW => Some(WIN_FORMAT_URL_W),
+            Self::UrlA => Some(WIN_FORMAT_URL_A),
+            Self::Custom(name) => Some(name),
+        }
+    }
+}
+
+/// Encoded Windows clipboard format entry produced for a drag-out `(mime, bytes)` pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EncodedWinFormat<'a> {
+    pub(crate) target: WinClipboardTarget<'a>,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// Encodes a non-file URL into Windows OLE / clipboard URL formats:
+/// `UniformResourceLocatorW` (UTF-16LE NUL-terminated) and, when ASCII,
+/// `UniformResourceLocator` (ANSI/ASCII NUL-terminated).
+pub(crate) fn encode_drag_url(url: &str) -> Vec<EncodedWinFormat<'static>> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(wide) = encode_url_w(url) {
+        out.push(EncodedWinFormat {
+            target: WinClipboardTarget::UrlW,
+            bytes: wide,
+        });
+    }
+    if let Some(ansi) = encode_url_a(url) {
+        out.push(EncodedWinFormat {
+            target: WinClipboardTarget::UrlA,
+            bytes: ansi,
+        });
+    }
+    out
+}
+
+/// Maps a drag-out `(mime, bytes)` entry onto its Windows clipboard format and wire payload,
+/// sharing [`mime_to_win_format`], [`encode_cf_html`], and [`encode_utf16_nul`] with clipboard
+/// copy.
+///
+/// - `"text/html"` (case-insensitive, stripping `; ...` params) -> `"HTML Format"` with `CF_HTML`
+///   framing (avoiding double-wrapping if already prefixed with a `CF_HTML` header).
+/// - `"text/rtf"` / `"application/rtf"` -> `"Rich Text Format"` with raw bytes.
+/// - `"text/plain"` (UTF-8 or unspecified charset) -> `CF_UNICODETEXT` (UTF-16LE NUL-terminated),
+///   skipped when plain text was already provided.
+/// - `"image/png"` -> `"PNG"`, skipped when PNG data was already provided or bytes are empty.
+/// - `"text/uri-list"` and non-standard MIME types -> registered verbatim under their MIME name.
+pub(crate) fn encode_drag_mime<'a>(
+    mime: &'a str,
+    bytes: &[u8],
+    has_text: bool,
+    has_html: bool,
+    has_rtf: bool,
+    has_png: bool,
+) -> Option<EncodedWinFormat<'a>> {
+    match mime_to_win_format(mime) {
+        WinFormatKind::UnicodeText => {
+            if has_text {
+                return None;
+            }
+            let text = std::str::from_utf8(bytes).ok()?;
+            Some(EncodedWinFormat {
+                target: WinClipboardTarget::UnicodeText,
+                bytes: encode_utf16_nul(text),
+            })
+        }
+        WinFormatKind::HtmlFormat => {
+            if has_html {
+                return None;
+            }
+            Some(EncodedWinFormat {
+                target: WinClipboardTarget::HtmlFormat,
+                bytes: encode_cf_html(bytes)?,
+            })
+        }
+        WinFormatKind::Rtf => {
+            if has_rtf || bytes.is_empty() {
+                return None;
+            }
+            Some(EncodedWinFormat {
+                target: WinClipboardTarget::Rtf,
+                bytes: bytes.to_vec(),
+            })
+        }
+        WinFormatKind::Png => {
+            if has_png || bytes.is_empty() {
+                return None;
+            }
+            Some(EncodedWinFormat {
+                target: WinClipboardTarget::Png,
+                bytes: bytes.to_vec(),
+            })
+        }
+        WinFormatKind::HDrop | WinFormatKind::Registered(_) => Some(EncodedWinFormat {
+            target: WinClipboardTarget::Custom(mime),
+            bytes: bytes.to_vec(),
+        }),
     }
 }
 

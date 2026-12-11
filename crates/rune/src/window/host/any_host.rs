@@ -132,9 +132,9 @@ impl AnyHost for Host {
         let resize_sync = win.and_then(|w| w.native.resize_sync.deadline());
         #[cfg(not(target_os = "windows"))]
         let resize_sync = None;
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(all(target_os = "windows", feature = "media")))]
         let video_opaque = None;
         runtime.into_iter()
             .chain(handover)
@@ -203,6 +203,7 @@ impl AnyHost for Host {
     fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
     fn apply_app_color_scheme(&mut self) { self.sync_app_color_scheme(); }
@@ -518,7 +519,7 @@ impl Host {
             w.request_redraw();
         }
         // No clip has wanted a layer for a while: a frame puts the swap chain back to opaque.
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if let Some(w) = &mut self.win && w.native.video_layers.opaque_due(crate::time::now) {
             w.request_redraw();
         }
@@ -789,12 +790,8 @@ impl Host {
         self.drain_frame_presented_with(false);
         self.frame_presented.reset(); self.clear_retained_present_pending();
         #[cfg(target_os = "windows")]
-        if let Some(w) = self.win.as_mut() {
-            w.native.dxgi_present.reset();
-        }
+        if let Some(w) = self.win.as_mut() { w.native.dxgi_present.reset(); }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) {
-            wp.reset();
-        }
+        if let Some(wp) = self.win.as_mut().and_then(|w| w.native.wayland_present.as_mut()) { wp.reset(); }
     }
 }

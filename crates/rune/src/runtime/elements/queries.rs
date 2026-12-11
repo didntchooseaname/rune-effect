@@ -33,6 +33,14 @@ pub enum ClickError {
         /// intersected with the viewport).
         visible_within: [f32; 4],
     },
+    /// More than one live element matched the selector (for example
+    /// [`Runtime::try_click_by_role`]).
+    Ambiguous {
+        /// Selector description passed to the click lookup.
+        selector: String,
+        /// Human-readable descriptions of every matching candidate.
+        candidates: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ClickError {
@@ -49,6 +57,12 @@ impl std::fmt::Display for ClickError {
                 "cannot click {key:?}: element box [{}, {}, {}, {}] (x, y, width, height) is clipped outside visible bounds [{}, {}, {}, {}]",
                 rect[0], rect[1], rect[2], rect[3],
                 visible_within[0], visible_within[1], visible_within[2], visible_within[3],
+            ),
+            Self::Ambiguous { selector, candidates } => write!(
+                f,
+                "cannot click {selector}: matched {} elements: [{}]",
+                candidates.len(),
+                candidates.join(", "),
             ),
         }
     }
@@ -122,7 +136,7 @@ impl RuntimeCore {
             return Ok((r[0] + r[2] * 0.5, r[1] + r[3] * 0.5));
         }
         let edges = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
-        let clip = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| h.clip).map(|v| v / self.env.scale), false);
+        let clip = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale), false);
         let window = [0.0, 0.0, self.viewport.0, self.viewport.1];
         let shown = intersect(intersect(edges, clip), window);
         // An element with no width or height of its own (an anchor) is shown when its line is.
@@ -163,7 +177,7 @@ impl RuntimeCore {
         Err(ClickError::NotFound { key: key.to_owned() })
     }
 
-    fn click_point_in_node(&self, key: &str, i: usize, r: [f32; 4]) -> Result<(f32, f32), ClickError> {
+    pub(super) fn click_point_in_node(&self, key: &str, i: usize, r: [f32; 4]) -> Result<(f32, f32), ClickError> {
         if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
             return Err(ClickError::ZeroSize { key: key.to_owned(), rect: r });
         }

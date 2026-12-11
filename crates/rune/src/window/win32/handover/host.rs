@@ -28,9 +28,14 @@ impl Host {
                 {
                     *job = GpuJob::SoftwareDeferred;
                     crate::marks::mark("gpu.window.software_deferred");
+                    if self.app.rt_mut().set_render_tier(Some(crate::RenderTier::SoftwareCpu)) {
+                        w.request_redraw();
+                    }
                 }
             }
-            IdleHandover::Start { defer_software } => self.start_gpu_with(true, false, defer_software, false),
+            IdleHandover::Start { defer_software, direct_warp_hwnd } => {
+                self.start_gpu_with(true, false, defer_software, direct_warp_hwnd)
+            }
         }
     }
 
@@ -124,13 +129,19 @@ impl Host {
     /// Starts making the GPU for this window on a thread (`below`: at below-normal priority, as
     /// after the first frame; a frame that needs the GPU makes it at normal priority with
     /// `urgent = true` and `defer_software = false`).
-    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, from_software_deferred: bool) {
+    fn start_gpu_with(&mut self, below: bool, urgent: bool, defer_software: bool, direct_warp_hwnd: bool) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.win.as_mut() else { return };
         let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
         let GpuJob::Waiting { tries, retry_at } = *job else { return };
         if retry_at.is_some() { crate::marks::mark("gpu.window.retry"); }
-        let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else { *job = GpuJob::Failed; return };
+        let Some(hwnd) = crate::platform::win32::hwnd(&w.window) else {
+            *job = GpuJob::Failed;
+            if self.app.rt_mut().set_render_tier(Some(crate::RenderTier::SoftwareCpu)) {
+                w.request_redraw();
+            }
+            return;
+        };
         let slot = Arc::new(Mutex::new(None));
         let (out, handle, srgb, wide_color, wide_color_blend, vsync, size) = (slot.clone(), self.native_handle.clone(), self.app.rt().srgb_blend(), self.wide_color, self.wide_color_blend, self.vsync, (w.config.width, w.config.height));
         // What the window draws, for the GPU thread's first frame of its own (`warm_frame`): each CPU
@@ -141,7 +152,7 @@ impl Host {
         let hwnd = hwnd as isize;
         let spawned = std::thread::Builder::new().name("rune-gpu-window".into()).spawn(move || {
             if below { lower_priority(); }
-            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, from_software_deferred));
+            let made = run_prepare_guarded(|| prepare(hwnd, size, srgb, wide_color, wide_color_blend, vsync, features, &instances, defer_software, direct_warp_hwnd));
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
@@ -192,7 +203,8 @@ impl Host {
                 if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
                     *job = GpuJob::SoftwareDeferred;
                 }
-                if !w.first_frame.ready() {
+                let tier_changed = self.app.rt_mut().set_render_tier(Some(crate::RenderTier::SoftwareCpu));
+                if tier_changed || !w.first_frame.ready() {
                     w.request_redraw();
                 }
                 return;
@@ -218,7 +230,7 @@ impl Host {
             }
         }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
-            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), Some(&mut self.meter)) {
+            if !reblend_core(&surface, &gpu, &mut config, &mut renderer, &mut w.alpha, self.app.rt_mut(), &mut self.wide_color_depth, Some(&mut self.meter)) {
                 w.alpha = None;
                 drop((surface, renderer, gpu));
                 drop(handover);
@@ -241,10 +253,13 @@ impl Host {
         let SurfaceMode::Cpu { cpu, .. } = std::mem::replace(&mut w.native.mode, SurfaceMode::Gpu) else { unreachable!() };
         match handover {
             Some(handover) => {
-                let vendor = gpu.adapter.get_info().vendor;
-                w.native.video_layers.hold_premultiplied(
-                    hold_premultiplied(self.options.transparent, vendor, config.alpha_mode),
-                );
+                #[cfg(feature = "media")]
+                {
+                    let vendor = gpu.adapter.get_info().vendor;
+                    w.native.video_layers.hold_premultiplied(
+                        hold_premultiplied(self.options.transparent, vendor, config.alpha_mode),
+                    );
+                }
                 w.native.mode = SurfaceMode::HandingOver { cpu, handover, done: None, readback: None, since: crate::time::now(), nudged: None, tries, paused: false };
             }
             None => {
@@ -259,7 +274,12 @@ impl Host {
                     crate::marks::mark("window.shown");
                 }
                 w.presented = None;
-                self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+                let tier = crate::render::render_tier_for_adapter(&gpu.adapter.get_info());
+                {
+                    let rt = self.app.rt_mut();
+                    rt.set_renderer_kind(crate::RendererKind::Gpu);
+                    rt.set_render_tier(Some(tier));
+                }
                 crate::marks::mark("gpu.window.handed");
             }
         }
@@ -284,7 +304,10 @@ impl Host {
         // warm worker, and while the GPU finishes that frame nothing is prepared: a frame it is
         // slow to finish would read to the worker as a window at rest.
         if !matches!(w.native.mode, SurfaceMode::HandingOver { .. }) {
-            renderer.set_prewarm_effects(self.prewarm_effects);
+            renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+                self.prewarm_effects,
+                gpu.adapter.get_info().device_type,
+            ));
             renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
         }
         self.recover_wake.bind(self.life.shown(), &self.terminal_loss, &gpu);
@@ -300,7 +323,7 @@ impl Host {
         if !matches!(l.native.mode, SurfaceMode::HandingOver { paused: false, .. }) { return; }
         if renderer.srgb_blend() != self.app.rt().srgb_blend() {
             let Some(surface) = l.surface.as_ref() else { return };
-            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), Some(&mut self.meter));
+            let ok = reblend_core(surface, gpu, &mut l.config, renderer, &mut l.alpha, self.app.rt_mut(), &mut self.wide_color_depth, Some(&mut self.meter));
             if ok { l.bump_swap_generation(); }
             if ok && is_wide_color_config(&l.config) {
                 self.wide_color_blend = if self.app.rt().srgb_blend() { crate::WideColorBlend::Srgb } else { crate::WideColorBlend::Linear };
@@ -336,8 +359,11 @@ impl Host {
         {
             let rt = self.app.rt_mut();
             renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
-            renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
-            renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (l.config.width, l.config.height));
+            #[cfg(feature = "media")]
+            {
+                renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
+                renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, (l.config.width, l.config.height));
+            }
             renderer.set_frame_wake(rt.live_wake());
         }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -364,6 +390,7 @@ impl Host {
             renderer.set_layer_masks(rt.layer_masks());
             renderer.set_layer_motion_blurs(rt.layer_motion_blurs());
             renderer.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
+            renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
             renderer.set_backdrop_filters(rt.backdrop_filters());
             renderer.prepare_ui_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
             renderer.draw(&mut enc, &view, rt.clear_color());
@@ -449,7 +476,10 @@ impl Host {
                 crate::marks::mark("gpu.window.handed");
                 // The window is the GPU's: its effects are named now (`gpu_ready`), and the warm
                 // worker starts its rest from here.
-                renderer.set_prewarm_effects(self.prewarm_effects);
+                renderer.set_prewarm_effects(crate::window::surface::setup::host_prewarm_effects(
+                    self.prewarm_effects,
+                    gpu.adapter.get_info().device_type,
+                ));
                 renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
                 renderer.warm_effects(&gpu.device);
                 crate::platform::win32::unidle_d3d_threads_soon();
@@ -483,7 +513,12 @@ impl Host {
                 w.presented = None;
                 // What was asked for while the GPU finished its frame draws now, on the GPU.
                 w.request_redraw();
-                self.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
+                let tier = crate::render::render_tier_for_adapter(&gpu.adapter.get_info());
+                {
+                    let rt = self.app.rt_mut();
+                    rt.set_renderer_kind(crate::RendererKind::Gpu);
+                    rt.set_render_tier(Some(tier));
+                }
                 self.sync_window_backdrop(false);
                 self.on_resize_sync_event(crate::window::win32::resize_sync::Event::Handover);
             }
@@ -514,7 +549,8 @@ impl Host {
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         let Some(w) = self.win.as_mut() else { return };
-        let job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
+        let permanently_failed = tries >= TRIES;
+        let job = if !permanently_failed { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
         let handing_over = matches!(w.native.mode, SurfaceMode::HandingOver { .. });
         // From a hand-over: unregister waits and drop the swap chain before replacing `mode`,
         // which drops its DirectComposition `Handover`. DWM kept the window's own content, which
@@ -538,7 +574,13 @@ impl Host {
         // Its hand-over frame took the atlases' dirty rows into the renderer that just went: the
         // next try's renderer starts empty and gets them all again.
         if handing_over { crate::window::cpu_takes_atlases_back(self.app.rt_mut()); }
-        self.app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
+        {
+            let rt = self.app.rt_mut();
+            rt.set_renderer_kind(crate::RendererKind::Cpu);
+            if permanently_failed {
+                rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
+            }
+        }
         w.request_redraw();
     }
 

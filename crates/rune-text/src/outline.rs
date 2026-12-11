@@ -30,7 +30,7 @@ pub(crate) use fill::fill_mask;
 #[doc(hidden)]
 pub use fill::{fill_shared, share_rows};
 #[doc(hidden)]
-pub use lanes::{F4, Lanes, Portable};
+pub use lanes::{F4, F8, Lanes, Portable};
 pub(crate) use store::{Found, Glyph, Key};
 #[doc(hidden)]
 pub use store::{OutlineBacking, OutlineStore, Support, WIDTH};
@@ -58,7 +58,7 @@ pub struct Outline {
     pub hint: u32,
     /// The dilation radius, rest px.
     pub radius: f32,
-    /// The coverage function (`coretext_match::Coverage`): 0 Windfoil's box, 1 Slug's rays.
+    /// The coverage function (`coretext_match::Coverage`): 0 Windfoil's box, 1 Slug's rays, 2 RGB subpixel, 4 BGR subpixel.
     #[doc(hidden)]
     pub coverage: u32,
 }

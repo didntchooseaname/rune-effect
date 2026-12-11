@@ -192,7 +192,7 @@ impl RuntimeCore {
             if order.is_empty() {
                 i
             } else {
-                order.iter().position(|&idx| idx == i).unwrap_or(i)
+                order.iter().position(|&idx| idx as usize == i).unwrap_or(i)
             }
         };
         let mut best: Option<(usize, i32, bool, usize)> = None;
@@ -304,8 +304,7 @@ impl RuntimeCore {
             self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
         } else {
             self.kbd.native_view_focus.set_next_entry_dir(dir);
-            self.focus_and_reveal(app, target, &mut tx);
-            self.edit.enter_links(&self.tree.nodes[target], back);
+            self.focus_and_reveal_links(app, target, back, &mut tx);
         }
         self.finish_focus_tx(app, &mut tx);
         true
@@ -396,10 +395,20 @@ impl RuntimeCore {
     /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::None, tx);
+    }
+
+    /// Like [`Self::focus_and_reveal`], entering `target`'s inline links from the start
+    /// (`backward == false`) or end (`backward == true`) before focus callbacks run.
+    pub(in crate::runtime) fn focus_and_reveal_links(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::Enter { backward }, tx);
+    }
+
+    fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) {
         let path = self.tree.nodes[target].path.clone();
         let key = self.tree.nodes[target].key.clone();
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (_, _, cb_tx) = self.set_focus_collecting(app, Some(path.to_string()), true, true);
+        let (_, _, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), true, true, link_entry);
         if let Some(mut cb_tx) = cb_tx {
             let cb_asked_focus = cb_tx.blur
                 || cb_tx.cold().is_some_and(|c| {
@@ -427,16 +436,48 @@ impl RuntimeCore {
         }
     }
 
+    /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live
+    /// remembered control: the first Tab stop owned by `mark` marked with
+    /// [`crate::El::landmark_entry`] (or belonging to a [`crate::El::focus_group`] marked with it),
+    /// else the first focusable descendant owned by `mark` marked with it. Descendants inside a
+    /// nested landmark belong to that inner landmark and do not claim `mark`.
+    fn landmark_entry_in(&self, mark: usize, order: &[usize]) -> Option<usize> {
+        let nodes = &self.tree.nodes;
+        let in_mark = |j: usize| landmark_of(nodes, j) == Some(mark);
+        order
+            .iter()
+            .copied()
+            .find(|&j| {
+                in_mark(j)
+                    && (nodes[j].focus.landmark_entry
+                        || self
+                            .focus_group(j)
+                            .is_some_and(|g| nodes[g].focus.landmark_entry && in_mark(g)))
+            })
+            .or_else(|| {
+                (0..nodes.len())
+                    .find(|&j| nodes[j].focus.landmark_entry && self.can_focus(j) && in_mark(j))
+            })
+    }
+
     /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
-    /// `complementary`, `form`, `search`, a labelled `region`) that has a Tab stop, onto the
-    /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
-    /// cycle panes. Inside a modal it does nothing: the modal is the only pane.
+    /// `complementary`, `form`, `search`, a labelled `region`) that owns a focusable entry, onto
+    /// the control focused last inside it, else its [`crate::El::landmark_entry`] control, else
+    /// its first owned Tab stop, skipping wrapper landmarks with no owned controls. Inside a modal
+    /// it does nothing: the modal is the only pane.
     fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
         if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
             .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
-            .filter_map(|i| order.iter().copied().find(|&j| path_inside(&self.tree.nodes, j, i)).map(|first| (i, first)))
+            .filter_map(|i| {
+                let first = order
+                    .iter()
+                    .copied()
+                    .find(|&j| landmark_of(&self.tree.nodes, j) == Some(i))
+                    .or_else(|| self.landmark_entry_in(i, &order))?;
+                Some((i, first))
+            })
             .collect();
         if marks.is_empty() { return false; }
         let here = self.focused_index().and_then(|f| marks.iter().rposition(|&(m, _)| path_inside(&self.tree.nodes, f, m)));
@@ -447,9 +488,18 @@ impl RuntimeCore {
             None => 0,
         };
         let (mark, first) = marks[next];
-        let remembered = self.kbd.focus.scope_memory(&self.tree.nodes[mark].path)
-            .and_then(|p| order.iter().copied().find(|&j| self.tree.nodes[j].path == p));
-        let target = remembered.unwrap_or(first);
+        let remembered = self
+            .kbd
+            .focus
+            .scope_memory(&self.tree.nodes[mark].path)
+            .and_then(|p| {
+                self.live(p).filter(|&j| {
+                    self.can_focus(j) && landmark_of(&self.tree.nodes, j) == Some(mark)
+                })
+            });
+        let target = remembered
+            .or_else(|| self.landmark_entry_in(mark, &order))
+            .unwrap_or(first);
         self.focus_and_reveal(app, target, tx);
         true
     }
@@ -504,6 +554,11 @@ impl RuntimeCore {
         }
         if ev.key == Key::Tab {
             if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) {
+                if let Some((dirty, cb_shared, cb_tx)) = self.notify_link_focus_change(app, None) {
+                    if dirty { self.commit.dirty = true; }
+                    if cb_shared { app.notify_state_changed(); }
+                    merge(tx, cb_tx);
+                }
                 tx.local_only = true;
                 return true;
             }
@@ -555,8 +610,7 @@ impl RuntimeCore {
                 self.kbd
                     .native_view_focus
                     .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(ev.mods.shift));
-                self.focus_and_reveal(app, target, tx);
-                self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+                self.focus_and_reveal_links(app, target, ev.mods.shift, tx);
             }
             tx.local_only = true;
             return true;
@@ -642,9 +696,10 @@ impl RuntimeCore {
                 } else { None };
                 if let Some(next) = next {
                     let target = items[next];
-                    let n = &self.tree.nodes[target];
-                    let follows = n.role() == "radio" || n.role() == "tab" || self.tree.nodes[g].focus.follows;
-                    let action = follows.then(|| n.handlers.on_press.clone()).flatten();
+                    let action = self
+                        .roving_follows(g, target)
+                        .then(|| self.tree.nodes[target].handlers.on_press.clone())
+                        .flatten();
                     self.focus_and_reveal(app, target, tx);
                     if let Some(f) = action {
                         f(app.states(), tx);

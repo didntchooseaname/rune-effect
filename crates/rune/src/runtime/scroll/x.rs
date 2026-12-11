@@ -366,18 +366,33 @@ impl RuntimeCore {
             }
         }
         let across = self.wheel_x_target(ev.x, ev.y, dx, dy, start);
-        if precise
-            && dx.abs() > dy.abs()
-            && across.is_none()
-            && let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start)
-        {
-            if rubber_band && self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none() {
-                return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+        if dx.abs() > dy.abs() && across.is_none() {
+            if let Some(edge) = self.scroll_at_axis_from(ev.x, ev.y, true, start) {
+                let behavior = self.viewport_overscroll(edge, true);
+                if precise {
+                    if rubber_band
+                        && behavior.allows_rubber_band()
+                        && (self.scroll_at_axis_from(ev.x, ev.y, false, start).is_none()
+                            || behavior.stops_chaining())
+                    {
+                        return Some((self.scroll.wheel_lock.repick(gesture, Some(edge)), dx, dy));
+                    }
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                    return None;
+                }
+                if behavior.stops_chaining() {
+                    return None;
+                }
+            } else if self.scroll_chain_contained(ev.x, ev.y, true, start) {
+                if precise {
+                    self.scroll
+                        .wheel_lock
+                        .set_owner(gesture, WheelOwner::default());
+                }
+                return None;
             }
-            self.scroll
-                .wheel_lock
-                .set_owner(gesture, WheelOwner::default());
-            return None;
         }
         Some((self.scroll.wheel_lock.repick(gesture, across), dx, dy))
     }
@@ -492,11 +507,11 @@ impl RuntimeCore {
             if moved {
                 st.x.motion = XMotion::Wheel(curve);
                 st.moved();
-                if track_hand {
-                    st.hand_moved(now);
-                }
             } else if easing {
                 st.x.motion = XMotion::Rest;
+            }
+            if moved && track_hand {
+                self.note_hand_scroll_step(id, now);
             }
             self.wheel_input_begins();
             if moved {
@@ -516,11 +531,14 @@ impl RuntimeCore {
             } else {
                 crate::ScrollSource::Direct
             });
-            if track_hand {
-                st.hand_moved(now);
-            }
+        }
+        if moved && track_hand {
+            self.note_hand_scroll_step(id, now);
         }
         self.note_wheel_direct_snap(id, true, before, delta, phased);
+        if notch {
+            self.paint.pixel_snap.snap_rigid_x(id);
+        }
         self.wheel_input_begins();
         let new_offset = self
             .scroll
@@ -566,12 +584,9 @@ impl RuntimeCore {
             {
                 st.x.motion = XMotion::Momentum(v);
             }
-            let (now, track_hand) = (self.now_clock(), self.tracks_hand_scroll_hover());
-            if vx != 0.0
-                && track_hand
-                && let Some(st) = self.scroll.scrolls.get_mut(&id)
-            {
-                st.hand_moved(now);
+            if vx != 0.0 && self.tracks_hand_scroll_hover() {
+                let now = self.now_clock();
+                self.note_hand_scroll_step(id, now);
             }
             log_event!(self, "fling-x {vx:.0}");
             if vx != 0.0 {

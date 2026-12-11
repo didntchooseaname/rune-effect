@@ -1,0 +1,4 @@
+# Rune's root config makes its paint reuse self-check panic in its own tests. Cargo also reads
+# it here because effect/ sits inside that checkout; apps get the default, which only logs.
+[env]
+RUNE_PAINT_KEEP_STRICT = "0"

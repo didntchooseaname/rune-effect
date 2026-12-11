@@ -50,18 +50,42 @@ fn slot_in_ranges(ranges: &[Range<u32>], slot: u32) -> bool {
         .is_ok()
 }
 
+impl Uploads {
+    /// Returns `false` when `proof` is a synchronized bit-63 loop proof whose `base_stream_gen`
+    /// does not match the currently installed `shadow_stamp.stream_gen` (an intervening loop step
+    /// missed presentation, so `patched` may omit slots mutated on the dropped frame).
+    #[inline]
+    pub(crate) fn patched_loop_stream_matches(
+        &self,
+        proof: Option<&prefix::UploadPrefixProof>,
+    ) -> bool {
+        let Some(p) = proof.filter(|p| (p.next_stream_gen & (1u64 << 63)) != 0) else {
+            return true;
+        };
+        self.shadow_stamp
+            .is_some_and(|stamp| p.base_stream_gen != 0 && stamp.stream_gen == p.base_stream_gen)
+    }
+}
+
 impl Renderer {
     /// Whether `self.compact_glyphs` is already synchronized with `instances` for `allow_compact`
     /// when `dirty_spans` is empty and the instance count is unchanged.
     #[inline]
     fn compact_synced_for(&self, allow_compact: bool) -> bool {
         let effective = allow_compact && self.compact_glyphs_allowed();
-        match self.compact_glyphs.active() {
-            None => true,
-            Some(cg) => {
+        match &self.compact_glyphs {
+            draw::compact_glyph::CompactGlyphState::Active(cg) => {
                 cg.sync.is_synced()
                     && (effective || (cg.plan.is_empty() && cg.wide_skipped.is_empty()))
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            draw::compact_glyph::CompactGlyphState::Building(_) => !effective,
+            #[cfg(not(target_arch = "wasm32"))]
+            draw::compact_glyph::CompactGlyphState::ActiveBuilding { gpu, .. } => {
+                !effective && gpu.plan.is_empty() && gpu.wide_skipped.is_empty()
+            }
+            draw::compact_glyph::CompactGlyphState::Inactive(_)
+            | draw::compact_glyph::CompactGlyphState::Unsupported => true,
         }
     }
 
@@ -104,7 +128,9 @@ impl Renderer {
 
         let inst_buf = self.instances.buffer();
         for (span, scan) in dirty_spans {
-            if new_skipped.is_empty() {
+            if new_skipped.is_empty()
+                || draw::compact_glyph::should_coalesce_wide_span(span, &new_skipped)
+            {
                 image_fast::write_promoted_classified(
                     inst_buf,
                     staging,
@@ -155,8 +181,8 @@ impl Renderer {
         }
         flushed_ranges.clear();
 
-        if outcome.latch_unsupported {
-            self.compact_glyphs = draw::compact_glyph::CompactGlyphState::Unsupported;
+        if let Some(event) = outcome.deferred_event {
+            self.apply_compact_lifecycle_deferred(event);
         } else if let Some(cg) = self.compact_glyphs.active_mut() {
             prev_skipped.clear();
             cg.wide_skipped = new_skipped;
@@ -210,6 +236,9 @@ impl Renderer {
         let compact_allowed = allow_compact && self.compact_glyphs_allowed();
 
         if let Some((paint, Some(patched), _)) = &next
+            && self
+                .uploads
+                .patched_loop_stream_matches(next_prefix.as_ref())
             && matches!(
                 &self.uploads.baseline,
                 Baseline::Shadow { instances: held, held_paint, .. }
@@ -233,16 +262,17 @@ impl Renderer {
                             })
                     }
                     None => {
-                        compact_allowed
-                            && patched.iter().any(|&slot| {
-                                let i = slot as usize;
-                                instances
-                                    .get(i)
-                                    .is_some_and(draw::compact_glyph::affects_compact_plan)
-                                    || held_slice
+                        !self.compact_synced_for(allow_compact)
+                            || (compact_allowed
+                                && patched.iter().any(|&slot| {
+                                    let i = slot as usize;
+                                    instances
                                         .get(i)
                                         .is_some_and(draw::compact_glyph::affects_compact_plan)
-                            })
+                                        || held_slice
+                                            .get(i)
+                                            .is_some_and(draw::compact_glyph::affects_compact_plan)
+                                }))
                     }
                 }
             };
@@ -256,17 +286,13 @@ impl Renderer {
             let diff = {
                 let Baseline::Shadow {
                     instances: held,
-                    #[cfg(not(target_arch = "wasm32"))]
                     last_used,
                     ..
                 } = &mut self.uploads.baseline
                 else {
                     unreachable!()
                 };
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    *last_used = rune_core::time::now();
-                }
+                *last_used = rune_core::time::now();
                 if touches_compact {
                     block_hash::write_patched_slots_with(
                         held,
@@ -292,21 +318,42 @@ impl Renderer {
             };
             self.uploads.patched = true;
             let installed_proof = if is_ui {
-                self.uploads
-                    .shadow_stamp
-                    .map(|prev| prefix::UploadPrefixProof {
+                self.uploads.shadow_stamp.map(|prev| {
+                    let synced_gen = next_prefix.as_ref().and_then(|p| {
+                        let valid_patched_gen = (p.next_stream_gen & (1u64 << 63)) != 0
+                            && p.next_stream_gen != prev.stream_gen
+                            && p.base_stream_gen == prev.stream_gen
+                            && p.base_paint == *paint
+                            && p.base_len == prev_len
+                            && p.prefix_len == 0
+                            && p.suffix_len == 0
+                            && p.scale_bits == prev.scale_bits
+                            && p.paint_vp_bits == prev.paint_vp_bits
+                            && p.text_emit_key == prev.text_emit_key;
+                        valid_patched_gen.then_some(p.next_stream_gen)
+                    });
+                    let next_stream_gen = synced_gen.unwrap_or_else(|| {
+                        if patched.is_empty() && diff.uploaded_instances == 0 {
+                            prev.stream_gen
+                        } else {
+                            prefix::next_patched_stream_gen()
+                        }
+                    });
+                    prefix::UploadPrefixProof {
                         base_paint: *paint,
                         base_stream_gen: prev.stream_gen,
                         base_len: prev_len,
-                        next_stream_gen: prefix::next_patched_stream_gen(),
+                        next_stream_gen,
                         prefix_len: 0,
+                        suffix_len: 0,
                         prefix_has_layers: false,
                         scale_bits: prev.scale_bits,
                         paint_vp_bits: prev.paint_vp_bits,
                         text_emit_key: prev.text_emit_key,
                         proof_compared_instances: 0,
                         strict_verify: false,
-                    })
+                    }
+                })
             } else {
                 None
             };
@@ -401,9 +448,13 @@ impl Renderer {
             }
             None => prefix::PrefixDecision::NoCandidate,
         };
-        let skip_prefix = match decision {
-            prefix::PrefixDecision::Admitted { prefix_len, .. } => prefix_len,
-            _ => 0,
+        let (skip_prefix, skip_suffix) = match decision {
+            prefix::PrefixDecision::Admitted {
+                prefix_len,
+                suffix_len,
+                ..
+            } => (prefix_len, suffix_len),
+            _ => (0, 0),
         };
         let proof_compared = next_prefix
             .as_ref()
@@ -431,16 +482,12 @@ impl Renderer {
                 Baseline::Shadow {
                     instances: held,
                     held_paint,
-                    #[cfg(not(target_arch = "wasm32"))]
                     last_used,
                 },
                 true,
             ) => {
                 *held_paint = next_paint;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    *last_used = rune_core::time::now();
-                }
+                *last_used = rune_core::time::now();
                 let prev_len = held.len();
                 shadow_prev_len = Some(prev_len);
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);
@@ -451,6 +498,7 @@ impl Renderer {
                     occ_empty_valid,
                     layer_scopes,
                     skip_prefix,
+                    skip_suffix,
                     |span, scan| dirty_spans.push((span, scan)),
                 );
                 let wide_skipped = self
@@ -688,7 +736,6 @@ impl Renderer {
     pub fn last_instances(&self) -> Option<&[Instance]> {
         self.uploads.shadow_instances()
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {
         match &self.uploads.baseline {
             Baseline::Shadow {

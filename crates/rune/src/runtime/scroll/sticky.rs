@@ -78,10 +78,12 @@ pub(in crate::runtime) fn anchored_target(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
     viewport: (f32, f32),
+    win: [f32; 4],
 ) -> [f32; 4] {
-    anchored_target_inner(nodes, tables, scrolls, virtuals, j, viewport, 0)
+    anchored_target_inner(nodes, tables, scrolls, virtuals, j, viewport, win, 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn anchored_target_inner(
     nodes: &[Node],
     tables: &types::NodeTables,
@@ -89,6 +91,7 @@ pub(in crate::runtime) fn anchored_target_inner(
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     j: usize,
     viewport: (f32, f32),
+    win: [f32; 4],
     depth: usize,
 ) -> [f32; 4] {
     let raw = nodes[j].target;
@@ -105,9 +108,10 @@ pub(in crate::runtime) fn anchored_target_inner(
         && let Some(a) = &nodes[anc].above
         && let Some(k) = super::anchor_index(nodes, anc, a)
     {
-        let at = anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, depth + 1);
+        let at = anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, win, depth + 1);
         let b = crate::runtime::anchor::boundary_index(nodes, anc);
-        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, depth + 1);
+        let anc_win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { win };
+        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1);
         let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
         let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
         dx += ax - nodes[anc].target[0];
@@ -132,7 +136,7 @@ fn virtual_sticky_section<'a>(
     let key = nodes[node].key.as_deref()?;
     let v = virtuals.get(nodes[parent].path.as_str())?;
     let row_idx = v.index_of(key)?;
-    Some((v, v.prefix(row_idx), v.section_end(row_idx)?))
+    Some((v, v.item_offset(row_idx), v.section_end(row_idx)?))
 }
 
 fn ancestors_through(nodes: &[Node], start: usize, stop: usize) -> impl Iterator<Item = usize> + '_ {
@@ -288,7 +292,7 @@ impl RuntimeCore {
         widths[slot] = width;
         origins[slot] = origin;
         let inh = &self.paint.inh_scratch[i];
-        let active_clip = if paint { inh.paint_clip } else { inh.clip };
+        let active_clip = if paint { self.paint.inh_paint_clip_of(inh) } else { self.paint.inh_clip_of(inh) };
         let r = self.paint.drawn[i].map(|v| v * self.env.scale);
         let r = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         if let Some(clip) = n.vis.clip && self.clip_fade_active(i) {

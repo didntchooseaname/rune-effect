@@ -46,6 +46,13 @@ impl Layers {
                     }
                     edges = [edges[0] - rx, edges[1] - ry, edges[2] + rx, edges[3] + ry];
                 }
+                if layer.drop_shadow.is_some() {
+                    let [dl, dt, dr, db] = layer.drop_shadow_reach;
+                    if !dl.is_finite() || !dt.is_finite() || !dr.is_finite() || !db.is_finite() {
+                        return None;
+                    }
+                    edges = [edges[0] - dl, edges[1] - dt, edges[2] + dr, edges[3] + db];
+                }
                 if let Some(lt) = layer.turn {
                     if !lt.is_finite() {
                         return None;
@@ -107,6 +114,11 @@ impl Layers {
                     l.mask.and_then(|m| self.pending_masks.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
                     l.motion_blur.and_then(|m| self.pending_motion_blurs.get(m)).map_or(0, |d| d.state_hash as u32),
                     l.motion_blur.and_then(|m| self.pending_motion_blurs.get(m)).map_or(0, |d| (d.state_hash >> 32) as u32),
+                    l.drop_shadow.and_then(|d| self.pending_drop_shadows.get(d)).map_or(0, |d| d.state_hash as u32),
+                    l.drop_shadow.and_then(|d| self.pending_drop_shadows.get(d)).map_or(0, |d| (d.state_hash >> 32) as u32),
+                    u32::from(l.fade_stops.is_some()),
+                    l.fade_stops.map_or(0, |s| f32_bits(s[0])),
+                    l.fade_stops.map_or(0, |s| f32_bits(s[1])),
                 ];
                 mix_words(&mut h1, &mut h2, &words);
                 depth += 1;
@@ -155,7 +167,7 @@ impl Layers {
                 Some(Disposition::ScrollFadeBlur { .. }) => { self.hazards.has_shader = true; continue; }
                 Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => continue,
             };
-            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() {
+            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some() {
                 self.hazards.has_shader = true;
                 continue;
             }

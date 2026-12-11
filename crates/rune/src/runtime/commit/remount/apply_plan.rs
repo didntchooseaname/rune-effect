@@ -152,8 +152,13 @@ impl Measurement<'_> {
                                 }
                                 if plan.pinned_header == Some(row_i) {
                                     crate::el::virtual_rows::prepare_sticky_row(&mut row, Some((plan.pinned_top, v.pad_left, v.pad_right)));
-                                } else if v.is_sticky_header(row_i) {
-                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                } else {
+                                    if v.is_grid_full_row(row_i) {
+                                        crate::el::virtual_rows::prepare_grid_full_row(&mut row, v.grid_full_row_width());
+                                    }
+                                    if v.is_sticky_header(row_i) {
+                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                    }
                                 }
                                 plan.built_rows.push((pos, row_i, row));
                             }
@@ -250,12 +255,10 @@ impl Measurement<'_> {
         let start_text_epoch = text.text_epoch();
         let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
             &plans,
-            &skipped.lists,
-            &skipped.items,
             &skipped.indices,
             &on_spine,
             start_text_epoch,
-            boundary_env,
+            &boundary_env,
         ) {
             Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
             Err(blocker) => (None, blocker),
@@ -329,7 +332,7 @@ impl Measurement<'_> {
                 &mut nodes,
                 &reused,
                 eb,
-                boundary_env,
+                &boundary_env,
             ) {
                 Ok(b_idx) => {
                     solved_boundary_idx = Some(b_idx);
@@ -405,6 +408,7 @@ impl Measurement<'_> {
             memo_reused: reused,
             selection: Vec::new(),
             above_fit_styles,
+            root_authored_height: None,
             retained_rebuilt: 0,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),

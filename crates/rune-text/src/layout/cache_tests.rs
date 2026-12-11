@@ -107,14 +107,14 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(350);
-    // 56 entries * (361 * 40 + 1280) = 880,320 B (~860 KiB): exceeds 768 KiB while fitting
-    // comfortably inside the 1 MiB STALE_BYTES budget so dense inactive tabs return warm.
-    let entries: Vec<String> = (0..56).map(|i| format!("entry {i:04} {pad}")).collect();
+    // 22 entries * (361 * 40 + 1280) = 345,840 B (~338 KiB): exceeds 256 KiB while fitting
+    // comfortably inside the 384 KiB STALE_BYTES budget so inactive tabs return warm.
+    let entries: Vec<String> = (0..22).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
     }
     let cost_before: usize = text.layouts.values().map(|e| e.cost as usize).sum();
-    assert!(cost_before > (3 << 18), "test corpus should exceed 768 KiB: {cost_before}");
+    assert!(cost_before > (1 << 18), "test corpus should exceed 256 KiB: {cost_before}");
     assert!(cost_before < super::STALE_BYTES, "test corpus should fit inside STALE_BYTES: {cost_before}");
     text.end_commit();
 
@@ -123,7 +123,7 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
         text.layout_rich("active tab header", &[], style, 1.0, None);
         text.end_commit();
     }
-    assert_eq!(text.cached_layout_count(), 57, "all 56 inactive-tab layouts stay cached past 2 commits");
+    assert_eq!(text.cached_layout_count(), 23, "all 22 inactive-tab layouts stay cached past 2 commits");
 
     // Switching back to the inactive tab must hit every layout without reshaping.
     let shaped_before = text.shaped;
@@ -292,11 +292,11 @@ fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_com
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    assert_eq!(STALE_BYTES, 1 << 20);
-    assert_eq!(STALE_PARAGRAPH_BYTES, 256 << 10);
-    assert_eq!(STALE_ELISION_BYTES, 256 << 10);
-    assert_eq!(STALE_RUN_BYTES, 256 << 10);
-    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 1792 << 10);
+    assert_eq!(STALE_BYTES, 384 << 10);
+    assert_eq!(STALE_PARAGRAPH_BYTES, 96 << 10);
+    assert_eq!(STALE_ELISION_BYTES, 96 << 10);
+    assert_eq!(STALE_RUN_BYTES, 96 << 10);
+    assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 672 << 10);
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -312,7 +312,7 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     let g = text.generation;
 
     // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry):
-    // 70 layouts (~1.42 MiB > 1 MiB) and 30 entries each (~623 KiB > 256 KiB) in secondary caches.
+    // 70 layouts (~1.42 MiB > 384 KiB) and 30 entries each (~623 KiB > 96 KiB) in secondary caches.
     for i in 0..70u64 {
         text.layouts.insert(i + 1, Entry::new(base.clone(), g, 500, 0));
     }
@@ -333,25 +333,25 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     assert!(
         text.layouts.total_bytes() <= STALE_BYTES as u64
             && text.layouts.total_bytes() > (STALE_BYTES * 9 / 10) as u64,
-        "layouts outside 1 MiB stale budget: {}",
+        "layouts outside 384 KiB stale budget: {}",
         text.layouts.total_bytes(),
     );
     assert!(
         text.paragraphs.total_bytes() <= STALE_PARAGRAPH_BYTES as u64
             && text.paragraphs.total_bytes() > (STALE_PARAGRAPH_BYTES * 8 / 10) as u64,
-        "paragraphs outside 256 KiB stale budget: {}",
+        "paragraphs outside 96 KiB stale budget: {}",
         text.paragraphs.total_bytes(),
     );
     assert!(
         text.elisions.total_bytes() <= STALE_ELISION_BYTES as u64
             && text.elisions.total_bytes() > (STALE_ELISION_BYTES * 8 / 10) as u64,
-        "elisions outside 256 KiB stale budget: {}",
+        "elisions outside 96 KiB stale budget: {}",
         text.elisions.total_bytes(),
     );
     assert!(
         text.runs.total_bytes() <= STALE_RUN_BYTES as u64
             && text.runs.total_bytes() > (STALE_RUN_BYTES * 8 / 10) as u64,
-        "runs outside 256 KiB stale budget: {}",
+        "runs outside 96 KiB stale budget: {}",
         text.runs.total_bytes(),
     );
 }
@@ -529,7 +529,8 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
     text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
     let style = TextStyle::new(16.0, 400.0);
     let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
-    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref drops on rest.
+    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref stays warm
+    // across rest (<= 64 faces) and drops cleanly on release_hidden().
     let font_blob = layout
         .lines()
         .flat_map(|line| line.items())
@@ -546,30 +547,38 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
 
     let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
     let initial_files = text.windows.direct_write_loader_file_count();
-    assert!(initial_faces > 0 && initial_sources > 0 && initial_files > 0);
+    assert!(initial_faces > 0 && initial_faces <= 64 && initial_sources > 0 && initial_files > 0);
     assert!(
         font_blob.strong_count() > baseline_refs,
         "DirectWrite loader holds an Owner reference to the font blob while active",
     );
 
-    // Soft trim_unused() keeps active COM handles and loader warm during sustained drawing.
+    // Active trim_unused() and idle rest() both preserve <= 64 warm COM faces and the loader.
     text.trim_unused();
     assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
     assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
 
-    // Across 3 rest -> redraw cycles, retiring the loader drops GetFileCount() to 0 and releases
-    // DirectWrite's Owner blob references without leaking across cycles.
     for cycle in 0..3 {
         text.rest();
+        assert_eq!(
+            text.windows.direct_write_cached_counts(),
+            (initial_faces, initial_sources),
+            "cycle {cycle}: rest preserves warm <= 64 DirectWrite faces/sources",
+        );
+        assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+        assert!(font_blob.strong_count() > baseline_refs);
+
+        // release_hidden() unconditionally retires the loader and releases Owner blob references.
+        text.release_hidden();
         assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
         assert_eq!(text.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
         assert_eq!(
             font_blob.strong_count(),
             baseline_refs,
-            "cycle {cycle}: DirectWrite Owner blob reference must drop on rest",
+            "cycle {cycle}: DirectWrite Owner blob reference must drop on release_hidden",
         );
 
-        text.release_masks();
+        text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
         quads.clear();
         text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
         assert!(!quads.is_empty());
@@ -577,12 +586,13 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
         assert_eq!(
             text.windows.direct_write_loader_file_count(),
             initial_files,
-            "cycle {cycle}: GetFileCount() must not grow across rest -> redraw cycles",
+            "cycle {cycle}: GetFileCount() must not grow across release_hidden -> redraw cycles",
         );
         assert!(font_blob.strong_count() > baseline_refs);
     }
 
-    text.rest();
+    text.release_hidden();
+    assert_eq!(text.windows.direct_write_cached_counts(), (0, 0));
     assert_eq!(text.windows.direct_write_loader_file_count(), 0);
     assert_eq!(font_blob.strong_count(), baseline_refs);
 }
@@ -699,6 +709,8 @@ fn end_commit_resets_layout_cx_with_hysteresis_and_ignores_short_paragraphs_and_
     let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
     text.end_commit();
     for _ in 0..4 {
+        // Keep the ~740 KiB cached entry live (> 384 KiB stale cap) via cache hit without shaping.
+        let _ = text.layout_rich(&huge, &[], style, 1.0, Some(600.0));
         text.end_commit();
     }
     assert_eq!(super::take_layout_cx_resets(), 1, "initial oversized shape resets once after 4 quiet commits");

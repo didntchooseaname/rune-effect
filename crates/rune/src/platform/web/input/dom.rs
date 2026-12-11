@@ -13,22 +13,30 @@ impl Running {
     fn apply_viewport(&mut self, event: &serde_json::Value, window: &Arc<Window>) -> bool {
         let insets = std::array::from_fn(|i| event["insets"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let h = event["h"].as_f64().unwrap_or(0.0).max(0.0) as f32;
-        let visual = web_math::platform_events::parse_visual_viewport(&event["visual"]);
-        let visual_moved = self.input.visual_viewport != visual;
-        self.input.visual_viewport = visual;
+        let parsed = web_math::viewport_keyboard::parse_web_visual_viewport(&event["visual"]);
+        let visual_moved = self.input.visual_viewport != parsed;
+        self.input.visual_viewport = parsed;
         let (phys, scale) = (window.inner_size(), (window.scale_factor() as f32).max(1e-3));
         let text_focused = self.app.rt().web_has_text_proxy_focus();
         let applied = web_math::viewport_keyboard::apply_web_viewport(self.app.rt_mut(), &mut self.input.viewport_kb, web_math::viewport_keyboard::WebViewportSample {
             layout_w: phys.width as f32 / scale, layout_h: phys.height as f32 / scale, large_h: h,
-            visual, embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
+            visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
         if !insets_moved && !moved {
             if !visual_moved && !applied.needs_frame { return false; }
             if text_focused && visual_moved && applied.has_visual_band { self.app.rt_mut().request_caret_follow(); }
             if applied.needs_frame || text_focused { return true; }
-            self.input.visual_viewport_sent = visual;
-            let [top, bottom, layout_h] = visual.unwrap_or([0.0; 3]); sync_visual_viewport(&self.input.handle, top, bottom, layout_h);
+            let bridge_band = parsed.filter(|v| !v.zoomed).map(|v| v.band);
+            let app_handles_keyboard = self.app.rt().keyboard_inset_read();
+            if bridge_band != self.input.visual_viewport_sent
+                || self.input.app_handles_keyboard_sent != app_handles_keyboard
+            {
+                self.input.visual_viewport_sent = bridge_band;
+                self.input.app_handles_keyboard_sent = app_handles_keyboard;
+                let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
+                sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
+            }
             return false;
         }
         if moved { self.resize_surface(window, phys, scale); }
@@ -69,7 +77,31 @@ impl Running {
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
         self.disarm_gpu_pose(); self.clear_retained_present_pending();
+        let caches_before = self.app.rt().text.atlas.resident_caches.len();
+        let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
         self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
+        if let Some(cpu) = self.draw.cpu_mut()
+            && cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches)
+        {
+            self.app.rt_mut().invalidate();
+        }
+        if let Some(side) = self.draw.gpu_mut() {
+            side.damage.reset();
+            let rt = self.app.rt_mut();
+            side.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+            let _ = side.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+            side.renderer.trim_uploads();
+            let atlas = &mut rt.text.atlas;
+            let resident = &atlas.resident_caches;
+            atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+            let evicted = atlas.resident_caches.len() != caches_before
+                || atlas.resident_cache_tiles.len() != tiles_before;
+            if evicted {
+                rt.invalidate();
+            }
+        }
+        self.in_canvas.give_back_cpu();
+        self.in_canvas.give_back_gpu();
     }
 
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws
@@ -164,7 +196,10 @@ impl Running {
                     InitAction::NoOp => return false,
                 }
             }
-            Some("viewport") => if !self.apply_viewport(event, window) { return false; },
+            // Coalesce viewport and visualViewport resize/scroll updates onto the next rAF
+            // instead of running a synchronous frame inside the DOM event (avoids 2x work
+            // per vsync during iOS virtual keyboard animations).
+            Some("viewport") => return self.apply_viewport(event, window),
             Some("dpr") => {
                 let size = window.inner_size();
                 let scale = event["scale"].as_f64().unwrap_or_else(|| window.scale_factor()).max(0.5) as f32;

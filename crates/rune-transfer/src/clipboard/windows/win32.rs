@@ -14,9 +14,11 @@ use windows_sys::Win32::System::Memory::{
 };
 
 use super::{
-    CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WinFormatKind, decode_utf16_nul,
-    dib_allows_fallback, encode_utf16_nul, mime_to_win_format, pack_dibv5, pack_hdrop,
-    unpack_dib, unpack_hdrop, win_format_name_to_mime,
+    CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, WIN_FORMAT_HTML, WIN_FORMAT_PNG, WIN_FORMAT_RTF,
+    WIN_FORMAT_URL_A, WIN_FORMAT_URL_W, WinFormatKind, decode_url_a, decode_url_w,
+    decode_utf16_nul, dib_allows_fallback, encode_cf_html, encode_url_a, encode_url_w,
+    encode_utf16_nul, mime_to_win_format, pack_dibv5, pack_hdrop, unpack_dib, unpack_hdrop,
+    win_format_name_to_mime,
 };
 use crate::clipboard::{ClipboardImage, MAX_IMAGE_BYTES};
 use crate::clipboard::html;
@@ -173,6 +175,10 @@ pub(in crate::clipboard) fn write_offer(
     let mut prepared: Vec<(u32, Vec<u8>)> =
         Vec::with_capacity(formats.len() + usize::from(exclude_from_monitoring) * 2);
     let mut has_text = false;
+    let mut has_html = false;
+    let mut has_rtf = false;
+    let mut has_url = false;
+    let mut fallback_url: Option<String> = None;
 
     for mime in formats {
         let Some(bytes) = offer.resolve(mime) else { continue };
@@ -184,23 +190,25 @@ pub(in crate::clipboard) fn write_offer(
                 }
             }
             WinFormatKind::HtmlFormat => {
-                if let Ok(html_str) = std::str::from_utf8(&bytes) {
-                    let fmt = register_format("HTML Format");
+                if !has_html && let Some(cf) = encode_cf_html(&bytes) {
+                    let fmt = register_format(WIN_FORMAT_HTML);
                     if fmt != 0 {
-                        let mut cf = html::pack_cf_html(html_str).into_bytes();
-                        cf.push(0);
                         prepared.push((fmt, cf));
+                        has_html = true;
                     }
                 }
             }
             WinFormatKind::Rtf => {
-                let fmt = register_format("Rich Text Format");
-                if fmt != 0 && !bytes.is_empty() {
-                    prepared.push((fmt, bytes));
+                if !has_rtf && !bytes.is_empty() {
+                    let fmt = register_format(WIN_FORMAT_RTF);
+                    if fmt != 0 {
+                        prepared.push((fmt, bytes));
+                        has_rtf = true;
+                    }
                 }
             }
             WinFormatKind::Png => {
-                let png_fmt = register_format("PNG");
+                let png_fmt = register_format(WIN_FORMAT_PNG);
                 if png_fmt != 0 && !bytes.is_empty() {
                     prepared.push((png_fmt, bytes.clone()));
                 }
@@ -214,6 +222,26 @@ pub(in crate::clipboard) fn write_offer(
                 let paths = parse_uri_list_paths(&bytes);
                 if let Some(hdrop) = pack_hdrop(&paths) {
                     prepared.push((CF_HDROP, hdrop));
+                } else if !has_url
+                    && let Some(url) = crate::clipboard::uri_list::parse_first_url(&bytes)
+                {
+                    if let Some(wide_url) = encode_url_w(&url) {
+                        let fmt_w = register_format(WIN_FORMAT_URL_W);
+                        if fmt_w != 0 {
+                            prepared.push((fmt_w, wide_url));
+                            has_url = true;
+                        }
+                    }
+                    if let Some(ansi_url) = encode_url_a(&url) {
+                        let fmt_a = register_format(WIN_FORMAT_URL_A);
+                        if fmt_a != 0 {
+                            prepared.push((fmt_a, ansi_url));
+                            has_url = true;
+                        }
+                    }
+                    if has_url {
+                        fallback_url = Some(url);
+                    }
                 }
                 let uri_fmt = register_format(MIME_URI_LIST);
                 if uri_fmt != 0 && !bytes.is_empty() {
@@ -227,6 +255,10 @@ pub(in crate::clipboard) fn write_offer(
                 }
             }
         }
+    }
+
+    if !has_text && let Some(url) = &fallback_url {
+        prepared.push((CF_UNICODETEXT, encode_utf16_nul(url)));
     }
 
     if prepared.is_empty() {
@@ -306,17 +338,28 @@ pub(in crate::clipboard) fn read_format(mime: &str) -> Option<Vec<u8>> {
             .and_then(|b| decode_utf16_nul(&b))
             .map(String::into_bytes)
             .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
-        WinFormatKind::HtmlFormat => read_format_bytes(register_format("HTML Format"), html::MAX_RICH_BYTES * 2)
+        WinFormatKind::HtmlFormat => read_format_bytes(register_format(WIN_FORMAT_HTML), html::MAX_RICH_BYTES * 2)
             .and_then(|b| html::unpack_cf_html(&b))
             .map(String::into_bytes)
             .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
-        WinFormatKind::Rtf => read_format_bytes(register_format("Rich Text Format"), MAX_FORMAT_BYTES)
+        WinFormatKind::Rtf => read_format_bytes(register_format(WIN_FORMAT_RTF), MAX_FORMAT_BYTES)
             .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
-        WinFormatKind::Png => read_format_bytes(register_format("PNG"), MAX_FORMAT_BYTES)
+        WinFormatKind::Png => read_format_bytes(register_format(WIN_FORMAT_PNG), MAX_FORMAT_BYTES)
             .or_else(|| read_format_bytes(register_format(mime), MAX_FORMAT_BYTES)),
-        WinFormatKind::HDrop => read_format_bytes(register_format(MIME_URI_LIST), MAX_FORMAT_BYTES).or_else(|| {
-            read_format_bytes(CF_HDROP, MAX_FORMAT_BYTES).map(|b| uri_list_from_paths(&unpack_hdrop(&b)))
-        }),
+        WinFormatKind::HDrop => read_format_bytes(register_format(MIME_URI_LIST), MAX_FORMAT_BYTES)
+            .or_else(|| {
+                read_format_bytes(CF_HDROP, MAX_FORMAT_BYTES)
+                    .map(|b| uri_list_from_paths(&unpack_hdrop(&b)))
+            })
+            .or_else(|| {
+                read_format_bytes(register_format(WIN_FORMAT_URL_W), MAX_FORMAT_BYTES)
+                    .and_then(|b| decode_url_w(&b))
+                    .or_else(|| {
+                        read_format_bytes(register_format(WIN_FORMAT_URL_A), MAX_FORMAT_BYTES)
+                            .and_then(|b| decode_url_a(&b))
+                    })
+                    .and_then(|url| crate::clipboard::uri_list::encode_url(&url))
+            }),
         WinFormatKind::Registered(name) => read_format_bytes(register_format(name), MAX_FORMAT_BYTES),
     }
 }
@@ -332,7 +375,7 @@ pub(in crate::clipboard) fn write_image(
 ) -> Result<(), String> {
     let dib = pack_dibv5(width, height, rgba)
         .ok_or_else(|| "clipboard image exceeds DIB size limits".to_string())?;
-    let png_fmt = register_format("PNG");
+    let png_fmt = register_format(WIN_FORMAT_PNG);
     let mut handles = Handles::new();
     handles.push(png_fmt, png)?;
     handles.push(CF_DIBV5, &dib)?;
@@ -365,7 +408,7 @@ const MAX_DIB_BYTES: usize = 8 * MAX_IMAGE_BYTES + 4 * 1024 * 1024;
 /// clipboard lock before decoding pixels or encoding PNG. Works around `arboard` 3.7 + `image`
 /// 0.25.10 skipping 12 extra mask bytes on packed V4/V5 `BI_BITFIELDS` headers.
 pub(in crate::clipboard) fn read_image() -> ImageRead {
-    let png_fmt = register_format("PNG");
+    let png_fmt = register_format(WIN_FORMAT_PNG);
     // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
     let (has_png, has_dib) = unsafe {
         (
@@ -401,7 +444,7 @@ pub(in crate::clipboard) fn read_image() -> ImageRead {
 /// `<!--StartFragment-->` markers from other apps work instead of failing `clipboard-win`'s
 /// unsigned offset parser.
 pub(in crate::clipboard) fn read_html() -> Option<String> {
-    let format = register_format("HTML Format");
+    let format = register_format(WIN_FORMAT_HTML);
     // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
     if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
         return None;
@@ -424,4 +467,35 @@ pub(in crate::clipboard) fn read_html() -> Option<String> {
         }
         out
     }
+}
+
+/// Reads a non-file URL from Windows `UniformResourceLocatorW` (UTF-16LE), falling back to
+/// `UniformResourceLocator` (ANSI/ASCII) when present.
+pub(in crate::clipboard) fn read_url() -> Option<String> {
+    let fmt_w = register_format(WIN_FORMAT_URL_W);
+    let fmt_a = register_format(WIN_FORMAT_URL_A);
+    // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.
+    let (has_w, has_a) = unsafe {
+        (
+            fmt_w != 0 && IsClipboardFormatAvailable(fmt_w) != 0,
+            fmt_a != 0 && IsClipboardFormatAvailable(fmt_a) != 0,
+        )
+    };
+    if !has_w && !has_a {
+        return None;
+    }
+    let _clipboard = OpenClipboard::acquire()?;
+    if has_w
+        && let Some(raw) = read_format_bytes(fmt_w, MAX_FORMAT_BYTES)
+        && let Some(url) = decode_url_w(&raw)
+    {
+        return Some(url);
+    }
+    if has_a
+        && let Some(raw) = read_format_bytes(fmt_a, MAX_FORMAT_BYTES)
+        && let Some(url) = decode_url_a(&raw)
+    {
+        return Some(url);
+    }
+    None
 }

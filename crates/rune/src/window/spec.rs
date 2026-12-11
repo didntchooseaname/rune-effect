@@ -36,10 +36,7 @@ pub(crate) use limits::{SizeLimitOp, plan_size_limit_ops};
 #[cfg(test)]
 pub(crate) use options::needs_no_redirection_bitmap;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use options::apply_unix_app_id;
-#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
-#[cfg_attr(target_os = "macos", allow(unused_imports))]
-pub(crate) use options::effective_app_id;
+pub(crate) use options::{apply_unix_app_id, effective_app_id};
 pub(crate) use options::{normalize_app_id, normalize_represented_file, sanitize_aspect_ratio};
 #[cfg(target_os = "macos")]
 pub(crate) use options::{
@@ -181,7 +178,7 @@ impl<S: 'static> WindowSpec<S> {
         maximized(maximized: bool);
         /// Open this window full screen, like `App::full_screen`.
         full_screen(full_screen: bool);
-        /// Exclude this window from screen captures on Windows and macOS, like `App::exclude_from_capture`.
+        /// Exclude this window from screen captures on Windows, macOS, and Android, like `App::exclude_from_capture`.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};
@@ -323,6 +320,8 @@ impl<S: 'static> WindowSpec<S> {
         on_frame_landed(f: impl Fn(&mut S, crate::FrameLanded, &mut crate::Tx) + 'static);
         /// Runs when this window rests, like `App::on_rest`.
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Runs when the operating system reports memory pressure, like [`App::on_memory_warning`].
+        on_memory_warning(f: fn(&mut S, &mut crate::Tx) -> bool);
         /// Runs periodically while this window draws continuously without resting, like
         /// [`App::on_active_trim`].
         on_active_trim(f: fn(&mut S, &mut crate::Tx) -> bool);
@@ -572,6 +571,9 @@ impl<S: 'static> WindowSpec<S> {
         /// Blending transfer space when [`Self::wide_color`] is enabled, like
         /// [`App::wide_color_blend`]. Defaults to [`WideColorBlend::Linear`](crate::WideColorBlend::Linear).
         wide_color_blend(blend: crate::WideColorBlend);
+        /// Drawable storage format when [`Self::wide_color`] is enabled, like
+        /// [`App::wide_color_depth`]. Defaults to [`WideColorDepth::Float16`](crate::WideColorDepth::Float16).
+        wide_color_depth(depth: crate::WideColorDepth);
         /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
         /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.
         ///

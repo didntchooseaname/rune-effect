@@ -20,12 +20,14 @@ use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
 use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
-    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, backoff_to_refresh, install_cpu_win,
-    log_needs_gpu, mark_first_paint, paint_cpu_frames, run_cpu_frame, sync_cpu_win_after_create,
+    CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, PreparedFrame, backoff_to_refresh,
+    initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint, paint_cpu_frames,
+    run_cpu_frame, sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
-use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim};
+use crate::window::state::Life;
+use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim, native};
 use crate::window::warm_frame::warm_instances;
 
 /// The CPU renderer's side of a window: where its frames go and the painter that knows what
@@ -168,6 +170,11 @@ impl Host {
         }
         self.app.rt_mut().set_transparent(actual_transparent);
         let scale = window.scale_factor() as f32;
+        let render_tier = initial_cpu_render_tier(
+            self.effective_cpu_first(),
+            matches!(job, GpuJob::Failed),
+            true,
+        );
         let native = Native {
             mode: SurfaceMode::Cpu { cpu, job },
             wayland_present: (self.wayland && self.frame_presented.wanted())
@@ -177,11 +184,15 @@ impl Host {
             wayland_transient,
             float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
             own_frame,
+            // AT-SPI's adapter waits for the first frame, where the loop makes it
+            // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
+            a11y_start: native::A11yStart::AfterFirstFrame,
             ..Default::default()
         };
         let init = CpuWinInit {
             size, scale, usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             has_alpha, visible: true, settle_reveal: self.shown && !built, launcher: false,
+            render_tier,
         };
         install_cpu_win(self, window, a11y, native, init);
         self.apply_window_color_scheme();
@@ -202,26 +213,26 @@ impl Host {
     /// A frame drawn by the CPU renderer: the runtime steps, the painter repaints the tiles that
     /// changed, and only those rectangles go to the display.
     pub(in crate::window) fn draw_cpu(&mut self, resizing: bool) {
-        run_cpu_frame(self, resizing, LinuxCpuFrame { sent: false });
+        run_cpu_frame(self, resizing, LinuxCpuFrame);
     }
 }
 
-struct LinuxCpuFrame {
-    /// This frame sent pixels to the display.
-    sent: bool,
-}
+struct LinuxCpuFrame;
 
 impl CpuFrameBackend for LinuxCpuFrame {
     const LATCH_POST_FRAME: bool = false;
 
     fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
         let Some(l) = host.win.as_mut() else { return Gate::Skip };
+        let minimized = l.minimized();
         let Some(cpu) = l.native.mode.cpu() else { return Gate::Skip };
         // The display threw away what the window showed and asks for it again: the window is in
-        // sight, so this frame is drawn and sent whole.
-        let owed = cpu.frames.exposed(false);
-        let covered = !owed && (!host.life.uncovered() || l.minimized());
-        if covered { return state.skip_covered(host); }
+        // sight, so this frame is drawn and sent whole. Never let a pending X11 Expose override
+        // hiding or minimization (which would draw off-screen and emit `RestEvent::Drew`).
+        let owed = host.life.shown() && !minimized && cpu.frames.exposed(false);
+        if linux_cpu_frame_covered(host.life, minimized, owed) {
+            return state.skip_covered(host);
+        }
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
@@ -232,7 +243,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
         host.sync_wayland_drop();
     }
 
-    fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<Option<Vec<[u32; 4]>>> {
+    fn prepare_render(&mut self, host: &mut Host, state: &mut CpuFrameState) -> RenderPrep<PreparedFrame> {
         let has_comp = host.app.has_compositor();
         let mode = host.effective_cpu_first();
         let policy = crate::gpu::pick::env_policy();
@@ -267,7 +278,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
             |why| mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).paint == NeedsGpuPaint::PaintDegraded,
             |bytes, stride, rects| clear_corners(bytes, stride, size, radius, rects),
         ) {
-            Ok((rects, kept, degraded)) => {
+            Ok((mut plan, kept, degraded)) => {
                 if let Some((why, cause_idx)) = degraded {
                     crate::marks::mark("cpu_first.degraded_paint");
                     mark_first_paint();
@@ -291,7 +302,8 @@ impl CpuFrameBackend for LinuxCpuFrame {
                     }
                 }
                 if !kept { state.owed = true; }
-                RenderPrep::Ready(Some(rects))
+                if radius > 0. { plan.clear_scroll_blit(); }
+                RenderPrep::Ready(Some(plan))
             }
             Err(None) => {
                 // The compositor holds every buffer, or there's no memory for one: tried again soon.
@@ -323,22 +335,27 @@ impl CpuFrameBackend for LinuxCpuFrame {
         }
     }
 
-    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut Option<Vec<[u32; 4]>>) -> bool {
-        let Some(rects) = prepared.as_deref() else { return false };
+    fn render(&mut self, host: &mut Host, state: &mut CpuFrameState, prepared: &mut PreparedFrame) -> bool {
+        let Some(plan) = prepared.as_ref() else { return false };
         let Some(l) = host.win.as_mut() else { return false };
+        let size = (l.config.width, l.config.height);
+        let visible = host.life.shown() && !l.minimized();
         let Some(cpu) = l.native.mode.cpu() else { return false };
         // A frame that changed nothing looks again, having waited for the display, whether it
         // wants the window's pixels: the request that asked for this frame may be why. Also poll
         // non-blockingly when rects are present so an `Expose` drained during X11 SHM completion
-        // wait still repaints the whole window.
-        let owed = state.owed || cpu.frames.exposed(rects.is_empty());
-        let put = if owed { Put::All } else { Put::Rects(rects) };
+        // wait still repaints the whole window (only when visible, so hidden/minimized windows
+        // never repaint off-screen from a stale expose).
+        let owed = state.owed || (visible && cpu.frames.exposed(plan.is_empty()));
+        let upload = plan.upload_plan(size, cpu.frames.stride());
+        let put = Put::from_plan(upload, owed);
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
-        if owed || !rects.is_empty() { l.window.pre_present_notify(); }
-        self.sent = cpu.frames.present(put);
+        if owed || !plan.is_empty() { l.window.pre_present_notify(); }
+        let sent = cpu.frames.present(put);
+        state.presented = sent && visible;
         #[cfg(x11)]
-        if !host.wayland && self.sent {
+        if !host.wayland && sent {
             crate::platform::x11::resize_sync::ack_after_present(&l.window);
         }
         false
@@ -359,12 +376,12 @@ impl CpuFrameBackend for LinuxCpuFrame {
         (info.animating || FrameMove::moving(&host.frame_move), true)
     }
 
-    fn after_settle(&mut self, host: &mut Host, _state: &CpuFrameState, _now: Instant) {
+    fn after_settle(&mut self, host: &mut Host, state: &CpuFrameState, _now: Instant) {
         let Some(l) = host.win.as_mut() else { return };
         // Motion's next frame: a Wayland compositor says when (its frame callback holds winit's
         // redraw until then) once we ask for the redraw, if this frame sent it anything; otherwise
         // the display's refresh interval from now, as nothing else paces a CPU frame.
-        let paced = self.sent && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
+        let paced = state.presented && l.native.mode.cpu().is_some_and(|cpu| cpu.frames.paced());
         match next_cpu_frame(host.idle, paced) {
             NextCpuFrame::Idle => {}
             NextCpuFrame::RequestRedraw => l.request_redraw(),
@@ -410,6 +427,13 @@ pub(super) enum NextCpuFrame {
     RequestRedraw,
     /// Unpaced path (X11, or Wayland frame that presented nothing): pace by display refresh.
     Backoff,
+}
+
+/// Whether a Linux CPU frame must skip as covered. A pending X11 `Expose` (`owed`) only
+/// overrides occlusion on a shown, non-minimized window; hidden or minimized windows always skip
+/// so stale exposes cannot present off-screen or emit `RestEvent::Drew`.
+pub(super) fn linux_cpu_frame_covered(life: Life, minimized: bool, owed: bool) -> bool {
+    !life.shown() || minimized || (!owed && !life.uncovered())
 }
 
 pub(super) fn next_cpu_frame(idle: bool, paced: bool) -> NextCpuFrame {

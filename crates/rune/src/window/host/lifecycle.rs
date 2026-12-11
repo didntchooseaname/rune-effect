@@ -763,7 +763,7 @@ impl Host {
             let pools = self.retire.trim_unused(gpu, renderer, self.app.rt_mut(), self.native_handle.residency_detail());
             self.native_handle.sync_runtime_residency(self.app.rt(), pools);
         } else {
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut()) {
                 p.trim_unused(&mut self.app.rt_mut().text.atlas.resident_caches);
             }
@@ -771,21 +771,26 @@ impl Host {
         crate::window::rest::maybe_trim_heap();
     }
 
-    fn give_back(&mut self, all: bool) {
+    fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
+
+    pub(in crate::window) fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
             w.presented = None;
         }
         let launcher = self.launcher();
-        if super::app::give_back_app(&mut *self.app, all, launcher) {
-            self.request_active_redraw();
-        }
+        let stale = if memory_warning {
+            super::app::memory_warning_app(&mut *self.app, all, launcher)
+        } else {
+            super::app::give_back_app(&mut *self.app, all, launcher)
+        };
+        if stale { self.request_active_redraw(); }
         if let Some((gpu, renderer)) = &mut self.gpu {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
             let pools = self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now(), self.native_handle.residency_detail());
             self.native_handle.sync_runtime_residency(self.app.rt(), pools);
         } else {
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             if let Some(p) = self.win.as_mut().and_then(|w| w.native.mode.cpu_painter_mut())
                 && p.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches) { self.app.rt_mut().invalidate(); }
         }
