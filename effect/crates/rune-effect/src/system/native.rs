@@ -92,11 +92,13 @@ pub trait Native {
     }
 }
 
+/// What a tray item was made with: whether a primary click opens its menu, and whether it takes
+/// file drops. A change makes the item again.
+type Made = (bool, bool);
+
 #[derive(Default)]
 pub struct RuneNative {
-    /// Each tray item, and what it was made with: whether a primary click opens its menu, and
-    /// whether it takes file drops.
-    trays: RefCell<HashMap<String, (Tray, (bool, bool))>>,
+    trays: RefCell<HashMap<String, (Tray, Made)>>,
     shortcuts: super::shortcuts::Shared,
     settings: RefCell<HashMap<String, rune::DesktopSettingWatch>>,
 }
