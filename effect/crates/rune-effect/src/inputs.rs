@@ -21,6 +21,9 @@ pub(crate) fn element<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &E
             e = e.revealed(true);
         }
     }
+    if let Some(v) = n.prop(Prop::TextDecoration) {
+        e = e.text_decorations(crate::rich::decorations(v, &edit.text, 0, env));
+    }
     if n.tag() == Some(Tag::Textarea) {
         match n.prop(Prop::ReturnInsertsNewline).and_then(Data::as_bool) {
             // Rune's own keys: Return breaks the line and primary+Return submits, or (false)

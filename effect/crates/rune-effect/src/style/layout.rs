@@ -1,4 +1,4 @@
-use rune::{Align, El, GridTrack, ScrollFade, ScrollSpec};
+use rune::{Align, El, ScrollFade, ScrollSpec};
 
 use rune_effect_js::Data;
 use super::values::{field, field_num, nums};
@@ -39,13 +39,9 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::List(l) if l.len() == 2 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
             _ => bad(prop, v, "[x, y]"),
         },
-        Prop::Align => one_of(prop, v, &["start", "center", "end", "stretch"]),
+        Prop::Align => one_of(prop, v, &["start", "center", "end", "stretch", "baseline"]),
         Prop::Justify => one_of(prop, v, &["start", "center", "end", "between", "around", "evenly"]),
-        Prop::AlignSelf => one_of(prop, v, &["auto", "start", "center", "end", "stretch"]),
-        Prop::GridCols => match v {
-            Data::List(l) if !l.is_empty() && l.len() <= 64 && l.iter().all(|t| track(t).is_some()) => Ok(()),
-            _ => bad(prop, v, "a list of tracks: points, \"<n>fr\" or { min, share }"),
-        },
+        Prop::AlignSelf => one_of(prop, v, &["auto", "start", "center", "end", "stretch", "baseline"]),
         Prop::GridPlace => match nums::<4>(v).or_else(|| nums::<2>(v).map(|[c, r]| [c, 1.0, r, 1.0])) {
             Some(q) if q.iter().all(|n| *n >= 0.0) => Ok(()),
             _ => bad(prop, v, "[column, row] or [column, columns, row, rows]"),
@@ -77,7 +73,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         Prop::ScrollFade => match v {
             Data::Num(n) if n.is_finite() && *n >= 0.0 => Ok(()),
             v if is_fade(v, false) => Ok(()),
-            _ => bad(prop, v, "a width, or { width, feather, fullAt, linear, endOnly, belowSticky, end }"),
+            _ => bad(prop, v, "a width, or { width, feather, fullAt, linear, blur, endOnly, belowSticky, end }"),
         },
         Prop::FoldGlide => match v.as_str().map(super::values::spring) {
             Some(Ok(_)) => Ok(()),
@@ -117,17 +113,22 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
             _ => bad(prop, v, "a non-negative number of points"),
         },
+        Prop::StickyRight => match v.as_f32() {
+            Some(n) if n.is_finite() => Ok(()),
+            _ => bad(prop, v, "points from the right edge"),
+        },
         _ => return None,
     })
 }
 
-/// `scrollFade` as an object; `end` takes `width`, `fullAt` and `linear` for the bottom (or right) edge.
+/// `scrollFade` as an object; `end` takes `width`, `fullAt`, `linear` and `blur` for the bottom (or
+/// right) edge. `blur` blurs what scrolls under the fade, up to that many points at the edge.
 fn is_fade(v: &Data, end: bool) -> bool {
     let Data::Map(fields) = v else { return false };
     field_num(v, "width").is_some_and(|w| w >= 0.0)
         && fields.iter().all(|(k, x)| match &**k {
             "width" => true,
-            "fullAt" => matches!(x, Data::Nil) || x.as_f32().is_some_and(|n| n.is_finite() && n >= 0.0),
+            "fullAt" | "blur" => matches!(x, Data::Nil) || x.as_f32().is_some_and(|n| n.is_finite() && n >= 0.0),
             "linear" => matches!(x, Data::Nil | Data::Bool(_)),
             "feather" | "endOnly" | "belowSticky" if !end => matches!(x, Data::Nil | Data::Bool(_)),
             "end" if !end => matches!(x, Data::Nil) || is_fade(x, true),
@@ -147,6 +148,9 @@ fn scroll_fade(v: &Data) -> Option<ScrollFade> {
     }
     if on("linear") {
         fade = fade.linear();
+    }
+    if let Some(sigma) = field_num(v, "blur") {
+        fade = fade.blur(sigma);
     }
     if on("endOnly") {
         fade = fade.end_only();
@@ -241,6 +245,7 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
             Some("center") => e.items_center(),
             Some("end") => e.items_end(),
             Some("stretch") => e.items_stretch(),
+            Some("baseline") => e.items_baseline(),
             _ => e,
         },
         Prop::Justify => match v.as_str() {
@@ -258,14 +263,11 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
             Some("center") => e.self_center(),
             Some("end") => e.self_end(),
             Some("stretch") => e.self_stretch(),
+            Some("baseline") => e.self_baseline(),
             _ => e,
         },
         Prop::CenterY if flag => e.center_y(),
         Prop::AspectFit => opt(e, num.filter(|n| *n > 0.0), |e, n| e.aspect_fit(n)),
-        Prop::GridCols => match v {
-            Data::List(l) => e.grid_columns(&l.iter().filter_map(track).collect::<Vec<_>>()),
-            _ => e,
-        },
         Prop::AutoFitCols => opt(e, num, |e, n| e.auto_fit_columns(n)),
         Prop::AutoFillCols => opt(e, num, |e, n| e.auto_fill_columns(n)),
         Prop::GridPlace => match nums::<4>(v).or_else(|| nums::<2>(v).map(|[c, r]| [c, 1.0, r, 1.0])) {
@@ -284,6 +286,7 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
         Prop::StickyTop => opt(e, num, |e, n| e.sticky_top(n)),
         Prop::StickyBottom => opt(e, num, |e, n| e.sticky_bottom(n)),
         Prop::StickyLeft => opt(e, num, |e, n| e.sticky_left(n)),
+        Prop::StickyRight => opt(e, num.filter(|n| n.is_finite()), |e, n| e.sticky_right(n)),
         Prop::StickyShowing => opt(e, num, |e, n| e.sticky_top_showing(n)),
         Prop::StuckFade => opt(e, nums::<2>(v), |e, [lead, span]| e.stuck_fade(lead, span)),
         Prop::StuckReveal => opt(e, num, |e, n| e.stuck_reveal(n)),
@@ -433,22 +436,6 @@ pub(super) fn finish_place(mut e: El, p: Pending) -> El {
         e = e.scroll(ScrollSpec { stick_bottom: true });
     }
     e
-}
-
-/// A grid column: points, `"<n>fr"` (a share of the width) or `{ min, share }`.
-fn track(v: &Data) -> Option<GridTrack> {
-    match v {
-        Data::Num(n) if n.is_finite() && *n >= 0.0 => Some(GridTrack::fixed(*n as f32)),
-        Data::Str(s) => {
-            let share: f32 = s.strip_suffix("fr")?.trim().parse().ok()?;
-            (share.is_finite() && share > 0.0).then(|| GridTrack::new(0.0, share))
-        }
-        Data::Map(_) => {
-            let (min, share) = (field_num(v, "min").unwrap_or(0.0), field_num(v, "share").unwrap_or(0.0));
-            (min >= 0.0 && share >= 0.0).then(|| GridTrack::new(min, share))
-        }
-        _ => None,
-    }
 }
 
 pub enum Size {

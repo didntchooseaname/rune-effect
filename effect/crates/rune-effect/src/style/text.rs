@@ -26,6 +26,21 @@ fn is_line(v: &Data) -> bool {
     matches!(v, Data::Bool(_)) || values::is_color(v)
 }
 
+/// One `textDecoration` line: `{ line, style, color, thickness, offset, start, end }`.
+fn is_decoration(v: &Data) -> bool {
+    let Data::Map(fields) = v else { return false };
+    let num = |x: &Data| x.as_f32().is_some_and(f32::is_finite);
+    field(v, "line").is_some()
+        && fields.iter().all(|(k, x)| match &**k {
+            _ if matches!(x, Data::Nil) => true,
+            "line" => matches!(x.as_str(), Some("underline" | "overline" | "line-through")),
+            "style" => matches!(x.as_str(), Some("solid" | "double" | "dotted" | "dashed" | "wavy")),
+            "color" => values::is_color(x),
+            "thickness" | "offset" | "start" | "end" => num(x),
+            _ => false,
+        })
+}
+
 /// `truncate: { tail, ellipsis }`: cut in the middle, keeping `tail` characters at its end.
 fn middle(v: &Data) -> Option<MiddleTruncate> {
     let Data::Map(fields) = v else { return None };
@@ -189,6 +204,11 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         Prop::Underline | Prop::Strike | Prop::Overline | Prop::DoubleUnderline | Prop::DoubleStrike => match is_line(v) {
             true => Ok(()),
             false => bad(prop, v, "a boolean or a colour"),
+        },
+        Prop::TextDecoration => match v {
+            Data::List(l) if l.len() <= 64 && l.iter().all(is_decoration) => Ok(()),
+            v if is_decoration(v) => Ok(()),
+            _ => bad(prop, v, "{ line, style, color, thickness, offset, start, end } or a list of up to 64"),
         },
         Prop::Highlights => match v {
             Data::List(l) if l.len() <= 512 && l.iter().all(|h| field_num(h, "start").is_some() && field_num(h, "end").is_some()) => Ok(()),
@@ -396,7 +416,8 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         | Prop::Strike
         | Prop::Overline
         | Prop::DoubleUnderline
-        | Prop::DoubleStrike => e,
+        | Prop::DoubleStrike
+        | Prop::TextDecoration => e,
         _ => return Step::Pass(e),
     })
 }
