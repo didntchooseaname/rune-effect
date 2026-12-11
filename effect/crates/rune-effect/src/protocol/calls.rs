@@ -71,5 +71,11 @@ vocabulary! {
         EdrHeadroom = "edrHeadroom",
         Keymap = "keymap",
         KeymapDispatch = "keymapDispatch",
+        SystemIdle = "systemIdle",
+        ConfirmLeave = "confirmLeave",
+        PickFile = "pickFile",
+        FileRead = "fileRead",
+        FileWrite = "fileWrite",
+        FileRelease = "fileRelease",
     }
 }

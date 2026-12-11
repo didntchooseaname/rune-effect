@@ -114,6 +114,7 @@ pub fn install<S: HostState>(app: rune::App<S>, in_window_menus: bool) -> rune::
     .on_memory_warning(memory_warning::<S>)
     .on_close_request(windows::close_request::<S>)
     .on_quit_request(quit_request::<S>)
+    .on_quit(quit::<S>)
     .on_placement(windows::placement::<S>)
     .on_frame_landed(frame_landed::<S>)
     .on_power(power::<S>)
@@ -229,6 +230,12 @@ fn reopen<S: HostState>(s: &mut S, visible: bool, tx: &mut Tx) -> bool {
 fn quit_request<S: HostState>(s: &mut S, tx: &mut Tx) -> QuitResponse {
     let answer = s.effect_ui_mut().system_event("quitrequest", Data::Map(Vec::new()), tx);
     if answer & answer::PREVENTED != 0 { QuitResponse::Defer } else { QuitResponse::Quit }
+}
+
+/// The app is quitting, or on the web the page is going away (closed, reloaded, left, or put in
+/// the back-forward cache): the last moment to save, synchronously.
+pub(crate) fn quit<S: HostState>(s: &mut S, tx: &mut Tx) {
+    s.effect_ui_mut().system_event("quit", Data::Map(Vec::new()), tx);
 }
 
 /// A popup menu Rune leaves to the app: the app draws it and answers with `popupResolve`, or
