@@ -4,7 +4,9 @@ use crate::tests::{js, last, runtime};
 #[test]
 fn an_image_header_gives_its_size_without_decoding() {
     let mut rt = runtime("");
-    call(&mut rt, "probeImage", -1, "{ bytes: png }");
+    // A PNG's signature and IHDR chunk: 2 by 3 pixels.
+    let png = "new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 3, 8, 6, 0, 0, 0, 185, 234, 222, 129])";
+    call(&mut rt, "probeImage", -1, &format!("{{ bytes: {png} }}"));
     let info = answer(&rt);
     assert!(info.contains(r#""width":2"#) && info.contains(r#""height":3"#) && info.contains(r#""uprightWidth":2"#), "{info}");
 }
