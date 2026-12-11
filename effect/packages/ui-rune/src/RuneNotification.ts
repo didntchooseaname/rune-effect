@@ -50,7 +50,11 @@ register(Send, "notify")
 register(Remove, "notifyRemove")
 register(RequestPermission, "notifyPermission")
 
-/** Shows a system notification. `onResponse` hears it clicked, its buttons and replies. */
+/**
+ * Shows a system notification. `onResponse` hears it clicked, its buttons and replies. Browsers
+ * show it through the `Notification` API on a secure page once `permission` was granted; a
+ * click there focuses the page.
+ */
 export const send = <B = Component.Noop, C = Component.Noop>(
   notification: Notification,
   handlers?: Handlers<void, B, C>
@@ -61,8 +65,8 @@ export const remove = <B = Component.Noop, C = Component.Noop>(ids: ReadonlyArra
   Remove.make({ ids }).pipe(Command.match(handle(handlers)))
 
 /**
- * Whether notifications may show; with `request`, asks the person first (macOS, iOS, and
- * Android 13 and later, whose answer comes once the app's activity forwards
+ * Whether notifications may show; with `request`, asks the person first (macOS, iOS, browsers,
+ * and Android 13 and later, whose answer comes once the app's activity forwards
  * `onRequestPermissionsResult` to Rune).
  */
 export const permission = <B, C>(options: { readonly request?: boolean | undefined } & Handlers<Permission, B, C>) =>
