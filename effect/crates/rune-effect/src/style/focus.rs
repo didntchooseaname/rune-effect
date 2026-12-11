@@ -67,7 +67,8 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         | Prop::TabAlways
         | Prop::FocusOnPress
         | Prop::ControlClickPresses
-        | Prop::NoDisabledCursor => flag(prop, v),
+        | Prop::NoDisabledCursor
+        | Prop::LandmarkEntry => flag(prop, v),
         _ => return None,
     })
 }
@@ -83,7 +84,13 @@ pub(super) fn apply(e: El, cx: &Cx, prop: Prop, v: &Data) -> Step {
     Step::Done(match prop {
         Prop::TabIndex => opt(e, v.as_f32().filter(|n| n.is_finite()), |e, n| e.tab_index(n as i32)),
         Prop::KeyboardFocusOnly if flag => e.keyboard_focus_only(),
-        Prop::FocusFollows if flag => e.focus_follows(),
+        // `false` opts out of the auto-press tabs and radios get by default (manual activation).
+        Prop::FocusFollows => match v.as_bool() {
+            Some(true) => e.focus_follows(),
+            Some(false) => e.no_focus_follows(),
+            None => e,
+        },
+        Prop::LandmarkEntry if flag => e.landmark_entry(),
         Prop::FocusRing => match v {
             Data::Bool(false) => e.no_focus_ring(),
             v => {

@@ -92,7 +92,7 @@ pub(crate) fn app_ops() -> Option<Ops> {
 
 /// Adds the hooks that bring app-level events (focus, close and quit requests, power, opened
 /// links, files and launches, displays, the menu bar, popup and text field menus drawn in the
-/// window, Spotlight results) to the app's listeners. `in_window_menus` sends every popup menu
+/// window, Spotlight results, VoiceOver's Magic Tap) to the app's listeners. `in_window_menus` sends every popup menu
 /// to the app to draw instead of the system's; where the system has none they always go there.
 pub fn install<S: HostState>(app: rune::App<S>, in_window_menus: bool) -> rune::App<S> {
     let handle = app.handle();
@@ -124,6 +124,7 @@ pub fn install<S: HostState>(app: rune::App<S>, in_window_menus: bool) -> rune::
     .on_open_args(open_args::<S>)
     .on_spotlight_open(spotlight_open::<S>)
     .on_reopen(reopen::<S>)
+    .on_magic_tap(magic_tap::<S>)
     .in_window_popup_menus(in_window_menus)
     .on_popup_menu(popup_request::<S>)
     .on_field_menu(field_menu::<S>)
@@ -222,6 +223,12 @@ fn spotlight_open<S: HostState>(s: &mut S, id: String, tx: &mut Tx) {
 
 fn reopen<S: HostState>(s: &mut S, visible: bool, tx: &mut Tx) -> bool {
     s.effect_ui_mut().system_event("reopen", Data::map([("visible", Data::Bool(visible))]), tx) & answer::PREVENTED != 0
+}
+
+/// VoiceOver's Magic Tap (iOS) that no element took: a listener that claims it keeps iOS's own
+/// action from running.
+fn magic_tap<S: HostState>(s: &mut S, tx: &mut Tx) -> bool {
+    s.effect_ui_mut().system_event("magictap", Data::Map(Vec::new()), tx) & answer::PREVENTED != 0
 }
 
 /// macOS asks before the app quits (its Quit item, logging out); a listener that claims it keeps

@@ -157,8 +157,9 @@ export interface Menu<Msg> {
 let barsLive = 0
 
 /**
- * The menu bar (macOS) or the windows' menu bars (Windows) while subscribed, sending each
- * picked item's message. Elsewhere it does nothing.
+ * The menu bar (macOS), the windows' menu bars (Windows) or the iPad's menu and the shortcuts a
+ * hardware keyboard lists (iOS) while subscribed, sending each picked item's message. Elsewhere
+ * it does nothing.
  */
 export const menuBar = <Msg>(menus: ReadonlyArray<Menu<Msg>>): Subscription.Subscription<Msg> => {
   const described = menus.map((m) => ({ title: m.title ?? "", items: describe(m.items) }))

@@ -430,6 +430,13 @@ export const onReopen = <Msg>(
   handler: View.Handler<Msg, { readonly visible: boolean }>
 ): Subscription.Subscription<Msg> => listen("@effect/ui-rune/reopen", [], "reopen", { handler }, { claim: true })
 
+/**
+ * VoiceOver's Magic Tap (a two-finger double tap, iOS) that no element's `magictap` handler took.
+ * A message claims it; without one, iOS runs its own action (playing or pausing media).
+ */
+export const onMagicTap = <Msg>(handler: View.Handler<Msg, {}>): Subscription.Subscription<Msg> =>
+  listen("@effect/ui-rune/magic-tap", [], "magictap", { handler }, { claim: true })
+
 /** What the person sent the app through a macOS Service (`Options::services` names them). */
 export interface ServicePayload {
   /** The `NSMessage` of the Service. */
