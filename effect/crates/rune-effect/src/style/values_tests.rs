@@ -47,10 +47,23 @@ fn shadows_read_css_fields_and_paint_the_first_on_top() {
         Data::map([("y", Data::Num(1.0)), ("blur", Data::Num(2.0))]),
         Data::map([("y", Data::Num(8.0)), ("blur", Data::Num(24.0)), ("color", Data::str("#00000040")), ("inset", Data::Bool(false))]),
     ]);
-    assert!(is_shadows(&s));
+    assert!(is_shadows(&s, false));
     let painted = shadows(&env(), &s);
     assert_eq!(painted.iter().map(|s| s.y).collect::<Vec<_>>(), [8.0, 1.0]);
     assert!(!is_shadow(&Data::map([("depth", Data::Num(1.0))])));
+}
+
+#[test]
+fn a_drop_shadow_is_cast_from_what_the_element_draws() {
+    let drop = Data::map([("y", Data::Num(4.0)), ("blur", Data::Num(8.0)), ("drop", Data::Bool(true))]);
+    assert!(is_drop(&drop));
+    assert!(is_shadows(&drop, true));
+    assert!(!is_shadows(&drop, false), "a stuck shadow is a box shadow only");
+    let spread = Data::map([("blur", Data::Num(8.0)), ("spread", Data::Num(2.0)), ("drop", Data::Bool(true))]);
+    assert!(!is_shadows(&spread, true), "a drop shadow takes no spread");
+    let boxed = Data::map([("spread", Data::Num(2.0)), ("drop", Data::Bool(false))]);
+    assert!(is_shadows(&boxed, true));
+    assert!(!is_drop(&boxed));
 }
 
 #[test]

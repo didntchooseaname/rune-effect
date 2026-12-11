@@ -1,4 +1,4 @@
-use rune::{Align, El, ScrollFade, ScrollSpec};
+use rune::{Align, El, OverscrollBehavior, ScrollFade, ScrollSpec};
 
 use rune_effect_js::Data;
 use super::values::{field, field_num, nums};
@@ -34,6 +34,19 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Data::Num(n) if *n >= 0.0 => Ok(()),
             Data::Str(s) if parse_size(s).is_some() => Ok(()),
             _ => bad(prop, v, "a non-negative number, \"full\", \"fit\" or a percentage such as \"40%\""),
+        },
+        Prop::MinW | Prop::MinH | Prop::MaxW | Prop::MaxH => match length(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "a number or a percentage such as \"40%\""),
+        },
+        Prop::Basis => match length(v) {
+            Some(Length::Points(n)) if n < 0.0 => bad(prop, v, "a non-negative number or a percentage such as \"50%\""),
+            Some(_) => Ok(()),
+            None => bad(prop, v, "a non-negative number or a percentage such as \"50%\""),
+        },
+        Prop::Overscroll => match overscroll(v) {
+            Some(_) => Ok(()),
+            None => bad(prop, v, "auto, contain or none, or [x, y] of them"),
         },
         Prop::At => match v {
             Data::List(l) if l.len() == 2 && l.iter().all(|x| matches!(x, Data::Num(n) if n.is_finite())) => Ok(()),
@@ -182,10 +195,36 @@ pub(super) fn apply(e: El, p: &mut Pending, _cx: &Cx, prop: Prop, v: &Data) -> S
             Some(Size::Frac(f)) => e.h_frac(f),
             None => e,
         },
-        Prop::MinW => opt(e, num, |e, n| e.min_w(n)),
-        Prop::MinH => opt(e, num, |e, n| e.min_h(n)),
-        Prop::MaxW => opt(e, num, |e, n| e.max_w(n)),
-        Prop::MaxH => opt(e, num, |e, n| e.max_h(n)),
+        Prop::MinW => match length(v) {
+            Some(Length::Points(n)) => e.min_w(n),
+            Some(Length::Frac(f)) => e.min_w_frac(f),
+            None => e,
+        },
+        Prop::MinH => match length(v) {
+            Some(Length::Points(n)) => e.min_h(n),
+            Some(Length::Frac(f)) => e.min_h_frac(f),
+            None => e,
+        },
+        Prop::MaxW => match length(v) {
+            Some(Length::Points(n)) => e.max_w(n),
+            Some(Length::Frac(f)) => e.max_w_frac(f),
+            None => e,
+        },
+        Prop::MaxH => match length(v) {
+            Some(Length::Points(n)) => e.max_h(n),
+            Some(Length::Frac(f)) => e.max_h_frac(f),
+            None => e,
+        },
+        Prop::Basis => match length(v) {
+            Some(Length::Points(n)) => e.flex_basis(n),
+            Some(Length::Frac(f)) => e.flex_basis_frac(f),
+            None => e,
+        },
+        Prop::Overscroll => match overscroll(v) {
+            Some([x, y]) if x == y => e.overscroll_behavior(x),
+            Some([x, y]) => e.overscroll_behavior_x(x).overscroll_behavior_y(y),
+            None => e,
+        },
         Prop::Grow => opt(e, num, |e, n| e.grow(n)),
         Prop::Shrink => match num {
             Some(1.0) => e.shrink(),
@@ -436,6 +475,37 @@ pub(super) fn finish_place(mut e: El, p: Pending) -> El {
         e = e.scroll(ScrollSpec { stick_bottom: true });
     }
     e
+}
+
+/// A minimum, maximum or basis: points, or a percentage of the parent as a fraction.
+enum Length {
+    Points(f32),
+    Frac(f32),
+}
+
+fn length(v: &Data) -> Option<Length> {
+    match v {
+        Data::Num(n) if n.is_finite() => Some(Length::Points(*n as f32)),
+        Data::Str(s) => match parse_size(s)? {
+            Size::Frac(f) => Some(Length::Frac(f)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `overscroll`: one behavior for both axes, or `[x, y]`.
+fn overscroll(v: &Data) -> Option<[OverscrollBehavior; 2]> {
+    let one = |v: &Data| match v.as_str()? {
+        "auto" => Some(OverscrollBehavior::Auto),
+        "contain" => Some(OverscrollBehavior::Contain),
+        "none" => Some(OverscrollBehavior::None),
+        _ => None,
+    };
+    match v {
+        Data::List(l) if l.len() == 2 => Some([one(&l[0])?, one(&l[1])?]),
+        v => one(v).map(|b| [b, b]),
+    }
 }
 
 pub enum Size {

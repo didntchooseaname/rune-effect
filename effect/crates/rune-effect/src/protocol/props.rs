@@ -481,6 +481,12 @@ vocabulary! {
         OverlayTarget = "overlayTarget",
         Portal = "portal",
         EscapeBand = "escapeBand",
+        Basis = "basis",
+        ScreenBox = "screenBox",
+        Overscroll = "overscroll",
+        SpellcheckSkip = "spellcheckSkip",
+        ShaderTextures = "shaderTextures",
+        Essential = "essential",
     }
 }
 

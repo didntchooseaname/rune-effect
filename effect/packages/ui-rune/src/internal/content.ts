@@ -532,6 +532,8 @@ export interface BadgeStyle extends Style {
 
 export interface SpinnerStyle extends Style {
   readonly color?: Color | undefined
+  /** Keeps it turning under reduced motion, because it shows that work is going on. */
+  readonly essential?: boolean | undefined
 }
 
 export interface LoaderStyle extends SpinnerStyle {
@@ -544,7 +546,7 @@ export interface LoaderStyle extends SpinnerStyle {
 }
 
 /** A loading placeholder that pulses with every other one. `w` and `h` size it, `radius` rounds it. */
-export interface SkeletonStyle extends SpinnerStyle {
+export interface SkeletonStyle extends Omit<SpinnerStyle, "essential"> {
   /** A stack of this many text lines, the last one shorter. */
   readonly lines?: number | undefined
 }

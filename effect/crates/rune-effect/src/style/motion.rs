@@ -34,9 +34,14 @@ pub(super) fn pair(v: &Data) -> Result<(Anim, Anim), String> {
 }
 
 /// `loop`: `"spin:<secs>"` turns, `"slide:<secs>:<dx>:<dy>"` sweeps by fractions of its size,
-/// `"blink:<secs>:<low>"` dips its opacity and `"pulse:<secs>:<low>:<high>"` its scale.
+/// `"blink:<secs>:<low>"` dips its opacity and `"pulse:<secs>:<low>:<high>"` its scale. A trailing
+/// `:essential` keeps it running under reduced motion.
 fn looping(s: &str) -> Result<LoopSpec, String> {
-    let mut parts = s.split(':');
+    let (spec, essential) = match s.strip_suffix(":essential") {
+        Some(spec) => (spec, true),
+        None => (s, false),
+    };
+    let mut parts = spec.split(':');
     let kind = parts.next().unwrap_or_default();
     let nums: Vec<f64> = parts.map(|p| p.trim().parse::<f64>().map_err(|_| format!("loop {s:?}: {p:?} is not a number"))).collect::<Result<_, _>>()?;
     let period = match nums.first() {
@@ -45,13 +50,18 @@ fn looping(s: &str) -> Result<LoopSpec, String> {
     };
     let unit = |n: f64| if (0.0..=1.0).contains(&n) { Ok(n as f32) } else { Err(format!("loop {s:?}: {n} must be between 0 and 1")) };
     let finite = |n: f64| if n.is_finite() { Ok(n as f32) } else { Err(format!("loop {s:?}: {n} is not finite")) };
-    match (kind, nums.len()) {
-        ("spin", 1) => Ok(LoopSpec::rotation(period)),
-        ("slide", 3) => Ok(LoopSpec::slide(period, [0.0, 0.0], [finite(nums[1])?, finite(nums[2])?])),
-        ("blink", 2) => Ok(LoopSpec::opacity(period, 0.0, unit(nums[1])?, 1.0)),
-        ("pulse", 3) => Ok(LoopSpec::scale(period, 0.0, finite(nums[1])?, finite(nums[2])?)),
-        _ => Err(format!("loop must be spin:<s>, slide:<s>:<dx>:<dy>, blink:<s>:<low> or pulse:<s>:<low>:<high>, got {s:?}")),
-    }
+    let spec = match (kind, nums.len()) {
+        ("spin", 1) => LoopSpec::rotation(period),
+        ("slide", 3) => LoopSpec::slide(period, [0.0, 0.0], [finite(nums[1])?, finite(nums[2])?]),
+        ("blink", 2) => LoopSpec::opacity(period, 0.0, unit(nums[1])?, 1.0),
+        ("pulse", 3) => LoopSpec::scale(period, 0.0, finite(nums[1])?, finite(nums[2])?),
+        _ => {
+            return Err(format!(
+                "loop must be spin:<s>, slide:<s>:<dx>:<dy>, blink:<s>:<low> or pulse:<s>:<low>:<high>, optionally ending in :essential, got {s:?}"
+            ));
+        }
+    };
+    Ok(spec.essential(essential))
 }
 
 /// `bounce`: `true` springs scale changes on a bouncy spring, a number in `[0, 1)` is the bounce
@@ -177,7 +187,11 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
         Prop::PressTransition => opt(e, pair(v).ok(), |e, (a, b)| e.press_motion(a, b)),
         Prop::Spring if !reduced => opt(e, v.as_str().and_then(|s| values::spring(s).ok()), |e, s| e.motion(s)),
         Prop::Bounce if !reduced => opt(e, bounce(v), |e, s| e.scale_motion(s)),
-        Prop::Loop if !reduced => opt(e, v.as_str().and_then(|s| looping(s).ok()), |e, l| e.looping(l)),
+        // Reduced motion leaves a loop out, unless it says work is going on (`:essential`).
+        Prop::Loop => match v.as_str().and_then(|s| looping(s).ok()) {
+            Some(l) if l.essential || !reduced => e.looping(l),
+            _ => e,
+        },
         Prop::LoopTimes => opt(e, num, |e, n| e.loop_times(n as u32)),
         Prop::Matched => opt(e, v.as_str().filter(|s| !s.is_empty()), |e, s| e.matched(s)),
         Prop::MatchedCrop if flag => e.matched_crop(),

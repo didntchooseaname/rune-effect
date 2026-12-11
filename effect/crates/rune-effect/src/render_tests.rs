@@ -1,4 +1,4 @@
-use rune::WheelEvent;
+use rune::{Key, KeyEvent, Mods, WheelEvent};
 
 use crate::tests::{js, last, rect, runtime, settle};
 
@@ -72,6 +72,31 @@ fn link_spans_hear_the_pointer_and_secondary_presses() {
     rt.pointer_move(x, y + 120.0);
     settle(&mut rt);
     assert_eq!(js(&rt, &last("hover", "inside")), "false");
+}
+
+#[test]
+fn keyboard_focus_moves_through_link_spans() {
+    let mut rt = runtime(
+        r#"el(1, "text", 0, { id: "line", w: 300 }, []);
+        r.createText(2, "Read the "); r.insert(1, 2, -1);
+        el(3, "span", 1, { id: "docs", href: "https://example.com/docs" }, ["focus", "blur"]);
+        r.createText(4, "docs"); r.insert(3, 4, -1);
+        r.createText(5, " or the "); r.insert(1, 5, -1);
+        el(6, "span", 1, { id: "faq", href: "https://example.com/faq" }, ["focus", "blur"]);
+        r.createText(7, "faq"); r.insert(6, 7, -1);"#,
+    );
+    let tab = |rt: &mut rune::Runtime<crate::EffectUi>| {
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        settle(rt);
+    };
+    let latest = |rt: &rune::Runtime<crate::EffectUi>, event: &str| js(rt, &format!("log.filter((e) => e.event === {event:?}).at(-1)?.id"));
+    tab(&mut rt);
+    assert_eq!(latest(&rt, "focus"), "3");
+    assert_eq!(js(&rt, &format!("{} > 0", last("focus", "width"))), "true", "with the rect of the link's line");
+    tab(&mut rt);
+    assert_eq!(latest(&rt, "blur"), "3");
+    assert_eq!(latest(&rt, "focus"), "6");
+    assert_eq!(count(&rt, "focus"), "2");
 }
 
 #[test]

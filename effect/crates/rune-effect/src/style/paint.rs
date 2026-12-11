@@ -2,7 +2,7 @@ use rune::{Color, El, ImageFilter};
 
 use rune_effect_js::Data;
 use super::values::{self, nums, quad};
-use super::{Cx, Step, bad, flag, one_of, opt};
+use super::{Cx, Env, Step, bad, flag, one_of, opt};
 use crate::protocol::Prop;
 
 #[derive(Default)]
@@ -69,7 +69,11 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Some([rx, ry]) if rx > 0.0 && ry > 0.0 => Ok(()),
             _ => bad(prop, v, "a positive radius or [rx, ry]"),
         },
-        Prop::Shadow | Prop::StuckShadow => match values::is_shadows(v) {
+        Prop::Shadow => match values::is_shadows(v, true) {
+            true => Ok(()),
+            false => bad(prop, v, "{ x, y, blur, spread, color, inset } or { x, y, blur, color, drop: true }, or a list of up to 8"),
+        },
+        Prop::StuckShadow => match values::is_shadows(v, false) {
             true => Ok(()),
             false => bad(prop, v, "{ x, y, blur, spread, color, inset } or a list of up to 8"),
         },
@@ -81,6 +85,12 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
         Prop::ContinuousCorners | Prop::IconOneColor | Prop::BorderLayout | Prop::ShadowOutside => flag(prop, v),
         _ => return None,
     })
+}
+
+/// One shadow: around the box, or with `drop` cast from what the element and its subtree draw.
+fn cast(e: El, env: &Env, v: &Data) -> El {
+    let s = values::shadow(env, v);
+    if values::is_drop(v) { e.drop_shadow(s.x, s.y, s.blur, s.color) } else { e.box_shadow(s) }
 }
 
 /// `clipFadeX`: one width for both sides, or `[left, right]`.
@@ -171,7 +181,10 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
             e
         }
         // The first shadow draws on top, as in CSS.
-        Prop::Shadow => values::shadows(cx.env, v).into_iter().fold(e, El::box_shadow),
+        Prop::Shadow => match v {
+            Data::List(l) => l.iter().rev().fold(e, |e, s| cast(e, cx.env, s)),
+            v => cast(e, cx.env, v),
+        },
         Prop::StuckShadow => values::shadows(cx.env, v).into_iter().fold(e, El::stuck_shadow),
         Prop::Cutouts => match v {
             Data::List(l) => e.cutout_circles(l.iter().filter_map(nums::<4>).map(|[x, y, inner, outer]| ([x, y], inner, outer))),

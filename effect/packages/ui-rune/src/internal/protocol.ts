@@ -536,6 +536,12 @@ export const props = {
   overlayTarget: 478,
   portal: 479,
   escapeBand: 480,
+  basis: 481,
+  screenBox: 482,
+  overscroll: 483,
+  spellcheckSkip: 484,
+  shaderTextures: 485,
+  essential: 486,
 } as const
 
 /** Events by id (a handler mask adds `2 ** id` below 53 and `2 ** (id - 53)` to its high word from 53). */

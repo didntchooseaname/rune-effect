@@ -1,4 +1,5 @@
 use rune::{Key, KeyEvent, Mods};
+use rune_effect_js::Data;
 
 use crate::protocol::Prop;
 use crate::tests::{js, last, runtime, settle};
@@ -105,6 +106,17 @@ fn paste_reaches_the_field_unless_prevented() {
     rt.paste("no");
     settle(&mut rt);
     assert_eq!(js(&rt, &last("input", "value")), "yes", "the app took it");
+}
+
+#[test]
+fn spellcheck_skips_ranges_counted_in_utf16() {
+    let text = "\u{e9} wrnog m8i-8xlarge";
+    let pair = |a: f64, b: f64| Data::List(vec![Data::Num(a), Data::Num(b)]);
+    assert_eq!(super::no_wrap(text, &Data::List(vec![pair(8.0, 19.0)])), [9..text.len()]);
+    let rt = runtime(r#"el(1, "input", 0, { id: "cmd", w: 200, value: "run m8i-8xlarge", spellcheck: true, spellcheckSkip: [[4, 15]] }, []);"#);
+    assert_eq!(rt.state.error(), None);
+    assert!(crate::style::check(Prop::SpellcheckSkip, &Data::List(vec![pair(4.0, 2.0)])).is_err(), "an end before its start");
+    assert!(crate::style::check(Prop::SpellcheckSkip, &pair(0.0, 4.0)).is_err(), "a list of ranges");
 }
 
 #[test]

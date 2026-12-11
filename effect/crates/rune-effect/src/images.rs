@@ -73,12 +73,68 @@ fn steer(entry: &mut Entry, n: &Node) -> Pixels {
     c.pixels.clone()
 }
 
+/// A picture a `shader` samples, and how it fits the element (stretched across it when `None`).
+pub(crate) type ShaderTexture = (Pixels, Option<SurfaceFit>);
+
+/// The source of one `shaderTextures` entry: a URL, a file path or bytes, or `{ src, fit }`.
+pub(crate) fn texture_src(v: &Data) -> Option<&Data> {
+    let src = match v {
+        Data::Map(_) => crate::style::values::field(v, "src")?,
+        v => v,
+    };
+    match src {
+        Data::Str(s) if !s.is_empty() => Some(src),
+        Data::Bytes(_) => Some(src),
+        _ => None,
+    }
+}
+
+/// How one `shaderTextures` entry fits: `"contain"`, `"cover"`, or stretched across the element.
+fn texture_fit(v: &Data) -> Option<SurfaceFit> {
+    match crate::style::values::field(v, "fit")?.as_str()? {
+        "contain" => Some(SurfaceFit::Fit),
+        "cover" => Some(SurfaceFit::Fill),
+        _ => None,
+    }
+}
+
+/// Whether `v` is a `shaderTextures` entry: a source, or `{ src, fit }` with `fit` one of
+/// `"fill"` (the default), `"contain"` or `"cover"`.
+pub(crate) fn is_texture(v: &Data) -> bool {
+    texture_src(v).is_some()
+        && match v {
+            Data::Map(fields) => fields.iter().all(|(k, x)| match &**k {
+                "src" => true,
+                "fit" => matches!(x, Data::Nil) || matches!(x.as_str(), Some("fill" | "contain" | "cover")),
+                _ => false,
+            }),
+            _ => true,
+        }
+}
+
+/// Starts loading `src` (bytes, a file path or a URL), SVGs drawn for `size_pt` points.
+fn load(cache: &ImageCache, src: &Data, size_pt: f32) -> Option<Image> {
+    match src {
+        Data::Bytes(b) => Some(cache.load(b.clone())),
+        Data::Str(s) => Some(cache.url(s.strip_prefix("file://").unwrap_or(s), size_pt, SCALE)),
+        _ => None,
+    }
+}
+
+/// The size in points an element's pictures are drawn for.
+fn size_pt(n: &Node) -> f32 {
+    let side = |p: Prop| n.prop(p).and_then(Data::as_f32).unwrap_or(0.0);
+    side(Prop::W).max(side(Prop::H)).max(16.0)
+}
+
 /// Images of `image` elements, decoded by Rune off the main thread. Each reports `load` once,
 /// on the first poll after it settles.
 #[derive(Default)]
 pub(crate) struct Images {
     cache: Option<ImageCache>,
     entries: HashMap<NodeId, Entry>,
+    /// The pictures elements' shaders sample, by element and slot, with their source.
+    textures: HashMap<(NodeId, usize), (Data, Image)>,
 }
 
 impl Images {
@@ -89,22 +145,38 @@ impl Images {
     pub(crate) fn image(&mut self, id: NodeId, src: &Data, size_pt: f32) -> Option<&Image> {
         if self.entries.get(&id).is_none_or(|e| e.src != *src) {
             let cache = self.cache.get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
-            let image = match src {
-                Data::Bytes(b) => cache.load(b.clone()),
-                Data::Str(s) => cache.url(s.strip_prefix("file://").unwrap_or(s), size_pt, SCALE),
-                _ => {
-                    self.entries.remove(&id);
-                    return None;
-                }
+            let Some(image) = load(cache, src, size_pt) else {
+                self.entries.remove(&id);
+                return None;
             };
             self.entries.insert(id, Entry { src: src.clone(), image, reported: false, control: None });
         }
         self.entries.get(&id).map(|e| &e.image)
     }
 
+    /// The pictures the `shader` of `n` samples (`shaderTextures`), each loaded once per source.
+    pub(crate) fn shader_textures(&mut self, id: NodeId, n: &Node) -> Vec<ShaderTexture> {
+        let Some(Data::List(list)) = n.prop(Prop::ShaderTextures) else { return Vec::new() };
+        let list = &list[..list.len().min(rune::MAX_SHADER_TEXTURES)];
+        self.textures.retain(|&(node, slot), _| node != id || slot < list.len());
+        let cache = self.cache.get_or_insert_with(|| ImageCache::new(Arc::new(|| {})));
+        let mut out = Vec::with_capacity(list.len());
+        for (slot, v) in list.iter().enumerate() {
+            let Some(src) = texture_src(v) else { continue };
+            if self.textures.get(&(id, slot)).is_none_or(|(had, _)| had != src)
+                && let Some(image) = load(cache, src, size_pt(n))
+            {
+                self.textures.insert((id, slot), (src.clone(), image));
+            }
+            if let Some((_, image)) = self.textures.get(&(id, slot)) {
+                out.push((image.pixels().clone(), texture_fit(v)));
+            }
+        }
+        out
+    }
+
     pub(crate) fn element(&mut self, id: NodeId, n: &Node) -> El {
-        let side = |p: Prop| n.prop(p).and_then(Data::as_f32).unwrap_or(0.0);
-        let size_pt = side(Prop::W).max(side(Prop::H)).max(16.0);
+        let size_pt = size_pt(n);
         let e = rune::el();
         if n.prop(Prop::Src).and_then(|src| self.image(id, src, size_pt)).is_none() {
             return e;
@@ -152,5 +224,6 @@ impl Images {
 
     pub(crate) fn forget(&mut self, id: NodeId) {
         self.entries.remove(&id);
+        self.textures.retain(|&(node, _), _| node != id);
     }
 }

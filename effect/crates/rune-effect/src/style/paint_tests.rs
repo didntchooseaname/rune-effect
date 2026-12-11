@@ -23,6 +23,8 @@ el(9, "view", 1, { id: "clipped", w: 60, h: 20, clip: [4, 4, 0, 0], clipFade: [0
 el(10, "view", 1, { id: "shaded", w: 60, h: 20, fill: "accent", shader: "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv) * rune_param(0u); }", shaderParams: [0.5], shaderClock: true }, []);
 el(11, "view", 1, { id: "dimmed", w: 60, h: 20, dim: 0.4 }, []);
 el(12, "view", 11, { id: "inside", w: 10, h: 10, fill: "accent" }, []);
+el(13, "view", 1, { id: "lifted", w: 60, h: 20, fill: "accent", shadow: [{ y: 4, blur: 8, color: "#00000066", drop: true }, { y: 1, blur: 2 }] }, []);
+el(14, "view", 1, { id: "textured", w: 60, h: 20, shader: "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_tex0(in.uv) * rune_tex1(in.uv).a; }", shaderTextures: [png, { src: png, fit: "cover" }] }, []);
 "##;
 
 #[test]
@@ -35,7 +37,7 @@ fn paint_props_build_the_element_they_describe() {
     assert_eq!(info(&rt, "frosted").backdrop_blur, 12.0);
     assert!(info(&rt, "clipped").clips);
     assert!(info(&rt, "corners").radius > 0.0, "the corners round it");
-    for key in ["glow", "ring", "dashed", "shaded", "inside"] {
+    for key in ["glow", "ring", "dashed", "shaded", "inside", "lifted", "textured"] {
         assert_eq!(info(&rt, key).rect[2], if key == "inside" { 10.0 } else { 60.0 }, "{key} lays out");
     }
 }
@@ -53,6 +55,13 @@ fn paint_values_are_checked_before_they_reach_the_tree() {
     good(Prop::Material, Data::str("sidebar"));
     bad(Prop::ShaderParams, Data::List((0..65).map(|_| Data::Num(1.0)).collect()));
     bad(Prop::Shader, Data::str(""));
+    let png = || Data::str("icons/mark.png");
+    good(Prop::ShaderTextures, Data::List(vec![png(), Data::map([("src", png()), ("fit", Data::str("contain"))])]));
+    bad(Prop::ShaderTextures, Data::List((0..5).map(|_| png()).collect()));
+    bad(Prop::ShaderTextures, Data::List(vec![Data::map([("src", png()), ("fit", Data::str("stretch"))])]));
+    bad(Prop::ShaderTextures, Data::List(vec![Data::map([("fit", Data::str("cover"))])]));
+    good(Prop::Shadow, Data::map([("blur", Data::Num(8.0)), ("drop", Data::Bool(true))]));
+    bad(Prop::StuckShadow, Data::map([("blur", Data::Num(8.0)), ("drop", Data::Bool(true))]));
     bad(Prop::Cursor, Data::str("hand"));
     good(Prop::Cursor, Data::str("zoom-in"));
     bad(Prop::Cursor, Data::map([("png", Data::str("not bytes"))]));
