@@ -158,7 +158,8 @@ pub(crate) fn build<S: HostState>(b: &Build<S>, tag: Tag) -> El {
     }
     let keycaps = n.prop(Prop::ShortcutKeycaps).and_then(Data::as_bool).unwrap_or(true);
     let (dark, contrast, scale) = (b.env.dark, b.env.increased_contrast, b.env.text_scale);
-    md.render(&if keycaps { shared.style(dark, contrast, scale) } else { shared.plain_keys(dark, contrast, scale) })
+    let style = if keycaps { shared.style(dark, contrast, scale) } else { shared.plain_keys(dark, contrast, scale) };
+    md.render(&style)
 }
 
 /// `linkPills`: the links drawn as chips, by destination prefix, each with its look and a picture

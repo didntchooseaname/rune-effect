@@ -25,7 +25,8 @@ fn folds(n: &Node, first: usize) -> Vec<FoldRange> {
         .take(MAX_FOLDS)
         .filter_map(|v| {
             let (start, end) = (line(v, "start")?, line(v, "end")?);
-            (end > start).then(|| FoldRange::new(start, end, field(v, "collapsed").and_then(Data::as_bool) == Some(true)))
+            let collapsed = field(v, "collapsed").and_then(Data::as_bool) == Some(true);
+            if end > start { Some(FoldRange::new(start, end, collapsed)) } else { None }
         })
         .collect()
 }
