@@ -34,17 +34,8 @@ debug = "line-tables-only"
 debug = false
 opt-level = 2
 
-# Rune's glyph paint reads a plain text field's content through a debug-checked accessor
-# (crates/rune/src/runtime/paint/content/text/glyphs.rs), so any field panics in debug builds.
-# Drop these two once Rune reads it through the field's edit.
-[profile.dev.package.rune]
-debug-assertions = false
-
 [profile.test]
 opt-level = 1
-
-[profile.test.package.rune]
-debug-assertions = false
 
 [profile.test.package."*"]
 opt-level = 2
