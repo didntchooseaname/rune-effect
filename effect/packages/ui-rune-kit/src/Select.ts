@@ -207,7 +207,15 @@ export const makeSelect = <V extends string>(options: { readonly value: Schema.C
             exit: "fade"
           }).on("dismiss", (d) => Message.Dismissed({ reason: d.reason }))),
         popup: p.part(layout, (b) => b),
-        list: p.part(layout, (b) => b.style({ id: listId, role: "listbox", focusGroup: true, orientation: "vertical", labelledBy: labelId })),
+        list: p.part(layout, (b) =>
+          b.style({
+            id: listId,
+            role: "listbox",
+            focusGroup: true,
+            orientation: "vertical",
+            labelledBy: labelId,
+            ...(props.multiple === true ? { multiselectable: true } : {})
+          })),
         item: keyed(item),
         itemText: p.part(heading, (b) => b),
         itemIndicator: <B extends View.PartTarget<HeadingTag>>(o: { readonly element: B; readonly value: V; readonly keepMounted?: boolean | undefined }) =>

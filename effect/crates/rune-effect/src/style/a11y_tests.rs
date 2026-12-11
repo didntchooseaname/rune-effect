@@ -58,6 +58,37 @@ fn custom_actions_send_the_action_event() {
     assert_eq!(js(&rt, &last("action", "name")), "pin");
 }
 
+#[test]
+fn magic_tap_goes_from_the_focused_element_to_the_nearest_handler() {
+    let mut rt = runtime(
+        r#"el(1, "col", 0, { id: "player", w: 200, h: 100, role: "group", label: "Player" }, ["magictap"]);
+        el(2, "view", 1, { id: "play", w: 40, h: 20, role: "button", label: "Play", focusable: true }, []);"#,
+    );
+    rt.key(rune::KeyEvent { key: rune::Key::Tab, mods: rune::Mods::default() });
+    settle(&mut rt);
+    assert!(rt.perform_magic_tap(), "the player takes it");
+    settle(&mut rt);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'magictap').map((e) => e.id).join()"), "1");
+}
+
+#[test]
+fn rune_finds_and_clicks_elements_by_role_and_computed_name() {
+    let mut rt = runtime(
+        r#"el(1, "view", 0, { id: "save", w: 60, h: 30, role: "button", label: "Save" }, ["press"]);
+        el(2, "view", 0, { id: "trash", w: 30, h: 30, role: "button", help: "Delete" }, ["press"]);
+        el(3, "text", 0, { id: "title", role: "heading", level: 1 }, []);
+        r.createText(4, "Inbox"); r.insert(3, 4, -1);"#,
+    );
+    let key = |found: Result<rune::ElementInfo, _>| found.ok().and_then(|e| e.key);
+    assert_eq!(key(rt.find_by_role("button", "Save")).as_deref(), Some("save"));
+    assert_eq!(key(rt.find_by_role("heading", "Inbox")).as_deref(), Some("title"));
+    let trash = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("trash")).expect("trash");
+    assert_eq!(trash.accessible_name.as_deref(), Some("Delete"), "a tooltip names an unlabelled button");
+    rt.click_by_role("button", "Delete");
+    settle(&mut rt);
+    assert_eq!(js(&rt, "log.filter((e) => e.event === 'press').map((e) => e.id).join()"), "2");
+}
+
 /// The id of the custom action described `description`, from the tree's JSON.
 fn action_id(json: &str, description: &str) -> Option<i32> {
     let at = json.find(&format!("\"description\":\"{description}\""))?;

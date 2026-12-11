@@ -86,6 +86,14 @@ const Page = Rune.component({
         },
         view: (combo) =>
           h.col.children(
+            model.comboValue !== null && typeof model.comboValue !== "string" &&
+              combo.chips(h.row).children(
+                ...model.comboValue.map((value) =>
+                  combo.chip({ element: h.row, value }).children(
+                    combo.chipRemove({ element: h.row.style({ id: `combo-remove-${value}` }), value })
+                  )
+                )
+              ),
             combo.inputGroup(h.row).children(combo.input(h.input), combo.trigger(h.row.style({ id: "combo-trigger" }))),
             combo.open &&
               combo.positioner(h.col.style({ id: "combo-positioner" })).children(
@@ -155,6 +163,7 @@ describe("Select", () => {
       expect(t.text("fruit-value")).toBe("Apple, Date")
       yield* t.press("fruit-list-apple")
       expect(state(t)[0]).toEqual(["date"])
+      expect(t.prop("fruit-list", "multiselectable")).toBe(true)
     }).pipe(Effect.scoped))
 
   it.effect("leaves arrows held with Alt, Ctrl or Meta on the trigger to the app", () =>
@@ -205,6 +214,26 @@ describe("Combobox", () => {
       yield* t.press("combo-list-apple")
       yield* t.press("combo-list-date")
       expect(state(t)[1]).toEqual(["apple", "date"])
+      expect(t.prop("combo-list", "multiselectable")).toBe(true)
+      expect(t.prop("combo-remove-date", "label")).toBe("Remove Date")
+    }).pipe(Effect.scoped))
+
+  it.effect("removes the last value with Backspace in the empty input", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Page, { multiple: true })
+      yield* t.press("combo-trigger")
+      yield* t.press("combo-list-apple")
+      yield* t.press("combo-list-date")
+      yield* t.emitTo(t.find("combo")!, "keydown", key("Backspace"))
+      expect(state(t)[1]).toEqual(["apple"])
+      yield* t.input("combo", "b")
+      yield* t.emitTo(t.find("combo")!, "keydown", key("Backspace"))
+      expect(state(t)[1]).toEqual(["apple"])
+      yield* t.input("combo", "")
+      yield* t.emitTo(t.find("combo")!, "keydown", { ...key("Backspace"), alt: true })
+      expect(state(t)[1]).toEqual(["apple"])
+      yield* t.emitTo(t.find("combo")!, "keydown", key("Backspace"))
+      expect(state(t)[1]).toEqual([])
     }).pipe(Effect.scoped))
 
   it.effect("highlights on hover only once the pointer has moved over the list", () =>

@@ -57,7 +57,8 @@ const requested = <V extends string>(props: Resolved<V>, to: V): TabsActivationD
  * `activateOnFocus`, by moving focus to it. Draw `tabs.tab({ element, value })` for each entry
  * of `tabs`, and `tabs.panel({ element, value })`, which is `undefined` while its tab isn't
  * active unless `keepMounted` (the panel's, else the tabs') keeps it drawn and `hidden`. Arrow
- * keys, Home and End move focus between the tabs.
+ * keys, Home and End move focus between the tabs; without `activateOnFocus`, Return or Space
+ * activates the focused one.
  */
 export const makeTabs = <V extends string>(options: { readonly value: Schema.Codec<V, string> }) => {
   const Events = eventsSchema(options.value)
@@ -96,7 +97,8 @@ export const makeTabs = <V extends string>(options: { readonly value: Schema.Cod
         orientation,
         activationDirection: model.direction,
         root: p.part(layout, (b) => b),
-        list: p.part(layout, (b) => b.style({ role: "tablist", focusGroup: true, orientation })),
+        // Rune presses a tab that roving focus reaches unless told not to: `FocusedTab` decides.
+        list: p.part(layout, (b) => b.style({ role: "tablist", focusGroup: true, focusFollows: false, orientation })),
         tab: keyed(p.part(layout, (b, value: V) => {
           const off = known("tab", value).disabled === true
           const el = b.style({

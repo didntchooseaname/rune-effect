@@ -37,8 +37,9 @@ export const roleOf = (node: Locator.Node): string | undefined => {
 }
 
 /**
- * The element's accessible name: its `label`, else the text of the elements its `labelledBy`
- * names, else, for anything but a field, its text. Whitespace is collapsed.
+ * The element's accessible name, as Rune computes it: its `label`, else the text of the elements
+ * its `labelledBy` names, else, for anything but a field, its text, else its `help` unless that
+ * shows only when truncated (an icon button's tooltip). Whitespace is collapsed.
  */
 export const nameOf = (node: Locator.Node, root?: Locator.Node): string => {
   const label = prop(node, "label")
@@ -48,7 +49,10 @@ export const nameOf = (node: Locator.Node, root?: Locator.Node): string => {
     const named = by.split(/\s+/).flatMap((id) => Locator.elements(root).filter((n) => idOf(n) === id))
     if (named.length > 0) return words(named.map(Locator.textOf).join(" "))
   }
-  return node.tag === "input" || node.tag === "textarea" ? "" : words(Locator.textOf(node))
+  const text = node.tag === "input" || node.tag === "textarea" ? "" : words(Locator.textOf(node))
+  if (text !== "") return text
+  const help = prop(node, "help")
+  return typeof help === "string" && prop(node, "helpWhenTruncated") !== true ? words(help) : ""
 }
 
 /** A field's value: what the view set, or what a step typed into it. */

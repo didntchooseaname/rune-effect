@@ -5,6 +5,7 @@ import type * as View from "effect/ui/View"
 import { type TextFilter, textFilter } from "./internal/filter.ts"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug, valuesOf } from "./internal/listbox.ts"
 import {
+  chorded,
   constraintStyle,
   formField,
   heading,
@@ -127,9 +128,10 @@ export const makeComboboxFilter = (locale?: string | undefined): ComboboxFilter 
 /**
  * An input that filters a list of items to pick from. The consumer owns `open`, `inputValue`
  * and `value`. Focus stays in the input: arrow keys highlight an item, Enter picks it. The
- * pointer highlights items once it moves over the list. A required combobox with no value
- * picked (an empty string counts as none) fails its constraints, whatever the input holds: a
- * `Form` with `validate` refuses to submit and focuses the input.
+ * pointer highlights items once it moves over the list. With `multiple`, Backspace in the empty
+ * input removes the last value. A required combobox with no value picked (an empty string counts
+ * as none) fails its constraints, whatever the input holds: a `Form` with `validate` refuses to
+ * submit and focuses the input.
  */
 export const Combobox = Rune.component({
   name: "Combobox",
@@ -176,6 +178,11 @@ export const Combobox = Rune.component({
         return props.open ? next : next.emit(ComboboxEvents.RequestedOpen({ reason }))
       },
       Keyed: ({ key }) => {
+        if (key === "Backspace") {
+          return multiple && props.readOnly !== true && props.inputValue === "" && values.length > 0
+            ? $.emit(ComboboxEvents.Picked({ value: values.slice(0, -1), reason: "none" }))
+            : $.model
+        }
         if (key === "Enter") return props.open && $.model.highlighted !== null ? pick($.model.highlighted) : $.model
         const by = key === "ArrowDown" ? 1 : -1
         if (!props.open) {
@@ -242,8 +249,10 @@ export const Combobox = Rune.component({
     const groupLabel = p.part(heading, (b, name: string) => b.style({ id: `${listId}-group-${slug(name)}` }))
     const clear = p.part(layout, (b) => b.style({ role: "button", label: "Clear", focusable: false }).on("press", ComboboxMessage.PressedClear()))
     const chip = p.part(layout, (b, _value: string) => b.style({ role: "listitem" }))
+    const labelOf = (value: string) => props.items.find((i) => i.value === value)?.label ?? value
     const chipRemove = p.part(layout, (b, value: string) =>
-      b.style({ role: "button", label: "Remove", focusable: false }).on("press", ComboboxMessage.RemovedChip({ value })))
+      b.style({ role: "button", label: `Remove ${labelOf(value)}`, focusable: false }).on("press", ComboboxMessage.RemovedChip({ value })))
+    const removesLast = props.multiple === true && props.readOnly !== true && props.inputValue === "" && values.length > 0
     return {
       open: props.open,
       mounted: props.open,
@@ -284,7 +293,10 @@ export const Combobox = Rune.component({
             .on("input", (e) => ComboboxMessage.Typed({ text: e.value }))
             .on("blur", ComboboxMessage.Blurred())
             .on("keydown", (k) =>
-              k.key === "ArrowDown" || k.key === "ArrowUp" || (k.key === "Enter" && props.open) ? ComboboxMessage.Keyed({ key: k.key }) : undefined, { preventDefault: true })
+              k.key === "ArrowDown" || k.key === "ArrowUp" || (k.key === "Enter" && props.open) ||
+                (k.key === "Backspace" && removesLast && !chorded(k))
+                ? ComboboxMessage.Keyed({ key: k.key })
+                : undefined, { preventDefault: true })
         }),
         (b) => (inputId = ownId(b) ?? inputId)
       ),
@@ -312,7 +324,8 @@ export const Combobox = Rune.component({
         }).on("dismiss", (d) => ComboboxMessage.Dismissed({ reason: d.reason }))),
       popup: p.part(layout, (b) => b),
       arrow: none,
-      list: p.part(layout, (b) => b.style({ id: listId, role: "listbox", labelledBy: labelId })),
+      list: p.part(layout, (b) =>
+        b.style({ id: listId, role: "listbox", labelledBy: labelId, ...(props.multiple === true ? { multiselectable: true } : {}) })),
       row: p.part(layout, (b) => b.style({ role: "row" })),
       item: keyed(item),
       itemIndicator: <B extends View.PartTarget<HeadingTag>>(o: { readonly element: B; readonly value: string; readonly keepMounted?: boolean | undefined }) =>
