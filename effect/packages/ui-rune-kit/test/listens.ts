@@ -8,6 +8,13 @@ export const listens = (
 ): boolean => {
   const node = t.find(id)
   let mask = 0
-  for (const op of t.ops) if (op[0] === "events" && op[1] === node) mask = op[2] as number
-  return Math.floor(mask / 2 ** events[event]) % 2 === 1
+  let high = 0
+  for (const op of t.ops) {
+    if (op[0] === "events" && op[1] === node) {
+      mask = op[2] as number
+      high = (op[3] as number | undefined) ?? 0
+    }
+  }
+  const id = events[event]
+  return id < 53 ? Math.floor(mask / 2 ** id) % 2 === 1 : Math.floor(high / 2 ** (id - 53)) % 2 === 1
 }

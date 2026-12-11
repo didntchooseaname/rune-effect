@@ -133,13 +133,18 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
     nextOf: (n) => n.next,
     setEvents(n, handlers, dispatch, options) {
       n.events = { handlers, dispatch, options }
-      // A sum of powers of two rather than bits: event ids pass 31, and numbers stay exact to 2^53.
+      // Sums of powers of two rather than bits: event ids pass 31, and numbers stay exact to 2^53,
+      // so ids from 53 go in a second word.
       let mask = 0
+      let high = 0
       for (const name in handlers) {
         const id = (eventIds as Record<string, number>)[name]
-        if (id !== undefined) mask += 2 ** id
+        if (id === undefined) continue
+        if (id < 53) mask += 2 ** id
+        else high += 2 ** (id - 53)
       }
-      transport.events(n.id, mask)
+      if (high === 0) transport.events(n.id, mask)
+      else transport.events(n.id, mask, high)
     },
     commit() {
       for (const n of removed) if (n.parent === undefined) forget(n)

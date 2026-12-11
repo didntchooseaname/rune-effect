@@ -8,8 +8,11 @@ export interface Transport {
   /** Sets a live prop (`liveProps`): once bound it moves without a rebuild. */
   live(id: number, prop: number, value: unknown): void
   propNamed(id: number, name: string, value: unknown): void
-  /** `mask` is the sum of `2 ** id` over the element's event ids, exact up to 53 events. */
-  events(id: number, mask: number): void
+  /**
+   * `mask` is the sum of `2 ** id` over the element's event ids under 53, `high` the sum of
+   * `2 ** (id - 53)` over the rest, sent only when there are any.
+   */
+  events(id: number, mask: number, high?: number): void
   insert(parent: number, id: number, before: number): void
   remove(id: number): void
   commit(): void

@@ -286,8 +286,8 @@ pub fn effect_prop_named(id: f64, name: String, value: JsValue) {
 }
 
 #[wasm_bindgen]
-pub fn effect_events(id: f64, mask: f64) {
-    with(|b| b.events(id, mask));
+pub fn effect_events(id: f64, low: f64, high: f64) {
+    with(|b| b.events(id, low, high));
 }
 
 #[wasm_bindgen]

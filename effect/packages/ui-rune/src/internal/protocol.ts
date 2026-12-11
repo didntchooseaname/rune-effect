@@ -1,4 +1,4 @@
-// Generated from crates/rune-effect/src/protocol.rs: do not edit.
+// Generated from crates/rune-effect/src/protocol/: do not edit.
 // Regenerate with `RUNE_EFFECT_BLESS=1 cargo test -p rune-effect protocol`.
 
 /** Element tags by id. */
@@ -538,7 +538,7 @@ export const props = {
   escapeBand: 480,
 } as const
 
-/** Events by id (an element's handler mask adds `2 ** id`: the ids pass 31). */
+/** Events by id (a handler mask adds `2 ** id` below 53 and `2 ** (id - 53)` to its high word from 53). */
 export const events = {
   press: 0,
   hover: 1,
