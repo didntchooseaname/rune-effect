@@ -91,6 +91,10 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "[start, end] in UTF-16 code units"),
         },
         Prop::PlaceholderColor => super::paint::color(prop, v),
+        Prop::NoWrapRanges => match v {
+            Data::List(l) if l.iter().all(|r| matches!(values::nums::<2>(r), Some([a, b]) if a >= 0.0 && b >= a)) => Ok(()),
+            _ => bad(prop, v, "a list of [start, end] in UTF-16 code units"),
+        },
         Prop::Spellcheck
         | Prop::Revealed
         | Prop::LineHomeEnd
@@ -115,7 +119,13 @@ pub(super) fn apply(e: El, _cx: &Cx, prop: Prop, v: &Data) -> Step {
         Prop::AnimateEditLayout if v.as_bool() == Some(true) => e.animate_edit_layout(),
         Prop::SelectAllOnFocus => e.select_all_on_focus(v.as_bool().unwrap_or(false)),
         // The field reads these when it is built (`inputs`).
-        Prop::Revealed | Prop::Selection | Prop::MinRows | Prop::MaxRows | Prop::PlaceholderColor | Prop::ReturnInsertsNewline => e,
+        Prop::Revealed
+        | Prop::Selection
+        | Prop::MinRows
+        | Prop::MaxRows
+        | Prop::PlaceholderColor
+        | Prop::ReturnInsertsNewline
+        | Prop::NoWrapRanges => e,
         _ => return Step::Pass(e),
     })
 }
