@@ -28,6 +28,20 @@ impl Scene {
             (at0[1] - 1.0).abs() > 1e-5 || (at1[1] - 1.0).abs() > 1e-5
         })
     }
+    /// Maximum blur sigma (points) carried by `id`'s active `Entering`/`Exiting` presence
+    /// transition (including delayed nodes still waiting at `opacity == 0`), or `0.0` when
+    /// settled, under Reduce Motion, or without presence blur.
+    pub fn active_presence_blur(&self, id: NodeId) -> f32 {
+        if self.store.reduced_motion() {
+            return 0.0;
+        }
+        let Some(i) = self.slot(id) else { return 0.0 };
+        if !matches!(self.presence_public(i), Phase::Entering | Phase::Exiting { .. }) {
+            return 0.0;
+        }
+        let (at0, at1) = self.presence_pair(i);
+        at0[6].max(at1[6]).max(0.0)
+    }
     /// Nodes currently in [`Phase::Exiting`], in no fixed order.
     pub fn exiting(&self) -> &[NodeId] {
         &self.exiting
@@ -48,8 +62,15 @@ impl Scene {
     /// difference from [`presented`](Self::presented) is the motion still in flight. Only a
     /// node whose [`Presented::flags`] has `ANIMATED` or `ANCESTOR_ANIMATED` can be moving.
     pub fn rest(&self, id: NodeId) -> Option<Rect> {
-        let r = &self.rests[self.slot(id)?];
-        r.moving.then(|| snap_rect(r.rect(), self.store.pixel_scale()))
+        let i = self.slot(id)?;
+        let r = &self.rests[i];
+        if !r.moving {
+            return None;
+        }
+        let n = &self.nodes[i];
+        let shown = Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h);
+        let target = snap_rect(r.rect(), self.presented_scale);
+        (target != snap_rect(shown, self.presented_scale)).then_some(target)
     }
     /// Unquantized root-space presented horizontal origin (points) accumulated in `f64`.
     pub fn exact_x_f64(&self, id: NodeId) -> Option<f64> {
@@ -70,6 +91,26 @@ impl Scene {
     pub fn exact_rest_y_f64(&self, id: NodeId) -> Option<f64> {
         let r = &self.rests[self.slot(id)?];
         r.moving.then_some(r.rest_y)
+    }
+    /// Single-lookup bundle `(exact_rest, exact_rest_y_f64)` for a moving node `id`.
+    #[inline]
+    pub fn exact_rest_with_y_f64(&self, id: NodeId) -> Option<(Rect, f64)> {
+        let r = &self.rests[self.slot(id)?];
+        r.moving.then(|| (r.rect(), r.rest_y))
+    }
+    /// Single-lookup bundle `(exact_rect, exact_y_f64, anchor_frac.y)` for a presented node `id`,
+    /// avoiding repeated `Scene::slot(id)` hash lookups during scroll paint geometry resolution.
+    #[inline]
+    pub fn exact_scroll_pose(&self, id: NodeId) -> Option<(Rect, f64, f32)> {
+        let i = self.slot(id)?;
+        let n = &self.nodes[i];
+        n.last.is_presented().then(|| {
+            (
+                Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h),
+                self.rests[i].origin_y,
+                self.node_anchor(i).y,
+            )
+        })
     }
     /// Normalized transform anchor fraction `(ax, ay)` of node `id`.
     pub fn anchor_frac(&self, id: NodeId) -> Option<Vec2> {

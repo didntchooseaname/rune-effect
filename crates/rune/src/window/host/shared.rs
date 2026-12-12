@@ -217,6 +217,7 @@ impl Host {
             on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: Default::default(),
             on_window_event,
             on_geometry: None,
@@ -245,6 +246,7 @@ impl Host {
                 windows_window,
                 exclude_from_capture: None,
                 keep_awake: false,
+                system_chrome: crate::SystemChrome::default(),
                 color_scheme,
                 window_backdrop,
                 resize_anchor,
@@ -274,7 +276,7 @@ impl Host {
                 cpu_first: crate::CpuFirst::Auto,
                 keyboard_dispatch: crate::KeyboardDispatch::Batched,
                 pointer_dispatch: crate::PointerDispatch::Batched,
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
                 resize_sync: crate::ResizeSync::Auto,
                 gpu_loss_policy: defaults.gpu_loss_policy,
                 gpu_loss_latch: defaults.gpu_loss_latch,

@@ -526,6 +526,7 @@ impl Host {
         };
         // Neither a poll nor a frame comes to schedule the updates' `wake_after`s.
         if !polled && !framed { self.app.rt_mut().schedule_pending_wakes(); }
+        if !framed && !self.app.rt().needs_commit() { self.apply_post_frame_cold_trim(); }
         if offscreen.is_some() { self.app.compositor_offscreen_wake_finished(); }
     }
 
@@ -585,7 +586,7 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
-        self.apply_tx_keep_awake(); self.apply_tx_window_opacity();
+        self.apply_tx_keep_awake(); self.apply_tx_system_chrome(); self.apply_tx_window_opacity();
         if !self.gpu_loss_failed() {
             self.apply_tx_window_appearance(event_loop);
             if self.life.shown() && let Some(w) = &mut self.win {
@@ -682,7 +683,6 @@ impl Host {
         }
     }
 
-
     /// `cover` starts or stops covering the window. Covered, it stops pacing and rests, and is
     /// no longer live; uncovered, its first frame paints the settled state of what changed
     /// meanwhile (guarantee 8).
@@ -705,7 +705,7 @@ impl Host {
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
             self.rest_step(RestEvent::Unseen);
-            if !self.launcher() {
+            if !self.launcher() && !rune_image::gpu_budget_active() {
                 self.app.rt_mut().drop_images();
             }
             return;

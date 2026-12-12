@@ -51,13 +51,15 @@ impl Measurement<'_> {
         taffy.set_style_and_mark_ancestors(root, style, std::iter::empty());
         // Restore authored unclamped styles on fitted anchored overlays and room styles on
         // `aspect_fit` elements so `solve` re-fits both against the new viewport.
-        restore_fit_styles(&mut taffy, &nodes, prev_above_fit.iter().cloned());
+        let has_aspect_fit =
+            restore_fit_styles(&mut taffy, &nodes, prev_above_fit.iter().cloned(), true);
         // As flattening does: secure leaves don't keep a measurement, and text leaves shaped at
         // an older font/fallback epoch must re-measure in the new fonts.
         text.sync_external_fonts();
         let text_epoch = text.text_epoch();
         dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch));
-        let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root, nodes, &reused);
+        let (layout, mut nodes, above_fit_styles) =
+            self.solve_inner(text, taffy, root, nodes, &reused, has_aspect_fit);
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
             reused.clear();
@@ -75,6 +77,7 @@ impl Measurement<'_> {
         Some(Measured {
             kind: CommitKind::Relayout,
             layout,
+            owns_layout: true,
             nodes,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
@@ -86,6 +89,9 @@ impl Measurement<'_> {
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: None,
+            shader_status_reads: None,
+            network_status_read: None,
+            view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: None,
@@ -94,6 +100,8 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: prev_root_height,
             retained_rebuilt: 0,
+            retained_window_reads: Vec::new(),
+            virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
@@ -102,7 +110,19 @@ impl Measurement<'_> {
     /// Anchors each virtual list's reader to the first row in view, as a commit's window pass
     /// does, so rows above it that rewrap leave it in place.
     pub(in crate::runtime::commit) fn anchor_virtuals(&mut self) {
-        for v in self.virtuals.values_mut() {
+        self.anchor_virtuals_matching(|_| true);
+    }
+
+    /// Anchors only virtual lists whose path satisfies `include`, leaving exterior untouched lists
+    /// completely unmutated during isolated `RetainedRegion` splices.
+    pub(in crate::runtime::commit) fn anchor_virtuals_matching(
+        &mut self,
+        mut include: impl FnMut(&str) -> bool,
+    ) {
+        for (path, v) in self.virtuals.iter_mut() {
+            if !include(path) {
+                continue;
+            }
             let scroll = self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id));
             let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
@@ -129,6 +149,14 @@ impl Measurement<'_> {
     /// Whether a virtual list's viewport came near the edge of its mounted rows, or its rows grew
     /// a viewport past the overscan; the view then mounts the window again.
     pub(in crate::runtime::commit) fn windows_move(&self, nodes: &[Node]) -> bool {
+        self.windows_move_excluding(nodes, |_| false)
+    }
+
+    pub(in crate::runtime::commit) fn windows_move_excluding(
+        &self,
+        nodes: &[Node],
+        exclude: impl Fn(&str) -> bool,
+    ) -> bool {
         let is_hidden_at = |path: &str, keep: fn(&Node) -> bool| {
             self.path_ids
                 .get(path)
@@ -139,7 +167,10 @@ impl Measurement<'_> {
                 .is_some_and(|i| nodes[i].hidden())
         };
         self.virtuals.iter().any(|(path, v)| {
-            if is_hidden_at(path, Node::virtual_list) || is_hidden_at(&v.scroll_path, |_| true) {
+            if exclude(path)
+                || is_hidden_at(path, Node::virtual_list)
+                || is_hidden_at(&v.scroll_path, |_| true)
+            {
                 return false;
             }
             self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
@@ -147,12 +178,18 @@ impl Measurement<'_> {
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| {
-            !is_hidden_at(path, Node::virtual_items) && c.wants_window(path, self.focused)
+            !exclude(path)
+                && !is_hidden_at(path, Node::virtual_items)
+                && c.wants_window(path, self.focused)
         })
     }
 
     /// Lays `nodes` out from `root_id` at the viewport, places them, and lays out their text.
-    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, mut taffy: LayoutEngine, root_id: SlotId, mut nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>) {
+    pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, taffy: LayoutEngine, root_id: SlotId, nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>) {
+        self.solve_inner(text, taffy, root_id, nodes, reused, true)
+    }
+
+    fn solve_inner(&mut self, text: &mut TextSystem, mut taffy: LayoutEngine, root_id: SlotId, mut nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan], mut has_aspect_fit: bool) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>) {
         reset_taffy_visits(&mut taffy);
         let mut placed_nodes = 0usize;
         let mut text_visited_nodes = 0usize;
@@ -165,7 +202,7 @@ impl Measurement<'_> {
         let mut text_epoch = text.text_epoch();
         for span in reused {
             for n in &nodes[span.new_start..span.new_start + span.len] {
-                if n.text().is_some() && n.text_epoch() != text_epoch {
+                if n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch) {
                     taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
                 }
             }
@@ -189,6 +226,7 @@ impl Measurement<'_> {
                     trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, self.tables, text, scale);
                     text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
+                let mut solve_room = room;
                 if self.content_sizing.fits_width()
                     && let Some((max_w, _)) = self.content_limits.1
                     && max_w.is_finite()
@@ -198,32 +236,50 @@ impl Measurement<'_> {
                     let mut style = taffy.style(root_id).clone();
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
-                    let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, wrapped_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    solve_room = Size { width: AvailableSpace::Definite(max_w), ..room };
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
                 // `aspect_fit` elements laid out filling their room; fix each at the largest box
                 // at its ratio inside it and lay out again, so siblings and alignment follow.
                 let mut refit = false;
-                for n in &nodes {
-                    if let Some(fit) = &n.aspect_fit {
-                        let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
-                        taffy.set_style_and_mark_ancestors(n.taffy, style, taffy_ancestors(&nodes, n.parent()));
-                        refit = true;
+                if has_aspect_fit {
+                    for n in &nodes {
+                        if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
+                            let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
+                            taffy.set_style_and_mark_ancestors(n.taffy, style, taffy_ancestors(&nodes, n.parent()));
+                            refit = true;
+                        }
                     }
+                    has_aspect_fit = refit;
                 }
                 if refit {
-                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                }
+                // Auto-height `El::line_widget` children measure at their enclosing text field's
+                // resolved content width and feed the measured height back into paragraph gaps on
+                // the same frame.
+                for _ in 0..3 {
+                    if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        break;
+                    }
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, solve_room, &mut nodes, self.tables, text, scale, &trailing_sizes);
                 }
             }
             self.stats.layout_nodes = nodes.len();
             #[cfg(debug_assertions)]
             layout_diagnostics::collapsed_scrolls(&taffy, &nodes);
 
-            self.place(&taffy, &mut nodes);
+            self.place_with_reused(&taffy, &mut nodes, if attempt == 0 { reused } else { &[] });
             placed_nodes = placed_nodes.saturating_add(nodes.len());
             above_fit_styles.clear();
             if self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles) {
                 text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                for _ in 0..3 {
+                    if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, self.tables, text, scale, &trailing_sizes) {
+                        break;
+                    }
+                    text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, self.tables, text, scale, &trailing_sizes);
+                }
                 self.place(&taffy, &mut nodes);
                 placed_nodes = placed_nodes.saturating_add(nodes.len());
             }
@@ -275,7 +331,7 @@ impl Measurement<'_> {
             if let Some(orig) = &orig_root_style {
                 taffy.set_style_and_mark_ancestors(root_id, orig.clone(), std::iter::empty());
             }
-            restore_fit_styles(&mut taffy, &nodes, above_fit_styles.drain(..));
+            restore_fit_styles(&mut taffy, &nodes, above_fit_styles.drain(..), has_aspect_fit);
             dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
         }
 
@@ -302,18 +358,29 @@ fn dirty_text_nodes(taffy: &mut LayoutEngine, nodes: &[Node], pred: impl Fn(&Nod
     }
 }
 
-fn restore_fit_styles(taffy: &mut LayoutEngine, nodes: &[Node], above_fit: impl IntoIterator<Item = (usize, CompactStyle)>) {
+fn restore_fit_styles(
+    taffy: &mut LayoutEngine,
+    nodes: &[Node],
+    above_fit: impl IntoIterator<Item = (usize, CompactStyle)>,
+    scan_aspect_fit: bool,
+) -> bool {
     for (i, orig) in above_fit {
         if let Some(n) = nodes.get(i) {
             taffy.set_style_and_mark_ancestors(n.taffy, orig, taffy_ancestors(nodes, n.parent()));
         }
     }
+    if !scan_aspect_fit {
+        return false;
+    }
+    let mut any_aspect_fit = false;
     for n in nodes {
-        if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref()) {
+        if let Some(fit) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.aspect_fit.as_deref()) {
             let parent_row = n.parent().is_some_and(|p| {
                 matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
             });
             taffy.set_style_and_mark_ancestors(n.taffy, fit_room(&fit.1, parent_row), taffy_ancestors(nodes, n.parent()));
+            any_aspect_fit = true;
         }
     }
+    any_aspect_fit
 }

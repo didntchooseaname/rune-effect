@@ -24,7 +24,9 @@ fn extract_payload_handles_str_string_empty_and_non_string() {
     assert_eq!(WebPanicInfo::extract_payload(empty_msg), "");
 
     struct CustomPayload(u32);
-    let custom: &(dyn Any + Send) = &CustomPayload(7);
+    let payload = CustomPayload(7);
+    assert_eq!(payload.0, 7);
+    let custom: &(dyn Any + Send) = &payload;
     assert_eq!(WebPanicInfo::extract_payload(custom), NON_STRING_PANIC_MESSAGE);
 
     let int_payload: &(dyn Any + Send) = &123usize;
@@ -63,7 +65,9 @@ fn web_panic_info_formats_console_message_and_builds_panic_report() {
     assert_eq!(report.count(), 1);
     assert!(!report.is_repeat());
     assert_eq!(report.clock(), 12.5);
-    assert_eq!(report.details(), "[view] index out of bounds");
+    assert_eq!(report.location(), Some("src/main.rs:88:13"));
+    assert_eq!(report.context(), None);
+    assert_eq!(report.details(), "[view] index out of bounds at src/main.rs:88:13");
 
     let with_loc_empty = WebPanicInfo {
         message: String::new(),
@@ -200,15 +204,15 @@ fn shared_island_try_invoke_on_panic_runs_when_unborrowed_and_skips_when_borrowe
     // returns false cleanly instead of triggering a nested BorrowMutError panic.
     {
         let shared_state = Rc::clone(&island.state);
-        let _active_borrow = shared_state.state.borrow();
+        let _active_borrow = shared_state.borrow();
         assert!(!island.try_invoke_on_panic(&report));
     }
     assert!(seen_log.borrow().is_empty());
 
     // When state is not borrowed, try_invoke_on_panic invokes App::on_panic with &mut S.
     assert!(island.try_invoke_on_panic(&report));
-    assert_eq!(seen_log.borrow().as_slice(), &["[view] boom"]);
-    assert_eq!(island.state.state.borrow().seen.as_slice(), &["[view] boom"]);
+    assert_eq!(seen_log.borrow().as_slice(), &["[view] boom at src/app.rs:10:5"]);
+    assert_eq!(island.state.borrow().seen.as_slice(), &["[view] boom at src/app.rs:10:5"]);
 
     // Without on_panic registered, try_invoke_on_panic returns false cleanly.
     let plain_spec = AppSpec::new("Plain", (320.0, 200.0), State::default, |_, _| el());

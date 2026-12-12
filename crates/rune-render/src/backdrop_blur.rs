@@ -156,6 +156,9 @@ pub struct Pyramid {
     pub generation: u64,
     /// Level 0 in texels; level m is `size >> m`.
     pub size: [u32; 2],
+    /// Backing multi-mip textures kept so `wasm32` destroys them immediately when rebuilt/dropped.
+    pub _down_texture: rune_staging::OwnedTexture,
+    pub _up_texture: rune_staging::OwnedTexture,
     /// Frozen at build: `MIPS` views per chain, so each is one exact-size allocation.
     pub down: Box<[wgpu::TextureView]>,
     pub up: Box<[wgpu::TextureView]>,
@@ -174,11 +177,12 @@ pub struct Pyramid {
 
 pub struct BackdropBlur {
     pub warmed: WarmedBackdropBlur,
+    pub _dummy_texture: rune_staging::OwnedTexture,
     pub dummy: wgpu::TextureView,
-    pub white: wgpu::Texture,
+    pub white: rune_staging::OwnedTexture,
     pub white_view: wgpu::TextureView,
     pub white_uploaded: bool,
-    pub uniforms: wgpu::Buffer,
+    pub uniforms: rune_staging::OwnedBuffer,
     pub capacity: usize,
     pub pyramid: Option<Pyramid>,
     /// Releases `pyramid` after `BACKDROP_IDLE_FRAMES` consecutive prepared frames with no blur.
@@ -202,7 +206,7 @@ pub struct BackdropBlur {
 
 impl BackdropBlur {
     pub fn from_warmed(device: &wgpu::Device, warmed: WarmedBackdropBlur) -> Self {
-        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+        let _dummy_texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop blur stand-in"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -211,8 +215,9 @@ impl BackdropBlur {
             format: warmed.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        }).create_view(&Default::default());
-        let white = device.create_texture(&wgpu::TextureDescriptor {
+        }));
+        let dummy = _dummy_texture.create_view(&Default::default());
+        let white = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop blur mask white"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -221,17 +226,18 @@ impl BackdropBlur {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        });
+        }));
         let white_view = white.create_view(&Default::default());
         let capacity = MAX_BACKDROP_BLURS;
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("backdrop blur levels"),
             size: (capacity * SLOTS) as u64 * SLOT,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         BackdropBlur {
             warmed,
+            _dummy_texture,
             dummy,
             white,
             white_view,
@@ -411,7 +417,7 @@ impl BackdropBlur {
             size: target as u64 * stride,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }).into();
         self.capacity = target;
         // Pyramid and backdrop bind groups reference `self.uniforms`; drop the pyramid so
         // `ensure_pyramid` recreates it, and rebind every pooled backdrop against the new buffer.
@@ -440,7 +446,7 @@ impl BackdropBlur {
     fn rebuild_pyramid_cold(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         let mips = MIPS;
         let chain = |label| {
-            let t = device.create_texture(&wgpu::TextureDescriptor {
+            let t = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
                 mip_level_count: mips,
@@ -449,12 +455,13 @@ impl BackdropBlur {
                 format: self.warmed.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            });
-            (0..mips)
+            }));
+            let views = (0..mips)
                 .map(|m| t.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
-                .collect::<Box<[_]>>()
+                .collect::<Box<[_]>>();
+            (t, views)
         };
-        let (down, up) = (chain("backdrop blur down"), chain("backdrop blur up"));
+        let ((_down_texture, down), (_up_texture, up)) = (chain("backdrop blur down"), chain("backdrop blur up"));
         let m = down.len();
         let down_binds = (1..m).map(|k| self.level_bind(device, &down[k - 1], &self.dummy)).collect();
         let up_binds = (0..m.saturating_sub(1))
@@ -473,7 +480,7 @@ impl BackdropBlur {
         let mask = result_bind("backdrop blur mask", &self.white_view);
         let generation = NEXT_PYRAMID_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(f) = &mut self.filter { f.drop_result(); }
-        self.pyramid = Some(Pyramid { generation, size, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
+        self.pyramid = Some(Pyramid { generation, size, _down_texture, _up_texture, down, up, down_binds, up_binds, result, mask, encoded: std::sync::Mutex::new(None) });
     }
 
     fn record_matches_pyramid(&self, record: &Record, format: wgpu::TextureFormat, expected_epoch: u64) -> bool {
@@ -488,9 +495,26 @@ impl BackdropBlur {
 
     /// Records one down pass and one up pass per mip level across all `members` of a batch,
     /// scissoring each member to its disjoint tile inside the shared pyramid texture.
-    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) {
-        let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
-        let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else { return };
+    /// Returns `true` when the batch was encoded, or `false` when encoding was skipped.
+    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) -> bool {
+        let Some(pyramid) = &self.pyramid else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
+            }
+            return false;
+        };
+        let Some((_, first)) = self.first.iter().find(|(f, _)| *f == format) else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("missing first backdrop bind", format, in_layer, &self.first, members.len());
+            }
+            return false;
+        };
+        let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("empty batch members", format, in_layer, &self.first, 0);
+            }
+            return false;
+        };
         fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop blur"),
@@ -564,7 +588,25 @@ impl BackdropBlur {
                 })
             }
         }
+        true
     }
+}
+
+#[cold]
+#[inline(never)]
+fn log_encode_batch_fallback(
+    reason: &'static str,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    first: &[(wgpu::TextureFormat, wgpu::BindGroup)],
+    members: usize,
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::encode_batch", reason, format, in_layer), || {
+        let bound: Vec<wgpu::TextureFormat> = first.iter().map(|(f, _)| *f).collect();
+        format!(
+            "rune: backdrop_blur encode_batch skipped ({reason}: format={format:?}, in_layer={in_layer}, members={members}, bound_formats={bound:?})"
+        )
+    });
 }
 
 /// Writes the `SLOTS` dynamic uniform entries for `record` into `dst` and returns the record's

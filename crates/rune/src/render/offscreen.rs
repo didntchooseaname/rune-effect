@@ -54,7 +54,7 @@ impl super::Renderer {
                 base_stream_rev,
             },
         );
-        let clear = core.clear_color();
+        let clear = core.clear_color_for([size.0 as f32, size.1 as f32]);
         let mut encoder = device.create_command_encoder(&Default::default());
         crate::compose::draw_default_ui(
             self,
@@ -93,7 +93,7 @@ impl super::Renderer {
         let plan =
             rt.core_mut()
                 .step_retained_pose_only([size.0, size.1], atlas_epoch, binding_epoch)?;
-        let clear = rt.core().clear_color();
+        let clear = rt.core().clear_color_for([size.0 as f32, size.1 as f32]);
         let mut encoder = device.create_command_encoder(&Default::default());
         let Some(submit) =
             self.draw_pose_only_with_stats(device, queue, &mut encoder, &target.view, clear, plan)
@@ -144,6 +144,7 @@ impl super::Renderer {
         self.set_layer_scroll_fade_blurs(rt.layer_scroll_fade_blurs());
         self.set_layer_drop_shadows(rt.layer_drop_shadows());
         self.set_backdrop_filters(rt.backdrop_filters());
+        self.set_presence_blur_cohort(rt.presence_blur_cohort());
         self.core.prepare_offscreen_instances(
             device,
             queue,
@@ -152,7 +153,7 @@ impl super::Renderer {
             size,
         );
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.draw(&mut encoder, &target.view, rt.clear_color());
+        self.draw(&mut encoder, &target.view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
         target.copy(&mut encoder);
         let captures = rt.take_frame_captures();
         let can_copy = target

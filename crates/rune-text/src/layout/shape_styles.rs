@@ -172,6 +172,62 @@ impl ShapeScratch {
         }
     }
 
+    fn heap_bytes(&self) -> usize {
+        fn vec_bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(std::mem::size_of::<T>())
+        }
+        let stacks_bytes: usize = self
+            .stacks
+            .iter()
+            .map(|s| {
+                vec_bytes(s)
+                    .saturating_add(s.iter().map(family_name_heap_bytes).sum::<usize>())
+            })
+            .sum();
+        let r = &self.resolved_styles;
+        let resolved_bytes = vec_bytes(&r.families)
+            .saturating_add(
+                r.families
+                    .iter()
+                    .map(|(_, v)| {
+                        vec_bytes(v)
+                            .saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(vec_bytes(&r.features))
+            .saturating_add(r.features.iter().map(|(_, v)| vec_bytes(v)).sum::<usize>())
+            .saturating_add(vec_bytes(&r.baselines))
+            .saturating_add(vec_bytes(&r.letter_spacings))
+            .saturating_add(vec_bytes(&r.scripts))
+            .saturating_add(
+                r.scripts
+                    .iter()
+                    .map(|(_, v)| {
+                        vec_bytes(v)
+                            .saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(vec_bytes(&r.math_script))
+            .saturating_add(r.math_script.iter().map(family_name_heap_bytes).sum::<usize>());
+        std::mem::size_of::<Self>()
+            .saturating_add(vec_bytes(&self.pills))
+            .saturating_add(vec_bytes(&self.padded_boxes))
+            .saturating_add(vec_bytes(&self.no_wrap))
+            .saturating_add(vec_bytes(&self.zero_spacing))
+            .saturating_add(vec_bytes(&self.routes))
+            .saturating_add(vec_bytes(&self.named_excluded))
+            .saturating_add(vec_bytes(&self.span_spacing))
+            .saturating_add(vec_bytes(&self.placed_boxes))
+            .saturating_add(vec_bytes(&self.span_axes))
+            .saturating_add(resolved_bytes)
+            .saturating_add(stacks_bytes)
+            .saturating_add(vec_bytes(&self.routed))
+            .saturating_add(vec_bytes(&self.mono_ranges))
+            .saturating_add(vec_bytes(&self.cuts))
+    }
+
     #[cfg(test)]
     fn total_capacity(&self) -> usize {
         self.pills.capacity() + self.padded_boxes.capacity() + self.no_wrap.capacity()
@@ -181,6 +237,26 @@ impl ShapeScratch {
             + self.stacks.iter().map(Vec::capacity).sum::<usize>()
             + self.routed.capacity() + self.mono_ranges.capacity() + self.cuts.capacity()
     }
+}
+
+#[inline]
+fn family_name_heap_bytes(f: &FontFamilyName<'static>) -> usize {
+    match f {
+        FontFamilyName::Named(Cow::Owned(s)) => s.capacity(),
+        _ => 0,
+    }
+}
+
+fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> usize {
+    let Some(slice) = slice else {
+        return 0;
+    };
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
+    let elem_bytes = slice
+        .len()
+        .saturating_mul(std::mem::size_of::<FontFamilyName<'static>>());
+    let owned: usize = slice.iter().map(family_name_heap_bytes).sum();
+    rc_hdr.saturating_add(elem_bytes).saturating_add(owned)
 }
 
 /// Cached resolved `with_symbols` family stacks for `Family::Sans`, `Family::Mono`, and
@@ -202,6 +278,7 @@ pub(crate) struct FamilyStackCache {
     mono: Option<Rc<[FontFamilyName<'static>]>>,
     system_mono: Option<Rc<[FontFamilyName<'static>]>>,
     shape_scratch: Option<Box<ShapeScratch>>,
+    lease: crate::layout::cache::CacheLease,
     #[cfg(test)]
     pub(crate) builds: usize,
     #[cfg(test)]
@@ -209,6 +286,45 @@ pub(crate) struct FamilyStackCache {
 }
 
 impl FamilyStackCache {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let sys_mono_bytes = self
+            .system_mono_key
+            .capacity()
+            .saturating_mul(std::mem::size_of::<String>())
+            .saturating_add(
+                self.system_mono_key
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>(),
+            );
+        let static_keys = self
+            .symbol_key
+            .capacity()
+            .saturating_add(self.math_key.capacity())
+            .saturating_add(self.mono_scripts_key.capacity())
+            .saturating_mul(std::mem::size_of::<&'static str>());
+        self.sans_key
+            .capacity()
+            .saturating_add(self.mono_key.capacity())
+            .saturating_add(sys_mono_bytes)
+            .saturating_add(static_keys)
+            .saturating_add(family_slice_bytes(self.sans.as_deref()))
+            .saturating_add(family_slice_bytes(self.mono.as_deref()))
+            .saturating_add(family_slice_bytes(self.system_mono.as_deref()))
+            .saturating_add(self.shape_scratch.as_deref().map_or(0, ShapeScratch::heap_bytes))
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.lease.set(self.heap_bytes());
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.lease.bytes()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.valid = false;
         self.sans_key = String::new();
@@ -221,6 +337,7 @@ impl FamilyStackCache {
         self.mono = None;
         self.system_mono = None;
         self.shape_scratch = None;
+        self.sync_gauge();
     }
 
     pub(super) fn take_scratch(&mut self) -> Box<ShapeScratch> {
@@ -228,12 +345,15 @@ impl FamilyStackCache {
         if self.shape_scratch.is_some() {
             self.scratch_reuses += 1;
         }
-        self.shape_scratch.take().unwrap_or_default()
+        let scratch = self.shape_scratch.take().unwrap_or_default();
+        self.sync_gauge();
+        scratch
     }
 
     pub(super) fn put_scratch(&mut self, mut scratch: Box<ShapeScratch>) {
         scratch.clear_for_reuse();
         self.shape_scratch = Some(scratch);
+        self.sync_gauge();
     }
 
     #[cfg(test)]
@@ -293,6 +413,7 @@ impl FamilyStackCache {
         self.sans = None;
         self.mono = None;
         self.system_mono = None;
+        self.sync_gauge();
     }
 }
 
@@ -305,6 +426,7 @@ fn build_with_symbols(
     extra: &[&'static str],
     symbols: &[&'static str],
     math: &[&'static str],
+    on_demand: &[String],
 ) -> (Vec<FontFamilyName<'static>>, bool) {
     let raw = family_list(primary, system, sans);
     let raw_snapshot: Vec<FontFamilyName<'static>> = if aliases.len() > 0 {
@@ -316,7 +438,7 @@ fn build_with_symbols(
     let had_alias = !raw_snapshot.is_empty()
         && resolved.iter().zip(&raw_snapshot).any(|(a, b)| a != b);
     let mut out = Vec::with_capacity(
-        resolved.len() + extra.len() + symbols.len() + math.len() + PLATFORM_FAMILY.len(),
+        resolved.len() + extra.len() + symbols.len() + math.len() + on_demand.len() + PLATFORM_FAMILY.len(),
     );
     out.extend(resolved.into_iter().map(into_owned_family));
     out.extend(
@@ -324,8 +446,13 @@ fn build_with_symbols(
             .iter()
             .chain(symbols.iter())
             .chain(math)
-            .chain(PLATFORM_FAMILY)
-            .map(|&name| FontFamilyName::Named(Cow::Borrowed(name))),
+            .map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))
+            .chain(
+                on_demand
+                    .iter()
+                    .map(|name| FontFamilyName::Named(Cow::Owned(name.clone()))),
+            )
+            .chain(PLATFORM_FAMILY.iter().map(|&name| FontFamilyName::Named(Cow::Borrowed(name)))),
     );
     (out, had_alias)
 }
@@ -358,6 +485,7 @@ impl TextSystem {
             }
             #[cfg(test)]
             { ts.family_stacks.builds += 1; }
+            let on_demand = ts.on_demand_fallback_families();
             let math = ts.math.as_deref().unwrap_or(&[]);
             let system = ts.system_mono.as_deref().unwrap_or_default();
             let (out, had_alias) = build_with_symbols(
@@ -369,12 +497,14 @@ impl TextSystem {
                 &[],
                 &ts.symbol_families,
                 math,
+                &on_demand,
             );
             if had_alias {
                 FamilyStack::Owned(out)
             } else {
                 let rc: Rc<[FontFamilyName<'static>]> = Rc::from(out);
                 ts.family_stacks.sans = Some(Rc::clone(&rc));
+                ts.family_stacks.sync_gauge();
                 FamilyStack::Shared(rc)
             }
         };
@@ -384,6 +514,7 @@ impl TextSystem {
             }
             #[cfg(test)]
             { ts.family_stacks.builds += 1; }
+            let on_demand = ts.on_demand_fallback_families();
             let math = ts.math.as_deref().unwrap_or(&[]);
             let system = ts.system_mono.as_deref().unwrap_or_default();
             let mono_scripts = ts.mono_scripts.as_deref().unwrap_or(&[]);
@@ -396,12 +527,14 @@ impl TextSystem {
                 mono_scripts,
                 &ts.symbol_families,
                 math,
+                &on_demand,
             );
             if had_alias {
                 FamilyStack::Owned(out)
             } else {
                 let rc: Rc<[FontFamilyName<'static>]> = Rc::from(out);
                 ts.family_stacks.mono = Some(Rc::clone(&rc));
+                ts.family_stacks.sync_gauge();
                 FamilyStack::Shared(rc)
             }
         };
@@ -430,6 +563,7 @@ impl TextSystem {
                         FamilyStack::Shared(_) => {
                             let rc: Rc<[FontFamilyName<'static>]> = Rc::from(out);
                             self.family_stacks.system_mono = Some(Rc::clone(&rc));
+                            self.family_stacks.sync_gauge();
                             FamilyStack::Shared(rc)
                         }
                         FamilyStack::Owned(_) => FamilyStack::Owned(out),

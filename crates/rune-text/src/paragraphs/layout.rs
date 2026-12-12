@@ -74,7 +74,9 @@ impl TextSystem {
         }
         self.follow_language();
         self.follow_script_fonts();
+        self.follow_family_features();
         let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key_with_proof(effective_proof, scale));
+        let whole = hash::mix_family_features_hash(whole, self.family_features_hash);
         // Lines with no strong character take the element's flow, so it keys the whole too.
         let whole = if forced.unwrap_or(spec.plaintext_flow()) == Flow::Rtl { whole ^ 0x3c6e_f372_fe94_f82b } else { whole };
         let blocks = spec.blocks;
@@ -329,9 +331,10 @@ impl TextSystem {
                         }
                         found_li
                     };
-                    widget_lines.push((li, w));
-                    if li < last_li {
-                        let gap_px = f64::from(w.height) * f64::from(scale);
+                    let wh = if w.height.is_finite() && w.height > 0.0 { w.height } else { 0.0 };
+                    widget_lines.push((li, LineWidgetRun { height: wh, ..w }));
+                    if li < last_li && wh > 0.0 {
+                        let gap_px = f64::from(wh) * f64::from(scale);
                         total_interior_gap += gap_px;
                         if let Some(last) = interior_gaps.last_mut().filter(|(prev_li, _)| *prev_li == li) {
                             last.1 += gap_px;
@@ -357,7 +360,7 @@ impl TextSystem {
                 (height, widths) = (base_h + total_interior_gap as f32, [layout.width(), layout.full_width()]);
             }
             let py = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
-            if !interior_gaps.is_empty() {
+            if !widget_lines.is_empty() {
                 let mut prev_li = usize::MAX;
                 let mut wy = 0.0f32;
                 for &(li, w) in &widget_lines {

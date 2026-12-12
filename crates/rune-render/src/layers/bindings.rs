@@ -226,6 +226,7 @@ impl Layers {
         if let Some(slots) = self.page_bindings.uploaded_image_slots.get_mut(index) {
             slots.clear();
         }
+        self.bump_image_structural_gen_only();
     }
 
     pub fn sync_uploaded_image_slots(&mut self, page: usize, images: &rune_image::pixels::ImageAtlas) {
@@ -235,6 +236,7 @@ impl Layers {
     pub fn bump_image_version(&mut self, index: usize) {
         let v = self.page_bindings.alloc_version();
         self.page_bindings.image_versions[index] = v;
+        self.bump_image_structural_gen_only();
     }
 
     pub fn bump_all_image_content_versions(&mut self) {
@@ -254,6 +256,7 @@ impl Layers {
             if (t.rendered_image_mask & bit) != 0 { t.invalidate_render_reuse(); }
         }
         self.scroll_fade_blur.invalidate_image_reuse();
+        self.blur_atlas.invalidate_image_page(page);
     }
 
     pub fn truncate_glyph_versions(&mut self, len: usize) {
@@ -300,6 +303,12 @@ impl Layers {
                 sh.prune_stale_images(&pb.image_versions);
             }
         }
+        for page in &mut self.blur_atlas.pages {
+            drop_stale_slots(&mut page.capture.images, &mut page.capture.bound_images, &pb.image_versions, None, &mut pb.image_bits);
+            for ts in page.tile_slots.iter_mut().flatten() {
+                drop_stale_slots(&mut ts.images, &mut ts.bound_images, &pb.image_versions, None, &mut pb.image_bits);
+            }
+        }
     }
 
     /// Releases stale secondary glyph bind groups across live, retained, and spare targets without
@@ -308,6 +317,9 @@ impl Layers {
         let pb = &mut self.page_bindings;
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.glyphs, &mut t.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
+        }
+        for page in &mut self.blur_atlas.pages {
+            drop_stale_slots(&mut page.capture.glyphs, &mut page.capture.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
         }
     }
 
@@ -324,11 +336,18 @@ impl Layers {
                 t.cached_images.clear();
             }
         }
+        for page in &mut self.blur_atlas.pages {
+            page.capture.clear_bound_images();
+            for ts in page.tile_slots.iter_mut().flatten() {
+                ts.clear_bound_images();
+            }
+        }
     }
 
     /// Records the exact image and secondary glyph atlas pages drawn directly into each
-    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` children and
-    /// skipping `Render`, `Cached`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
+    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` children,
+    /// recording leaf images for `Disposition::InlineCutout` children, and skipping `Render`,
+    /// `Cached`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
     ///
     /// Runs in O(plan.len() + instances inside `Render` layers) with zero steady-state allocations.
     pub fn record_pages(&mut self, instances: &[Instance]) {
@@ -363,7 +382,18 @@ impl Layers {
                         cursor = cursor.max((c.begin as usize + 1).min(range_end));
                         child += 1;
                     }
-                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::Skip => {
+                    Disposition::InlineCutout(slot) => {
+                        // Inline cutout draws its single leaf directly into this target's pass,
+                        // absorbing any nested inner cutout layers (`Disposition::Skip`).
+                        if let Some(draw) = self.inline_cutouts.get(slot as usize)
+                            && draw.leaf_is_image
+                        {
+                            record_page(draw.image_page as usize, &mut t.needed_images, &mut pb.image_bits);
+                        }
+                        cursor = cursor.max((c.end as usize + 1).min(range_end));
+                        child = pb.skip_to[child];
+                    }
+                    Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::BlurAtlas { .. } | Disposition::Skip => {
                         // Isolated/cached child composites its own texture; skipped child draws nothing.
                         cursor = cursor.max((c.end as usize + 1).min(range_end));
                         child = pb.skip_to[child];
@@ -462,12 +492,24 @@ impl Layers {
                         record_slice(&instances[cursor..c_begin], &mut t.needed_images, &mut t.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
                     }
                     let disp = self.planner.dispositions.get(child).copied().unwrap_or(Disposition::Skip);
-                    if disp == Disposition::Inline {
-                        cursor = cursor.max((c.begin as usize + 1).min(range_end));
-                        child += 1;
-                    } else {
-                        cursor = cursor.max((c.end as usize + 1).min(range_end));
-                        child = pb.skip_to[child];
+                    match disp {
+                        Disposition::Inline => {
+                            cursor = cursor.max((c.begin as usize + 1).min(range_end));
+                            child += 1;
+                        }
+                        Disposition::InlineCutout(slot) => {
+                            if let Some(draw) = self.inline_cutouts.get(slot as usize)
+                                && draw.leaf_is_image
+                            {
+                                record_page(draw.image_page as usize, &mut t.needed_images, &mut pb.image_bits);
+                            }
+                            cursor = cursor.max((c.end as usize + 1).min(range_end));
+                            child = pb.skip_to[child];
+                        }
+                        _ => {
+                            cursor = cursor.max((c.end as usize + 1).min(range_end));
+                            child = pb.skip_to[child];
+                        }
                     }
                 }
                 if cursor < range_end {
@@ -483,6 +525,36 @@ impl Layers {
                     st.src.needed_glyphs.extend_from_slice(&first_gly);
                 }
             }
+        }
+        let inline_cutouts = &self.inline_cutouts;
+        for page in self.blur_atlas.active_pages_mut() {
+            page.capture.needed_images.clear();
+            page.capture.needed_glyphs.clear();
+            for ts in page.tile_slots.iter_mut().flatten() {
+                ts.needed_images.clear();
+            }
+            for cmd in &page.capture_cmds {
+                match *cmd {
+                    blur_atlas::CaptureCmd::Plain { bind, .. } => match bind {
+                        BatchBind::Image(p) => record_page(p, &mut page.capture.needed_images, &mut pb.image_bits),
+                        BatchBind::Glyph(p) => record_page(p, &mut page.capture.needed_glyphs, &mut pb.glyph_bits),
+                    },
+                    blur_atlas::CaptureCmd::InlineCutout { slot, tile_slot, .. } => {
+                        if let Some(draw) = inline_cutouts.get(slot as usize)
+                            && draw.leaf_is_image
+                            && let Some(ts) = page.tile_slots.get_mut(tile_slot as usize).and_then(Option::as_mut)
+                        {
+                            let p = draw.image_page as usize;
+                            if !ts.needed_images.contains(&p) {
+                                ts.needed_images.push(p);
+                            }
+                        }
+                    }
+                    blur_atlas::CaptureCmd::NestedChild { .. } | blur_atlas::CaptureCmd::ChildLayer { .. } => {}
+                }
+            }
+            pb.image_bits.clear_listed(&page.capture.needed_images);
+            pb.glyph_bits.clear_listed(&page.capture.needed_glyphs);
         }
     }
 }

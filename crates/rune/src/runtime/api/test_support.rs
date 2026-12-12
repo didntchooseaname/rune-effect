@@ -152,7 +152,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(in crate::runtime) fn selection_menu(&mut self, path: &str, x: f32, y: f32) -> bool {
         let (core, app) = self.split_mut();
-        core.selection_menu(&app, path, x, y)
+        core.selection_menu(&app, path, x, y, false)
     }
 
     #[cfg(test)]
@@ -161,7 +161,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> Option<NodeId> { self.core_mut().touch_scroll_start(x, y) }
+    pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> Option<NodeId> { self.core_mut().touch_scroll_start(x, y).vertical }
 
     #[cfg(test)]
     #[inline(always)]

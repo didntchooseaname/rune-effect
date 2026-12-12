@@ -512,3 +512,164 @@ fn linux_dbus_hints_errors_and_portal_vardict_behave_as_expected() {
     assert_eq!(portal_activation_token(&params).as_deref(), Some("xdg-tok-1"));
     assert_eq!(portal_activation_token(&[]), None);
 }
+
+#[test]
+fn fdo_urgency_and_portal_priority_and_category_map_cleanly() {
+    assert_eq!(fdo_urgency(Urgency::Low), 0);
+    assert_eq!(fdo_urgency(Urgency::Normal), 1);
+    assert_eq!(fdo_urgency(Urgency::TimeSensitive), 2);
+    assert_eq!(fdo_urgency(Urgency::Critical), 2);
+
+    assert_eq!(fdo_sound_for(true, Urgency::Low), FdoSound::Suppress);
+    assert_eq!(fdo_sound_for(true, Urgency::Normal), FdoSound::Name(FDO_SOUND_NAME));
+    assert_eq!(fdo_sound_for(false, Urgency::Critical), FdoSound::Suppress);
+
+    assert_eq!(portal_priority(Urgency::Low), "low");
+    assert_eq!(portal_priority(Urgency::Normal), "normal");
+    assert_eq!(portal_priority(Urgency::TimeSensitive), "high");
+    assert_eq!(portal_priority(Urgency::Critical), "urgent");
+
+    assert_eq!(portal_category(1, Some("chat.im")), None);
+    assert_eq!(portal_category(2, Some("chat.im")), Some("chat.im"));
+    assert_eq!(portal_category(2, Some("")), None);
+    assert_eq!(portal_category(2, None), None);
+
+    let note = Notification::new("n-u", "Alert")
+        .group("team.builds")
+        .urgency(Urgency::TimeSensitive)
+        .sound(true);
+    let p1 = portal_payload(&note, 1);
+    assert_eq!(p1.priority, "high");
+    assert_eq!(p1.category, None);
+    assert_eq!(p1.sound, None);
+
+    let p2 = portal_payload(&note, 2);
+    assert_eq!(p2.priority, "high");
+    assert_eq!(p2.category, Some("team.builds"));
+    assert_eq!(p2.sound, Some("default"));
+
+    let low = Notification::new("n-l", "Quiet")
+        .urgency(Urgency::Low)
+        .sound(true);
+    assert_eq!(portal_payload(&low, 2).sound, Some("silent"));
+}
+
+#[test]
+fn fdo_and_portal_shown_list_delivered_and_confirm_group_removals() {
+    let mut fdo = FdoShown::with_cap(8);
+    fdo.record_with_meta("n-1".into(), 10, Some("g-1".into()), "One".into(), Vec::new());
+    fdo.record_with_meta("n-2".into(), 20, Some("g-1".into()), "Two".into(), Vec::new());
+    fdo.record_with_meta("n-3".into(), 30, None, "Three".into(), Vec::new());
+    assert_eq!(
+        fdo.delivered(),
+        vec![
+            DeliveredNotification { id: "n-1".into(), group: Some("g-1".into()), title: "One".into() },
+            DeliveredNotification { id: "n-2".into(), group: Some("g-1".into()), title: "Two".into() },
+            DeliveredNotification { id: "n-3".into(), group: None, title: "Three".into() },
+        ]
+    );
+
+    // Listing group members must not drop entries before D-Bus confirms CloseNotification.
+    let members = fdo.group_members("g-1");
+    assert_eq!(members, vec![("n-1".to_owned(), 10), ("n-2".to_owned(), 20)]);
+    assert_eq!(fdo.len(), 3);
+
+    // Confirm only the first member; the failed/unconfirmed second member stays tracked.
+    fdo.remove_entry("n-1", 10);
+    fdo.remove_entry("n-2", 999);
+    assert_eq!(fdo.len(), 2);
+    assert_eq!(fdo.group_members("g-1"), vec![("n-2".to_owned(), 20)]);
+    assert_eq!(
+        fdo.delivered(),
+        vec![
+            DeliveredNotification { id: "n-2".into(), group: Some("g-1".into()), title: "Two".into() },
+            DeliveredNotification { id: "n-3".into(), group: None, title: "Three".into() },
+        ]
+    );
+    fdo.remove_entry("n-2", 20);
+    assert_eq!(fdo.len(), 1);
+    assert_eq!(fdo.delivered()[0].id, "n-3");
+
+    let mut portal = PortalShown::with_cap(8);
+    portal.record_with_meta("p-1".into(), Some("g-a".into()), "Alpha".into(), Vec::new());
+    portal.record_with_meta("p-2".into(), Some("g-a".into()), "Alpha Two".into(), Vec::new());
+    portal.record_with_meta("p-3".into(), Some("g-b".into()), "Beta".into(), Vec::new());
+    assert_eq!(portal.group_ids("g-a"), vec!["p-1".to_owned(), "p-2".to_owned()]);
+    assert_eq!(portal.delivered().len(), 3);
+
+    // Confirm only p-1; unconfirmed p-2 remains tracked for retry.
+    portal.remove("p-1");
+    assert_eq!(portal.group_ids("g-a"), vec!["p-2".to_owned()]);
+    portal.remove("p-2");
+    assert_eq!(
+        portal.delivered(),
+        vec![DeliveredNotification { id: "p-3".into(), group: Some("g-b".into()), title: "Beta".into() }]
+    );
+}
+
+#[test]
+fn fdo_expire_timeout_clamps_and_defaults_to_server_policy() {
+    assert_eq!(fdo_expire_timeout(None), -1);
+    assert_eq!(fdo_expire_timeout(Some(Duration::ZERO)), -1);
+    assert_eq!(fdo_expire_timeout(Some(Duration::from_nanos(1))), 1);
+    assert_eq!(fdo_expire_timeout(Some(Duration::from_secs(7))), 7_000);
+    assert_eq!(fdo_expire_timeout(Some(Duration::MAX)), i32::MAX);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_dbus_hints_and_portal_vardict_include_urgency_and_group() {
+    use crate::linux::{fdo_hints, portal_notification};
+
+    let grouped = Notification::new("n-g", "Deploy")
+        .group("ci.builds")
+        .urgency(Urgency::TimeSensitive)
+        .sound(true);
+    let hints = fdo_hints(&grouped, None);
+    assert_eq!(u8::try_from(hints.get("urgency").unwrap()), Ok(2));
+    assert_eq!(<&str>::try_from(hints.get("category").unwrap()), Ok("ci.builds"));
+    assert_eq!(
+        <&str>::try_from(hints.get("x-canonical-private-synchronous").unwrap()),
+        Ok("ci.builds")
+    );
+
+    let low = Notification::new("n-low", "Info")
+        .urgency(Urgency::Low)
+        .sound(true);
+    let low_hints = fdo_hints(&low, None);
+    assert_eq!(u8::try_from(low_hints.get("urgency").unwrap()), Ok(0));
+    assert_eq!(bool::try_from(low_hints.get("suppress-sound").unwrap()), Ok(true));
+    assert!(!low_hints.contains_key("category"));
+    assert!(!low_hints.contains_key("x-canonical-private-synchronous"));
+
+    let v1 = portal_notification(&grouped, 1);
+    assert_eq!(<&str>::try_from(v1.get("priority").unwrap()), Ok("high"));
+    assert!(!v1.contains_key("category"));
+
+    let v2 = portal_notification(&grouped, 2);
+    assert_eq!(<&str>::try_from(v2.get("priority").unwrap()), Ok("high"));
+    assert_eq!(<&str>::try_from(v2.get("category").unwrap()), Ok("ci.builds"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fdo_hints_attaches_image_data_for_rgba_and_image_path_for_encoded() {
+    use crate::NotificationImage;
+    use crate::linux::fdo_hints;
+
+    let rgba_note = Notification::new("n-img", "Photo")
+        .avatar(NotificationImage::rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]));
+    let hints = fdo_hints(&rgba_note, None);
+    let data = hints.get("image-data").expect("RGBA sets image-data hint");
+    assert_eq!(data.value_signature(), "(iiibiiay)");
+    assert!(!hints.contains_key("image-path"));
+
+    let png_note = Notification::new("n-png", "Avatar")
+        .image(NotificationImage::png(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let hints = fdo_hints(&png_note, None);
+    let path = <&str>::try_from(hints.get("image-path").expect("PNG sets image-path hint"))
+        .expect("image-path is a string");
+    assert!(path.ends_with(".png"));
+    assert!(std::path::Path::new(path).exists());
+    std::fs::remove_file(path).ok();
+}

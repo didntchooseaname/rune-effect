@@ -20,13 +20,13 @@ pub(super) use self::plan::{GutterOptions, GutterPlan};
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
 use self::wrap_rows::{WRAP_ROWS_BUDGET, WrapRowsBucket};
 use super::fold::{
-    FOLD_LANE_WIDTH, FoldMap, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
+    FOLD_LANE_WIDTH, FoldLabel, FoldLabelsFn, FoldMap, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
 };
 use crate::Kit;
 use crate::budget::Budget;
 
 /// Horizontal padding inside the line-number gutter (left and right of the digits).
-pub(super) const GUTTER_PAD_X: f32 = 10.0;
+pub(super) const GUTTER_PAD_X: f32 = crate::GUTTER_PAD_X;
 
 /// Maximum cached wrap-width entries per runtime.
 const MAX_WRAP_WIDTHS: usize = 64;
@@ -97,10 +97,7 @@ pub(crate) fn gutter_caches_slot() -> Rc<RefCell<GutterCaches>> {
 /// Computes the outer gutter width in points for a `digits`-wide digit lane in `style`
 /// (clamped to at least 1 digit) without formatting or allocating line-number text.
 pub fn gutter_width_for_digits(digits: usize, style: TextStyle) -> f32 {
-    const EIGHTS: &str = "88888888888888888888";
-    let probe = &EIGHTS[..digits.clamp(1, EIGHTS.len())];
-    let digits_w = rune::text::measure(probe, &[], style, None).0;
-    (digits_w + 2.0 * GUTTER_PAD_X).ceil()
+    crate::gutter_width_for_digits(digits, style)
 }
 
 /// Computes the outer gutter width in points for up to `line_count` lines in `style` (minimum two
@@ -165,6 +162,7 @@ pub(super) fn build_gutter(
     min_inner_h: f32,
     active_bg: Option<Color>,
     on_fold_toggle: Option<&FoldToggleFn>,
+    fold_labels: Option<&FoldLabelsFn>,
     disabled: bool,
 ) -> El {
     let mut numbers = text(plan.gutter_text.clone())
@@ -222,7 +220,7 @@ pub(super) fn build_gutter(
 
     gutter = gutter.child(numbers);
     if !plan.fold_markers.is_empty() {
-        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, disabled) {
+        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, fold_labels, disabled) {
             gutter = gutter.child(btn);
         }
     }
@@ -259,6 +257,7 @@ pub struct LineNumberGutter<'a> {
     min_inner_height: f32,
     folds: Vec<FoldRange>,
     on_fold_toggle: Option<FoldToggleFn>,
+    fold_labels: Option<FoldLabelsFn>,
 }
 
 impl<'a> LineNumberGutter<'a> {
@@ -278,6 +277,7 @@ impl<'a> LineNumberGutter<'a> {
             min_inner_height: 0.0,
             folds: Vec::new(),
             on_fold_toggle: None,
+            fold_labels: None,
         }
     }
 
@@ -364,6 +364,16 @@ impl<'a> LineNumberGutter<'a> {
         self
     }
 
+    /// Customizes accessible labels for gutter fold disclosure buttons.
+    ///
+    /// Returning `None` or a blank string falls back to [`rune::labels::label`]
+    /// ([`rune::Label::ExpandFold`] / [`rune::Label::CollapseFold`]) and then English
+    /// (`"Expand fold at line {line}"` / `"Collapse fold at line {line}"`).
+    pub fn fold_labels(mut self, f: impl Fn(FoldLabel) -> Option<String> + 'static) -> Self {
+        self.fold_labels = Some(Rc::new(f));
+        self
+    }
+
     /// Builds the gutter element using tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
         let style = self.style.unwrap_or(k.ty.mono);
@@ -372,8 +382,11 @@ impl<'a> LineNumberGutter<'a> {
             line_starts.map_or_else(|| self.source.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len);
         let fold_map =
             (!self.folds.is_empty()).then(|| FoldMap::new(line_count, &self.folds)).filter(FoldMap::has_folds);
-        let display_text =
-            fold_map.as_ref().map_or(Cow::Borrowed(self.source), |fm| fm.display_text(self.source, line_starts));
+        let byte_map = fold_map
+            .as_ref()
+            .filter(|fm| fm.has_collapsed())
+            .map(|fm| fm.byte_map(self.source, line_starts));
+        let display_text = byte_map.as_ref().map_or(Cow::Borrowed(self.source), |bm| bm.display_text(self.source));
         let plan = GutterPlan::build_with_folds(
             self.source,
             &display_text,
@@ -390,8 +403,19 @@ impl<'a> LineNumberGutter<'a> {
                 format_numbers: true,
             },
             fold_map.as_ref(),
+            byte_map.as_ref(),
         );
         let active_bg = self.active_line.map(|_| active_line_bg(k));
-        build_gutter(k, &plan, style, self.pad_y, self.min_inner_height, active_bg, self.on_fold_toggle.as_ref(), false)
+        build_gutter(
+            k,
+            &plan,
+            style,
+            self.pad_y,
+            self.min_inner_height,
+            active_bg,
+            self.on_fold_toggle.as_ref(),
+            self.fold_labels.as_ref(),
+            false,
+        )
     }
 }

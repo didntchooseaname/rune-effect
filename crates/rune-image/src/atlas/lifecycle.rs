@@ -14,6 +14,10 @@ impl ImageAtlas {
     /// unshown slots past `IMAGE_ATLAS_MAX_SLOTS` / `IMAGE_ATLAS_MAX_BYTES` / `IMAGE_ATLAS_MAX_PAGES`,
     /// freeing their shelf spans and emptying pages left with zero slots.
     pub fn end_frame(&mut self) {
+        if self.gpu_budget_active() {
+            self.end_frame_budgeted();
+            return;
+        }
         let frame = self.frame;
         self.frame = self.frame.saturating_add(1);
         if !self.deferred_prev_frame.is_empty() {
@@ -41,10 +45,10 @@ impl ImageAtlas {
         }
         let deferred = self.deferred_pages();
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
-        for (i, page) in self.pages.iter_mut().enumerate() {
-            page.shown = std::mem::take(&mut page.touched);
-            if page.live_slots == 0 && !held(i) {
-                page.empty();
+        for i in 0..self.pages.len() {
+            self.pages[i].shown = std::mem::take(&mut self.pages[i].touched);
+            if self.pages[i].is_active() && self.pages[i].live_slots == 0 && !held(i) {
+                self.empty_page_at(i);
             }
         }
         let keep = self.pages.iter().enumerate()
@@ -55,12 +59,13 @@ impl ImageAtlas {
             && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
         {
             for slot in self.slots.values_mut() {
-                if slot.page >= IMAGE_ATLAS_MAX_PAGES && !self.pages[slot.page].is_block() {
+                if slot.page >= IMAGE_ATLAS_MAX_PAGES && !self.pages[slot.page].is_standalone_image() {
                     slot.relocate = true;
                 }
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);
+        self.rebuild_budget_indices();
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
@@ -78,6 +83,9 @@ impl ImageAtlas {
     /// callers can remap already-built image instances in place before the next `build()`.
     #[doc(hidden)]
     pub fn rest_with_moves(&mut self) -> Vec<RelocatedSlot> {
+        if self.gpu_budget_active() {
+            return self.rest_budgeted();
+        }
         for (page, x, y, w) in self.deferred_prev_frame.drain(..).chain(self.deferred_this_frame.drain(..)) {
             if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
         }
@@ -92,16 +100,26 @@ impl ImageAtlas {
         if !moved.is_empty() {
             self.layout_gen = self.layout_gen.wrapping_add(1);
         }
-        for page in &mut self.pages {
-            if page.live_slots == 0 {
-                page.empty();
-            } else {
-                page.shrink_to_fit_rows();
+        if !moved.is_empty() {
+            for m in &moved {
+                self.mark_page_dirty(m.page);
+            }
+        }
+        for i in 0..self.pages.len() {
+            if self.pages[i].is_active() && self.pages[i].live_slots == 0 {
+                self.empty_page_at(i);
+            } else if self.pages[i].is_active() {
+                let prev_h = self.pages[i].height;
+                self.pages[i].shrink_to_fit_rows();
+                if self.pages[i].height != prev_h {
+                    self.mark_page_dirty(i);
+                }
             }
         }
         let keep = self.pages.iter().rposition(|page| page.live_slots > 0).map_or(0, |i| i + 1);
         self.pages.truncate(keep);
         self.shrink_sparse_tables();
+        self.rebuild_budget_indices();
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
@@ -113,7 +131,7 @@ impl ImageAtlas {
     /// it already achieves the minimum power-of-two height (leaving untouched upper bands in
     /// place), and falls back to deterministic height-sorted shelf repacking when coalescing
     /// fragmented bands achieves a smaller height.
-    fn compact_shelf_pages_at_rest(&mut self) -> Vec<RelocatedSlot> {
+    pub(super) fn compact_shelf_pages_at_rest(&mut self) -> Vec<RelocatedSlot> {
         let mut candidates = Vec::new();
         for (i, page) in self.pages.iter().enumerate() {
             if page.is_shelf() && page.live_slots > 0 && page.height > IMAGE_PAGE_START_ROWS {
@@ -255,6 +273,10 @@ impl ImageAtlas {
     /// owner dropped before the next ordinary paint), preserves `deferred_prev_frame` and
     /// `deferred_this_frame` rects, and applies hysteresis before shrinking live shelf pages.
     pub fn trim_unused(&mut self) {
+        if self.gpu_budget_active() {
+            self.trim_unused_budgeted();
+            return;
+        }
         let mut unrecoverable: Vec<bool> = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |_, s, pages| {
@@ -282,11 +304,18 @@ impl ImageAtlas {
         let deferred = self.all_deferred_pages();
         let held = |i: usize| deferred.get(i).copied().unwrap_or(false);
         let has_dropped_owner = |i: usize| unrecoverable.get(i).copied().unwrap_or(false);
-        for (i, page) in self.pages.iter_mut().enumerate() {
-            if page.live_slots == 0 && !held(i) {
-                page.empty();
-            } else if !held(i) && !(page.data().is_empty() && (has_dropped_owner(i) || page.has_pending_patch())) {
-                page.shrink_if_oversized();
+        for i in 0..self.pages.len() {
+            if self.pages[i].is_active() && self.pages[i].live_slots == 0 && !held(i) {
+                self.empty_page_at(i);
+            } else if self.pages[i].is_active()
+                && !held(i)
+                && !(self.pages[i].data().is_empty() && (has_dropped_owner(i) || self.pages[i].has_pending_patch()))
+            {
+                let prev_h = self.pages[i].height;
+                self.pages[i].shrink_if_oversized();
+                if self.pages[i].height != prev_h {
+                    self.mark_page_dirty(i);
+                }
             }
         }
         let keep = self.pages.iter().enumerate()
@@ -295,13 +324,14 @@ impl ImageAtlas {
         self.pages.truncate(keep);
         self.flag_sparse_high_slots(&deferred);
         self.shrink_sparse_tables();
+        self.rebuild_budget_indices();
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
     }
 
     /// Per page, whether either deferred-free list still references a rect on it.
-    fn all_deferred_pages(&self) -> Vec<bool> {
+    pub(super) fn all_deferred_pages(&self) -> Vec<bool> {
         if self.deferred_this_frame.is_empty() && self.deferred_prev_frame.is_empty() {
             return Vec::new();
         }
@@ -313,7 +343,7 @@ impl ImageAtlas {
     }
 
     /// Forgets the animation start (trimming its stream) of every image left without a slot.
-    fn retain_starts(&mut self) {
+    pub(super) fn retain_starts(&mut self) {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
         let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
@@ -335,7 +365,7 @@ impl ImageAtlas {
 
     /// Per page, whether a rect replaced mid-frame still holds it until the frame finishes drawing.
     /// Empty, without allocating, when no rect was replaced (every frame that resizes nothing).
-    fn deferred_pages(&self) -> Vec<bool> {
+    pub(super) fn deferred_pages(&self) -> Vec<bool> {
         if self.deferred_this_frame.is_empty() { return Vec::new(); }
         let mut deferred = vec![false; self.pages.len()];
         for &(p, ..) in &self.deferred_this_frame {
@@ -366,12 +396,18 @@ impl ImageAtlas {
                 if !deferred.get(s.page).copied().unwrap_or(false) && page.live_slots == 0 {
                     bytes -= page.pixel_bytes();
                     active -= usize::from(page.is_active());
-                    page.empty();
+                    self.empty_page_at(s.page);
                 }
             }
         }
         if self.total_bytes() > IMAGE_ATLAS_MAX_BYTES {
-            for page in &mut self.pages { page.shrink_to_fit_rows(); }
+            for i in 0..self.pages.len() {
+                let prev_h = self.pages[i].height;
+                self.pages[i].shrink_to_fit_rows();
+                if self.pages[i].height != prev_h {
+                    self.mark_page_dirty(i);
+                }
+            }
         }
     }
 
@@ -450,7 +486,7 @@ impl ImageAtlas {
         }
     }
 
-    fn shrink_sparse_tables(&mut self) {
+    pub(super) fn shrink_sparse_tables(&mut self) {
         let pages_cap = (self.pages.len().saturating_mul(2)).max(4);
         if self.pages.capacity() > pages_cap {
             self.pages.shrink_to(pages_cap);

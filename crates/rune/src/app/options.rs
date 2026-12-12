@@ -190,6 +190,16 @@ impl<S: 'static> App<S> {
         compositor(compositor: impl crate::compose::Compositor<S>) => compositor;
     }
 
+    /// Draw every frame of the app's window (and headless renders) through a state-free
+    /// [`EffectCompositor`](crate::compose::EffectCompositor) instead of Rune's default pass.
+    ///
+    /// Unlike [`Self::compositor`], [`EffectCompositor`](crate::compose::EffectCompositor) is not
+    /// generic over the app state `S`, so a lazily loaded GPU effect or lighting chunk can return
+    /// `Box<dyn EffectCompositor>` behind a plain function pointer.
+    pub fn effect_compositor(self, compositor: impl crate::compose::EffectCompositor) -> Self {
+        self.compositor(crate::compose::StatelessCompositor::new(compositor))
+    }
+
     app_setters! { @map
         /// Maximum number of native `El::system_material` views this window may host at once
         /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64).
@@ -226,19 +236,23 @@ impl<S: 'static> App<S> {
         /// App::new(spec).reveal_fps(30.0).run();
         /// ```
         reveal_fps(fps: f32) => runtime.reveal_fps = RuntimeConfig::<S>::normalize_reveal_fps(fps);
-        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
-        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
-        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
-        /// surfaces). On Wayland frame-callback-paced surfaces with vsync enabled, explicit
-        /// `.frame_latency(1)` also pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan
-        /// drivers keep the minimum swapchain image count. Ignored on Windows (fixed at `1` for
-        /// its waitable slot), mobile, and the web.
+        /// Cap the swap chain's frame latency on macOS, iOS, Windows, and desktop Unix/Linux
+        /// (`1` = 2 drawables / swapchain buffers, `2` = 3; clamped to `1..=2`; steady default `2`
+        /// across all refresh rates, with explicit `.frame_latency(1)` opt-in for auxiliary or
+        /// rarely-presenting surfaces). On Apple platforms (`CAMetalLayer` on macOS and iOS),
+        /// `.frame_latency(1)` sets `maximumDrawableCount = 2` instead of `3`, saving one
+        /// full-resolution drawable (~12 MB at 3× on iOS) and persisting across resize, scale or
+        /// orientation changes, foreground resume, and surface reattach. On Wayland
+        /// frame-callback-paced surfaces with vsync enabled, explicit `.frame_latency(1)` also
+        /// pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan drivers keep the minimum
+        /// swapchain image count. Ignored on Android and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely
-        /// animating window it is the right trade. Applied when the surface is created (and on
-        /// GPU surface reattach) rather than changed live (changing `CAMetalLayer.maximumDrawableCount`
-        /// while visible forces a synchronous reconfigure and can reallocate drawables or drop a frame).
+        /// animating window or iOS view it is the right trade. Applied when the surface is created
+        /// (and on GPU surface reattach) rather than changed live (changing
+        /// `CAMetalLayer.maximumDrawableCount` while visible forces a synchronous reconfigure and
+        /// can reallocate drawables or drop a frame).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -321,6 +335,38 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers default OpenType features (CSS `font-feature-settings`, for example
+    /// `"'ss05' 1, 'zero' 1"`) for `family` at launch.
+    ///
+    /// Features apply **only** to runs shaped with a face of `family`, layered under explicit
+    /// `TextStyle::features`, `El::font_features`, and `SpanStyle` features, so stylistic sets
+    /// never leak onto fallback fonts or a user-selected system font. Passing an empty string
+    /// clears any earlier launch default for `family`. Switch or clear at runtime with
+    /// [`Tx::set_family_features`] or
+    /// [`Runtime::set_family_features`](crate::Runtime::set_family_features).
+    pub fn family_features(self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+        let feats = crate::text::parse_css_features(css.as_ref());
+        self.family_feature_list(family, feats)
+    }
+
+    /// Registers default OpenType `(tag, value)` features for `family` at launch (see
+    /// [`Self::family_features`]).
+    pub fn family_feature_list(
+        mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let feats = crate::text::normalize_feature_list(features);
+            if feats.is_empty() {
+                self.runtime.family_features.remove(&key);
+            } else {
+                self.runtime.family_features.insert(key, feats);
+            }
+        }
+        self
+    }
+
     /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
     /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
     /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).
@@ -359,6 +405,7 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
         self.prewarm_effects = effects.into();
+        self.prewarm_effects_explicit = true;
         #[cfg(not(target_arch = "wasm32"))]
         for overlay in &mut self.overlays {
             overlay.set_prewarm_effects(self.prewarm_effects);

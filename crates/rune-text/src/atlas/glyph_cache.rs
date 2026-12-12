@@ -15,13 +15,25 @@ use crate::*;
 mod replay;
 mod retain;
 
-/// Bytes all entries may hold before the least recently painted go.
-const MAX_BYTES: usize = 4 << 20;
+/// Bytes all entries may hold before the least recently painted go (1.25 MiB desktop).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BYTES: usize = 1280 << 10;
+/// Bytes all entries may hold on `wasm32` before the least recently painted go (2 MiB).
+#[cfg(target_arch = "wasm32")]
+const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Entries kept at most.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ENTRIES: usize = 2048;
+/// Entries kept at most on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const MAX_ENTRIES: usize = 1024;
 /// Live entry bytes (`GlyphCache::bytes`) retained at most across `TextSystem::rest()` once cold
 /// entries not painted on the latest frame go; `rune.text.caches` also reflects map table capacity.
+#[cfg(not(target_arch = "wasm32"))]
 const IDLE_BYTES: usize = 1 << 20;
+/// Live entry bytes (`GlyphCache::bytes`) retained at most across `TextSystem::rest()` on `wasm32` (512 KiB).
+#[cfg(target_arch = "wasm32")]
+const IDLE_BYTES: usize = 512 * 1024;
 /// Entries retained at most across `TextSystem::rest()`.
 const IDLE_ENTRIES: usize = 512;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.
@@ -127,6 +139,11 @@ impl PackedMask {
     }
 
     #[inline]
+    const fn page(self) -> u8 {
+        ((self.a >> 22) & 0xF) as u8
+    }
+
+    #[inline]
     const fn unpack_atlas(self) -> AtlasGlyph {
         AtlasGlyph {
             x: (self.a & 0x7FF) as u16,
@@ -135,7 +152,7 @@ impl PackedMask {
             h: ((self.b >> 12) & 0xFFF) as u16,
             left: self.left,
             top: self.top,
-            page: ((self.a >> 22) & 0xF) as u8,
+            page: self.page(),
             lcd: ((self.a >> 26) & 1) != 0,
         }
     }
@@ -192,8 +209,15 @@ struct Entry {
     layout: Weak<Layout<Ink>>,
     inks: Vec<u8>,
     k: u32,
-    /// The atlas clock the masks below were looked up under.
-    clock: u64,
+    /// Fast-path guard matching `Atlas::clock`; when unequal, per-page `page_gens` and
+    /// `global_clock` determine whether any cached glyph on this entry actually invalidated.
+    atlas_clock: u64,
+    /// The `Atlas::global_clock()` (non-page-eviction invalidations) the masks were looked up under.
+    global_clock: u64,
+    /// Per-page eviction generations stamped for every atlas page referenced by this entry.
+    page_gens: [u64; MAX_OVERFLOW_PAGES],
+    /// Bitmask of atlas pages `0..MAX_OVERFLOW_PAGES` currently referenced by `PLACED` glyphs.
+    page_mask: u8,
     /// The `TextSystem::color_epoch` the colour glyphs below were looked up under.
     color_epoch: u64,
     used: u64,
@@ -274,6 +298,7 @@ impl Entry {
         self.faces.clear();
         self.coords.clear();
         self.large_ids.clear();
+        self.page_mask = 0;
     }
 
     fn shrink_to_fit(&mut self) {

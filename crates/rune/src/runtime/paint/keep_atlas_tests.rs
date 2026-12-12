@@ -437,6 +437,8 @@ fn glyph_instance_count<S: 'static>(rt: &Runtime<S>) -> usize {
 
 #[test]
 fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_frame() {
+    const MAX_PAGES: u32 = crate::text::MAX_OVERFLOW_PAGES as u32;
+
     #[derive(Clone, Default)]
     struct State {
         show_anchors: bool,
@@ -446,7 +448,7 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut root = col().w_full().h_full().fill(BG);
         if s.show_anchors {
-            for p in 0..8u32 {
+            for p in 0..MAX_PAGES {
                 root = root.child(
                     crate::icon(&ATLAS_DOT_ICON, (32 + p) as f32)
                         .key(format!("anchor-{p}"))
@@ -471,14 +473,14 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
     let mut rt = Runtime::new(State::default(), view, (1200.0, 1200.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // Populate all 8 overflow pages so each page holds one small anchor icon (32..=39 px) plus
-    // four large filler icons leaving < 22 vertical rows free, with page 7 not yet marked `full`
-    // (`full_count == 7 < needed == 8`). Frame 1's `begin_frame(0)` then keeps all 8 pages intact,
-    // the 8 anchors mark every page `Use::ThisFrame` with tiny `live_texels`, and the new 120 px
-    // target glyphs overflow `MAX_OVERFLOW_PAGES` transiently.
+    // Populate all MAX_OVERFLOW_PAGES pages so each holds one small anchor icon plus four large
+    // filler icons leaving < 22 vertical rows free, with the final page not yet marked `full`
+    // (`full_count == MAX_PAGES - 1 < needed == MAX_PAGES`). Frame 1's `begin_frame(0)` then keeps
+    // all pages intact, the anchors mark every page `Use::ThisFrame` with tiny `live_texels`, and
+    // the new 120 px target glyphs overflow `MAX_OVERFLOW_PAGES` transiently.
     {
         let ts = &mut rt.core_mut().text;
-        for p in 0..8u32 {
+        for p in 0..MAX_PAGES {
             let anchor = ts
                 .icon_quad(&ATLAS_DOT_ICON, 32 + p, [0.0, 0.0])
                 .expect("anchor icon fits on fresh atlas page");
@@ -490,7 +492,7 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
                 assert_eq!(q.atlas_page(), p as usize, "filler {filler} must stay on page {p}");
             }
         }
-        assert_eq!(ts.atlas.page_count(), 8);
+        assert_eq!(ts.atlas.page_count(), crate::text::MAX_OVERFLOW_PAGES);
         assert_eq!(ts.atlas.resets(), 0);
         assert_eq!(ts.atlas.missed(), 0);
     }
@@ -506,8 +508,8 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
     assert!(rt.core().text.atlas.missed() > 0);
     assert_eq!(
         glyph_instance_count(&rt),
-        8,
-        "frame 1 must emit only the 8 anchors while target glyphs are dropped",
+        crate::text::MAX_OVERFLOW_PAGES,
+        "frame 1 must emit only the page anchors while target glyphs are dropped",
     );
     assert_eq!(
         rt.next_wake(),
@@ -523,8 +525,8 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
     assert!(!rt.core().text.atlas.missed_this_frame(), "recovery frame must place all glyphs");
     assert_eq!(
         glyph_instance_count(&rt),
-        12,
-        "recovery frame must draw all 8 anchors plus all 4 recovered target glyphs",
+        crate::text::MAX_OVERFLOW_PAGES + 4,
+        "recovery frame must draw all page anchors plus all 4 recovered target glyphs",
     );
     assert_eq!(rt.next_wake(), None, "recovered runtime must go cleanly idle");
     assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
@@ -532,6 +534,8 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
 
 #[test]
 fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
+    const OVERFLOW: u32 = crate::text::MAX_OVERFLOW_PAGES as u32 + 1;
+
     #[derive(Clone)]
     struct State {
         overflow_count: u32,
@@ -551,15 +555,20 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     }
 
     let dt = 1.0 / 60.0;
-    let mut rt = Runtime::new(State { overflow_count: 9 }, view, (1200.0, 1200.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(
+        State { overflow_count: OVERFLOW },
+        view,
+        (1200.0, 1200.0),
+        Env::new(true, 1.0),
+    );
 
-    // Frame 1: 9 icons of 1030..=1038 px genuinely exceed `MAX_OVERFLOW_PAGES` (8), dropping the
-    // 9th icon and scheduling ONE immediate recovery wake.
+    // Frame 1: MAX_OVERFLOW_PAGES + 1 oversized icons genuinely exceed `MAX_OVERFLOW_PAGES`,
+    // dropping the final icon and scheduling ONE immediate recovery wake.
     let animating = rt.frame(dt);
     assert!(!animating);
     assert!(rt.core().text.atlas.missed_this_frame());
     assert_eq!(rt.core().text.atlas.missed(), 1);
-    assert_eq!(glyph_instance_count(&rt), 8);
+    assert_eq!(glyph_instance_count(&rt), crate::text::MAX_OVERFLOW_PAGES);
     assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
     assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
 
@@ -569,7 +578,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(!animating);
     assert!(rt.core().text.atlas.missed_this_frame());
     assert_eq!(rt.core().text.atlas.missed(), 2);
-    assert_eq!(glyph_instance_count(&rt), 8);
+    assert_eq!(glyph_instance_count(&rt), crate::text::MAX_OVERFLOW_PAGES);
     assert_eq!(
         rt.next_wake(),
         None,
@@ -587,10 +596,202 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
 
     // Frame 4: a later overflow after a clean frame is re-armed for one-shot recovery.
-    rt.update(|s, _| s.overflow_count = 9);
+    rt.update(|s, _| s.overflow_count = OVERFLOW);
     let animating = rt.frame(dt);
     assert!(!animating);
     assert!(rt.core().text.atlas.missed_this_frame());
     assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
     assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+}
+
+#[test]
+fn scoped_paint_keep_survives_single_page_eviction_across_frames_and_mid_frame() {
+    #[derive(Clone)]
+    struct State {
+        surviving_text: String,
+        stream_lines: Vec<String>,
+        stream_size: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut stream = col().key("stream").w(1360.0).h(440.0);
+        for (idx, line) in s.stream_lines.iter().enumerate() {
+            stream = stream.child(
+                text(line.clone())
+                    .key(format!("stream-{idx}"))
+                    .font(TextStyle::new(s.stream_size, 400.0))
+                    .color(Color::WHITE),
+            );
+        }
+        let surviving_p1 = col()
+            .key("surviving_p1")
+            .w(900.0)
+            .h(40.0)
+            .padding(4.0)
+            .child(
+                text(s.surviving_text.clone())
+                    .key("surviving_p1_text")
+                    .font(TextStyle::new(24.0, 600.0))
+                    .color(Color::WHITE),
+            );
+        let chrome_box = col()
+            .key("chrome_box")
+            .w(200.0)
+            .h(24.0)
+            .fill(Color { r: 0.22, g: 0.26, b: 0.34, a: 1.0 });
+        let evicted_p0 = col()
+            .key("evicted_p0")
+            .w(200.0)
+            .padding(4.0)
+            .child(
+                text("abc")
+                    .key("evicted_p0_text")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(Color::WHITE),
+            );
+        col()
+            .w_full()
+            .h_full()
+            .padding(8.0)
+            .gap(4.0)
+            .fill(BG)
+            .child(stream)
+            .child(surviving_p1)
+            .child(chrome_box)
+            .child(evicted_p0)
+    }
+
+    let dt = 1.0 / 60.0;
+    let init = || State {
+        surviving_text: String::new(),
+        stream_lines: vec!["a".into()],
+        stream_size: 14.0,
+    };
+    let mut strict = Runtime::new(init(), view, (VP_W, VP_H), Env::new(true, 1.0));
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new(init(), view, (VP_W, VP_H), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(init(), view, (VP_W, VP_H), Env::new(true, 1.0));
+
+    // Seed evicted_p0 on page 0, fill page 0 to open page 1, then populate surviving_p1 on page 1
+    // and leave ~220-288 rows free on page 1 so a stream burst evicts page 0 mid-frame.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.frame(0.0);
+        let mut quads = Vec::new();
+        for step in 0..200u32 {
+            if rt.core().text.atlas.page_count() >= 2 {
+                break;
+            }
+            let sz = 220.0 + step as f32 * 2.0;
+            rt.core_mut().text.glyphs(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                TextStyle::new(sz, 400.0),
+                1.0,
+                [0.0, 0.0],
+                &mut quads,
+            );
+        }
+        assert_eq!(rt.core().text.atlas.page_count(), 2);
+        rt.update(|s, _| s.surviving_text = "Surviving Page One Chrome Label 01234567".into());
+        rt.frame(dt);
+        for step in 0..200u32 {
+            if rt.core().text.atlas.page_rows(1) >= 1760 {
+                break;
+            }
+            let sz = 48.0 + step as f32 * 0.5;
+            rt.core_mut().text.glyphs(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                TextStyle::new(sz, 400.0),
+                1.0,
+                [0.0, 0.0],
+                &mut quads,
+            );
+        }
+        assert_eq!(rt.core().text.atlas.resets(), 0);
+        rt.frame(dt);
+    }
+    copy.core_mut().paint.keep.force_copy = true;
+
+    // Warm PaintKeep cleanly before eviction.
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert_copy_and_fresh_match(&copy, &fresh, "scoped pre-eviction");
+
+    // 1. Mid-frame single-page eviction: mutate leading `stream` so page 1 fills and evicts
+    //    page 0 mid-frame before visiting surviving_p1 (page 1), chrome_box (no glyphs), and
+    //    evicted_p0 (page 0). PaintKeep stays ON and keeps unaffected suffix subtrees!
+    let resets_before_mid = copy.core().text.atlas.resets();
+    let burst = vec![
+        "ABCDEFGHIJKL".to_string(),
+        "MNOPQRSTUVWX".to_string(),
+        "YZ0123456789".to_string(),
+    ];
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        let lines = burst.clone();
+        rt.update(|s, _| {
+            s.stream_lines = lines;
+            s.stream_size = 140.0;
+        });
+    }
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(copy.core().text.atlas.resets() > resets_before_mid, "stream burst must trigger mid-frame eviction");
+    assert!(copy.core().paint.keep.on, "mid-frame single-page eviction must keep PaintKeep enabled");
+    assert!(
+        copy.core().paint.keep.last_kept >= 2,
+        "unaffected subtrees after mid-frame eviction must stay kept (kept={})",
+        copy.core().paint.keep.last_kept,
+    );
+    assert_eq!(strict.paint_keep_mismatches(), 0);
+    assert_copy_and_fresh_match(&copy, &fresh, "scoped mid-frame eviction");
+
+    // 2. Frame-boundary single-page eviction: shrink `stream` back to a single small glyph, fill
+    //    page 0 until `full == true` (opening temporary overflow page 2), settle one frame so
+    //    page 0 has much lower live texels than surviving_p1 on page 1, then run a quiet frame
+    //    where `begin_frame_with_pins` evicts page 0 while PaintKeep keeps page 1 + chrome_box.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.update(|s, _| {
+            s.stream_lines = vec!["a".into()];
+            s.stream_size = 14.0;
+        });
+        rt.frame(dt);
+        let mut quads = Vec::new();
+        for step in 0..200u32 {
+            if rt.core().text.atlas.page_count() >= 3 {
+                break;
+            }
+            let sz = 220.0 + step as f32 * 2.0;
+            rt.core_mut().text.glyphs(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                TextStyle::new(sz, 400.0),
+                1.0,
+                [0.0, 0.0],
+                &mut quads,
+            );
+        }
+        assert_eq!(rt.core().text.atlas.page_count(), 3, "filler must mark page 0 full and open overflow page 2");
+        rt.frame(dt);
+    }
+    // Re-warm PaintKeep on a clean frame with both pages 0 & 1 full (and page 2 reclaimed above),
+    // or verify the frame-boundary eviction itself keeps PaintKeep ON and copies unaffected subtrees.
+    let resets_before_fb = copy.core().text.atlas.resets();
+    strict.frame(dt);
+    copy.frame(dt);
+    fresh.core_mut().paint.keep.off_once = true;
+    fresh.frame(dt);
+    assert!(
+        copy.core().text.atlas.resets() > resets_before_fb,
+        "quiet frame with both steady pages full must trigger frame-boundary eviction",
+    );
+    assert!(copy.core().paint.keep.on, "frame-boundary single-page eviction must keep PaintKeep enabled");
+    assert!(
+        copy.core().paint.keep.last_kept >= 3,
+        "unaffected page-1 text and non-text chrome must be kept across frame-boundary eviction (kept={})",
+        copy.core().paint.keep.last_kept,
+    );
+    assert_eq!(strict.paint_keep_mismatches(), 0);
+    assert_copy_and_fresh_match(&copy, &fresh, "scoped frame-boundary eviction");
 }

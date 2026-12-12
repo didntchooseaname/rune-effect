@@ -14,8 +14,10 @@
 mod payload;
 mod toast;
 
-pub(super) use payload::{click_from_url, decode, xml};
-pub(super) use toast::{post, remove, set_click_retention};
+#[cfg(test)]
+pub(super) use payload::xml;
+pub(super) use payload::{click_from_url, decode, xml_with_images};
+pub(super) use toast::{delivered, post, remove, remove_group, set_click_retention};
 
 use std::sync::Mutex;
 
@@ -32,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, HRESULT, HSTRING, Interface, Ref};
 
-use super::windows_format::{self, ApartmentGuard};
+use super::windows_format::{self, ApartmentGuard, MtaDispatcher, MtaTask};
 use super::{Click, Identity, Permission};
 
 const _: () = assert!(HRESULT::from_win32(ERROR_NOT_FOUND.0).0 == windows_format::HRESULT_ERROR_NOT_FOUND);
@@ -44,7 +46,7 @@ static APP_ID: Mutex<Option<String>> = Mutex::new(None);
 /// `Identity::activation`'s scheme, lowercased.
 static SCHEME: Mutex<Option<String>> = Mutex::new(None);
 /// The user-info key a button's arguments carry the notification's id under.
-const ID: &str = "rune.id";
+const ID: &str = windows_format::ARG_ID;
 
 fn app_id() -> Option<String> {
     APP_ID.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -81,17 +83,42 @@ pub(super) fn enter_winrt_apartment() -> Option<ApartmentGuard<fn()>> {
     )
 }
 
+static WINRT_MTA: MtaDispatcher = MtaDispatcher::new();
+const WINRT_MTA_THREAD_NAME: &str = "rune-toast-winrt";
+
+/// Runs `f` synchronously on the dedicated persistent WinRT MTA worker thread so the caller's
+/// thread (such as an STA/OLE UI thread) never enters or tears down a WinRT MTA apartment and
+/// retained toast objects remain valid for the life of the process.
+pub(super) fn run_in_winrt_mta<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    WINRT_MTA.run_sync(WINRT_MTA_THREAD_NAME, enter_winrt_apartment, f)
+}
+
+/// Enqueues `task` on the dedicated persistent WinRT MTA worker thread without blocking the
+/// caller, returning `Err(task)` without dropping `task` if the worker is unavailable.
+pub(super) fn try_run_in_winrt_mta_async(task: MtaTask) -> Result<(), MtaTask> {
+    WINRT_MTA.try_run_async(WINRT_MTA_THREAD_NAME, enter_winrt_apartment, task)
+}
+
+/// Runs `task` synchronously on the dedicated persistent WinRT MTA worker thread, returning
+/// `Err(task)` without dropping `task` if the worker is unavailable.
+pub(super) fn try_run_in_winrt_mta_sync(task: MtaTask) -> Result<(), MtaTask> {
+    WINRT_MTA.try_run_sync_unit(WINRT_MTA_THREAD_NAME, enter_winrt_apartment, task)
+}
+
 pub(super) fn permission() -> Permission {
     let Some(app) = app_id() else {
         return Permission::Unavailable;
     };
-    let Some(_apartment) = enter_winrt_apartment() else {
-        return Permission::Unavailable;
-    };
-    let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&app)) else {
-        return Permission::Unavailable;
-    };
-    notifier_permission(&notifier)
+    run_in_winrt_mta(move || {
+        let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&app))
+        else {
+            return Permission::Unavailable;
+        };
+        notifier_permission(&notifier)
+    })
+    .unwrap_or(Permission::Unavailable)
 }
 
 fn notifier_permission(notifier: &ToastNotifier) -> Permission {

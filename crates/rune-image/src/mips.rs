@@ -14,9 +14,23 @@ pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded
     mip_chain_with_options(width, height, bytes, None, ColorGamut::Srgb, true)
 }
 
-/// Pixel count ceiling (`1024 × 1024`, 4 MiB mip 0) for lazy sub-mip generation. Larger images
-/// build their full mip pyramid eagerly on the decode worker so painting never stalls.
-pub(crate) const LAZY_MIP_MAX_PIXELS: u64 = 1024 * 1024;
+/// Pixel count ceiling (`256 × 256`, 256 KiB mip 0) for lazy sub-mip generation. Larger images
+/// (including `1280 × 720` photo tiles) build their full mip pyramid eagerly on the decode worker
+/// so painting and placement never build sub-mips on the UI thread (#6107).
+pub(crate) const LAZY_MIP_MAX_PIXELS: u64 =
+    (crate::gpu_upload::STANDALONE_IMAGE_THRESHOLD as u64)
+        * (crate::gpu_upload::STANDALONE_IMAGE_THRESHOLD as u64);
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static SUB_MIP_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns and resets how many times `build_sub_mips` ran on the calling thread.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn take_sub_mip_builds_on_current_thread() -> u64 {
+    SUB_MIP_BUILDS.with(|c| c.replace(0))
+}
 
 pub(super) fn mip_chain_with_intrinsic(
     width: u32,
@@ -53,7 +67,7 @@ pub(crate) fn mip_chain_with_options(
     } else {
         MipChain::from_mip0(mip0)
     };
-    Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut })
+    Ok(Decoded { mips, blocks: None, motion: None, intrinsic, gamut, opaque: !has_alpha })
 }
 
 /// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded
@@ -331,6 +345,8 @@ fn build_mip1_straight(w: u32, h: u32, src: &[u8]) -> Mip {
 pub(crate) fn build_sub_mips(base: &Mip) -> Box<[Mip]> {
     let count = mip_count_for(base.width, base.height).saturating_sub(1);
     if count == 0 { return Box::new([]); }
+    #[cfg(any(test, feature = "test-hooks"))]
+    SUB_MIP_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
     let srgb = &*SRGB;
     let mut out: Vec<Mip> = Vec::with_capacity(count);
     let mut next = Vec::new();
@@ -352,13 +368,14 @@ pub(super) struct MipSteps<'a> {
     mips: Vec<Mip>,
     next: Vec<u8>,
     row: u32,
+    opaque: bool,
 }
 
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
 impl<'a> MipSteps<'a> {
     pub(super) fn new(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self, ImageError> {
-        let (mip0, _) = build_mip0(width, height, bytes)?;
-        Ok(MipSteps { source: bytes, mips: vec![mip0], next: Vec::new(), row: 0 })
+        let (mip0, has_alpha) = build_mip0(width, height, bytes)?;
+        Ok(MipSteps { source: bytes, mips: vec![mip0], next: Vec::new(), row: 0, opaque: !has_alpha })
     }
 
     pub(super) fn step(&mut self, mut budget: usize) -> bool {
@@ -384,7 +401,7 @@ impl<'a> MipSteps<'a> {
     }
 
     pub(super) fn finish(self) -> Decoded {
-        Decoded { mips: MipChain::from_eager(self.mips), blocks: None, motion: None, intrinsic: None, gamut: ColorGamut::Srgb }
+        Decoded { mips: MipChain::from_eager(self.mips), blocks: None, motion: None, intrinsic: None, gamut: ColorGamut::Srgb, opaque: self.opaque }
     }
 }
 
@@ -513,6 +530,29 @@ pub(super) fn srgb_decode_f64(b: u8) -> f64 { f64::from(SRGB.decode[b as usize])
 #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
 #[inline(always)]
 pub(super) fn srgb_encode_f64(v: f64, a: u8) -> u8 { SRGB.encode(v as f32, a) }
+
+/// Borrows the precomputed sRGB-byte-to-linear-`f32` LUT (`[0.0, 1.0]`).
+#[inline(always)]
+pub(crate) fn srgb_decode_lut() -> &'static [f32; 256] {
+    &SRGB.decode
+}
+
+/// Encodes a straight-alpha linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte.
+#[inline(always)]
+pub(crate) fn srgb_encode_straight(v: f32) -> u8 {
+    SRGB.encode(v, 255)
+}
+
+/// Encodes a linear-light sample in `[0.0, 1.0]` to its nearest sRGB byte using the precomputed
+/// transfer LUT, clamping finite values and mapping non-finite (`NaN`/`±Inf`) samples to `0`.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")), allow(dead_code))]
+#[inline]
+pub(crate) fn srgb_encode_linear(v: f32) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
+    SRGB.encode(v.clamp(0.0, 1.0), 255)
+}
 
 #[cfg(test)]
 pub(super) fn srgb_encode_u16(v: u16, a: u8) -> u8 { SRGB.encode_u16(v, a) }
