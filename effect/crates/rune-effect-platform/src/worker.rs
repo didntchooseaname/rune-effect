@@ -272,8 +272,8 @@ impl Drop for Handle {
 }
 
 fn spawn(source: Source, name: String) -> Result<Handle, String> {
-    let inbox = Mailbox::new(usize::MAX);
-    let events = Mailbox::new(usize::MAX);
+    let inbox = Mailbox::new(1_024);
+    let events = Mailbox::new(256);
     let control = Arc::new(Mutex::new(Control::default()));
     let worker =
         Worker { name: name.clone(), source, inbox: inbox.clone(), events: events.clone(), control: control.clone() };

@@ -241,7 +241,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, handle: &AsyncHandle) -> rquickjs::Re
             let req = request(&a.str(0, "url")?, &a.strings(1, "protocols")?, &a.pairs(2, "headers")?)
                 .map_err(bad_argument)?;
             let (tx, rx) = channel();
-            let events = Mailbox::new(usize::MAX);
+            let events = Mailbox::new(256);
             let id = s.insert(Socket { out: tx, events: events.clone() });
             if let Err(e) = spawn_thread("ws", move || run(req, rx, events)) {
                 s.remove(id);
