@@ -247,12 +247,12 @@ pub(crate) type KitKey = (bool, bool, u32);
 /// What is built from a kit, by `KitKey`: light and dark, with and without more contrast, for a
 /// text scale and the one before it. Older ones are dropped.
 #[cfg(feature = "kit")]
-pub(crate) struct ByKit<T>(RefCell<Vec<(KitKey, Rc<T>)>>);
+pub(crate) struct ByKit<T>(RefCell<std::collections::VecDeque<(KitKey, Rc<T>)>>);
 
 #[cfg(feature = "kit")]
 impl<T> Default for ByKit<T> {
     fn default() -> Self {
-        ByKit(RefCell::new(Vec::new()))
+        ByKit(RefCell::new(std::collections::VecDeque::new()))
     }
 }
 
@@ -267,9 +267,9 @@ impl<T> ByKit<T> {
         let v = Rc::new(make());
         let mut kept = self.0.borrow_mut();
         if kept.len() >= Self::KEPT {
-            kept.remove(0);
+            kept.pop_front();
         }
-        kept.push((key, v.clone()));
+        kept.push_back((key, v.clone()));
         v
     }
 }
