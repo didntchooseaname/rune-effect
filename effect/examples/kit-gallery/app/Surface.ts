@@ -1,11 +1,13 @@
-import { Schema } from "effect"
+import { Redacted, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { button, card } from "./ui.ts"
 
+const Secret = Schema.Redacted(Schema.String)
+
 const SurfaceMessage = UiSchema.TaggedEnum({
   TypedNotes: { value: Schema.String },
-  TypedPassword: { value: Schema.String },
+  TypedPassword: { value: Secret },
   ToggledReveal: {},
   PressedLink: {},
   ActedOnRow: { name: Schema.String },
@@ -26,7 +28,7 @@ export const Surface = Rune.component({
   name: "Surface",
   model: Schema.Struct({
     notes: Schema.String,
-    password: Schema.String,
+    password: Secret,
     reveal: Schema.Boolean,
     links: Schema.Number,
     action: Schema.String,
@@ -35,10 +37,10 @@ export const Surface = Rune.component({
   }),
   message: SurfaceMessage
 }).make({
-  init: () => ({ notes: "", password: "", reveal: false, links: 0, action: "none", doubles: 0, pad: "Move over the pad" }),
+  init: () => ({ notes: "", password: Redacted.make(""), reveal: false, links: 0, action: "none", doubles: 0, pad: "Move over the pad" }),
   update: {
     TypedNotes: ($, { value }) => $.evolve({ notes: value }),
-    TypedPassword: ($, { value }) => $.evolve({ password: value }),
+    TypedPassword: ($, { value }) => $.evolve({ password: () => value }),
     ToggledReveal: ($) => $.evolve({ reveal: (r) => !r }),
     PressedLink: ($) => $.evolve({ links: (n) => n + 1 }),
     ActedOnRow: ($, { name }) => $.evolve({ action: name }),
@@ -56,8 +58,8 @@ export const Surface = Rune.component({
         ),
         h.row.style({ gap: 8, align: "center" }).children(
           h.input.style({ id: "password", label: "Password", secure: true, revealed: model.reveal, autofill: "current-password", grow: 1, pad: 6, radius: 6, border: "separator" })
-            .value(model.password)
-            .on("input", ({ value }) => SurfaceMessage.TypedPassword({ value })),
+            .value(Redacted.value(model.password))
+            .on("input", ({ value }) => SurfaceMessage.TypedPassword({ value: Redacted.make(value) })),
           button(h, "reveal").style({ label: model.reveal ? "Hide password" : "Show password", help: "Show the password", helpKeys: ["mod", "R"] })
             .on("press", SurfaceMessage.ToggledReveal())
             .children(h.text(model.reveal ? "Hide" : "Show"))
