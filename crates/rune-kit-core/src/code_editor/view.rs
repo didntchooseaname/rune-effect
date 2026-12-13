@@ -15,7 +15,7 @@ use super::brackets::find_matching_bracket;
 use super::edit::{EditOptions, handle_code_key};
 use super::fold::{FoldMap, resolve_line_starts};
 use super::gutter::{GutterCaches, GutterOptions, GutterPlan, active_line_bg, build_gutter, gutter_caches_slot};
-use super::{CodeEditor, CodeSurfaceOpts, PAD_X, PAD_Y};
+use super::{CodeEditor, CodeSurfaceOpts};
 use crate::controls::text_input::{editor_input, field_shell, name_field};
 use crate::syntax::hash_of;
 use crate::{Kit, ScrollBar, ScrollBarStyle, State};
@@ -77,21 +77,31 @@ impl CodeEditor {
             FoldMap::empty(source_line_count)
         };
         let has_folds = fold_map.has_folds();
-        let fold_conceal: Vec<Range<usize>> = if fold_map.has_collapsed() {
-            let starts = source_starts.as_deref().unwrap_or(&[]);
-            let ranges = fold_map.concealed_byte_ranges_with_starts(&edit.text, starts);
-            if edit.has_concealed() { edit.concealed().iter().cloned().chain(ranges).collect() } else { ranges }
+        let fold_byte_map = fold_map
+            .has_collapsed()
+            .then(|| fold_map.byte_map_with_starts(&edit.text, source_starts.as_deref().unwrap_or(&[])));
+        let fold_conceal: Vec<Range<usize>> = if let Some(bm) = &fold_byte_map {
+            if edit.has_concealed() {
+                edit.concealed().iter().cloned().chain(bm.concealed_ranges()).collect()
+            } else {
+                bm.concealed_ranges().collect()
+            }
         } else {
             Vec::new()
         };
 
-        let gutter_slot = self.wrap.then(gutter_caches_slot);
+        let pad_x = self.surface.pad_x;
+        let pad_y = self.surface.pad_y;
+        let explicit_wrap_width = self.surface.wrap_width;
+        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
         let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
         let resolve_wrap = |lc: usize| -> Option<f32> {
             if !self.wrap {
                 return None;
             }
-            cached_w.or_else(|| self.surface.estimate_wrap_width(lc, style, self.gutter_width, has_folds, PAD_X))
+            explicit_wrap_width
+                .or(cached_w)
+                .or_else(|| self.surface.estimate_wrap_width(lc, style, self.gutter_width, has_folds, pad_x))
         };
 
         let mut plan_wrap_width = None;
@@ -100,7 +110,10 @@ impl CodeEditor {
                 let focus_clamped = edit.focus.min(edit.text.len());
                 let active_src = edit.text.as_bytes()[..focus_clamped].iter().filter(|&&b| b == b'\n').count();
                 let display_text = if !edit.has_display_transforms() && edit.preedit().is_none() && !edit.is_masked() {
-                    fold_map.display_text(&edit.text, None)
+                    match &fold_byte_map {
+                        Some(bm) => bm.display_text(&edit.text),
+                        None => Cow::Borrowed(edit.text.as_str()),
+                    }
                 } else {
                     let mut tmp = edit.clone();
                     if !fold_conceal.is_empty() {
@@ -136,6 +149,7 @@ impl CodeEditor {
                     format_numbers: self.surface.line_numbers,
                 },
                 has_folds.then_some(&fold_map),
+                fold_byte_map.as_ref(),
             )
         } else {
             GutterPlan::default()
@@ -144,15 +158,16 @@ impl CodeEditor {
         if let Some(handle) = &self.surface.layout_handle {
             let starts = source_starts.unwrap_or_else(|| resolve_line_starts(&edit.text, None));
             let wrap_width = if has_plan { plan_wrap_width } else { resolve_wrap(starts.len()) };
-            let wrap_settled = !self.wrap || cached_w.is_some();
+            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
             let snapshot = CodeLayoutSnapshot::build_with_folds(
                 &edit.text,
                 starts,
                 fold_map,
+                fold_byte_map,
                 CodeLayoutOptions {
                     style,
                     first_line: self.surface.first_line,
-                    pad_y: PAD_Y,
+                    pad_y,
                     wrap_width,
                     wrap_anywhere: self.wrap_anywhere,
                     line_starts: None,
@@ -163,7 +178,7 @@ impl CodeEditor {
 
         // Syntax highlighting spans (cached per revision) + user spans.
         let spans = self.surface.take_merged_spans(k, self.highlighter.as_ref(), self.highlight_key, lang, &edit.text);
-        let min_inner = self.surface.min_inner(line_px, PAD_Y);
+        let min_inner = self.surface.min_inner(line_px, pad_y);
 
         let mut field = editor_input(k, &edit, style, ink, self.placeholder.clone(), hint)
             .dir(Direction::Ltr)
@@ -172,6 +187,7 @@ impl CodeEditor {
             .line_home_end(self.line_home_end)
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
             .spellcheck(self.spellcheck)
+            .text_substitutions(rune::TextSubstitutions::NONE)
             .trailing_space_on_double_click(self.trailing_space_on_double_click)
             .invalid(self.invalid)
             .read_only(self.read_only);
@@ -203,7 +219,8 @@ impl CodeEditor {
             field = field.without_field_menu();
         }
 
-        // Paint-only matching bracket highlights (zero text reshaping).
+        // Paint-only caller highlights + matching bracket highlights (zero text reshaping).
+        let mut text_highlights = std::mem::take(&mut self.surface.text_highlights);
         if self.highlight_matching_brackets
             && !disabled
             && !edit.is_composing()
@@ -213,10 +230,15 @@ impl CodeEditor {
             let bg = c.border_focus.alpha(if k.dark { 0.24 } else { 0.16 });
             let ring = c.border_focus.alpha(if k.dark { 0.55 } else { 0.45 });
             let r = k.radius_xs().min(2.0);
-            field = field.text_highlights([
+            text_highlights.push(
                 TextHighlight::new(open..open + 1, bg).ring(ring, 1.0).pad(0.5).radius(r).vpad(0.0),
+            );
+            text_highlights.push(
                 TextHighlight::new(close..close + 1, bg).ring(ring, 1.0).pad(0.5).radius(r).vpad(0.0),
-            ]);
+            );
+        }
+        if !text_highlights.is_empty() {
+            field = field.text_highlights(text_highlights);
         }
 
         // Attach interactive handlers when enabled.
@@ -285,8 +307,8 @@ impl CodeEditor {
                 code_el: field,
                 plan: &plan,
                 style,
-                pad_x: PAD_X,
-                pad_y: PAD_Y,
+                pad_x,
+                pad_y,
                 min_inner,
                 wrap: self.wrap,
                 active_bg: (self.highlight_active_line && !disabled).then(|| active_line_bg(k)),
@@ -296,7 +318,7 @@ impl CodeEditor {
         );
 
         let mut root = col().role("textbox").dir(Direction::Ltr).child(content);
-        if !self.surface.plain {
+        if !self.surface.plain && self.surface.internal_scroll {
             root = root.clip_rounded(k.field_metrics().radius);
         }
         root = match self.surface.width {
@@ -355,7 +377,7 @@ pub(super) struct SurfaceBody<'a> {
 /// viewport, optional line-number gutter, and vertical scroll wrapper.
 pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: SurfaceBody<'_>) -> El {
     let mut code_pane = col().key("code-pane").dir(Direction::Ltr).py(b.pad_y).px(b.pad_x);
-    if !b.wrap {
+    if !b.wrap && surface.internal_scroll {
         code_pane = code_pane.w_full();
     }
     if let Some(bg) = b.active_bg {
@@ -373,6 +395,8 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
     let bar_style = surface.resolve_bar_style(k);
     let code_slot = if b.wrap {
         code_pane.grow(1.0).shrink().min_w(0.0)
+    } else if !surface.internal_scroll {
+        code_pane.grow(1.0).shrink_by(0.0)
     } else {
         let x_vp = col().key("scroll-x").dir(Direction::Ltr).grow(1.0).shrink().min_w(0.0).scroll_x().child(code_pane);
         match bar_style {
@@ -392,6 +416,7 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             b.min_inner,
             b.active_bg,
             surface.on_fold_toggle.as_ref(),
+            surface.fold_labels.as_ref(),
             b.disabled,
         ));
     }
@@ -399,6 +424,7 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
 
     wrap_scroll_content(
         body,
+        surface.internal_scroll,
         surface.height,
         surface.max_height,
         b.min_inner,
@@ -409,11 +435,12 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
     )
 }
 
-/// Wraps `body` in a vertical scroll viewport (with optional scroll bar) when `height` or
-/// `max_height` is specified; otherwise sets its minimum height directly.
+/// Wraps `body` in a vertical scroll viewport (with optional scroll bar) when `internal_scroll` is
+/// enabled and `height` or `max_height` is specified; otherwise sets its minimum height directly.
 #[allow(clippy::too_many_arguments)]
 fn wrap_scroll_content(
     body: El,
+    internal_scroll: bool,
     height: Option<f32>,
     max_height: Option<f32>,
     min_inner: f32,
@@ -422,6 +449,9 @@ fn wrap_scroll_content(
     bar_style: Option<ScrollBarStyle>,
     layout_handle: Option<&CodeLayoutHandle>,
 ) -> El {
+    if !internal_scroll {
+        return body.min_h(min_inner + 2.0 * pad_y);
+    }
     let floor = line_px + 2.0 * pad_y;
     let vp = match (height, max_height) {
         (Some(h), _) => col().key("scroll").dir(Direction::Ltr).w_full().h(h.max(floor)),

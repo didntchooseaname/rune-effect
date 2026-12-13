@@ -93,6 +93,8 @@ impl Windows {
             this.power_watch.sync(&this.hosts, &this.proxy);
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
+            this.network_watch.sync(&this.hosts, &this.proxy);
+            this.clock_watch.start(&this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -144,10 +146,17 @@ impl Windows {
             if !event_loop.exiting() {
                 this.display_watch.poll(event_loop);
                 this.session_lock.poll(event_loop);
+                for host in this.hosts.iter_mut().flatten() {
+                    host.poll_file_dialog();
+                }
+                reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
             }
             let mut animating = false;
             for host in this.hosts.iter_mut().flatten() {
                 animating |= host.about_to_wait(event_loop);
+            }
+            if !event_loop.exiting() {
+                reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
             }
             let wayland = is_wayland(event_loop);
             if wayland && !event_loop.exiting() {
@@ -182,10 +191,17 @@ impl Windows {
                     host.apply_pending(event_loop);
                 }
                 if !event_loop.exiting() {
+                    reconcile_file_dialog_suspension(&mut this.hosts, event_loop);
                     inspect.poll_waits(&mut this.hosts, now);
                 }
             }
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
+            if !event_loop.exiting() {
+                this.network_watch.sync(&this.hosts, &this.proxy);
+                if let Some(status) = this.network_watch.latest() {
+                    this.network_status(event_loop, status);
+                }
+            }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
                 this.retired_gpus.poll_due(now);
             }
@@ -312,6 +328,8 @@ impl Windows {
         self.power_watch.shutdown();
         self.clipboard_watch.shutdown();
         self.memory_pressure.shutdown();
+        self.network_watch.shutdown();
+        self.clock_watch.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,
@@ -326,6 +344,14 @@ impl Windows {
         );
         #[cfg(not(target_arch = "wasm32"))]
         if step == app_events::ExitStep::FastExit && let Some(last) = fast_hook {
+            #[cfg(target_os = "windows")]
+            for host in self.hosts.iter_mut().flatten() {
+                if let Some(window_host) = host.as_inspect_host()
+                    && let Some(w) = window_host.win.as_mut()
+                {
+                    w.shutdown_cpu_presenter();
+                }
+            }
             app_events::prepare_fast_exit_wayland(&mut self.hosts, event_loop);
             crate::quit::end_fast(last);
         }
@@ -339,7 +365,10 @@ impl Windows {
             matches!(step, app_events::ExitStep::Orderly { relaunch: true }),
             || {
                 #[cfg(not(target_arch = "wasm32"))]
-                crate::tray::remove_all();
+                {
+                    crate::tray::remove_all();
+                    crate::native_menu::shutdown();
+                }
             },
             || {
                 self.session_lock.release_wayland();
@@ -354,5 +383,15 @@ impl Windows {
                 crate::open_url::instance::exited();
             },
         );
+    }
+}
+
+fn reconcile_file_dialog_suspension(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    event_loop: &ActiveEventLoop,
+) {
+    let active = hosts.iter().flatten().any(|host| host.has_active_file_dialog());
+    for host in hosts.iter_mut().flatten() {
+        host.sync_file_dialog_suspension(event_loop, active);
     }
 }

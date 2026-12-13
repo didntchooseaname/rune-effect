@@ -14,8 +14,8 @@ use crate::stages::{EXPORT_STAGE_COUNT, KNOWN_STAGES, StageTimes};
 mod frame;
 
 pub use frame::{
-    EXPORT_FLAG_BREACH, EXPORT_FLAG_HAS_ALLOC, EXPORT_FLAG_HOST_VALID, EXPORT_FLAG_SATURATED,
-    EXPORT_FLAG_STAGE_VALID, EXPORT_FLAG_TRIGGER_HIT, ExportFrame,
+    EXPORT_FLAG_BREACH, EXPORT_FLAG_HAS_ALLOC, EXPORT_FLAG_HAS_GPU_STATS, EXPORT_FLAG_HOST_VALID,
+    EXPORT_FLAG_SATURATED, EXPORT_FLAG_STAGE_VALID, EXPORT_FLAG_TRIGGER_HIT, ExportFrame,
 };
 pub(crate) use frame::{ExportFrameParts, intern_top_system_into, opt_dur_to_us};
 
@@ -43,6 +43,7 @@ pub(crate) struct AttemptRecord {
     pub(crate) host_attr: HostAttribution,
     pub(crate) input_to_frame: Option<Duration>,
     pub(crate) ui_alloc: Option<ThreadTraffic>,
+    pub(crate) gpu_stats: Option<rune::FrameGpuStats>,
     pub(crate) breached: bool,
     pub(crate) trigger_hit: bool,
     pub(crate) quiet_threshold_us: u32,
@@ -168,6 +169,13 @@ impl ExportRing {
         };
         let work_us = if is_drawn { opt_dur_to_us(rec.work, &mut saturated) } else { None };
         let input_to_frame_us = opt_dur_to_us(rec.input_to_frame, &mut saturated);
+        let (gpu_us, draw_calls, render_passes, damage_pct) = match rec.gpu_stats {
+            Some(g) => {
+                flags |= EXPORT_FLAG_HAS_GPU_STATS;
+                (g.gpu_us, g.draw_calls, g.render_passes, Some(g.damage_pct))
+            }
+            None => (None, 0, 0, None),
+        };
         if saturated {
             flags |= EXPORT_FLAG_SATURATED;
         }
@@ -189,6 +197,10 @@ impl ExportRing {
             runtime_uninstrumented_us,
             top_system_idx,
             top_system_us,
+            gpu_us,
+            draw_calls,
+            render_passes,
+            damage_pct,
         });
         self.push(frame);
         Some((frame, top_system))
@@ -221,6 +233,56 @@ impl ExportRing {
             self.head = (self.head + 1) % self.capacity;
             self.len = self.capacity;
         }
+    }
+
+    /// Backfills an asynchronously completed hardware GPU duration onto the retained frame
+    /// matching `seq`, scanning backwards from the newest slot (typically 1–4 frames back).
+    pub(crate) fn backfill_gpu_us(&mut self, seq: u64, gpu_us: u32) -> bool {
+        let count = self.items.len();
+        if self.len == 0 || count == 0 {
+            return false;
+        }
+        for offset in (0..self.len).rev() {
+            let idx = (self.head + offset) % count;
+            if self.items[idx].seq == seq {
+                self.items[idx].set_gpu_us(gpu_us);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Backfills a post-encoded stage duration (such as `Host::a11y_turn`'s `FrameStage::A11y`)
+    /// and updated total main-thread work/breach flag onto the retained frame matching `seq` (or
+    /// the newest frame when `seq` is `None`).
+    pub(crate) fn backfill_stage(
+        &mut self,
+        seq: Option<u64>,
+        stage: rune::FrameStage,
+        dur: std::time::Duration,
+        new_work: Option<std::time::Duration>,
+        breached: bool,
+        trigger_hit: bool,
+    ) -> Option<(ExportFrame, Option<&'static str>)> {
+        let stage_idx = crate::stages::stage_index(stage)?;
+        let count = self.items.len();
+        if self.len == 0 || count == 0 {
+            return None;
+        }
+        let add_us = nanos_to_us_round(dur.as_nanos());
+        for offset in (0..self.len).rev() {
+            let idx = (self.head + offset) % count;
+            if seq.is_none_or(|s| self.items[idx].seq == s) {
+                self.items[idx].add_stage_us(stage_idx, add_us);
+                if let Some(work) = new_work {
+                    self.items[idx].set_work_and_breach(work, breached, trigger_hit);
+                }
+                let frame = self.items[idx];
+                let top_sys = frame.top_system_from(&self.top_systems);
+                return Some((frame, top_sys));
+            }
+        }
+        None
     }
 
     pub(crate) fn copy_to_vec(&self) -> Vec<ExportFrame> {
@@ -385,6 +447,15 @@ impl ExportRingState {
             *self = ExportRing::try_new(capacity)
                 .map_or(Self::Inactive, |r| Self::Active(Box::new(r)));
         }
+        match self {
+            Self::Active(ring) => Some(ring),
+            Self::Inactive | Self::Dormant { .. } | Self::PreservedWhileFrozen(_) => None,
+        }
+    }
+
+    /// Returns the active export ring without materializing a `Dormant` ring.
+    #[inline]
+    pub(crate) fn active_mut(&mut self) -> Option<&mut ExportRing> {
         match self {
             Self::Active(ring) => Some(ring),
             Self::Inactive | Self::Dormant { .. } | Self::PreservedWhileFrozen(_) => None,

@@ -238,21 +238,31 @@ fn ensure_digest_prefix(
     built
 }
 
-/// Writes the active nesting prefix (`<parent>/` or `\0r<region>/`) into `scratch`; returns
-/// `true` when a prefix was written. `public_memo_id` strips `\0`-prefixed segments.
+/// Writes the active nesting prefix (`<parent>/`, `\0r<region>/`, and/or `\0v<row>/`) into
+/// `scratch`; returns `true` when a prefix was written. `public_memo_id` strips `\0`-prefixed
+/// segments.
 fn write_scope_prefix(
     scratch: &mut String,
     path: &mut [ScopeFrame],
     retained_region: u64,
+    virtual_row: u64,
     extra: usize,
 ) -> bool {
     scratch.clear();
     if path.is_empty() {
+        let mut prefixed = false;
         if retained_region != 0 {
             write!(scratch, "\0r{retained_region}/").ok();
-            return true;
+            prefixed = true;
         }
-        return false;
+        if virtual_row != 0 {
+            write!(scratch, "\0v{virtual_row}/").ok();
+            prefixed = true;
+        }
+        if prefixed {
+            scratch.reserve(extra);
+        }
+        return prefixed;
     }
     let needs_digest_prefix = match path.last() {
         Some(ScopeFrame::Named { id, .. }) => {
@@ -299,6 +309,7 @@ pub(super) fn prepare_step(mut step_key: StepKey<'_>) -> PrepStep {
                     &mut s.cache.id_scratch,
                     &mut s.path,
                     s.retained_region,
+                    s.virtual_row,
                     key.as_str().len(),
                 );
                 let hit_entry = if prefixed {
@@ -532,7 +543,6 @@ pub(super) fn finish_build(
             nested,
             pass: s.cache.pass,
             cold_since: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             cold_at_s: super::cold_age::UNSET,
             virtual_row: s.virtual_row,
             retained_region: s.retained_region,
@@ -573,11 +583,18 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::Selection(_) => "selection".into(),
             Read::FieldSelection(k, _) => format!("field_selection {k}"),
             Read::WindowSize(_) => "window_size".into(),
+            Read::WindowWidth(_) => "window_width".into(),
+            Read::WindowHeight(_) => "window_height".into(),
             Read::VisibleViewport(_) => "visible_viewport".into(),
             Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
             Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
             Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
             Read::EdrHeadroom(..) => "edr_headroom".into(),
+            Read::ShaderStatus(_, hash, _) => format!("shader_status {hash:#x}"),
+            Read::NetworkStatus(..) => "network_status".into(),
+            Read::ClockGeneration(..) => "clock_generation".into(),
+            Read::WallWake(..) => "wall_wake".into(),
+            Read::SystemChrome(..) => "system_chrome".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }
@@ -657,9 +674,19 @@ impl Hasher for PairHasher {
 #[inline]
 #[doc(hidden)]
 pub fn build_scope() -> Option<(u64, u64)> {
+    build_scope_pass().map(|(_, scope, row)| (scope, row))
+}
+
+/// Returns `(pass, scope_hash, virtual_row)` for the active non-verifying memo build scope,
+/// matching the exact pass and scope identity used by [`cached`]. Returns `None` outside a
+/// view build or during a debug stale-memo verification probe.
+#[inline]
+#[doc(hidden)]
+pub fn build_scope_pass() -> Option<(u64, u64, u64)> {
     SCOPES.with_borrow(|scopes| {
         let s = scopes.last().filter(|s| !s.verifying)?;
         Some((
+            s.cache.pass,
             current_scope_hash(&s.path, s.retained_region),
             s.virtual_row,
         ))

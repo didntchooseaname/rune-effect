@@ -49,6 +49,9 @@ pub struct Uploads {
     pub baseline: Baseline,
     /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
     pub buffer_gen: u64,
+    /// Monotonic sequence bumped on every `prepare*`, `forget_instances`, and
+    /// `invalidate_ui_baseline` call so pre-encode UI latches fail closed on any intervening upload.
+    pub prepare_seq: u64,
     /// Set when `flush_uploads` records copies into an encoder; cleared when `submit_uploads` runs.
     pub unsubmitted_flush: AtomicBool,
     /// Whether `image_batches`, `effects` and `has_layers` were made from the current instances:
@@ -67,17 +70,20 @@ pub struct Uploads {
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
     /// even when zero new glyphs upload on the same frame.
     pub atlas_resets: u64,
+    /// `Atlas::clock` as last seen by `prepare`, so per-page evictions or overflow additions
+    /// advance `atlas_structural_gen` and fail closed on prefix proofs.
+    pub atlas_clock: u64,
     /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
     pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
-    /// Certified unchanged same-offset prefix proof paired with `(ptr, len)` for the next UI frame.
+    /// Certified unchanged same-offset prefix/span proof paired with `(ptr, len)` for the next UI frame.
     pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
     /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
     pub shadow_stamp: Option<prefix::ShadowPrefixStamp>,
-    /// Cumulative prefix-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
+    /// Cumulative prefix/span-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
     pub prefix_stats: prefix::UploadPrefixStats,
     /// Monotonic epoch identifying the active cumulative `prefix_stats` interval.
     pub stats_epoch: u64,
-    /// Force bit-for-bit `[0..prefix_len)` shadow assertions even outside `debug_assertions`.
+    /// Force bit-for-bit clean prefix/span/suffix shadow assertions even outside `debug_assertions`.
     pub strict_prefix_check: bool,
     /// The last `prepare` wrote only a loop-only frame's slots.
     pub patched: bool,
@@ -87,6 +93,10 @@ pub struct Uploads {
     pub atlas_external_rows: Vec<u32>,
     /// Last-seen live row counts (`atlas.page_rows(p)`) per glyph atlas page for rest/trim shrink.
     pub atlas_used_rows: Vec<u32>,
+    /// Last-uploaded `(Atlas::page_epoch(p), Atlas::page_content_rev(p))` per glyph atlas page
+    /// for this renderer so growing a GPU-backed page copies existing rows GPU-to-GPU via
+    /// `COPY_SRC` only when this renderer actually received every previously drained revision.
+    pub atlas_page_epochs: Vec<(u64, u64)>,
     /// Last-seen `OutlineStore::rows()` count for idle GPU outline texture shrink.
     pub outline_used_rows: u32,
     /// Rows of a narrow glyph atlas rectangle, gathered from the page's full-width CPU copy and
@@ -111,6 +121,12 @@ pub struct Uploads {
     pub surface_format_compiles: u64,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
     pub(crate) block_images: compressed::BlockImageState,
+    /// Budgeted image atlases whose drawn heads stay pinned until `Renderer::submit` completes.
+    pub(crate) pinned_budget_atlases: head_control::PinnedBudgetAtlases,
+    /// Keeps CPU glyph-page, outline-texel, and image-page shadows and holds `OutlineStore` on
+    /// `Support::MasksOnly` across every `prepare*`, `upload_images`, and `attach_text` call
+    /// while a CPU painter still shares the runtime's atlases during Windows CPU-to-GPU handover.
+    pub retain_cpu_for_handover: bool,
     /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
     #[cfg(any(test, feature = "test-hooks"))]
     pub disable_plain_image_view: bool,
@@ -127,6 +143,7 @@ impl Default for Uploads {
             frame_writes: None,
             baseline: Baseline::Empty,
             buffer_gen: 1,
+            prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
             batched: false,
             has_layers: false,
@@ -135,6 +152,7 @@ impl Default for Uploads {
             srgb: None,
             lost: (0, 0),
             atlas_resets: 0,
+            atlas_clock: 0,
             next: None,
             next_prefix: None,
             shadow_stamp: None,
@@ -144,6 +162,7 @@ impl Default for Uploads {
             patched: false,
             atlas_external_rows: Vec::new(),
             atlas_used_rows: Vec::new(),
+            atlas_page_epochs: Vec::new(),
             outline_used_rows: 0,
             atlas_rect: Vec::new(),
             lists: Vec::new(),
@@ -159,6 +178,8 @@ impl Default for Uploads {
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
             surface_format_compiles: 0,
             block_images: compressed::BlockImageState::default(),
+            pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
+            retain_cpu_for_handover: false,
             #[cfg(any(test, feature = "test-hooks"))]
             disable_plain_image_view: false,
         }
@@ -166,11 +187,18 @@ impl Default for Uploads {
 }
 
 impl Uploads {
+    /// Advances the monotonic prepare sequence (wrapping past zero so armed latches stay non-zero).
+    #[inline]
+    pub fn bump_prepare_seq(&mut self) {
+        self.prepare_seq = self.prepare_seq.wrapping_add(1).max(1);
+    }
+
     /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
     pub fn forget_instances(&mut self) {
         let had = self.baseline.heap_bytes() > 0;
         self.baseline = Baseline::Empty;
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.bump_prepare_seq();
         self.shadow_stamp = None;
         self.batched = false;
         self.first_layer = None;
@@ -184,6 +212,7 @@ impl Uploads {
         self.next_prefix = None;
         self.shadow_stamp = None;
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.bump_prepare_seq();
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
         if self.baseline.heap_bytes() != prev {
@@ -207,6 +236,19 @@ impl Uploads {
     #[inline]
     pub(crate) fn external_atlas_rows(&self, page: usize) -> u32 {
         self.atlas_external_rows.get(page).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn atlas_page_state(&self, page: usize) -> (u64, u64) {
+        self.atlas_page_epochs.get(page).copied().unwrap_or((0, 0))
+    }
+
+    #[inline]
+    pub(crate) fn set_atlas_page_state(&mut self, page: usize, state: (u64, u64)) {
+        if self.atlas_page_epochs.len() <= page {
+            self.atlas_page_epochs.resize(page + 1, (0, 0));
+        }
+        self.atlas_page_epochs[page] = state;
     }
 
     pub fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
@@ -388,6 +430,37 @@ impl Uploads {
             .as_ref()
             .map(Staging::stats)
             .unwrap_or_default()
+    }
+}
+
+impl Renderer {
+    /// Forces every `prepare*`, `upload_images`, and `attach_text` call on this renderer (including
+    /// custom compositor callbacks) to retain CPU atlas pages, image pages, and outline texels and
+    /// keep `OutlineStore` on `Support::MasksOnly` until handover commits.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_retain_cpu_for_handover(&mut self, retain: bool) {
+        self.uploads.retain_cpu_for_handover = retain;
+    }
+
+    /// Whether this renderer currently forces CPU atlas/outline retention for handover.
+    #[doc(hidden)]
+    #[inline]
+    pub fn retain_cpu_for_handover(&self) -> bool {
+        self.uploads.retain_cpu_for_handover
+    }
+
+    /// Outline support reported to `Atlas`: while retaining CPU shadows for handover, keeps
+    /// Windfoil/untried renderers on `Support::MasksOnly` so CPU frames never emit direct outline
+    /// quads or bypass `fill_masks` until handover commits.
+    #[inline]
+    pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_text::outline::Support {
+        let support = self.uber.support();
+        if retain_cpu && support.draws_outlines() {
+            rune_text::outline::Support::MasksOnly
+        } else {
+            support
+        }
     }
 }
 

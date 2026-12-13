@@ -73,6 +73,9 @@ impl Host {
         if let Some(w) = &self.win { crate::file_dialog::window_focus(&w.window, focused && self.life.shown()); }
         #[cfg(target_os = "macos")]
         {
+            if focused {
+                crate::spell::refresh_user_replacements();
+            }
             self.pacing_config.focused = focused;
             if let Some(w) = &mut self.win
                 && let Some(pacing) = &mut w.native.pacing
@@ -82,6 +85,9 @@ impl Host {
         }
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         self.set_desktop_frame_cap_focused(focused);
+        if let Some((_, renderer)) = &mut self.gpu {
+            renderer.core.on_window_focus(focused);
+        }
         self.observability.report_focus(focused);
         #[cfg(target_os = "windows")]
         if !focused { self.cancel_direct_manipulation(); }
@@ -120,6 +126,8 @@ impl Host {
             if crate::platform::wayland::serial::wire::has_listeners() {
                 crate::platform::wayland::serial::wire::note_window_focus(&l.window, focused);
             }
+        } else {
+            l.native.native_views.on_host_focus_change(focused);
         }
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
@@ -132,6 +140,16 @@ impl Host {
         self.secure_input.set(focused && self.life.uncovered() && rt.has_secure_focus());
         sync_chrome_core(rt, l, chrome, titlebar);
         if !focused {
+            self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
+                | winit::keyboard::ModifiersState::NUM_LOCK
+                | winit::keyboard::ModifiersState::SCROLL_LOCK;
+            self.control_click = false;
+            let next_ext = rt
+                .key_modifier_state()
+                .with_alt_graph(false)
+                .with_hyper(false)
+                .with_xkb_meta(false);
+            rt.set_key_modifier_state(next_ext);
             // `window_focus` wrote the composition into its field: the input method drops its copy.
             crate::platform::ime::cancel(&l.window);
             crate::platform::ime::sync_cursor_area(&l.window, None);
@@ -152,6 +170,8 @@ impl Host {
             l.request_redraw();
             let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
         }
+        #[cfg(target_os = "windows")]
+        self.sync_windows_input_pane_focus();
     }
 
     pub(super) fn on_keyboard_input(&mut self, event_loop: &ActiveEventLoop, event: winit::event::KeyEvent) {
@@ -164,6 +184,10 @@ impl Host {
             )
         {
             return;
+        }
+        #[cfg(target_os = "windows")]
+        if event.state == ElementState::Pressed {
+            self.note_windows_hardware_key();
         }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
@@ -214,7 +238,7 @@ impl Host {
             crate::edit::KeyCommands::default()
         };
         let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
             let physical = match event.physical_key {
                 winit::keyboard::PhysicalKey::Code(code) => Some(code),
@@ -231,7 +255,7 @@ impl Host {
         } else {
             None
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
         let win_menu_accel: Option<crate::runtime::Unhandled> = None;
         #[cfg(target_os = "macos")]
         let macos_lookup = (pressed

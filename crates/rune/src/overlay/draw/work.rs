@@ -209,7 +209,9 @@ pub(in crate::overlay) fn prepare_render(overlay: &mut OverlayFrame<'_>, drawabl
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
-        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.clone(), rt.upload_prefix_proof(overlay.looped.is_some()), &rt.instances);
+        let proof = rt.upload_prefix_proof(overlay.looped.is_some());
+        rt.note_upload_prefix_submitted(rt.paint_count(), proof, rt.instances.len());
+        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.clone(), proof, &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and
@@ -455,7 +457,7 @@ pub(in crate::overlay) fn submit_and_present(overlay: &mut OverlayFrame<'_>, pre
         layer.note_presented();
     }
     #[cfg(target_os = "windows")]
-    live.slot.presented();
+    live.slot.presented_surface(Some(&live.surface));
     frame::record_presented(overlay.prewarm);
     crate::render::gpu_events::presented();
     if !gpu.is_lost() {

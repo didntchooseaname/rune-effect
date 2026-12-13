@@ -39,6 +39,7 @@ run gallery-combobox  3.0 $B/kit-gallery --scene rune-combobox--searchable --scr
 run gallery-combobox-animated 3.0 $B/kit-gallery --scene rune-combobox--animated-filter --script examples/kit-gallery/scripts/combobox-animated-filter.json
 run gallery-scroll-bar 4.0 $B/kit-gallery --scene rune-scroll-bar--basic --script $S/gallery-scroll-bar.json
 run gallery-scroll-bar-hover 3.2 $B/kit-gallery --scene rune-scroll-bar--basic --script $S/gallery-scroll-bar-hover.json
+run gallery-menu-submenu 2.0 $B/kit-gallery --scene ui-menu--with-submenu --script $S/gallery-menu-submenu.json
 run gallery-scroll-bar-grow 2.4 $B/kit-gallery --scene rune-scroll-bar--grow --scroll-bars always --script $S/gallery-scroll-bar-grow.json
 run gallery-modal     5.5 $B/kit-gallery --scene motion-focus-modal --script examples/kit-gallery/scripts/motion-focus-modal.json
 run gallery-stagger-list 3.0 $B/kit-gallery --scene motion-stagger-list --script examples/kit-gallery/scripts/motion-stagger-list.json
@@ -77,3 +78,18 @@ run playground-loops-press 4.6 $B/playground --size 960x560 --playground "Contro
 run playground-live-tail 1.2 $B/playground --size 1100x560 --playground "Lists/Live tail growth"
 run hold-layout       3.5 $B/examples/hold_layout --script $S/hold-layout.json
 ls "$O"
+
+gate_failed=0
+for gate in "$O"/*.gate.txt; do
+  [ -f "$gate" ] || continue
+  if [ -s "$gate" ]; then
+    echo "motion_gate findings in $gate:" >&2
+    cat "$gate" >&2
+    gate_failed=1
+  fi
+done
+if [ "$gate_failed" -ne 0 ]; then
+  exit 1
+fi
+
+python3 scripts/motion-audit/analyze.py "$O"/*.jsonl --fail

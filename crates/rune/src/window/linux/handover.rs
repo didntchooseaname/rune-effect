@@ -202,11 +202,10 @@ impl Pick {
 }
 
 /// Whether an idle hand-over leaves a software GPU (`wgpu::DeviceType::Cpu`) alone: under
-/// `CpuFirst::Auto` with the adapter Rune's own choice. `CpuFirst::Gpu` always hands over to
-/// software adapters once ready, a named adapter (`Policy::Pinned`) is what was asked for, and
-/// `Only` starts no idle hand-over at all.
+/// `CpuFirst::Auto` or `CpuFirst::Gpu` with the adapter Rune's own choice (`Policy::Automatic`).
+/// A named adapter (`Policy::Pinned`) is what was asked for, and `Only` starts no idle hand-over.
 pub(super) fn defers_software(mode: CpuFirst, policy: Policy) -> bool {
-    mode == CpuFirst::Auto && policy == Policy::Automatic
+    matches!(mode, CpuFirst::Auto | CpuFirst::Gpu) && policy == Policy::Automatic
 }
 
 /// Past this, a GPU thread still making the GPU is logged as slow (it can't be stopped),
@@ -586,6 +585,7 @@ impl Host {
         crate::window::host::create::evict_stale_gpu_pool(&self.gpu_pool, old_gpu.as_ref());
         self.app.release_compositor_gpu();
         drop(old_gpu);
+        self.app.rt_mut().reset_shader_statuses();
         crate::window::host::create::apply_reattach_failure_render_tier(self.app.rt_mut(), false);
         w.request_redraw();
     }
@@ -639,6 +639,7 @@ impl Host {
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.reset_shader_statuses();
             crate::window::host::create::apply_reattach_failure_render_tier(rt, permanently_failed);
         }
         w.request_redraw();

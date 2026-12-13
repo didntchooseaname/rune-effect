@@ -127,9 +127,9 @@ fn flex_sized_scrollports_admit_while_intrinsic_parent_and_baseline_fail_closed_
             false,
         ),
         (
-            "first-in-flow-baseline",
+            "first-in-flow-no-baseline",
             IneligibleStyle::FirstInFlowWithoutHeader,
-            false,
+            true,
         ),
         (
             "items-baseline-ancestor",
@@ -212,12 +212,12 @@ fn flex_sized_scrollports_admit_while_intrinsic_parent_and_baseline_fail_closed_
 }
 
 #[test]
-fn ineligible_sticky_header_and_escaping_absolute_child_fail_closed_with_exact_parity() {
+fn interior_sticky_and_pinned_children_match_full_layout_with_exact_parity() {
     #[derive(Clone, Copy)]
     enum InteriorCase {
         VirtualStickyHeaders,
         StickyTopChild,
-        EscapingAbsoluteChild,
+        UnclippedInteriorAbsoluteChild,
         ClippedInteriorAbsoluteBadge,
     }
 
@@ -231,7 +231,7 @@ fn ineligible_sticky_header_and_escaping_absolute_child_fail_closed_with_exact_p
                 30.0,
                 |_: &InteriorCase, i| Cow::Owned(format!("r-{i}")),
                 |case: &InteriorCase, i| match *case {
-                    InteriorCase::EscapingAbsoluteChild if i % 5 == 0 => row()
+                    InteriorCase::UnclippedInteriorAbsoluteChild if i % 5 == 0 => row()
                         .w_full()
                         .h(30.0)
                         .child(text(format!("Row {i}")))
@@ -284,10 +284,12 @@ fn ineligible_sticky_header_and_escaping_absolute_child_fail_closed_with_exact_p
             false,
         ),
         ("sticky-top-child", InteriorCase::StickyTopChild, true),
+        // `vp` already clips both axes and `row()` is `Position::Relative` (`p >= new_scroll_idx`),
+        // so contained `.pin(...)` nodes inside unclipped rows now admit bounded remounts cleanly.
         (
-            "escaping-absolute-child",
-            InteriorCase::EscapingAbsoluteChild,
-            false,
+            "unclipped-interior-absolute-child",
+            InteriorCase::UnclippedInteriorAbsoluteChild,
+            true,
         ),
         (
             "clipped-interior-badge",
@@ -664,7 +666,7 @@ fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and
         let _ = cx.layout("ext-panel");
         let _ = cx.layout_size("absent-panel");
         if matches!(s.case, Case::InteriorLayoutRead) {
-            let _ = cx.layout_size("rows");
+            let _ = cx.layout("rows");
         }
         let list = col()
             .key("rows")
@@ -745,6 +747,7 @@ fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and
 
         rt_cand.stats.bounded_remounts = 0;
         rt_cand.stats.remount_blocked_cross_boundary = 0;
+        rt_cand.stats.remount_cross_boundary_reasons = Default::default();
         let remounts0 = rt_cand.stats.remounts;
 
         for step in 0..16 {
@@ -770,6 +773,13 @@ fn exterior_layout_reads_ime_cursor_and_paint_live_admit_while_interior_read_and
                 );
                 assert_eq!(rt_cand.stats.remount_blocked_cross_boundary, 0);
             } else {
+                let reasons = rt_cand.stats.remount_cross_boundary_reasons;
+                let specific = match case {
+                    Case::InteriorLayoutRead => reasons.layout_read,
+                    Case::InteriorLiveHeight => reasons.interior_hazard,
+                    Case::ExteriorReadsAndPaintLive => unreachable!(),
+                };
+                assert!(specific > 0, "{name}: {reasons:?}");
                 assert_eq!(
                     rt_cand.stats.bounded_remounts, 0,
                     "{name}: must fail closed"

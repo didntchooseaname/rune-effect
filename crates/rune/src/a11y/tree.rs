@@ -98,6 +98,9 @@ pub(crate) struct A11yTree {
     /// Cached across turns matching `stamp_key`: avoids scanning nodes when no `El::a11y_clip` exists.
     has_a11y_clip: bool,
     stamp: Option<Stamp>,
+    /// Signature of `drawn` bounds/scale/zero-opacity/exiting at the last emitted update, used to
+    /// skip full walks when `Stamp::animating` flips without any geometry or visibility change.
+    drawn_sig: u64,
     proxy_focus: Option<AkId>,
     /// The next update must hold the whole tree (activation, or the adapter asked again).
     full: bool,
@@ -158,26 +161,42 @@ impl A11yTree {
         self.sent.contains_key(&id.0)
     }
 
-    pub(crate) fn rest(&mut self) {
-        let cap = (self.sent.len().saturating_mul(2)).max(64);
+    fn shrink_buffers(&mut self) {
+        let cap = cache::target_cap(self.sent.len(), 64);
         if self.sent.capacity() > cap { self.sent.shrink_to(cap); }
-        let sc = (self.scrollers.len().saturating_mul(2)).max(16);
+        let sc = cache::target_cap(self.scrollers.len(), 16);
         if self.scrollers.capacity() > sc { self.scrollers.shrink_to(sc); }
-        let st = (self.sticky_nodes.len().saturating_mul(2)).max(16);
+        let st = cache::target_cap(self.sticky_nodes.len(), 16);
         if self.sticky_nodes.capacity() > st { self.sticky_nodes.shrink_to(st); }
-        let lf = (self.long_fields.len().saturating_mul(2)).max(16);
+        let lf = cache::target_cap(self.long_fields.len(), 16);
         if self.long_fields.capacity() > lf { self.long_fields.shrink_to(lf); }
-        let sn = (self.stamp_nodes.len().saturating_mul(2)).max(16);
+        let sn = cache::target_cap(self.stamp_nodes.len(), 16);
         if self.stamp_nodes.capacity() > sn { self.stamp_nodes.shrink_to(sn); }
-        let lm = (self.live_modal.len().saturating_mul(2)).max(16);
+        let lm = cache::target_cap(self.live_modal.len(), 16);
         if self.live_modal.capacity() > lm { self.live_modal.shrink_to(lm); }
-        let sr = (self.scroll_rels.len().saturating_mul(2)).max(8);
+        let sr = cache::target_cap(self.scroll_rels.len(), 8);
         if self.scroll_rels.capacity() > sr { self.scroll_rels.shrink_to(sr); }
         self.cache.rest();
-        let ch = (self.sent.len().saturating_mul(2)).max(64);
-        self.changed_scratch.clear(); if self.changed_scratch.capacity() > ch { self.changed_scratch.shrink_to(ch); }
+        self.changed_scratch.clear(); if self.changed_scratch.capacity() > 64 { self.changed_scratch.shrink_to(0); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
+    }
+
+    /// Reclaims oversized `A11yTree` and `WalkCache` buffers with 2x capacity hysteresis
+    /// (shrinking down to ~1.25x live length whenever capacity exceeds `max(len * 2, 512)`), and
+    /// releases oversized transient per-walk scratch buffers when `idle` (avoiding reallocation
+    /// churn during active animation walks).
+    pub(super) fn shrink_if_oversized(&mut self, idle: bool) {
+        let sent_thresh = self.sent.len().saturating_mul(2).max(512);
+        if self.sent.capacity() > sent_thresh || self.cache.is_oversized() {
+            self.shrink_buffers();
+        } else if idle {
+            self.cache.release_oversized_scratch();
+        }
+    }
+
+    pub(crate) fn rest(&mut self) {
+        self.shrink_buffers();
         self.sync_gauge();
     }
 
@@ -381,6 +400,7 @@ pub(crate) fn activate(host: &mut SemanticHost<'_>, name: &str) {
     tree.full = true;
     tree.stamp = None;
     tree.stamp_key = None;
+    tree.drawn_sig = 0;
     if first && stale { tree.activation_build = true; }
     name.clone_into(&mut tree.name);
     if view_changed(host.view()) { host.invalidate(); }
@@ -467,6 +487,7 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
         || last.focus != stamp::focus_hash(view)
         || last.modal != view.modal_signature()
         || last.caret_sel != stamp::caret_sel_hash(view)
+        || last.input_edit != stamp::focused_input_hash(view)
     {
         return true;
     }
@@ -493,6 +514,9 @@ pub(crate) fn urgent(view: SemanticView<'_>) -> bool {
     };
     if urgent_non_commit(view, last) {
         return true;
+    }
+    if view.motion_active() {
+        return false;
     }
     last.commits != view.commits() && !is_streaming_commit(view)
 }
@@ -596,6 +620,12 @@ pub(crate) fn walk_builds_key_index(view: SemanticView<'_>) -> bool {
 #[cfg(test)]
 pub(crate) fn last_walk_stats(view: SemanticView<'_>) -> cache::A11yWalkStats {
     view.a11y().map_or_else(Default::default, |t| t.last_stats)
+}
+
+#[cfg(test)]
+pub(crate) fn sent_and_cache_capacity(view: SemanticView<'_>) -> (usize, usize) {
+    view.a11y()
+        .map_or((0, 0), |t| (t.sent.capacity(), t.cache.nodes_capacity()))
 }
 
 #[cfg(test)]

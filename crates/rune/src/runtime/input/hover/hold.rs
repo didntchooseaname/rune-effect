@@ -56,6 +56,11 @@ impl capture::PointerState {
     pub(in crate::runtime) fn active_tracks_empty(&self) -> bool { self.hover_hold.active_tracks.is_empty() }
 
     #[inline]
+    pub(in crate::runtime) fn track_active_node(&mut self, id: NodeId) {
+        track_active_id(&mut self.hover_hold.active_tracks, id);
+    }
+
+    #[inline]
     pub(in crate::runtime) fn flight_rests_mut(&mut self) -> &mut Vec<(NodeId, [f32; 4])> { &mut self.hover_hold.flight_rests }
 
     /// Hover may wait on moving layout: the pointer is in the window, holds no press, and
@@ -608,7 +613,7 @@ impl RuntimeCore {
         let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
             || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
             || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
-            || n.vis.has_affine() || presented_rotate_y(&self.scene, n) != 0.0 || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
+            || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
         let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };
         let ride_y = self.scene.ride_vertical(self.tree.nodes[c].id);

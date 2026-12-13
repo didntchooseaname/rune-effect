@@ -288,25 +288,26 @@ impl Renderer<'_> {
 
     #[cfg(test)]
     pub(in crate::markdown) fn spans(&self, inl: &Inline, font: TextStyle) -> Vec<Span> {
-        let resolved = self.resolve_links(inl);
+        let (resolved, code_ranges) = self.resolve_links_with_code(inl);
         let shortcuts = self.shortcut_hits(&resolved);
         let link_pills = self.resolve_link_pills(&resolved);
-        self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font).0
+        self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font).0
     }
 
     pub(in crate::markdown) fn spans_resolved_with_shortcuts(
         &self,
         inl: &Inline,
+        code_ranges: &[(usize, usize)],
         shortcuts: &[super::super::shortcuts::ShortcutHit],
         link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
         font: TextStyle,
     ) -> (Vec<Span>, Vec<rune::SpanStyle>) {
         let s = &self.s;
         let base = font.size;
-        let code_ranges = self.code_link_ranges(inl);
         let mut links: Vec<Span> = if inl.links.is_empty() {
             Vec::new()
         } else {
+            let code_spans = link_icon::CodeSpans::from_inline(inl);
             inl.spans
                 .iter()
                 .filter(|s| matches!(s.2, Style::Link))
@@ -315,7 +316,7 @@ impl Renderer<'_> {
                     if links::is_link_pill(link_pills, a, b) {
                         Span::new(a, b)
                     } else {
-                        self.link_span_in(a, b, inl, &code_ranges)
+                        self.link_span_in(a, b, inl, code_ranges, &code_spans)
                     }
                 })
                 .collect()
@@ -353,15 +354,18 @@ impl Renderer<'_> {
                 Style::Code => {
                     sp.mono = true;
                     sp.weight = Some(s.inline_code_weight);
-                    if let Some(color) = self.code_link_color_in(a, b, &code_ranges, &inl.links) {
+                    if let Some(color) = self.code_link_color_in(a, b, code_ranges, &inl.links) {
                         sp.size = Some(base * s.inline_code_scale);
                         sp.color = Some(color);
                     } else {
-                        let link_base = in_link.and_then(|l| l.size).unwrap_or(base);
+                        let in_outer_link = in_link.filter(|l| l.start < a32 || b32 < l.end);
+                        let link_base = in_outer_link.and_then(|l| l.size).unwrap_or(base);
                         sp.size = Some(link_base * s.inline_code_scale);
-                        // Code inside a link reads as part of the link's label: it inherits the link's
-                        // colour, underline and hover with no code-pill background or padding.
-                        if in_link.is_none() {
+                        // Code inside an enclosing outer link reads as part of the link's label: it
+                        // inherits the link's colour, underline and hover with no code-pill
+                        // background or padding. Autolinked URLs inside an inline code span keep
+                        // their code-pill look.
+                        if in_outer_link.is_none() {
                             sp.color = s.inline_code_text;
                             sp = sp.bg(s.code_bg, s.inline_code_pad);
                         }
@@ -499,12 +503,13 @@ impl Renderer<'_> {
         if self.selectable { e.selectable(true).selection_color(self.s.selection) } else { e }
     }
 
-    /// `e`, the text of `inl` (already resolved via [`Self::resolve_links`]), with its
+    /// `e`, the text of `inl` (already resolved via [`Self::resolve_links_with_code`]), with its
     /// strikethroughs, highlights, links and selectable, copying without inline code's padding.
     pub(in crate::markdown) fn select_inline_resolved(
         &self,
         mut e: El,
         inl: &Inline,
+        code_ranges: &[(usize, usize)],
         link_pills: &[(usize, usize, rune::PillStyle, Option<rune::Pixels>)],
         highlights: Vec<TextHighlight>,
     ) -> El {
@@ -514,7 +519,7 @@ impl Renderer<'_> {
             }
         }
         e = e.text_highlights(highlights);
-        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl, link_pills), inl, link_pills));
+        let e = self.select(self.wire_link_resolved(self.link_icons(e, inl, link_pills), inl, code_ranges, link_pills));
         if !self.selectable { return e; }
         inl.spans.iter().filter(|s| matches!(s.2, Style::CodePad)).fold(e, |e, s| e.uncopied(s.0 as usize..s.1 as usize))
     }
@@ -537,6 +542,33 @@ impl Renderer<'_> {
     /// `e`, the text of `inl` in `font`, with each inline math drawn over its source once it has
     /// rendered in `ink`. Until then, or when it fails, the source shows as written.
     pub(in crate::markdown) fn with_math(&self, e: El, inl: &Inline, font: TextStyle, ink: Color) -> El {
+        if !inl.spans.iter().any(|&(_, _, st)| st == Style::Math) {
+            return e;
+        }
+        if let Some(renderer) = self.renderers.as_ref().and_then(|r| r.inline_math_renderer()) {
+            let ctx = InlineMathContext { style: self.s, font, ink, scale: self.s.math_scale };
+            let mut e = e;
+            for &(a, b, st) in &inl.spans {
+                let (a, b) = (a as usize, b as usize);
+                let Some(raw) = (st == Style::Math).then(|| inl.text.get(a..b)).flatten() else { continue };
+                if let Some(image) = renderer(raw, &ctx) {
+                    e = e.inline_image(a..b, image);
+                }
+            }
+            return e;
+        }
+        if let Some(renderer) = renderers::global_inline_math_renderer() {
+            let ctx = InlineMathContext { style: self.s, font, ink, scale: self.s.math_scale };
+            let mut e = e;
+            for &(a, b, st) in &inl.spans {
+                let (a, b) = (a as usize, b as usize);
+                let Some(raw) = (st == Style::Math).then(|| inl.text.get(a..b)).flatten() else { continue };
+                if let Some(image) = renderer(raw, &ctx) {
+                    e = e.inline_image(a..b, image);
+                }
+            }
+            return e;
+        }
         #[cfg(feature = "math")]
         {
             let mut e = e;
@@ -554,7 +586,6 @@ impl Renderer<'_> {
         }
         #[cfg(not(feature = "math"))]
         {
-            let _ = (inl, font, ink);
             e
         }
     }
@@ -608,7 +639,7 @@ impl Renderer<'_> {
     }
 
     pub(in crate::markdown) fn para(&self, kind: InlineBlockKind, inl: &Inline, map: Option<&SpanMap>, style: TextStyle, color: Color, justify: ParaJustify) -> El {
-        let resolved = self.resolve_links(inl);
+        let (resolved, code_ranges) = self.resolve_links_with_code(inl);
         let shortcuts = self.shortcut_hits(&resolved);
         let link_pills = self.resolve_link_pills(&resolved);
         let mut highlights = self.text_highlights_ranked(&inl.text, map);
@@ -616,7 +647,7 @@ impl Renderer<'_> {
         // point per item. Unjustified prose stays greedy; opted-in justification also keeps
         // greedy breaks on an actively growing streaming tail so earlier closed lines stay put
         // until the paragraph closes, then applies total-fit justification.
-        let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, style);
+        let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, style);
         let images = map.map_or(&[][..], |m| &*m.1);
         let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, style, color);
         if let Some(d) = &mut decor {
@@ -654,6 +685,6 @@ impl Renderer<'_> {
             Some((cols, lead, before)) => e.copy_prefix(lead.copy_prefix(cols)).copy_breaks(before, 1),
             None => e.copy_breaks(2, 2),
         };
-        self.select_inline_resolved(e, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect())
+        self.select_inline_resolved(e, &resolved, &code_ranges, &link_pills, highlights.into_iter().map(|(th, _)| th).collect())
     }
 }

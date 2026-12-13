@@ -74,6 +74,7 @@ pub(in crate::runtime) struct CompanionStore {
     gpu_resources: std::cell::Cell<Option<crate::render::GpuResourceUsage>>,
     gpu_resources_hosted: std::cell::Cell<bool>,
     release_damage_copy: std::cell::Cell<bool>,
+    cold_trim: std::cell::Cell<bool>,
     commits_at_last_trim: std::cell::Cell<u64>,
     gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
     prewarm_shaders: RefCell<Vec<crate::ShaderSpec>>,
@@ -88,6 +89,7 @@ impl CompanionStore {
             gpu_resources: std::cell::Cell::new(None),
             gpu_resources_hosted: std::cell::Cell::new(false),
             release_damage_copy: std::cell::Cell::new(false),
+            cold_trim: std::cell::Cell::new(false),
             commits_at_last_trim: std::cell::Cell::new(0),
             gpu_resource_reads: RefCell::new(Vec::new()),
             prewarm_shaders: RefCell::new(Vec::new()),
@@ -143,6 +145,17 @@ impl CompanionStore {
         self.release_damage_copy.replace(false)
     }
 
+    #[inline]
+    pub(in crate::runtime) fn request_cold_trim(&self) {
+        self.cold_trim.set(true);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn take_cold_trim(&self) -> bool {
+        self.cold_trim.replace(false)
+    }
+
     pub(in crate::runtime) fn push_gpu_resource_reads(&self, reads: Vec<crate::el::GpuResourcesRead>) {
         self.gpu_resource_reads.borrow_mut().extend(reads);
     }
@@ -164,7 +177,6 @@ impl CompanionStore {
         let _ = rune_render::element_shader::merge_prewarm_specs(&mut dst, specs);
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
         std::mem::take(&mut *self.prewarm_shaders.borrow_mut())

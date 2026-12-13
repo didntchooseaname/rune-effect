@@ -10,6 +10,9 @@ use crate::runtime::Cx;
 static NEXT_ISLAND_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type OnIslandReady = Box<dyn FnMut(&crate::WindowHandle) + Send>;
+pub(crate) type OnIslandFrameDrawn<S> = Box<dyn FnMut(&crate::Runtime<S>) + Send>;
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) type RedrawKey<S> = Box<dyn Fn(&S) -> u64 + Send>;
 
 pub(crate) struct IslandControl {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -19,6 +22,7 @@ pub(crate) struct IslandControl {
     unmount_requested: AtomicBool,
     redraw_requested: AtomicBool,
     wake: Mutex<Option<crate::Waker>>,
+    error: Mutex<Option<String>>,
 }
 
 impl IslandControl {
@@ -30,6 +34,7 @@ impl IslandControl {
             unmount_requested: AtomicBool::new(false),
             redraw_requested: AtomicBool::new(false),
             wake: Mutex::new(None),
+            error: Mutex::new(None),
         })
     }
 
@@ -52,7 +57,20 @@ impl IslandControl {
 
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn mark_mounted(&self, mounted: bool) {
+        if mounted {
+            *crate::sync::lock_unpoisoned(&self.error) = None;
+        }
         self.mounted.store(mounted, Ordering::Release);
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn fail(&self, err: impl Into<String>) {
+        *crate::sync::lock_unpoisoned(&self.error) = Some(err.into());
+        self.mounted.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn mount_error(&self) -> Option<String> {
+        crate::sync::lock_unpoisoned(&self.error).clone()
     }
 
     pub(crate) fn is_mounted(&self) -> bool {
@@ -115,6 +133,12 @@ impl IslandHandle {
         self.inner.is_mounted()
     }
 
+    /// Why this island failed to mount (for example, an unsupported app mode, a missing or
+    /// duplicate `<canvas id="…">`, or window creation failure), if mounting failed.
+    pub fn mount_error(&self) -> Option<String> {
+        self.inner.mount_error()
+    }
+
     /// Schedules a redraw on this island's canvas without disturbing sibling islands.
     pub fn request_redraw(&self) {
         if self.inner.unmount_requested.load(Ordering::Acquire) {
@@ -142,17 +166,21 @@ impl IslandHandle {
 /// automatically marks every sibling island sharing `S` dirty and schedules its redraw.
 /// Ignored on native targets.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-pub struct WebIsland<S> {
+pub struct WebIsland<S: 'static> {
     pub(crate) canvas_id: String,
     pub(crate) view: fn(&S, &mut Cx<S>) -> El,
     pub(crate) size: (f32, f32),
     pub(crate) fit_content_height: bool,
     pub(crate) transparent: bool,
+    pub(crate) cpu_first: Option<crate::CpuFirst>,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
+    pub(crate) on_focus_exit: Option<fn(&mut S, crate::FocusExit, &mut Tx)>,
     pub(crate) on_ready: Option<OnIslandReady>,
+    pub(crate) on_frame_drawn: Option<OnIslandFrameDrawn<S>>,
+    pub(crate) redraw_key: Option<RedrawKey<S>>,
 }
 
 impl<S: 'static> WebIsland<S> {
@@ -165,11 +193,15 @@ impl<S: 'static> WebIsland<S> {
             size: (640.0, 480.0),
             fit_content_height: false,
             transparent: false,
+            cpu_first: None,
             click_through_empty: false,
             preserve_host_focus: false,
             on_key: None,
             on_focus: None,
+            on_focus_exit: None,
             on_ready: None,
+            on_frame_drawn: None,
+            redraw_key: None,
         }
     }
 
@@ -193,6 +225,19 @@ impl<S: 'static> WebIsland<S> {
     /// Composite the island's canvas transparently over the page.
     pub fn transparent(mut self, transparent: bool) -> Self {
         self.transparent = transparent;
+        self
+    }
+
+    /// Controls whether this island uses Rune's CPU 2D canvas renderer ([`crate::CpuFirst::Only`])
+    /// instead of starting on WebGPU/WebGL2.
+    ///
+    /// When unset, inherits the owning [`crate::App`]'s [`crate::App::cpu_first`] setting;
+    /// `globalThis.RUNE_CPU_FIRST` overrides both without a rebuild. Because HTML permanently locks
+    /// a `<canvas>` to its first context type (`2d` vs `webgpu`/`webgl2`) and `2d` `alpha` mode,
+    /// remounting an island with a different renderer or transparency mode requires a fresh
+    /// `<canvas>` element.
+    pub fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
+        self.cpu_first = Some(mode);
         self
     }
 
@@ -224,9 +269,41 @@ impl<S: 'static> WebIsland<S> {
         self
     }
 
+    /// Focus-exit callback scoped to this island's canvas under [`Self::preserve_host_focus`]
+    /// (see [`crate::App::on_focus_exit`]).
+    pub fn on_focus_exit(mut self, f: fn(&mut S, crate::FocusExit, &mut Tx)) -> Self {
+        self.on_focus_exit = Some(f);
+        self
+    }
+
     /// Callback run once after this island presents its first frame.
     pub fn on_ready(mut self, f: impl FnMut(&crate::WindowHandle) + Send + 'static) -> Self {
         self.on_ready = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after each drawn frame of this island with its runtime
+    /// (`Runtime::window_key` identifies this island's `canvas_id`), like
+    /// [`crate::App::on_frame_drawn`].
+    pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<S>) + Send + 'static) -> Self {
+        self.on_frame_drawn = Some(Box::new(f));
+        self
+    }
+
+    /// Redraw this island on shared-state changes only when the hashed value returned by `f`
+    /// changes (selector-style).
+    ///
+    /// When configured, mutations to shared state `S` from sibling islands or
+    /// [`crate::AppHandle::update`] skip invalidating and redrawing this island whenever `f(&S)`
+    /// hashes to the same value it had at this island's last committed frame. Local input,
+    /// resizes, animations, and explicit [`IslandHandle::request_redraw`] calls still redraw
+    /// normally. When unset, any shared-state mutation re-evaluates the view and skips
+    /// presentation when the drawn frame is unchanged.
+    pub fn redraw_when<K: std::hash::Hash>(
+        mut self,
+        f: impl Fn(&S) -> K + Send + 'static,
+    ) -> Self {
+        self.redraw_key = Some(Box::new(move |s| crate::memo::hash_of(&f(s))));
         self
     }
 }

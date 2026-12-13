@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, isSoftwareDevice, restoreGpu, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, hasNavigatorGpu, isSoftwareDevice, restoreGpu, unconfigureWebGpuCanvas, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -104,6 +104,37 @@ test('canvasHiddenOrDetached detects removed and display:none canvases while pre
     assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [] }), true);
 });
 
+test('unconfigureWebGpuCanvas calls GPUCanvasContext.unconfigure and tolerates missing or throwing contexts', () => {
+    assert.equal(unconfigureWebGpuCanvas(null), false);
+    assert.equal(unconfigureWebGpuCanvas({}), false);
+    assert.equal(unconfigureWebGpuCanvas({ getContext: () => null }), false);
+    assert.equal(unconfigureWebGpuCanvas({ getContext: () => ({}) }), false);
+
+    let unconfigured = 0;
+    let requestedType = null;
+    const canvas = {
+        getContext(type) {
+            requestedType = type;
+            return {
+                unconfigure() { unconfigured += 1; },
+            };
+        },
+    };
+    assert.equal(unconfigureWebGpuCanvas(canvas), true);
+    assert.equal(requestedType, 'webgpu');
+    assert.equal(unconfigured, 1);
+
+    const throwingGet = { getContext() { throw new Error('boom'); } };
+    assert.equal(unconfigureWebGpuCanvas(throwingGet), false);
+
+    const throwingUnconfigure = {
+        getContext: () => ({
+            unconfigure() { throw new Error('invalid state'); },
+        }),
+    };
+    assert.equal(unconfigureWebGpuCanvas(throwingUnconfigure), false);
+});
+
 test('dispatchPanic marks canvas with data-rune-panicked and emits bubbling cancelable runepanic CustomEvent', () => {
     const attrs = new Map();
     const dispatched = [];
@@ -175,5 +206,74 @@ test('dispatchPanic falls back to window and documentElement when no canvas exis
         else globalThis.window = origWindow;
         if (origDocument === undefined) delete globalThis.document;
         else globalThis.document = origDocument;
+    }
+});
+
+test('hasNavigatorGpu respects globalThis.__runeForceWebGL override even when navigator.gpu exists', () => {
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origForce = globalThis.__runeForceWebGL;
+    Object.defineProperty(globalThis, 'navigator', {
+        value: { gpu: {} },
+        configurable: true,
+        writable: true,
+    });
+    try {
+        delete globalThis.__runeForceWebGL;
+        assert.equal(hasNavigatorGpu(), true);
+
+        globalThis.__runeForceWebGL = true;
+        assert.equal(hasNavigatorGpu(), false);
+
+        globalThis.__runeForceWebGL = false;
+        assert.equal(hasNavigatorGpu(), true);
+
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { gpu: null },
+            configurable: true,
+            writable: true,
+        });
+        assert.equal(hasNavigatorGpu(), false);
+    } finally {
+        if (origForce === undefined) delete globalThis.__runeForceWebGL;
+        else globalThis.__runeForceWebGL = origForce;
+        if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+        else delete globalThis.navigator;
+    }
+});
+
+test('watchGpu notifies globalThis.__runeWebGpuReady and tolerates throwing hooks', async () => {
+    const origReady = globalThis.__runeWebGpuReady;
+    try {
+        let readyCalls = 0;
+        globalThis.__runeWebGpuReady = () => { readyCalls += 1; };
+
+        const listeners = [];
+        let resolveLost;
+        const device = {
+            addEventListener(type, fn) { if (type === 'uncapturederror') listeners.push(fn); },
+            lost: new Promise((resolve) => { resolveLost = resolve; }),
+        };
+        watchGpu(device, () => {}, () => {});
+        assert.equal(readyCalls, 1);
+        assert.equal(listeners.length, 1);
+
+        // A throwing loader hook must not break error/loss listener installation.
+        globalThis.__runeWebGpuReady = () => { throw new Error('hook failed'); };
+        const lostCalls = [];
+        let resolveLost2;
+        const device2 = {
+            addEventListener() {},
+            lost: new Promise((resolve) => { resolveLost2 = resolve; }),
+        };
+        assert.doesNotThrow(() => {
+            watchGpu(device2, () => {}, (reason, msg) => lostCalls.push([reason, msg]));
+        });
+        resolveLost({ reason: 'destroyed', message: '' });
+        resolveLost2({ reason: 'unknown', message: 'reset' });
+        await device2.lost;
+        assert.deepEqual(lostCalls, [['unknown', 'reset']]);
+    } finally {
+        if (origReady === undefined) delete globalThis.__runeWebGpuReady;
+        else globalThis.__runeWebGpuReady = origReady;
     }
 });
