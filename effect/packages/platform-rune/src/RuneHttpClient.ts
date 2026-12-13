@@ -1,3 +1,4 @@
+import * as ByteSize from "effect/ByteSize"
 import * as Cause from "effect/Cause"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
@@ -173,18 +174,33 @@ class RuneHttpResponse extends Inspectable.Class implements Response.HttpClientR
 
   private arrayBufferBody?: Effect.Effect<ArrayBuffer, Error.HttpClientError>
   get arrayBuffer(): Effect.Effect<ArrayBuffer, Error.HttpClientError> {
-    return this.arrayBufferBody ??= Stream.runCollect(this.stream).pipe(
-      Effect.map((chunks) => {
-        let size = 0
-        for (const c of chunks) size += c.length
-        const out = new Uint8Array(size)
-        let offset = 0
-        for (const c of chunks) {
-          out.set(c, offset)
-          offset += c.length
+    return this.arrayBufferBody ??= Effect.withFiber((fiber) => {
+      const max = fiber.getRef(IncomingMessage.MaxBodySize)
+      const limit = max === undefined ? undefined : ByteSize.toNumberUnsafe(max)
+      return Stream.runFoldEffect(
+        this.stream,
+        () => ({ chunks: [] as Array<Uint8Array>, size: 0 }),
+        (acc, chunk) => {
+          acc.chunks.push(chunk)
+          acc.size += chunk.length
+          return limit !== undefined && acc.size > limit
+            ? Effect.fail(this.decodeError(undefined, `response body exceeds ${limit} bytes`))
+            : Effect.succeed(acc)
         }
-        return out.buffer
-      }),
+      ).pipe(
+        Effect.map(({ chunks }) => {
+          let size = 0
+          for (const c of chunks) size += c.length
+          const out = new Uint8Array(size)
+          let offset = 0
+          for (const c of chunks) {
+            out.set(c, offset)
+            offset += c.length
+          }
+          return out.buffer
+        })
+      )
+    }).pipe(
       Effect.cached,
       Effect.runSync
     )
