@@ -418,6 +418,12 @@ fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: EventMask, tag:
             });
         }
     }
+    // VoiceOver's Magic Tap goes from the focused element outwards until a handler takes it.
+    if has(Event::MagicTap) {
+        e = e.on_magic_tap(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, id, Event::MagicTap, Data::Map(Vec::new()), tx) & answer::HANDLED != 0
+        });
+    }
     // Editors and previews send `keydown` themselves (`own_events`).
     if has(Event::KeyDown) {
         let key = move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {

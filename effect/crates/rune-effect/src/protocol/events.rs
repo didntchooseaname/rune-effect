@@ -51,6 +51,7 @@ vocabulary! {
         ScrollSnap = "scrollsnap",
         Magnify = "magnify",
         Rotate = "rotate",
+        MagicTap = "magictap",
     }
 }
 

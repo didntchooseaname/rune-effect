@@ -536,6 +536,7 @@ export const props = {
   overlayTarget: 478,
   portal: 479,
   escapeBand: 480,
+  landmarkEntry: 481,
 } as const
 
 /** Events by id (a handler mask adds `2 ** id` below 53 and `2 ** (id - 53)` to its high word from 53). */
@@ -591,6 +592,7 @@ export const events = {
   scrollsnap: 48,
   magnify: 49,
   rotate: 50,
+  magictap: 51,
 } as const
 
 /** Host services by id, for `call`. */

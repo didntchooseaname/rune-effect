@@ -25,6 +25,19 @@ fn the_clipboard_is_watched_on_request_and_its_revision_reads_without_its_conten
 }
 
 #[test]
+fn a_magic_tap_no_element_took_reaches_the_app_which_may_claim_it() {
+    let (mut rt, _) = runtime(
+        "globalThis.claim = false;\n\
+         r.listen((event, payload) => { heard.push(event + ':' + JSON.stringify(payload)); return event === 'magictap' && claim ? 2 : 0 });",
+    );
+    assert!(!rt.perform_magic_tap(), "unclaimed, iOS runs its own action");
+    settle(&mut rt);
+    assert_eq!(heard(&rt, "magictap"), "magictap:{}");
+    eval(&mut rt, "claim = true");
+    assert!(rt.perform_magic_tap(), "claimed by the app");
+}
+
+#[test]
 fn an_app_badge_needs_a_dock_and_a_sleep_hold_lets_go_by_its_id() {
     let (mut rt, _) = runtime("");
     eval(&mut rt, r#"ask("appBadge", { count: 3 }); ask("keepSystemAwake", { id: "export", on: false })"#);

@@ -481,6 +481,7 @@ vocabulary! {
         OverlayTarget = "overlayTarget",
         Portal = "portal",
         EscapeBand = "escapeBand",
+        LandmarkEntry = "landmarkEntry",
     }
 }
 

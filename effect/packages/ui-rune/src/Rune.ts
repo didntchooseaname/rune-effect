@@ -668,8 +668,18 @@ export interface Style {
   readonly tabIndex?: number | undefined
   /** Focusable from the keyboard only; a press leaves focus where it is. */
   readonly keyboardFocusOnly?: boolean | undefined
-  /** A press focuses it; on a focus group, moving focus selects. */
+  /**
+   * On a `focusGroup` or one of its items: `true` makes arrow keys, Home, End and type-select
+   * press the item they focus, so selection follows focus (a source list). Tabs and radios do it
+   * unless set; `false` stops it even for them, so Return or Space activates the focused tab
+   * (WAI-ARIA manual activation).
+   */
   readonly focusFollows?: boolean | undefined
+  /**
+   * The control F6 focuses when it cycles into the landmark (`main`, `navigation`, a labelled
+   * `region`, ...) around it, unless focus was inside it before; on a `focusGroup`, its Tab stop.
+   */
+  readonly landmarkEntry?: boolean | undefined
   /** The ring keyboard focus draws, or `false` for none; `always` draws it on pointer focus too. */
   readonly focusRing?: false | (Ring & { readonly always?: boolean | undefined }) | undefined
   /**
@@ -1435,6 +1445,8 @@ export interface FocusPayload {}
 
 export interface BlurPayload {}
 
+export interface MagicTapPayload {}
+
 export interface KeyPayload {
   readonly key: string
   readonly shift: boolean
@@ -1854,6 +1866,12 @@ export interface Events {
   readonly scrollsnap: ScrollSnapPayload
   readonly magnify: MagnifyPayload
   readonly rotate: RotatePayload
+  /**
+   * VoiceOver's Magic Tap (a two-finger double tap, iOS) while focus is on it or inside it, for
+   * the screen's main action (play or pause, start or stop recording). The innermost element
+   * with a handler takes it; with none, it goes to `RuneSystem.onMagicTap`.
+   */
+  readonly magictap: MagicTapPayload
 }
 
 /**
