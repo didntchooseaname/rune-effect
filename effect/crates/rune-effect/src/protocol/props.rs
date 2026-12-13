@@ -488,6 +488,7 @@ vocabulary! {
         SpellcheckSkip = "spellcheckSkip",
         ShaderTextures = "shaderTextures",
         Essential = "essential",
+        DragUrl = "dragUrl",
     }
 }
 

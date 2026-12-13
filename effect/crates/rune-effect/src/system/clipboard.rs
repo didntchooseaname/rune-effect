@@ -37,7 +37,8 @@ pub(crate) fn write(args: &Data) -> Result<Write, Failure> {
     Ok(Write::Offer(offer))
 }
 
-/// What `clipboardWrite` puts on the clipboard: `text`, `html`, `png` bytes and `files`.
+/// What `clipboardWrite` puts on the clipboard: `text`, `html`, `png` bytes, `files`, and a web
+/// `url` (with its `urlTitle`) in the system's link format.
 fn content(args: &Data) -> Result<ClipboardContent, Failure> {
     let mut c = ClipboardContent::new(text(args, "text").unwrap_or_default());
     if let Some(html) = text(args, "html") {
@@ -55,6 +56,15 @@ fn content(args: &Data) -> Result<ClipboardContent, Failure> {
     if !files.is_empty() {
         c = c.with_files(files.into_iter().map(PathBuf::from));
     }
+    if let Some(url) = text(args, "url") {
+        c = match text(args, "urlTitle") {
+            Some(title) => c.with_url_and_title(url, title),
+            None => c.with_url(url),
+        };
+        if c.url().is_none() {
+            return Err(Failure::Failed(format!("`{url}` isn't a web link: Rune offers no file or script URL as one")));
+        }
+    }
     Ok(c)
 }
 
@@ -70,6 +80,12 @@ pub(crate) fn data(c: &ClipboardContent) -> Data {
         fields.push(("height", Data::Num(h.into())));
     }
     fields.push(("files", Data::List(c.files().iter().map(|p| Data::str(&p.to_string_lossy())).collect())));
+    if let Some(url) = c.url() {
+        fields.push(("url", Data::str(url)));
+    }
+    if let Some(title) = c.url_title() {
+        fields.push(("urlTitle", Data::str(title)));
+    }
     fields.push(("types", Data::List(c.offered_types().iter().map(|t| Data::str(t)).collect())));
     Data::map(fields)
 }
@@ -116,7 +132,7 @@ pub(crate) fn is_drag_file(v: &Data) -> bool {
     }
 }
 
-enum DragFile {
+pub(super) enum DragFile {
     Path(PathBuf),
     Made { name: String, bytes: Arc<[u8]>, mime: Option<String> },
 }
@@ -132,8 +148,33 @@ fn drag_file(v: &Data) -> Option<DragFile> {
     }
 }
 
-fn drag_item(files: &[DragFile]) -> DragItem {
-    files.iter().fold(DragItem::new(), |item, f| match f {
+/// A web link a drag carries: `(url, title)`.
+pub(super) type Link = (String, Option<String>);
+
+/// A `dragUrl`: a link, or `{ url, title }`.
+pub(crate) fn is_drag_link(v: &Data) -> bool {
+    drag_link(v).is_some()
+}
+
+fn drag_link(v: &Data) -> Option<Link> {
+    match (v, v.get("url"), v.get("title")) {
+        (Data::Str(url), _, _) if !url.is_empty() => Some((url.to_string(), None)),
+        (Data::Map(_), Some(Data::Str(url)), None | Some(Data::Nil)) if !url.is_empty() => Some((url.to_string(), None)),
+        (Data::Map(_), Some(Data::Str(url)), Some(Data::Str(title))) if !url.is_empty() => {
+            Some((url.to_string(), Some(title.to_string())))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn drag_item(files: &[DragFile], link: Option<&Link>) -> DragItem {
+    // Rune leaves out a file, script or malformed URL.
+    let item = match link {
+        Some((url, Some(title))) => DragItem::new().url_with_title(url, title),
+        Some((url, None)) => DragItem::new().url(url),
+        None => DragItem::new(),
+    };
+    files.iter().fold(item, |item, f| match f {
         DragFile::Path(p) => item.file(p.clone()),
         DragFile::Made { name, bytes, mime } => {
             let bytes = bytes.clone();
@@ -146,14 +187,17 @@ fn drag_item(files: &[DragFile]) -> DragItem {
     })
 }
 
-/// An element with `dragFiles` drags those files out to other apps.
+/// An element with `dragFiles` or a `dragUrl` drags them out to other apps.
 pub(crate) fn drag_out<S: HostState>(mut e: El, id: NodeId, n: &Node) -> El {
-    let Some(Data::List(files)) = n.prop(Prop::DragFiles) else { return e };
-    let files: Vec<DragFile> = files.iter().filter_map(drag_file).collect();
-    if files.is_empty() {
+    let files: Vec<DragFile> = match n.prop(Prop::DragFiles) {
+        Some(Data::List(files)) => files.iter().filter_map(drag_file).collect(),
+        _ => Vec::new(),
+    };
+    let link = n.prop(Prop::DragUrl).and_then(drag_link);
+    if files.is_empty() && link.is_none() {
         return e;
     }
-    e = e.drag_out(move |_: &S| Some(drag_item(&files)));
+    e = e.drag_out(move |_: &S| Some(drag_item(&files, link.as_ref())));
     if n.events & Event::DragOut.bit() != 0 {
         e = e.on_drag_end(move |s: &mut S, o: DragOutcome, tx: &mut Tx| {
             let ui: &mut EffectUi = s.effect_ui_mut();

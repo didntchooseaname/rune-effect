@@ -543,6 +543,7 @@ export const props = {
   spellcheckSkip: 485,
   shaderTextures: 486,
   essential: 487,
+  dragUrl: 488,
 } as const
 
 /** Events by id (a handler mask adds `2 ** id` below 53 and `2 ** (id - 53)` to its high word from 53). */
@@ -673,6 +674,12 @@ export const calls = {
   edrHeadroom: 67,
   keymap: 68,
   keymapDispatch: 69,
+  systemIdle: 70,
+  confirmLeave: 71,
+  pickFile: 72,
+  fileRead: 73,
+  fileWrite: 74,
+  fileRelease: 75,
 } as const
 
 /** Props sent as live values. */

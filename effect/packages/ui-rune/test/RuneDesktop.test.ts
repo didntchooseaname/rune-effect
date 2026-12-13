@@ -20,6 +20,11 @@ const Msg = UiSchema.TaggedEnum({
   Drag: {},
   Cursor: {},
   Fade: {},
+  Idle: {},
+  Leave: { on: Schema.Boolean },
+  Loud: {},
+  Link: {},
+  Info: {},
   Got: { text: Schema.String }
 })
 type Msg = typeof Msg.Type
@@ -60,9 +65,24 @@ const App = Rune.component({
           spring: "0.4:0.1"
         })
       ),
+    Idle: ($) =>
+      $.run(
+        RuneSystem.idleTime({
+          onSuccess: (ms) => Msg.Got({ text: `idle:${Option.getOrElse(ms, () => -1)}` }),
+          onFailure: failed
+        })
+      ),
+    Leave: ($, { on }) => $.run(RuneSystem.confirmLeave(on, done)),
+    Loud: ($) => $.run(RuneWindow.requestAttention(RuneWindow.main, true, { level: "critical", ...done })),
+    Link: ($) => $.run(RuneClipboard.write({ url: "https://example.com/docs", urlTitle: "Docs" }, done)),
+    Info: ($) =>
+      $.run(
+        RuneSystem.info({ onSuccess: (i) => Msg.Got({ text: `tier:${i.renderTier ?? "-"}` }), onFailure: failed })
+      ),
     Got: ($, { text }) => [...$.model, text]
   },
   subscriptions: () => [
+    RuneSystem.onQuit(Msg.Got({ text: "quit" })),
     RuneClipboard.onChange((c) => Msg.Got({ text: `clipboard:${c.revision ?? "?"}` })),
     RuneSystem.onEdrHeadroom((e) => Msg.Got({ text: `edr:${e.current}/${e.potential}/${e.reference ?? "-"}` })),
     RuneMenu.onPopupClosed(Msg.Got({ text: "popupclosed" })),
@@ -138,6 +158,41 @@ describe("desktop services", () => {
       ])
       yield* t.emit("window", { window: "main", type: "framelanded", x: 10, y: 20, width: 320, height: 240, superseded: false })
       expect(t.text("log")).toBe("done landed:320x240:false")
+    }).pipe(Effect.scoped))
+})
+
+describe("presence, leaving and links", () => {
+  it.effect("ask how long the person has been away, guard leaving, ask loudly and copy a link", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(App, {})
+      t.answer("systemIdle", () => 4200)
+      t.answer("confirmLeave", () => undefined)
+      t.answer("windowAttention", () => undefined)
+      t.answer("clipboardWrite", () => undefined)
+      t.answer("systemInfo", () => ({ dark: false, languages: [], renderTier: "softwareGpu" }))
+      for (const m of [Msg.Idle(), Msg.Leave({ on: true }), Msg.Loud(), Msg.Link(), Msg.Info()]) {
+        t.root.send(m)
+        yield* t.settle
+      }
+      expect(t.text("log")).toBe("idle:4200 done done done tier:softwareGpu")
+      const calls = t.serviceCalls()
+      expect(calls).toContainEqual(["confirmLeave", { on: true }])
+      expect(calls).toContainEqual(["windowAttention", { window: "main", on: true, level: "critical" }])
+      expect(calls).toContainEqual(["clipboardWrite", { url: "https://example.com/docs", urlTitle: "Docs" }])
+      yield* t.emit("quit", {})
+      expect(t.text("log")).toBe("idle:4200 done done done tier:softwareGpu quit")
+    }).pipe(Effect.scoped))
+
+  it.effect("read no idle time where the system keeps none, and no tier before it settles", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(App, {})
+      t.answer("systemIdle", () => null)
+      t.answer("systemInfo", () => ({ dark: true, languages: [] }))
+      for (const m of [Msg.Idle(), Msg.Info(), Msg.Leave({ on: false })]) {
+        t.root.send(m)
+        yield* t.settle
+      }
+      expect(t.text("log")).toBe("idle:-1 tier:- Unsupported:confirmLeave")
     }).pipe(Effect.scoped))
 })
 

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use rune::machine::{Attempt, Effects, Seq};
 use rune::{
-    FileDialogError, FileDialogOptions, FileHandle, PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult,
-    PhotoRepresentation, SaveFileChoice, Tx,
+    FileDialogError, FileDialogOptions, FileHandle, FileHandleResult, FileHandlesResult, PhotoFilter, PhotoPickerError,
+    PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation, SaveFileChoice, Tx,
 };
 use rune_effect_js::Data;
 
@@ -23,6 +23,8 @@ pub(crate) enum Kind {
     Folder,
     /// The photo library; picks are read into bytes, or copied into `save_to`.
     Photos { options: PhotoPickerOptions, save_to: Option<PathBuf> },
+    /// Files the app reads and writes through handles (`files.rs`), where there are no paths.
+    Handles { multiple: bool, save: bool },
 }
 
 struct Ask {
@@ -81,7 +83,7 @@ pub(crate) struct Dialogs {
     queue: VecDeque<Ask>,
 }
 
-fn options(args: &Data) -> FileDialogOptions {
+pub(crate) fn options(args: &Data) -> FileDialogOptions {
     let mut o = FileDialogOptions::new();
     if let Some(title) = text(args, "title") {
         o.title = title.to_owned();
@@ -90,6 +92,15 @@ fn options(args: &Data) -> FileDialogOptions {
     o.file_name = text(args, "fileName").map(str::to_owned);
     if let Some(label) = text(args, "filterLabel") {
         o = o.filter_label(label);
+    }
+    if let Some(label) = text(args, "confirmLabel") {
+        o = o.confirm_label(label);
+    }
+    if let Some(label) = text(args, "nameFieldLabel") {
+        o = o.name_field_label(label);
+    }
+    if let Some(message) = text(args, "message") {
+        o = o.message(message);
     }
     if let Some(add) = flag(args, "addToRecent") {
         o = o.add_to_recent(add);
@@ -187,6 +198,7 @@ pub(crate) fn ask(ui: &mut EffectUi, attach: &Attach, op: Op, args: &Data, done:
         Op::SaveFile => Kind::Save { with_filter: flag(args, "withFilter").unwrap_or(false) },
         Op::OpenFolder => Kind::Folder,
         Op::PickPhotos => Kind::Photos { options: photo_options(args), save_to: text(args, "saveTo").map(PathBuf::from) },
+        Op::PickFile => Kind::Handles { multiple: flag(args, "multiple").unwrap_or(false), save: flag(args, "save").unwrap_or(false) },
         _ => Kind::Open { multiple: flag(args, "multiple").unwrap_or(false) },
     };
     let d = &mut ui.system.dialogs;
@@ -202,6 +214,18 @@ fn answered<S: HostState>(s: &mut S, attempt: Attempt, tx: &mut Tx) {
     let waiting = !d.queue.is_empty();
     let effects = step(&mut d.seq, &mut d.state, Event::Answered { attempt, waiting });
     shown(effects, ui, attach, tx);
+}
+
+/// Keeps the handles the person picked for the app's later reads and writes.
+fn handles<S: HostState>(s: &mut S, done: Completer, picked: FileHandlesResult, one: bool) {
+    match picked {
+        Ok(picked) => super::files::picked(&mut s.effect_ui_mut().system.files, done, picked, one),
+        Err(e) => fail(done, Failure::Unsupported(e.0)),
+    }
+}
+
+fn single(r: FileHandleResult) -> FileHandlesResult {
+    r.map(|h| h.map(|h| vec![h]))
 }
 
 fn one<S: HostState>(done: Completer, attempt: Attempt) -> impl FnOnce(&mut S, Result<Option<PathBuf>, FileDialogError>, &mut Tx) + 'static {
@@ -227,6 +251,18 @@ pub(crate) fn show<S: HostState>(tx: &mut Tx, kind: Kind, options: FileDialogOpt
         }
         Kind::Photos { options, save_to } => tx.pick_photos(options, move |s: &mut S, r: PhotoPickerResult, tx: &mut Tx| {
             picked(done, r, save_to);
+            answered(s, attempt, tx);
+        }),
+        Kind::Handles { save: true, .. } => tx.pick_save_file(options, move |s: &mut S, r: FileHandleResult, tx: &mut Tx| {
+            handles(s, done, single(r), true);
+            answered(s, attempt, tx);
+        }),
+        Kind::Handles { multiple: true, .. } => tx.pick_files(options, move |s: &mut S, r: FileHandlesResult, tx: &mut Tx| {
+            handles(s, done, r, false);
+            answered(s, attempt, tx);
+        }),
+        Kind::Handles { .. } => tx.pick_file(options, move |s: &mut S, r: FileHandleResult, tx: &mut Tx| {
+            handles(s, done, single(r), true);
             answered(s, attempt, tx);
         }),
         Kind::Save { .. } => tx.save_file(options, one::<S>(done, attempt)),

@@ -51,7 +51,12 @@ pub(crate) fn call(ui: &mut EffectUi, op: CallOp, args: &Data, done: Completer, 
         CallOp::WindowAttention if !ATTENTION => {
             return fail(done, Failure::Unsupported("this platform can't ask for attention".into()));
         }
-        CallOp::WindowAttention => vec![Op::Attention(flag(args, "on").unwrap_or(true))],
+        CallOp::WindowAttention => match (flag(args, "on").unwrap_or(true), text(args, "level")) {
+            (false, _) => vec![Op::Attention(None)],
+            (true, None | Some("informational")) => vec![Op::Attention(Some(rune::Attention::Informational))],
+            (true, Some("critical")) => vec![Op::Attention(Some(rune::Attention::Critical))],
+            (true, Some(other)) => return fail(done, Failure::Failed(format!("no attention level `{other}`"))),
+        },
         CallOp::WindowZoom => vec![Op::Zoom],
         // The system takes the drag only while the button that started it is down.
         CallOp::WindowDrag => match text(args, "edge").map(edge) {
