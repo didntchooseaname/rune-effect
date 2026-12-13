@@ -145,7 +145,7 @@ fn install(ctx: &Ctx<'_>, bridge: &Rc<Bridge>, handle: &AsyncHandle) -> rune_eff
     native!("prop", |b, id: f64, prop: u32, value: Value<'_>| b.prop(id, prop, Data::from_js(&value)));
     native!("live", |b, id: f64, prop: u32, value: Value<'_>| b.live(id, prop, Data::from_js(&value)));
     native!("propNamed", |b, id: f64, name: String, value: Value<'_>| b.prop_named(id, name, Data::from_js(&value)));
-    native!("events", |b, id: f64, mask: f64| b.events(id, mask));
+    native!("events", |b, id: f64, low: f64, high: Opt<f64>| b.events(id, low, high.0.unwrap_or(0.0)));
     native!("insert", |b, parent: f64, id: f64, before: f64| b.insert(parent, id, before));
     native!("remove", |b, id: f64| b.remove(id));
     native!("commit", |b| b.commit());

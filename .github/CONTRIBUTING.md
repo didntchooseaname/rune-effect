@@ -24,7 +24,7 @@ cargo clippy --all-targets --no-deps -- -D warnings
 cargo test
 ```
 
-UI changes need a headless test (see `examples/counter/src/tests.rs`). If you change a tag, prop or event in `crates/rune-effect/src/protocol.rs`, regenerate the TypeScript side:
+UI changes need a headless test (see `examples/counter/src/tests.rs`). If you change a tag, prop, event or call in `crates/rune-effect/src/protocol/`, regenerate the TypeScript side:
 
 ```sh
 RUNE_EFFECT_BLESS=1 cargo test -p rune-effect protocol

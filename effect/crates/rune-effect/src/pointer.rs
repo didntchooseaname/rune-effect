@@ -5,7 +5,7 @@ use rune::{
 };
 use rune_effect_js::Data;
 
-use crate::protocol::{Event, Prop, answer};
+use crate::protocol::{Event, EventMask, Prop, answer};
 use crate::style::gestures::key_actions;
 use crate::tree::{Node, NodeId};
 use crate::{EffectUi, HostState};
@@ -118,7 +118,7 @@ fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx
 
 /// Long presses, pressed state, raw touches, pinches and rotations, keymap actions, finished
 /// animations and settled scroll snaps.
-pub(crate) fn attach<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, n: &Node, mask: u64) -> El {
+pub(crate) fn attach<S: HostState>(mut e: El, ui: &EffectUi, id: NodeId, n: &Node, mask: EventMask) -> El {
     let has = |ev: Event| mask & ev.bit() != 0;
     if has(Event::LongPress) {
         e = e.on_long_press(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {

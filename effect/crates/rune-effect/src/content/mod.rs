@@ -118,7 +118,7 @@ pub(crate) fn is_editor(tag: Tag) -> bool {
 /// The events a content element wires itself, which an element's common handlers leave to it:
 /// an editor's keys, a rich text pill's press, a preview's keys and closing, a callout's close
 /// button and a split pane's overlay.
-pub(crate) fn own_events(tag: Tag) -> u64 {
+pub(crate) fn own_events(tag: Tag) -> crate::protocol::EventMask {
     match tag {
         Tag::CodeEditor => Event::KeyDown.bit(),
         Tag::RichText => Event::KeyDown.bit() | Event::Press.bit(),

@@ -2,7 +2,7 @@ use rune::{El, Tx, col, row, spacer};
 
 use rune_effect_js::Data;
 use crate::keys::key_payload_tx;
-use crate::protocol::{Event, Prop, Tag, answer};
+use crate::protocol::{Event, EventMask, Prop, Tag, answer};
 use crate::rich::Rich;
 use crate::style::{self, Env};
 use crate::tree::{Kind, Node, NodeId, ROOT, Tree};
@@ -320,7 +320,7 @@ fn modal_options(mut e: El, n: &Node) -> El {
     e
 }
 
-fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) -> El {
+fn handlers<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: EventMask, tag: Tag) -> El {
     let mask = mask & !content::own_events(tag);
     let has = |ev: Event| mask & ev.bit() != 0;
     let modal = n.prop(Prop::Modal) == Some(&Data::Bool(true));

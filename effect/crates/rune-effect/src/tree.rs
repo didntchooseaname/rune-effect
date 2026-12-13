@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rune_effect_js::Data;
-use crate::protocol::{Prop, Tag};
+use crate::protocol::{EventMask, Prop, Tag};
 
 pub type NodeId = u32;
 
@@ -20,7 +20,7 @@ pub struct Node {
     pub children: Vec<NodeId>,
     pub props: Vec<(Prop, Data)>,
     pub unknown: Vec<(String, Data)>,
-    pub events: u64,
+    pub events: EventMask,
     pub version: u64,
 }
 
@@ -223,7 +223,7 @@ impl Tree {
         }
     }
 
-    pub fn set_events(&mut self, id: NodeId, mask: u64) {
+    pub fn set_events(&mut self, id: NodeId, mask: EventMask) {
         let Some(n) = self.nodes.get_mut(&id) else { return };
         if n.events != mask {
             n.events = mask;

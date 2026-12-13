@@ -5,7 +5,7 @@ use rune::{El, GesturePhase, InputPress, IntersectionEntry, IntersectionSpec, Ke
 use rune_effect_js::Data;
 
 use crate::{EffectUi, HostState};
-use crate::protocol::{Event, Prop, Tag, answer};
+use crate::protocol::{Event, EventMask, Prop, Tag, answer};
 use crate::style::values;
 use crate::tree::{Node, NodeId};
 
@@ -139,7 +139,7 @@ fn dispatch<S: HostState>(s: &mut S, id: NodeId, event: Event, payload: Data, tx
 /// `intersection`, `wheel`, `keyup`, `inputpress` on a field, and `drop` with text for an element
 /// with `dropText`. A `wheel` or `keyup` handler that prevents its default takes the input from
 /// what is around.
-pub(crate) fn attach<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: u64, tag: Tag) -> El {
+pub(crate) fn attach<S: HostState>(mut e: El, id: NodeId, n: &Node, mask: EventMask, tag: Tag) -> El {
     let has = |ev: Event| mask & ev.bit() != 0;
     if has(Event::Intersection) {
         let options = n.prop(Prop::Intersection).map(spec).unwrap_or_default();

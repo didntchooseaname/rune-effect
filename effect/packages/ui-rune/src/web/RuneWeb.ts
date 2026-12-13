@@ -16,7 +16,7 @@ export interface Exports {
   readonly effect_prop: (id: number, prop: number, value: unknown) => void
   readonly effect_live: (id: number, prop: number, value: unknown) => void
   readonly effect_prop_named: (id: number, name: string, value: unknown) => void
-  readonly effect_events: (id: number, mask: number) => void
+  readonly effect_events: (id: number, mask: number, high: number) => void
   readonly effect_insert: (parent: number, id: number, before: number) => void
   readonly effect_remove: (id: number) => void
   readonly effect_commit: () => void
@@ -57,7 +57,7 @@ export const transport = (wasm: Exports): Transport => ({
   prop: (id, prop, value) => wasm.effect_prop(id, prop, value),
   live: (id, prop, value) => wasm.effect_live(id, prop, value),
   propNamed: (id, name, value) => wasm.effect_prop_named(id, name, value),
-  events: (id, mask) => wasm.effect_events(id, mask),
+  events: (id, mask, high) => wasm.effect_events(id, mask, high ?? 0),
   insert: (parent, id, before) => wasm.effect_insert(parent, id, before),
   remove: (id) => wasm.effect_remove(id),
   commit: () => wasm.effect_commit(),
