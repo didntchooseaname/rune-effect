@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@effect/platform-rune": "workspace:*",
     "@effect/ui-rune": "workspace:*",
     "@effect/ui-rune-kit": "workspace:*"
   }

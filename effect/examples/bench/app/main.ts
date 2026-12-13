@@ -1,5 +1,5 @@
-import { Effect } from "effect"
+import { RuneRuntime } from "@effect/platform-rune"
 import { RuneHost } from "@effect/ui-rune"
 import { Bench } from "./Bench.ts"
 
-Effect.runFork(RuneHost.run(Bench, {}))
+RuneHost.run(Bench, {}).pipe(RuneRuntime.runMain)

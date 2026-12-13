@@ -20,6 +20,7 @@
     "examples/bench/app": {
       "name": "@rune-effect/example-bench",
       "dependencies": {
+        "@effect/platform-rune": "workspace:*",
         "@effect/ui-rune": "workspace:*",
         "@effect/ui-rune-kit": "workspace:*",
       },
