@@ -177,7 +177,7 @@ Optional parts of the host are Cargo features of `rune-effect`, so an app pays o
 
 | Module | Provides |
 | --- | --- |
-| `RuneServices` | `FileSystem`, `Path`, `ChildProcessSpawner`, `Stdio`, `Terminal`, like `NodeServices` |
+| `RuneServices` | `FileSystem`, `Path` (POSIX semantics on every host), `ChildProcessSpawner`, `Stdio`, `Terminal`, like `NodeServices` |
 | `RuneHttpClient`, `RuneHttpServer` | `HttpClient`, and an HTTP/1.1 `HttpServer` that drains on scope close |
 | `RuneSocket` | TCP sockets and WebSockets |
 | `RuneKeyValueStore` | `KeyValueStore` |
