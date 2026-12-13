@@ -58,13 +58,21 @@ const KNOWN: &[(&str, &str, &str)] = &[
     ),
 ];
 
-// The documented differences were checked against Node's ICU 78 (CLDR 48); other ICU
+// The documented differences were checked against Node 26's ICU 78 (CLDR 48); other Node
 // versions format some cases differently, so the comparison runs only there.
+const NODE_MAJOR: &str = "26";
 const ICU_MAJOR: &str = "78";
 
 fn node() -> Option<String> {
-    let icu = Command::new("node").arg("-p").arg("process.versions.icu").output().ok()?;
-    let icu = String::from_utf8_lossy(&icu.stdout).trim().to_owned();
+    let versions = Command::new("node").arg("-p").arg("process.versions.node + ' ' + process.versions.icu").output().ok()?;
+    let versions = String::from_utf8_lossy(&versions.stdout).trim().to_owned();
+    let mut parts = versions.split_whitespace();
+    let node = parts.next().unwrap_or("");
+    let icu = parts.next().unwrap_or("");
+    if node.split('.').next() != Some(NODE_MAJOR) {
+        eprintln!("skipping: node is {node}, the expectations are for Node {NODE_MAJOR}");
+        return None;
+    }
     if icu.split('.').next() != Some(ICU_MAJOR) {
         eprintln!("skipping: node has ICU {icu}, the expectations are for ICU {ICU_MAJOR}");
         return None;
