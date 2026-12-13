@@ -21,7 +21,7 @@ export const FormEvents = UiSchema.TaggedEnum({
 export type FormEvents = typeof FormEvents.Type
 
 const FormMessage = UiSchema.TaggedEnum({
-  Submit: {},
+  SubmittedForm: {},
   Collected: { entries: Entries },
   Refused: { message: Schema.String }
 })
@@ -71,7 +71,7 @@ export const Form = Rune.component({
 }).make({
   init: () => ({ message: null }),
   update: {
-    Submit: ($) =>
+    SubmittedForm: ($) =>
       $.props.validate === true
         ? $.run(RuneCommand.reportValidity(formRef, ({ entries, invalid }) =>
           invalid.length === 0 ? FormMessage.Collected({ entries }) : FormMessage.Refused({ message: invalid[0]!.message })))
@@ -83,7 +83,7 @@ export const Form = Rune.component({
     Refused: ($, m) => $.set({ message: m.message }).run(RuneCommand.announce(m.message))
   },
   parts: (p, model) => {
-    const input = p.part(["input"], (b, name: string) => b.style({ name }).on("submit", FormMessage.Submit()))
+    const input = p.part(["input"], (b, name: string) => b.style({ name }).on("submit", FormMessage.SubmittedForm()))
     return {
       /** With `validate`, whether the last submit was refused because a control fails its constraints. */
       refused: model.message !== null,
@@ -93,7 +93,7 @@ export const Form = Rune.component({
       /** An input submitted under `name`, whose Enter submits the form. */
       input: <B extends View.PartTarget<"input">>(options: { readonly element: B; readonly name: string }): ReturnType<B["attr"]> =>
         input(options.element as any, options.name) as ReturnType<B["attr"]>,
-      submit: p.part(layout, (b) => b.style({ role: "button", focusable: true }).on("press", FormMessage.Submit()))
+      submit: p.part(layout, (b) => b.style({ role: "button", focusable: true }).on("press", FormMessage.SubmittedForm()))
     }
   }
 })

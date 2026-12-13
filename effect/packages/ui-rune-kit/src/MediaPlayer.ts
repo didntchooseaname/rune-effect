@@ -44,7 +44,7 @@ const MediaPlayerMessage = UiSchema.TaggedEnum({
   Ended: {},
   Failed: { message: Schema.String },
   SteppedSeek: { delta: Schema.Number },
-  SetSeek: { value: Schema.Number },
+  RequestedSeek: { value: Schema.Number },
   Seeked: { found: Schema.Boolean }
 })
 
@@ -91,7 +91,7 @@ export const MediaPlayer = Rune.component({
       const to = clamp(model.time + m.delta * ($.props.seekStep ?? 5), 0, model.duration)
       return $.set({ ...model, time: to }).run(RuneContent.seek(mediaRef, to, (r) => MediaPlayerMessage.Seeked(r)))
     },
-    SetSeek: ($, m) => {
+    RequestedSeek: ($, m) => {
       const model = current($.model, $.props)
       const to = clamp(m.value, 0, model.duration)
       return $.set({ ...model, time: to }).run(RuneContent.seek(mediaRef, to, (r) => MediaPlayerMessage.Seeked(r)))
@@ -139,7 +139,7 @@ export const MediaPlayer = Rune.component({
           disabled: model.status === "loading" || model.status === "error"
         })
           .on("step", ({ delta }) => MediaPlayerMessage.SteppedSeek({ delta }))
-          .on("setvalue", ({ value }) => MediaPlayerMessage.SetSeek({ value }))),
+          .on("setvalue", ({ value }) => MediaPlayerMessage.RequestedSeek({ value }))),
       /** The share played, from 0 to 100, for a seek bar's fill. */
       progress: model.duration > 0 ? clamp(model.time / model.duration * 100, 0, 100) : 0
     }
