@@ -1,6 +1,7 @@
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
+import type * as AsyncResult from "effect/reactivity/AsyncResult"
 import type * as Scope from "effect/Scope"
 import type * as Component from "effect/ui/Component"
 import * as Renderer from "effect/ui/Renderer"
@@ -232,9 +233,15 @@ const defaultTransport = (): Transport => {
 export interface MountOptions<V extends View.Elements, RF, Events> {
   readonly transport?: Transport | undefined
   readonly key?: string | undefined
-  readonly fallback?: ((failure: any, h: View.WithTags<never, {}, V>) => View.Content<never, RF>) | undefined
+  readonly fallback?:
+    | ((
+      failure: AsyncResult.Failure<never, unknown>,
+      h: View.WithTags<never, {}, V>
+    ) => View.Content<never, RF>)
+    | undefined
   readonly query?: Renderer.QueryOptions | undefined
   readonly onEmit?: ((event: Events) => void) | undefined
+  readonly head?: boolean | undefined
 }
 
 export const layer = (transport?: Transport | undefined): Layer.Layer<Renderer.Renderer | Rune.Host> =>
@@ -302,8 +309,9 @@ export const mountWindowEffect = <
     node.events = {
       handlers: { window: true },
       options: {},
-      dispatch: (_event: string, _handler: unknown, payload: unknown) => {
-        events.fire("window", payload)
+      dispatch: (_event: string, _handler: unknown, payload: unknown, onMessage?: (options: { preventDefault?: boolean | "always" }) => void) => {
+        const bits = events.fire("window", payload)
+        if (bits & answer.prevented) onMessage?.({ preventDefault: true })
         return true
       }
     } as unknown as RuneNode["events"]
@@ -312,13 +320,17 @@ export const mountWindowEffect = <
     transport.commit()
     const { context, root } = makeContext(transport, { key, node })
     const { transport: _, window: __, ...mountOptions } = options
+    const forget = (n: RuneNode) => {
+      nodes.delete(n.id)
+      for (let c = n.first; c !== undefined; c = c.next) forget(c)
+    }
     return Effect.provideContext(
       Effect.tap(
         Renderer.mount(component as any, props as any, root, mountOptions as any),
         () =>
           Effect.addFinalizer(() =>
             Effect.sync(() => {
-              nodes.delete(node.id)
+              forget(node)
               transport.remove(node.id)
               transport.commit()
             })

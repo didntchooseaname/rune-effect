@@ -13,7 +13,7 @@ import {
   RuneTray,
   RuneWindow
 } from "../src/index.ts"
-import { events, props, tags } from "../src/internal/protocol.ts"
+import { answer, events, props, tags } from "../src/internal/protocol.ts"
 import { recording } from "../src/internal/transport.ts"
 import { RuneLocator, RunePlay, RuneTest } from "../src/testing/index.ts"
 
@@ -156,6 +156,8 @@ describe("windows", () => {
       const texts = rec.ops.filter((op) => op[0] === "setText" || op[0] === "createText").map((op) => op[2])
       expect(texts).toContain("inspector:focus")
       expect(texts).not.toContain("inspector:focus main:focus")
+      yield* RuneTest.settle
+      expect(rec.send(node, "window", { window: "inspector", type: "closerequest" }) & answer.prevented).toBe(answer.prevented)
     }).pipe(Effect.scoped))
 
 })
