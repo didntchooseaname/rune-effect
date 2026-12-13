@@ -9,8 +9,8 @@ import * as Stdin from "./internal/stdin.ts"
 
 const encoder = new TextEncoder()
 
-const output = (fd: 1 | 2, method: string) =>
-  Sink.forEach((chunk: string | Uint8Array) =>
+const output = (fd: 1 | 2, method: string, options?: { readonly endOnDone?: boolean | undefined }) => {
+  const sink = Sink.forEach((chunk: string | Uint8Array) =>
     Effect.tryPromise({
       try: () => {
         const n = natives()
@@ -19,8 +19,12 @@ const output = (fd: 1 | 2, method: string) =>
       catch: toPlatformError("Stdio", method)
     })
   )
+  return options?.endOnDone === true
+    ? Sink.mapEffectEnd(sink, (end) => Effect.as(Effect.sync(() => natives().stream.end(natives().sys.stdio(fd))), end))
+    : sink
+}
 
-/** The host process's arguments and standard streams; output sinks never close them. */
+/** The host process's arguments and standard streams; output sinks close their stream when asked. */
 export const layer: Layer.Layer<Stdio.Stdio> = Layer.sync(Stdio.Stdio, () => {
   const sys = natives().sys
   const read = Effect.flatMap(
@@ -32,8 +36,8 @@ export const layer: Layer.Layer<Stdio.Stdio> = Layer.sync(Stdio.Stdio, () => {
     stdinIsTerminal: Effect.sync(() => sys.isTerminal(0)),
     stdoutIsTerminal: Effect.sync(() => sys.isTerminal(1)),
     stderrIsTerminal: Effect.sync(() => sys.isTerminal(2)),
-    stdout: () => output(1, "stdout"),
-    stderr: () => output(2, "stderr"),
+    stdout: (options) => output(1, "stdout", options),
+    stderr: (options) => output(2, "stderr", options),
     stdin: Stream.fromPull(Effect.succeed(read))
   })
 })
