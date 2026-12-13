@@ -151,6 +151,8 @@ tx_cold_fields! {
             scroll_pages: Vec<(String, i32, crate::ScrollSource)>,
             /// Scroll viewports to move to offsets (`Tx::scroll_to` and kin).
             scroll_offsets: Vec<crate::runtime::ScrollRequest>,
+            /// Scroll viewports to release into decaying momentum (`Tx::fling`): (key, velocity).
+            scroll_flings: Vec<(String, [f32; 2])>,
             /// Scroll viewports to halt where they stand (`Tx::stop_scroll`).
             scroll_stops: Vec<String>,
             /// `stick_bottom` viewports whose bottom-follow to release without scrolling (`Tx::release_stick_bottom`).
@@ -202,6 +204,8 @@ tx_cold_fields! {
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
+            /// `Tx::look_up`, in call order.
+            look_ups: Vec<crate::look_up::PendingLookUp>,
             /// `AppHandle::register_url_scheme`: schemes to claim with the system.
             url_schemes: Vec<crate::open_url::scheme::Claim>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
@@ -338,6 +342,7 @@ tx_cold_fields! {
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
             shell: Option<Shell>,
+            quit_consent: Option<crate::quit::QuitConsentTx>,
             minimize_order: Option<std::num::NonZeroU64>,
             /// `Tx::set_script_fallbacks`: full replacement of the per-script fallback map.
             script_fallbacks: Option<crate::text::ScriptFallbackMap>,
@@ -406,6 +411,7 @@ impl TxCold {
             copy,
             copy_image_callback,
             shell,
+            quit_consent,
             minimize_order,
             script_fallbacks,
             script_fallback_updates,
@@ -448,6 +454,12 @@ impl TxCold {
             self.copy_image_callback = copy_image_callback;
         }
         self.shell = self.shell.max(shell);
+        if let Some(next) = quit_consent {
+            self.quit_consent = Some(match self.quit_consent {
+                Some(prev) => prev.merge(next),
+                None => next,
+            });
+        }
         self.minimize_order = self.minimize_order.max(minimize_order);
         if script_fallbacks.is_some() {
             self.script_fallbacks = script_fallbacks;
@@ -481,10 +493,14 @@ impl TxCold {
         }
     }
 
-    /// Whether a scroll request moves a viewport: a reveal, an end, a page or an offset (a stop
-    /// or a hold doesn't).
+    /// Whether a scroll request moves a viewport: a reveal, an end, a page, an offset or a fling
+    /// (a stop or a hold doesn't).
     pub(crate) fn scroll_requested(&self) -> bool {
-        !self.scroll_to.is_empty() || !self.scroll_bottom.is_empty() || !self.scroll_pages.is_empty() || !self.scroll_offsets.is_empty()
+        !self.scroll_to.is_empty()
+            || !self.scroll_bottom.is_empty()
+            || !self.scroll_pages.is_empty()
+            || !self.scroll_offsets.is_empty()
+            || !self.scroll_flings.is_empty()
     }
 
     /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.

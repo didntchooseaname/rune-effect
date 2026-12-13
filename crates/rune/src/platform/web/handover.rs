@@ -71,11 +71,18 @@ impl Browser {
                 Ok(side) => {
                     use web_math::draw_mode::{WebDrawEffect, WebDrawEvent};
                     let is_gl = side.backend == wgpu::Backend::Gl;
+                    let shares_device = self
+                        .shared_webgpu
+                        .as_ref()
+                        .is_some_and(|shared| side.gpu.device == shared.device);
                     r.last_presented = None;
                     let mut mode = r.draw.mode();
                     match mode.step(WebDrawEvent::PendingGpuReady { restoring }).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
                             r.draw = Draw::Gpu(side);
+                            r.gpu_device_lost = false;
+                            r.shares_gpu_device = shares_device;
+                            r.sync_gpu_panic_state();
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.text.atlas.resident_caches.clear();
@@ -96,6 +103,9 @@ impl Browser {
                             }
                             let Draw::Cpu { cpu, .. } = std::mem::replace(&mut r.draw, Draw::Moving) else { unreachable!("checked above") };
                             r.draw = Draw::handing_over(cpu, side, Some(barrier));
+                            r.gpu_device_lost = false;
+                            r.shares_gpu_device = shares_device;
+                            r.sync_gpu_panic_state();
                             if restored {
                                 crate::marks::mark("web.gpu.restored");
                                 reset_loss = true;

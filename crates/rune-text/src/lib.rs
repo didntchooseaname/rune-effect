@@ -119,6 +119,8 @@ pub use fonts::family_features::set_family_features;
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::full_faces::add_static_font;
+#[doc(hidden)]
+pub use fonts::language::ThreadLanguageGuard;
 pub use fonts::language::set_language;
 pub use fonts::lazy_pua::register_lazy_pua_fonts;
 #[doc(hidden)]
@@ -452,7 +454,6 @@ use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, Icon
 use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
-use fonts::default_fonts::DEFAULT_FONTS;
 use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use fonts::platform_face;

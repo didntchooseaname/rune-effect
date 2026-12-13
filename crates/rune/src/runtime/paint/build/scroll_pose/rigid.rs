@@ -62,6 +62,51 @@ fn scroll_pixel_snap_env() -> Option<bool> {
     })
 }
 
+/// Physical device-pixel speed (px/s) at or above which a fallback (non-`PoseOnly`) `WheelEase`
+/// enters whole-pixel rigid snapping (`round(raw)`) from smooth sub-pixel gliding.
+pub(super) const FAST_WHEEL_SNAP_ENTER_PX_PER_SEC: f64 = 320.0;
+
+/// Physical device-pixel speed (px/s) below which an already fast-snapped fallback `WheelEase`
+/// exits back to smooth sub-pixel `RigidGlide` and Windfoil outline gliding.
+///
+/// The `200..320 px/s` hysteresis band prevents chatter when consecutive notched-wheel retargets
+/// briefly dip velocity across a single cutoff while keeping `rigid_gliding == false` and
+/// `rigid_corr == 0.0` across fast cruise frames to restore `PaintKeep` shift-reuse
+/// (`Emit::Atlas`), and still preserving smooth sub-pixel settle tails.
+pub(super) const FAST_WHEEL_SNAP_EXIT_PX_PER_SEC: f64 = 200.0;
+
+/// Whether an active fallback `WheelEase` axis moving at `velocity_pt_per_sec` (points per
+/// animation second), animation `time_scale`, and display scale `s` should snap to whole
+/// physical pixels on this frame, using per-axis hysteresis keyed on whether this axis was already
+/// fast-snapped on the previous frame (`was_snapped`).
+///
+/// Honors an explicit `RUNE_SCROLL_PIXEL_SNAP=0` (`Some(false)`) override so A/B testing can
+/// force continuous sub-pixel wheel glides at any speed.
+#[inline]
+pub(super) fn should_snap_fast_wheel_axis(
+    velocity_pt_per_sec: f64,
+    time_scale: f32,
+    s: f32,
+    env_override: Option<bool>,
+    was_snapped: bool,
+) -> bool {
+    if env_override == Some(false)
+        || !s.is_finite()
+        || s <= 0.0
+        || !time_scale.is_finite()
+        || time_scale <= 0.0
+    {
+        return false;
+    }
+    let speed_px = velocity_pt_per_sec.abs() * f64::from(time_scale) * f64::from(s);
+    let threshold = if was_snapped {
+        FAST_WHEEL_SNAP_EXIT_PX_PER_SEC
+    } else {
+        FAST_WHEEL_SNAP_ENTER_PX_PER_SEC
+    };
+    speed_px.is_finite() && speed_px >= threshold
+}
+
 #[inline]
 fn should_snap_scroll_to_pixels(s: f32, outline_gliding: bool) -> bool {
     scroll_pixel_snap_for(
@@ -70,6 +115,28 @@ fn should_snap_scroll_to_pixels(s: f32, outline_gliding: bool) -> bool {
         outline_gliding,
         scroll_pixel_snap_env(),
     )
+}
+
+/// Instantaneous velocity `(vel_pt_per_sec, is_momentum)` for active vertical scroll drivers.
+#[inline]
+fn scroll_driver_velocity_y(mode: scroll_mode::ScrollMode) -> Option<(f64, bool)> {
+    match mode {
+        scroll_mode::ScrollMode::Wheel { curve, .. } => Some((curve.velocity(), false)),
+        scroll_mode::ScrollMode::Glide { v, .. } => Some((f64::from(v), false)),
+        scroll_mode::ScrollMode::Momentum { v, .. } => Some((f64::from(v), true)),
+        scroll_mode::ScrollMode::Rest(_) | scroll_mode::ScrollMode::Pinned(_) => None,
+    }
+}
+
+/// Instantaneous velocity `(vel_pt_per_sec, is_momentum)` for active horizontal scroll drivers.
+#[inline]
+fn scroll_driver_velocity_x(motion: XMotion) -> Option<(f64, bool)> {
+    match motion {
+        XMotion::Wheel(curve) => Some((curve.velocity(), false)),
+        XMotion::Glide { v, .. } => Some((f64::from(v), false)),
+        XMotion::Momentum(v) => Some((f64::from(v), true)),
+        XMotion::Rest => None,
+    }
 }
 
 impl RuntimeCore {
@@ -252,18 +319,66 @@ impl RuntimeCore {
                 } else {
                     None
                 };
+                let env_override = scroll_pixel_snap_env();
+                let fast_axis_query = |vel_mode: Option<(f64, bool)>| -> Option<(bool, bool, bool)> {
+                    let (vel, is_momentum) = vel_mode?;
+                    Some((
+                        should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false),
+                        should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true),
+                        is_momentum,
+                    ))
+                };
+                let direct_thresholds = (env_override != Some(false) && s.is_finite() && s > 0.0)
+                    .then_some((
+                        FAST_WHEEL_SNAP_ENTER_PX_PER_SEC,
+                        FAST_WHEEL_SNAP_EXIT_PX_PER_SEC,
+                        self.time_scale,
+                    ));
+                let touch_y = self
+                    .pointer
+                    .touch_scroll()
+                    .is_some_and(|ts| ts.id() == id && !ts.horizontal());
                 let touch_x = self
                     .pointer
                     .touch_scroll()
                     .is_some_and(|ts| ts.id() == id && ts.horizontal());
                 let x_driven =
                     n.scroll_axes.x() && (!matches!(st.x.motion, XMotion::Rest) || touch_x);
+                let x_can_fast = n.scroll_axes.x() && !touch_x && !pcold.rigid_gliding[0];
+                let y_can_fast = n.scroll.is_some()
+                    && !hold_corr_y
+                    && !touch_y
+                    && st.slack.height() == 0.0
+                    && !pcold.rigid_gliding[1];
+                let fast_x_driver = x_can_fast
+                    .then(|| fast_axis_query(scroll_driver_velocity_x(st.x.motion)))
+                    .flatten();
+                let fast_y_driver = y_can_fast
+                    .then(|| fast_axis_query(scroll_driver_velocity_y(st.mode)))
+                    .flatten();
+                let fast_x_direct = (x_can_fast
+                    && matches!(st.x.motion, XMotion::Rest)
+                    && fast_x_driver.is_none())
+                    .then_some(direct_thresholds)
+                    .flatten();
+                let fast_y_direct = (y_can_fast
+                    && !reflow_only_y
+                    && matches!(st.mode, scroll_mode::ScrollMode::Rest(_))
+                    && fast_y_driver.is_none())
+                    .then_some(direct_thresholds)
+                    .flatten();
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
+                let [fast_scroll_x, fast_scroll_y] = self.paint.pixel_snap.prepare_rigid_fast_snap(
+                    id,
+                    raw,
+                    [fast_x_driver, fast_y_driver],
+                    [fast_x_direct, fast_y_direct],
+                );
                 let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
                     id,
                     raw,
-                    [x_driven, y_driven],
-                    [false, direct_y],
+                    [x_driven && !fast_scroll_x, y_driven && !fast_scroll_y],
+                    [false, direct_y && !fast_scroll_y],
                     [false, reflow_only_y],
                     [false, hold_corr_y],
                     [None, target_raw_y],
@@ -313,3 +428,56 @@ impl RuntimeCore {
         }
     }
 }
+
+impl RuntimeCore {
+    /// Whether the active rigid-scroll snap policy for a cached `ScrollSlot` (`cycle/scroll.rs`)
+    /// would change `rigid_gliding` on either axis for the stepped `(next_x_motion, next_mode)`
+    /// compared to the slot's recorded `slot_gliding`.
+    ///
+    /// Keeps `loop_step` bit-for-bit aligned with `build()` across both `slow -> fast` (entering
+    /// whole-pixel snap) and `fast -> slow` (exiting back to sub-pixel glide) `WheelEase`
+    /// transitions, as well as runtime changes to `outline_gliding`, `reduced_motion`, `settled`,
+    /// `renderer_kind`, or `time_scale`.
+    #[inline]
+    pub(in crate::runtime::paint) fn scroll_slot_snap_mode_changed(
+        &self,
+        node_id: rune_motion::NodeId,
+        (axes_x, axes_y): (bool, bool),
+        next_x_motion: XMotion,
+        next_mode: scroll_mode::ScrollMode,
+        slot_gliding: [bool; 2],
+        s: f32,
+    ) -> bool {
+        let always_snap = self.host.renderer_kind.is_cpu()
+            || self.reduced_motion
+            || self.settled
+            || should_snap_scroll_to_pixels(s, self.text.outline_gliding());
+        if always_snap {
+            return slot_gliding != [false; 2];
+        }
+        let env_override = scroll_pixel_snap_env();
+        if axes_x && let Some((vel, is_momentum)) = scroll_driver_velocity_x(next_x_motion) {
+            let enter = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false);
+            let stay = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true);
+            let (fast_x, changed) =
+                self.paint.pixel_snap.eval_rigid_fast_snap(node_id, 0, enter, stay, is_momentum);
+            if fast_x == slot_gliding[0] || changed {
+                return true;
+            }
+        }
+        if axes_y && let Some((vel, is_momentum)) = scroll_driver_velocity_y(next_mode) {
+            let enter = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false);
+            let stay = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true);
+            let (fast_y, changed) =
+                self.paint.pixel_snap.eval_rigid_fast_snap(node_id, 1, enter, stay, is_momentum);
+            if fast_y == slot_gliding[1] || changed {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+#[path = "rigid_tests.rs"]
+mod tests;

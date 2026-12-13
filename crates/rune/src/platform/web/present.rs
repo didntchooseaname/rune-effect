@@ -171,14 +171,12 @@ impl Running {
             has_element_shaders: !rt.paint.element_shaders().is_empty(),
             has_layer_masks: !rt.paint.layer_masks().is_empty(),
             has_materials: !rt.paint.materials().is_empty(),
+            has_continuous_pose_blocker: rt.has_continuous_pose_blocker(),
             has_pending_captures: rt.has_pending_frame_captures(),
             has_pending_input_or_stale: rt.has_pending_input()
                 || rt.stale()
                 || !rt.retained_scroll_observers_settled(),
-        }) || !rt.paint.layer_scroll_fade_blurs().is_empty()
-            || !rt.paint.layer_drop_shadows().is_empty()
-            || !rt.paint.backdrop_filters().is_empty()
-        {
+        }) {
             return false;
         }
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
@@ -270,9 +268,19 @@ impl Running {
         reason: PoseRejectReason,
     ) {
         self.disarm_gpu_pose();
+        let transient_rearm = pose_only
+            && matches!(
+                reason,
+                PoseRejectReason::SubmitFailed | PoseRejectReason::AtlasOrBindingChanged
+            );
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
             if pose_only {
                 bridge.note_pose_submit_failed(encoded_frame_id, reason);
+                if transient_rearm {
+                    bridge.request_same_gesture_rearm();
+                } else {
+                    bridge.clear_lazy_pose_arm();
+                }
             } else {
                 let _ = bridge.mark_discarded(encoded_frame_id);
                 bridge.retire_gpu_frame(encoded_frame_id);

@@ -253,8 +253,8 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shap
     // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
-    let unboxed_shape = shape_flags.unshiftable;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
+    let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
         if kind == KIND_LAYER_END { continue; }
@@ -434,10 +434,10 @@ pub(super) fn plan(
         old_entering_cold.fade_origin,
         old_entering_cold.paint_fade_origin,
     );
-    let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
-    let clip_changed = clip_axes != 0;
-    let fade_axes = super::reclip::fade_origin_changed_axes(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
-    let fade_origin_changed = fade_axes != 0;
+    let clip_edges = super::reclip::changed_edges(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
+    let clip_changed = clip_edges != 0;
+    let fade_edges = super::reclip::fade_origin_changed_edges(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
+    let fade_origin_changed = fade_edges != 0;
     if (clip_changed || fade_origin_changed) && super::reclip::blocked_by_sticky(rt, i) { return None; }
     let ddx = pinh.dx - sr.origin[0];
     let ddy = pinh.dy - sr.origin[1];
@@ -519,9 +519,9 @@ pub(super) fn plan(
         return None;
     }
     let is_int_shift = shift_x == shift_x.trunc() && shift_y == shift_y.trunc();
+    let corr_on_grid = rigid_corr_shift_safe(pcold, old_cold, old_entering_cold);
     if !is_int_shift
-        && (pcold.rigid_corr != [0.0; 2]
-            || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0)
+        && (!corr_on_grid || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0)
     {
         return None;
     }
@@ -529,7 +529,7 @@ pub(super) fn plan(
     let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
         || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
     if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || pcold.rigid_corr != [0.0; 2])
+        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || !corr_on_grid)
     {
         return None;
     }
@@ -579,7 +579,7 @@ pub(super) fn plan(
     } else {
         let no_inner_clip_or_layer = (sr.flags & (INNER_CLIP | HAS_LAYER)) == 0;
         if (sr.flags & SHIFT_VIS) == 0
-            || (has_scroll_err && (sr.flags & HAS_UNBOXED_SHAPE) != 0)
+            || (recompute_drawn_y && (sr.flags & HAS_UNBOXED_SHAPE) != 0)
             || ((sr.flags & INNER_ROUND) != 0 && (sr.flags & HAS_TEXT_FADE) != 0)
             || ((clip_changed || fade_origin_changed)
                 && (super::reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), no_inner_clip_or_layer)
@@ -604,7 +604,7 @@ pub(super) fn plan(
             (old_outer_clip, old_outer_paint_clip),
             (pinh_clip, vis_clip),
             (old_fade_origin, old_paint_fade_origin),
-            (clip_changed, fade_origin_changed, clip_axes | fade_axes),
+            (clip_changed, fade_origin_changed, clip_edges | fade_edges),
             (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
         ) {
             return None;
@@ -673,6 +673,32 @@ pub(super) fn f64_same(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0)
 }
 
+
+/// True when inherited `rigid_gliding` and `rigid_corr` did not change between the previous and
+/// current frames and `rigid_corr` sits on the exact `1/64` px grid (including `[0.0; 2]` as well
+/// as constant `hold_corr` / target-locked resting-grid corrections `round(raw) - raw`).
+///
+/// Constant `1/64`-grid corrections keep `eff_shift = rigid + rigid_corr` and `shift = new_eff -
+/// old_eff` exact in `f32` across all shift-eligible magnitudes, preserving bit-for-bit instance
+/// parity during fractional shifts without rejecting `PaintKeep` whenever `rigid_corr != [0.0; 2]`.
+#[inline(always)]
+pub(super) fn rigid_corr_shift_safe(
+    pcold: &InhCold,
+    old_cold: &InhCold,
+    old_entering_cold: &InhCold,
+) -> bool {
+    pcold.rigid_gliding == old_cold.rigid_gliding
+        && pcold.rigid_gliding == old_entering_cold.rigid_gliding
+        && f32_same(pcold.rigid_corr[0], old_cold.rigid_corr[0])
+        && f32_same(pcold.rigid_corr[1], old_cold.rigid_corr[1])
+        && f32_same(pcold.rigid_corr[0], old_entering_cold.rigid_corr[0])
+        && f32_same(pcold.rigid_corr[1], old_entering_cold.rigid_corr[1])
+        && pcold.rigid_corr[0].is_finite()
+        && pcold.rigid_corr[1].is_finite()
+        && pixel_snap::quantize_px(pcold.rigid_corr[0]) == pcold.rigid_corr[0]
+        && pixel_snap::quantize_px(pcold.rigid_corr[1]) == pcold.rigid_corr[1]
+}
+
 #[cfg(test)]
 #[path = "shift_tests.rs"]
 mod tests;
@@ -706,3 +732,6 @@ mod replay_tests;
 #[cfg(test)]
 #[path = "shift/rounded_tests.rs"]
 mod rounded_tests;
+#[cfg(test)]
+#[path = "shift/rigid_tests.rs"]
+mod rigid_tests;

@@ -727,7 +727,10 @@ impl RuntimeCore {
             return;
         };
         self.cancel_glide_reveal_for(id);
+        self.interrupt_scroll_coast(Some((id, false)));
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+            st.coast_elastic[1] = false;
+            st.fling_snap[1] = false;
             st.fold_slack();
         } else {
             return;
@@ -736,6 +739,20 @@ impl RuntimeCore {
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
         {
             st.mode = st.mode.to_momentum(-velocity);
+        }
+        if velocity != 0.0
+            && let Some(bridge) = self.paint.present.as_deref_mut()
+            && bridge
+                .pose_state()
+                .armed_or_pending()
+                .is_some_and(|armed| armed.root_node != id)
+        {
+            bridge.clear_lazy_pose_arm();
+            let _ = bridge.invalidate_pose(
+                crate::present::PoseRejectReason::ScrollChainHandoff,
+                None,
+                rune_motion::Vec2::ZERO,
+            );
         }
         if velocity != 0.0 && self.tracks_hand_scroll_hover() {
             let now = self.now_clock();

@@ -6,13 +6,13 @@ use procwatch::alloc::ThreadTraffic;
 use rune::time::Instant;
 use rune::{FrameStage, FrameStageEvent, StageBoundary};
 
-pub(crate) const KNOWN_STAGES: usize = 20;
+pub(crate) const KNOWN_STAGES: usize = 24;
 /// Total stage slots exported in `dictionaries.stages` and `ExportFrame::stages_us`
-/// (20 known stages plus `"other"` at index `20`).
+/// (24 known stages plus `"other"` at index `24`).
 pub const EXPORT_STAGE_COUNT: usize = KNOWN_STAGES + 1;
 pub(crate) const MAX_STACK_DEPTH: usize = 64;
 
-/// Canonical stable wire names matching [`ALL_STAGES`] at indices `0..20` plus `"other"` at `20`.
+/// Canonical stable wire names matching [`ALL_STAGES`] at indices `0..24` plus `"other"` at `24`.
 pub const STAGE_NAMES: [&str; EXPORT_STAGE_COUNT] = [
     "redraw",
     "display_link",
@@ -34,6 +34,10 @@ pub const STAGE_NAMES: [&str; EXPORT_STAGE_COUNT] = [
     "input",
     "motion",
     "a11y",
+    "poll",
+    "damage",
+    "occlude",
+    "layers",
     "other",
 ];
 
@@ -59,6 +63,10 @@ pub(crate) const ALL_STAGES: [FrameStage; KNOWN_STAGES] = [
     FrameStage::Input,
     FrameStage::Motion,
     FrameStage::A11y,
+    FrameStage::Poll,
+    FrameStage::Damage,
+    FrameStage::Occlude,
+    FrameStage::Layers,
 ];
 
 #[inline]
@@ -84,6 +92,10 @@ pub(crate) fn stage_index(stage: FrameStage) -> Option<usize> {
         FrameStage::Input => Some(17),
         FrameStage::Motion => Some(18),
         FrameStage::A11y => Some(19),
+        FrameStage::Poll => Some(20),
+        FrameStage::Damage => Some(21),
+        FrameStage::Occlude => Some(22),
+        FrameStage::Layers => Some(23),
         _ => None,
     }
 }
@@ -118,15 +130,19 @@ pub fn default_stage_group(stage: FrameStage) -> StageGroup {
         | FrameStage::Runtime
         | FrameStage::Input
         | FrameStage::Motion
-        | FrameStage::A11y => StageGroup::Host,
+        | FrameStage::A11y
+        | FrameStage::Poll => StageGroup::Host,
         FrameStage::View | FrameStage::Commit => StageGroup::View,
         FrameStage::Layout | FrameStage::Apply => StageGroup::Layout,
         FrameStage::Text
         | FrameStage::GlyphAtlas
         | FrameStage::TextWarm
         | FrameStage::SystemFontFallback => StageGroup::Text,
-        FrameStage::Paint => StageGroup::Paint,
-        FrameStage::Upload | FrameStage::Encode | FrameStage::Submit => StageGroup::EncodeSubmit,
+        FrameStage::Paint | FrameStage::Occlude | FrameStage::Layers => StageGroup::Paint,
+        FrameStage::Upload
+        | FrameStage::Encode
+        | FrameStage::Submit
+        | FrameStage::Damage => StageGroup::EncodeSubmit,
         FrameStage::DisplayLink | FrameStage::Acquire | FrameStage::Present => StageGroup::Pacing,
         _ => StageGroup::Other,
     }
@@ -150,7 +166,7 @@ pub struct StageTimes {
     known_ns: [u32; KNOWN_STAGES],
     other_ns: u32,
 }
-const _: () = assert!(std::mem::size_of::<StageTimes>() == 84);
+const _: () = assert!(std::mem::size_of::<StageTimes>() == 100);
 
 impl StageTimes {
     pub fn get(&self, stage: FrameStage) -> Duration {
@@ -305,13 +321,22 @@ enum AttemptPhase {
     },
 }
 
+/// Completed post-frame `FrameStage::A11y` timing and UI-thread allocation delta captured at the
+/// exact `A11y::Begin..End` stage boundaries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PostFrameA11y {
+    pub(crate) seq: Option<u64>,
+    pub(crate) dur: Duration,
+    pub(crate) ui_alloc: Option<ThreadTraffic>,
+}
+
 /// Explicit per-attempt stage-unwinding state machine with an in-place reusable stack buffer
 /// (never copies the 64-slot stack array across state transitions).
 #[derive(Clone, Debug)]
 pub(crate) struct AttemptReducer {
     phase: AttemptPhase,
     stack: [Option<StackFrame>; MAX_STACK_DEPTH],
-    post_a11y_start: Option<(Instant, Option<u64>)>,
+    post_a11y_start: Option<(Instant, Option<u64>, Option<ThreadTraffic>)>,
 }
 
 impl Default for AttemptReducer {
@@ -340,7 +365,7 @@ impl AttemptReducer {
         };
     }
 
-    pub(crate) fn on_stage(&mut self, event: &FrameStageEvent) -> Option<(Option<u64>, Duration)> {
+    pub(crate) fn on_stage(&mut self, event: &FrameStageEvent) -> Option<PostFrameA11y> {
         self.on_stage_parts(event.at(), event.stage(), event.boundary(), event.seq())
     }
 
@@ -350,26 +375,41 @@ impl AttemptReducer {
         stage: FrameStage,
         boundary: StageBoundary,
         seq: Option<u64>,
-    ) -> Option<(Option<u64>, Duration)> {
+    ) -> Option<PostFrameA11y> {
         if stage == FrameStage::A11y && !matches!(self.phase, AttemptPhase::Collecting { .. }) {
             match boundary {
                 StageBoundary::Begin => {
-                    self.post_a11y_start = Some((at, seq));
+                    self.post_a11y_start = Some((at, seq, procwatch::alloc::thread_traffic()));
                     return None;
                 }
                 StageBoundary::End => {
-                    let (start, start_seq) = self.post_a11y_start.take()?;
+                    let (start, start_seq, alloc_start) = self.post_a11y_start.take()?;
                     if start_seq != seq || at < start {
                         return None;
                     }
                     let dur = at.saturating_duration_since(start);
-                    if let AttemptPhase::Closed { seq: closed_seq, times, .. } = &mut self.phase
+                    let alloc_end = procwatch::alloc::thread_traffic();
+                    let delta_alloc = alloc_start.zip(alloc_end).map(|(s, e)| ThreadTraffic {
+                        requests: e.requests.wrapping_sub(s.requests),
+                        bytes: e.bytes.wrapping_sub(s.bytes),
+                    });
+                    if let AttemptPhase::Closed { seq: closed_seq, times, ui_alloc } = &mut self.phase
                         && seq.is_none_or(|s| s == *closed_seq)
                     {
                         times.add_stage(FrameStage::A11y, dur);
+                        if let Some(extra) = delta_alloc {
+                            *ui_alloc = match *ui_alloc {
+                                Some(prev) => Some(ThreadTraffic {
+                                    requests: prev.requests.saturating_add(extra.requests),
+                                    bytes: prev.bytes.saturating_add(extra.bytes),
+                                }),
+                                None if extra.bytes > 0 || extra.requests > 0 => Some(extra),
+                                None => None,
+                            };
+                        }
                         return None;
                     }
-                    return Some((seq, dur));
+                    return Some(PostFrameA11y { seq, dur, ui_alloc: delta_alloc });
                 }
             }
         }

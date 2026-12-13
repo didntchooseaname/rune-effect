@@ -250,6 +250,7 @@ impl DescriptorCommit {
     ///   `TrackedEncoder::drop` aborts it if dropped unsubmitted), avoiding per-frame
     ///   `on_submitted_work_done` callbacks for `clear_quad` and layer slab writes. External
     ///   raw `wgpu::CommandEncoder`s fall back to `encoder.on_submitted_work_done`.
+    ///
     /// Steady frames with zero staged descriptor writes return after one atomic load.
     #[inline]
     pub fn attach_to_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -368,6 +369,34 @@ impl Renderer {
     #[inline]
     pub fn descriptor_ctx(&self, staging: &rune_staging::Staging) -> DescriptorCtx {
         DescriptorCtx::from_renderer(self, staging)
+    }
+
+    /// Lock-free descriptor validity context sampled from `&self` during draw/encode.
+    #[inline]
+    pub(crate) fn live_descriptor_ctx(&self) -> DescriptorCtx {
+        let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+        match &self.host_hooks {
+            Some(hooks) => DescriptorCtx {
+                lost_gen,
+                error_gen: hooks.error_gen(),
+                device_lost: hooks.is_lost(),
+            },
+            None => DescriptorCtx {
+                lost_gen,
+                error_gen: 0,
+                device_lost: true,
+            },
+        }
+    }
+
+    /// Residency check tuple `(lost_gen, error_gen, device_lost)` for partial-damage blur reuse.
+    #[inline]
+    pub(crate) fn partial_blur_residency_ctx(&self) -> (u64, u64, bool) {
+        let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+        match &self.host_hooks {
+            Some(hooks) => (lost_gen, hooks.error_gen(), hooks.is_lost()),
+            None => (lost_gen, 0, false),
+        }
     }
 
     /// Builds and stages the composite quad descriptor for layer `index` (`Cached` or `Render`).

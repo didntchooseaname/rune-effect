@@ -91,6 +91,7 @@ impl Measurement<'_> {
             edr_headroom_read: None,
             shader_status_reads: None,
             network_status_read: None,
+            clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,
             layout_reads: self.layout_reads,
@@ -100,7 +101,7 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height: prev_root_height,
             retained_rebuilt: 0,
-            retained_window_reads: Vec::new(),
+            retained_region_reads: Vec::new(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -123,12 +124,31 @@ impl Measurement<'_> {
             if !include(path) {
                 continue;
             }
-            let scroll = self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id));
-            let sticky = || self.nodes.iter().find(|n| n.path == v.scroll_path).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
+            let scroll_idx = self.path_ids.get(v.scroll_path.as_str())
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == v.scroll_path))
+                .or_else(|| self.nodes.iter().position(|n| n.path == v.scroll_path));
+            let list_idx = self.path_ids.get(path.as_str())
+                .and_then(|id| self.node_index.get(id))
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == *path && n.virtual_list()))
+                .or_else(|| self.nodes.iter().position(|n| n.path == *path && n.virtual_list()));
+            let scroll = scroll_idx.and_then(|si| self.scrolls.get(&self.nodes[si].id));
+            let sticky = || scroll_idx.and_then(|si| self.nodes[si].scroll).is_some_and(|s| s.stick_bottom);
             let held = if v.horizontal { false } else { scroll.map_or_else(sticky, |s| s.pinned()) };
             let raw = if v.horizontal { scroll.map_or(0.0, |s| s.x.offset) } else { scroll.map_or(0.0, |s| s.offset) };
-            let (offset, pinned) = v.locate(raw, held);
-            v.anchor = if pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
+            let (offset, pinned) = match (list_idx, scroll_idx) {
+                (Some(li), Some(si)) => virtual_list::enclosing_growth::locate_in_tree(
+                    self.nodes, li, si, self.motion, v, raw, held,
+                    virtual_list::enclosing_growth::TreeGrowthMode::Applied,
+                ),
+                _ => v.locate(raw, held),
+            };
+            v.anchor = if held || pinned || v.passed() || v.no_anchor { None } else { v.first_visible(offset.min(v.max_offset()), |_| true) };
+            if held {
+                v.anchor_offset = None;
+            }
         }
     }
 
@@ -157,29 +177,42 @@ impl Measurement<'_> {
         nodes: &[Node],
         exclude: impl Fn(&str) -> bool,
     ) -> bool {
-        let is_hidden_at = |path: &str, keep: fn(&Node) -> bool| {
+        let node_idx_at = |path: &str, keep: fn(&Node) -> bool| {
             self.path_ids
                 .get(path)
                 .and_then(|id| self.node_index.get(id))
                 .copied()
                 .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path && keep(n)))
                 .or_else(|| nodes.iter().position(|n| n.path == path && keep(n)))
-                .is_some_and(|i| nodes[i].hidden())
         };
         self.virtuals.iter().any(|(path, v)| {
-            if exclude(path)
-                || is_hidden_at(path, Node::virtual_list)
-                || is_hidden_at(&v.scroll_path, |_| true)
-            {
+            if exclude(path) {
+                return false;
+            }
+            let list_idx = node_idx_at(path, Node::virtual_list);
+            let scroll_idx = node_idx_at(&v.scroll_path, |_| true);
+            if list_idx.is_some_and(|i| nodes[i].hidden()) || scroll_idx.is_some_and(|i| nodes[i].hidden()) {
                 return false;
             }
             self.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.scrolls.get(id)).is_some_and(|s| {
-                let (offset, pinned) = if v.horizontal { v.at(s.x.offset, false) } else { v.at(s.offset, s.pinned()) };
+                let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
+                let (offset, pinned) = match (list_idx, scroll_idx) {
+                    (Some(li), Some(si)) => virtual_list::enclosing_growth::at_in_tree(
+                        nodes, li, si, self.motion, v, raw, held,
+                        virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
+                            tx: None,
+                            first: self.commits == 0,
+                            reduced_motion: self.reduced_motion,
+                            viewport: self.viewport,
+                        },
+                    ),
+                    _ => v.at(raw, held),
+                };
                 v.needs_window(offset, pinned) || v.spare(offset, pinned) > v.viewport
             })
         }) || self.virtual_items.iter().any(|(path, c)| {
             !exclude(path)
-                && !is_hidden_at(path, Node::virtual_items)
+                && !node_idx_at(path, Node::virtual_items).is_some_and(|i| nodes[i].hidden())
                 && c.wants_window(path, self.focused)
         })
     }
@@ -200,6 +233,9 @@ impl Measurement<'_> {
         };
         text.sync_external_fonts();
         let mut text_epoch = text.text_epoch();
+        if text_epoch != self.text_epoch {
+            dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
+        }
         for span in reused {
             for n in &nodes[span.new_start..span.new_start + span.len] {
                 if n.cold.text_ref().is_some_and(|t| t.epoch != text_epoch) {
@@ -299,21 +335,28 @@ impl Measurement<'_> {
                     .and_then(|s| self.nodes.get(s.old_start + (i - s.new_start)));
                 let has_inline = text_layout::needs_inline_placement(spec);
                 let is_live = spec.cold.live.is_some();
+                let reflow = reused_old.and_then(|old| {
+                    self.reflow_widths.filter(|m| !m.is_empty()).and_then(|m| m.get(&old.id).copied())
+                });
                 let kept_valid = attempt == 0 && reused_old.is_some_and(|old| if is_live {
-                    text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale)
+                    text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale, reflow)
                 } else {
-                    text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale)
+                    text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow)
                 });
                 if kept_valid {
                     any_kept = true;
                     if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
                     continue;
                 }
+                let reflow_relaid = reflow.is_some();
                 if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
                         lay_out_text_inner(text, &mut nodes[i], self.tables, w, scale, true);
                         nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
-                        if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                        if has_inline {
+                            inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                            if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
+                        }
                         continue;
                     }
                     if reused_old.is_some() { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); epoch_bumped = true; }
@@ -321,8 +364,11 @@ impl Measurement<'_> {
                     text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
                 lay_out_text(text, &mut nodes[i], self.tables, w, scale);
-                if !epoch_bumped && nodes[i].text_epoch() != prev_text_epoch { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
-                if has_inline { inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale); }
+                if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) { nodes[i].epoch = crate::runtime::paint_keep::next_epoch(); }
+                if has_inline {
+                    inline::place_inline_children(&mut taffy, text, &mut nodes, self.tables, i, scale);
+                    if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
+                }
             }
             if text.text_epoch() == text_epoch || attempt == 1 { break; }
             // A fixed-size text leaf (unmeasured by Taffy) registered a synchronous fallback

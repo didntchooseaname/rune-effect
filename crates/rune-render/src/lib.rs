@@ -324,6 +324,8 @@ macro_rules! def_renderer {
             $vis surface_importer: Option<rune_media::native_surface::SurfaceImporter>,
             #[cfg(feature = "media")]
             $vis surfaces_building: Option<rune_media::native_surface::Building>,
+            #[cfg(feature = "media")]
+            $vis surface_content_gen: u64,
             $vis pipeline: wgpu::RenderPipeline,
             $vis format: wgpu::TextureFormat,
             $vis shader: Option<dxbc::Shaders>,
@@ -433,6 +435,11 @@ impl Renderer {
     pub(crate) fn forget_instances(&mut self) {
         self.uploads.forget_instances();
         self.forget_compact_glyphs();
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_hoist_disjoint_runs(&mut self, enabled: bool) {
+        self.uploads.hoist_disjoint_runs = enabled;
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -598,6 +605,30 @@ impl Renderer {
     #[doc(hidden)]
     pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
         backdrop_blur::filter::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_affine_layer(&self, device: &wgpu::Device) {
+        layers::affine::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_layer_mask(&self, device: &wgpu::Device) {
+        layers::mask::compile_wgsl_now(device, &self.bind_layout, self.format);
+    }
+
+    /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
+        layers::scroll_fade_blur::compile_pass1_wgsl_now(device, self.layer_format());
+    }
+
+    /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
+        layers::scroll_fade_blur::compile_composite_wgsl_now(device, &self.bind_layout, self.format);
     }
 }
 

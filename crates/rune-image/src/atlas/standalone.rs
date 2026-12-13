@@ -198,10 +198,7 @@ impl ImageAtlas {
             slot.frame = 0;
             slot.gamut = gamut;
             slot.static_rgba = false;
-            #[cfg(debug_assertions)]
-            {
-                self.copies += 1;
-            }
+            self.copies += 1;
             let page = &mut self.pages[page_idx];
             if !page.data().is_empty() {
                 page.drop_cpu_data();
@@ -319,10 +316,9 @@ impl ImageAtlas {
         let page = self.pages.get(index)?;
         let generation = if let Some(meta) = page.standalone_meta() {
             meta.generation
-        } else if let Some(meta) = page.block_meta() {
-            meta.generation
         } else {
-            return None;
+            let meta = page.block_meta()?;
+            meta.generation
         };
         let inner = page.source_live.as_ref()?.upgrade()?;
         inner.gpu_slot()?.get_handle(device_key, generation)
