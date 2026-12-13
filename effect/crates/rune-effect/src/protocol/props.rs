@@ -482,6 +482,12 @@ vocabulary! {
         Portal = "portal",
         EscapeBand = "escapeBand",
         LandmarkEntry = "landmarkEntry",
+        Basis = "basis",
+        ScreenBox = "screenBox",
+        Overscroll = "overscroll",
+        SpellcheckSkip = "spellcheckSkip",
+        ShaderTextures = "shaderTextures",
+        Essential = "essential",
     }
 }
 

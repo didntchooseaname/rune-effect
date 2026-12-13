@@ -3,6 +3,7 @@ use rune::{El, ElementShader, MaterialParams, ShaderSpec, SystemMaterial};
 use rune_effect_js::Data;
 use super::values::{self, field, field_num, is_color};
 use super::{Cx, Step, bad, flag, opt};
+use crate::images::ShaderTexture;
 use crate::protocol::Prop;
 
 /// The longest WGSL source a `shader` takes.
@@ -76,6 +77,10 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             Some(_) => Ok(()),
             None => bad(prop, v, &format!("a list of at most {} numbers", rune::MAX_SHADER_UNIFORM_FLOATS)),
         },
+        Prop::ShaderTextures => match v {
+            Data::List(l) if l.len() <= rune::MAX_SHADER_TEXTURES && l.iter().all(crate::images::is_texture) => Ok(()),
+            _ => bad(prop, v, &format!("a list of at most {} pictures: a source, or {{ src, fit }}", rune::MAX_SHADER_TEXTURES)),
+        },
         Prop::Dissolve | Prop::Cache | Prop::PixelSnap | Prop::Hairline | Prop::ShaderClock => flag(prop, v),
         _ => return None,
     })
@@ -130,15 +135,23 @@ pub(super) fn apply(e: El, p: &mut Pending, cx: &Cx, prop: Prop, v: &Data) -> St
             p.clock = flag;
             e
         }
+        // Loaded by `render`, which hands the pictures to `finish`.
+        Prop::ShaderTextures => e,
         _ => return Step::Pass(e),
     })
 }
 
-pub(super) fn finish(e: El, p: Pending) -> El {
+pub(super) fn finish(e: El, p: Pending, textures: &[ShaderTexture]) -> El {
     let Some(spec) = p.shader else { return e };
     let mut shader = ElementShader::new(spec).clock(p.clock);
     for n in p.params {
         shader = shader.uniform_f32(n);
+    }
+    for (pixels, fit) in textures {
+        shader = match fit {
+            Some(fit) => shader.texture_fit(pixels, *fit),
+            None => shader.texture(pixels),
+        };
     }
     e.shader(shader)
 }

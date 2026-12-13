@@ -216,6 +216,28 @@ fn growth_rows_take_their_rows_props_and_land() {
     bad(crate::protocol::Prop::RowFace, rune_effect_js::Data::str(""));
 }
 
+/// Two sections of 50 by 40 tiles in a 200 point wide grid, each after a full-width header.
+const SECTIONS: &str = r#"
+el(1, "scroll", 0, { id: "viewport", w: 200, h: 300 }, []);
+el(2, "col", 1, { id: "grid", w: 200, virtual: { count: 0, size: 40, grid: { cell: [50, 40], sections: [{ count: 6, headerHeight: 20 }, { count: 3, headerHeight: 20, sticky: true }] } } }, ["rows"]);
+for (let i = 0; i < 11; i++) {
+  const header = i === 0 || i === 7;
+  el(10 + i, "view", 2, { id: "item-" + i, index: i, w: header ? 200 : 50, h: header ? 20 : 40 }, []);
+}
+"#;
+
+#[test]
+fn a_virtual_grid_wraps_its_tiles_under_each_section_header() {
+    let rt = settled(SECTIONS);
+    let at = |i: usize| rect(&rt, &format!("item-{i}"));
+    assert_eq!(at(2)[0] - at(1)[0], 50.0, "tiles sit side by side");
+    assert_eq!((at(1)[1] - at(0)[1], at(4)[1]), (20.0, at(1)[1]), "the first row holds four tiles under the header");
+    assert_eq!((at(5)[0], at(5)[1] - at(1)[1]), (at(1)[0], 40.0), "the fifth tile wraps");
+    assert_eq!(at(7)[1] - at(5)[1], 40.0, "the next header starts a row of its own");
+    assert_eq!((at(8)[0], at(8)[1] - at(7)[1]), (at(0)[0], 20.0), "its tiles start under it");
+    assert_eq!(js(&rt, &crate::tests::last("rows", "last")), "10", "rows counts headers and tiles as items");
+}
+
 #[test]
 fn the_engine_collects_once_the_app_has_been_idle() {
     let mut rt = runtime(r#"el(1, "view", 0, { id: "box", w: 40, h: 40 }, []);"#);

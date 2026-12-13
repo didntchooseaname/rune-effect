@@ -36,6 +36,22 @@ fn motion_values_are_checked() {
     good(Prop::Motion, Data::map([("scale", Data::str("spring:0.3:0.2"))]));
     bad(Prop::ChildExit, Data::str("explode"));
     bad(Prop::Bounce, Data::Num(1.0));
+    good(Prop::Loop, Data::str("spin:1:essential"));
+    bad(Prop::Loop, Data::str("spin:1:essential:essential"));
+}
+
+#[test]
+fn an_essential_loop_keeps_running_under_reduced_motion() {
+    let body = r#"el(1, "view", 0, { id: "busy", w: 20, h: 20, loop: "spin:1:essential" }, []);
+        el(2, "view", 0, { id: "calm", w: 20, h: 20, loop: "spin:1" }, []);"#;
+    let mut app = crate::App::new("test", (400.0, 400.0), crate::tests::bundle(body));
+    app.options = crate::Options { clock: crate::ClockMode::Manual, ..crate::Options::default() };
+    let mut rt = rune::App::new(crate::spec(app)).headless_runtime((400.0, 400.0), rune::Env::new(false, 1.0));
+    rt.set_system_reduced_motion(true);
+    crate::tests::settle(&mut rt);
+    assert_eq!(rt.state.error(), None);
+    assert!(info(&rt, "busy").loop_phase.is_some(), "it says work is going on");
+    assert!(info(&rt, "calm").loop_phase.is_none(), "reduced motion leaves it out");
 }
 
 #[test]

@@ -32,12 +32,14 @@ fn content_follows_the_size_of_the_apps_text() {
 #[test]
 fn loaders_spinners_and_progress_rings_take_their_new_props() {
     let rt = runtime(
-        r#"el(1, "loader", 0, { id: "load", w: 24, playing: false, fps: 30, period: 1.5, color: "accent" }, []);
-           el(2, "spinner", 0, { id: "spin", w: 20, color: "accent" }, []);
+        r#"el(1, "loader", 0, { id: "load", w: 24, playing: false, fps: 30, period: 1.5, color: "accent", essential: true }, []);
+           el(2, "spinner", 0, { id: "spin", w: 20, color: "accent", essential: true }, []);
            el(3, "progressCircle", 0, { id: "ring", progress: 0.4, label: "Upload", valueText: "Two of five" }, []);"#,
     );
     let a11y = rt.accessibility_json().to_string();
     assert!(a11y.contains("Two of five"), "{a11y}");
+    let essential = crate::style::check(crate::protocol::Prop::Essential, &rune_effect_js::Data::str("yes"));
+    assert!(essential.is_err(), "essential is a boolean");
 }
 
 #[test]

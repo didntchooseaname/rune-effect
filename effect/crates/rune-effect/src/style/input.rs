@@ -91,7 +91,7 @@ pub(super) fn check(prop: Prop, v: &Data) -> Option<Result<(), String>> {
             _ => bad(prop, v, "[start, end] in UTF-16 code units"),
         },
         Prop::PlaceholderColor => super::paint::color(prop, v),
-        Prop::NoWrapRanges => match v {
+        Prop::NoWrapRanges | Prop::SpellcheckSkip => match v {
             Data::List(l) if l.iter().all(|r| matches!(values::nums::<2>(r), Some([a, b]) if a >= 0.0 && b >= a)) => Ok(()),
             _ => bad(prop, v, "a list of [start, end] in UTF-16 code units"),
         },
@@ -125,7 +125,8 @@ pub(super) fn apply(e: El, _cx: &Cx, prop: Prop, v: &Data) -> Step {
         | Prop::MaxRows
         | Prop::PlaceholderColor
         | Prop::ReturnInsertsNewline
-        | Prop::NoWrapRanges => e,
+        | Prop::NoWrapRanges
+        | Prop::SpellcheckSkip => e,
         _ => return Step::Pass(e),
     })
 }

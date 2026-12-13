@@ -141,6 +141,8 @@ pub struct EffectUi {
     pub(crate) gestures: gesture::Gestures,
     /// The link span the pointer is over, by the text holding it.
     pub(crate) link_hover: HashMap<NodeId, NodeId>,
+    /// The link span keyboard focus is on, by the text holding it.
+    pub(crate) link_focus: HashMap<NodeId, NodeId>,
     engine_time: Cell<std::time::Duration>,
     pub(crate) system: system::System,
     pub(crate) content: content::Content,
@@ -200,6 +202,7 @@ impl EffectUi {
             virtuals: Rc::default(),
             gestures: gesture::Gestures::default(),
             link_hover: HashMap::new(),
+            link_focus: HashMap::new(),
             engine_time: Cell::default(),
             system: system::System::new(options.native.clone()),
             content: content::Content::default(),
@@ -559,6 +562,7 @@ impl EffectUi {
             self.gestures.forget(id);
             self.content.forget(id);
             self.link_hover.remove(&id);
+            self.link_focus.remove(&id);
         }
         for id in changes.values {
             // The user's newer text stands until the model answers it.

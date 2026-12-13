@@ -46,10 +46,13 @@ pub(crate) fn element<S: HostState>(ui: &EffectUi, id: NodeId, n: &Node, env: &E
     if let Some(ranges) = n.prop(Prop::NoWrapRanges) {
         e = e.no_wrap_ranges(no_wrap(&edit.text, ranges));
     }
+    if let Some(ranges) = n.prop(Prop::SpellcheckSkip) {
+        e = e.spellcheck_skip(no_wrap(&edit.text, ranges));
+    }
     e
 }
 
-/// `noWrapRanges`: `[start, end]` pairs in UTF-16 code units, as bytes of `text`.
+/// `noWrapRanges` and `spellcheckSkip`: `[start, end]` pairs in UTF-16 code units, as bytes of `text`.
 pub(crate) fn no_wrap(text: &str, ranges: &Data) -> Vec<std::ops::Range<usize>> {
     let Data::List(l) = ranges else { return Vec::new() };
     let at = |i: f32| values::utf16_to_byte(text, i.max(0.0) as usize);

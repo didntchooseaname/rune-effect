@@ -193,3 +193,64 @@ fn baseline_alignment_lines_up_text_of_different_sizes() {
     assert!(rect(&rt, "small")[1] > rect(&rt, "big")[1], "the small text sits lower, on the big one's baseline");
     assert!(info(&rt, "soft").clips);
 }
+
+#[test]
+fn limits_and_basis_take_percentages_of_the_parent() {
+    use rune_effect_js::Data;
+
+    use crate::protocol::Prop;
+    use crate::style::check;
+
+    let rt = runtime(
+        r#"el(1, "col", 0, { w: 200, h: 200 }, []);
+        el(2, "view", 1, { id: "capped", w: 300, h: 10, maxW: "25%" }, []);
+        el(3, "view", 1, { id: "floor", w: 10, h: 10, minW: "40%" }, []);
+        el(4, "view", 1, { id: "short", w: 10, h: 300, maxH: "10%" }, []);
+        el(5, "row", 0, { w: 200, h: 20 }, []);
+        el(6, "view", 5, { id: "half", h: 20, basis: "50%" }, []);
+        el(7, "view", 5, { id: "points", h: 20, basis: 30 }, []);"#,
+    );
+    assert_eq!(rect(&rt, "capped")[2], 50.0, "25% of 200");
+    assert_eq!(rect(&rt, "floor")[2], 80.0, "40% of 200");
+    assert_eq!(rect(&rt, "short")[3], 20.0, "10% of 200");
+    assert_eq!(rect(&rt, "half")[2], 100.0, "half the row");
+    assert_eq!(rect(&rt, "points")[2], 30.0);
+    let bad = |p: Prop, v: Data| assert!(check(p, &v).is_err(), "{} took {v:?}", p.name());
+    let good = |p: Prop, v: Data| assert_eq!(check(p, &v), Ok(()), "{}", p.name());
+    good(Prop::MinW, Data::str("40%"));
+    good(Prop::MaxH, Data::Num(120.0));
+    bad(Prop::MaxW, Data::str("full"));
+    bad(Prop::Basis, Data::Num(-1.0));
+    good(Prop::Basis, Data::str("33.5%"));
+    good(Prop::Overscroll, Data::List(vec![Data::str("auto"), Data::str("none")]));
+    bad(Prop::Overscroll, Data::str("stop"));
+}
+
+/// Where the outer of two nested scroll views stands once the wheel runs on past the inner one's end.
+fn outer_after_wheeling_past_the_inner_end(overscroll: &str) -> String {
+    let mut rt = runtime(&format!(
+        r#"el(1, "scroll", 0, {{ id: "outer", w: 300, h: 300 }}, ["scroll"]);
+        el(2, "view", 1, {{ w: 300, h: 100 }}, []);
+        el(3, "scroll", 1, {{ id: "inner", w: 300, h: 150, overscroll: {overscroll:?} }}, []);
+        el(4, "view", 3, {{ w: 300, h: 500 }}, []);
+        el(5, "view", 1, {{ w: 300, h: 1000 }}, []);"#
+    ));
+    rt.set_trackpad_momentum(false);
+    let (x, y) = rt.find("inner").expect("inner");
+    for _ in 0..4 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(x, y));
+        rt.frame(1.0 / 60.0);
+    }
+    rt.frame(1.0);
+    rt.wheel_event(rune::WheelEvent::new(0.0, -60.0).at(x, y));
+    settle(&mut rt);
+    crate::tests::js(&rt, &crate::tests::last("scroll", "y"))
+}
+
+#[test]
+fn overscroll_contain_keeps_the_wheel_in_its_scroll_view() {
+    let chained = outer_after_wheeling_past_the_inner_end("auto");
+    assert!(chained.parse::<f32>().is_ok_and(|y| y > 0.0), "auto passes the wheel on: {chained}");
+    let kept = outer_after_wheeling_past_the_inner_end("contain");
+    assert!(matches!(kept.as_str(), "undefined" | "0"), "contain keeps it: {kept}");
+}

@@ -193,7 +193,9 @@ fn element(prop: Prop, v: &Data) -> Option<Result<(), String>> {
     })
 }
 
-pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
+/// Applies an element's props; `textures` are the pictures its `shader` samples, each with how
+/// it fits the element (stretched across it when `None`).
+pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool, textures: &[(rune::Pixels, Option<rune::SurfaceFit>)]) -> El {
     let cx = Cx { env, props, text };
     let mut p = Pending::default();
     for (prop, v) in props {
@@ -202,7 +204,7 @@ pub fn apply(mut e: El, props: &[(Prop, Data)], env: &Env, text: bool) -> El {
     e = layout::finish_box(e, &p.layout);
     e = a11y::finish(e, &p.a11y, &cx);
     e = paint::finish(e, p.paint, &cx);
-    e = effects::finish(e, p.effects);
+    e = effects::finish(e, p.effects, textures);
     e = text::finish(e, p.text, &cx);
     e = motion::finish(e, p.motion, &cx);
     layout::finish_place(e, p.layout)
