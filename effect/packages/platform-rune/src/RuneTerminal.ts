@@ -98,7 +98,12 @@ export const make: (
     )
     Queue.offerUnsafe(queue, size())
     const watch = Effect.gen(function*() {
-      while ((yield* Effect.promise(() => n.stream.read(id))) !== undefined) {
+      for (;;) {
+        const chunk = yield* Effect.tryPromise({
+          try: () => n.stream.read(id),
+          catch: () => undefined
+        })
+        if (chunk === undefined) return
         Queue.offerUnsafe(queue, size())
       }
     })
