@@ -116,3 +116,12 @@ fn the_code_field_moves_to_the_next_slot_as_digits_arrive() {
     }
     assert_eq!(text(&rt, "code-state").as_deref(), Some("Code complete"));
 }
+
+#[test]
+fn an_invalid_email_is_refused_before_submit() {
+    let mut rt = forms();
+    tap(&mut rt, "email");
+    typed(&mut rt, "ada");
+    key(&mut rt, Key::Enter);
+    assert_eq!(text(&rt, "saved").as_deref(), Some("Not saved"));
+}

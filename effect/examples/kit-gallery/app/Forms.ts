@@ -42,6 +42,7 @@ export const Forms = Rune.component({
   view: (h, model) =>
     h.col.style({ gap: 14 }).children(
       Form(h, {
+        props: { validate: true },
         onEmit: { Submitted: ({ fields }) => FormsMessage.SubmittedOrderForm({ fields }) },
         view: (form) =>
           card(h, "FIELD, FIELDSET AND FORM").children(
@@ -54,7 +55,7 @@ export const Forms = Rune.component({
                     form.input({
                       element: Input(h, {
                         element: field.control(h.input.style({ ...inputStyle, placeholder: "you@example.com" })),
-                        props: { value: model.email },
+                        props: { value: model.email, type: "email" },
                         onUpdate: ({ value }) => FormsMessage.UpdatedEmailInput({ value })
                       }),
                       name: "email"
