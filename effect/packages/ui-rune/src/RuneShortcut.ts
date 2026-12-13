@@ -71,9 +71,15 @@ export const global = <Msg>(spec: GlobalShortcut<Msg>): Subscription.Subscriptio
         held.hold(spec.id)
         void host.call("shortcutRegister", wire).then((raw: any) => {
           if (raw?.error !== undefined) deliver({ id: spec.id, phase: "failed", error: raw.error, message: raw.message })
-        })
+        }, (cause: unknown) =>
+          deliver({
+            id: spec.id,
+            phase: "failed",
+            error: "failed",
+            message: cause instanceof Error ? cause.message : String(cause)
+          }))
       },
-      stop: (host) => held.release(spec.id, () => void host.call("shortcutRemove", { id: spec.id }))
+      stop: (host) => held.release(spec.id, () => void host.call("shortcutRemove", { id: spec.id }).catch(() => {}))
     }
   )
 }

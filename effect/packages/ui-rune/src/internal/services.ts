@@ -40,11 +40,22 @@ export const call = <A>(
   decode: (ok: any) => A
 ): Effect.Effect<A, ServiceError, Rune.Host> =>
   Rune.Host.use((host) =>
-    Effect.flatMap(Effect.promise(() => host.call(op, args)), (raw: any): Effect.Effect<A, ServiceError> => {
-      const error = raw?.error
-      if (error === undefined) return Effect.succeed(decode(raw?.ok))
-      return Effect.fail(failureOf(op, error, raw.message))
-    })
+    Effect.flatMap(
+      Effect.tryPromise({
+        try: () => host.call(op, args),
+        catch: (cause) =>
+          new ServiceFailure({
+            service: op,
+            reason: "failed",
+            message: cause instanceof Error ? cause.message : String(cause)
+          })
+      }),
+      (raw: any): Effect.Effect<A, ServiceError> => {
+        const error = raw?.error
+        if (error === undefined) return Effect.succeed(decode(raw?.ok))
+        return Effect.fail(failureOf(op, error, raw.message))
+      }
+    )
   )
 
 /**
