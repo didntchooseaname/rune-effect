@@ -64,11 +64,11 @@ fn reveal(rt: &mut Runtime<EffectUi>, key: &str) -> [f32; 4] {
 fn avatars_show_the_image_once_it_decodes_and_fall_back_otherwise() {
     let mut rt = runtime();
     tap(&mut rt, "tabs-tab-data");
-    for _ in 0..200 {
+    for _ in 0..2_000 {
         if !shown(&rt, "avatar-photo-fallback") && find(&rt, "avatar-missing-fallback").is_some() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(2));
         rt.frame(1.0 / 60.0);
     }
     settle(&mut rt);

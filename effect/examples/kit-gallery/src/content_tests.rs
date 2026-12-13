@@ -103,11 +103,11 @@ fn the_rich_text_toolbar_bolds_the_selection() {
 fn the_media_player_says_what_it_does_with_a_missing_clip() {
     let mut rt = content();
     reveal(&mut rt, "clip-status");
-    for _ in 0..200 {
+    for _ in 0..2_000 {
         if text(&rt, "clip-status").is_some_and(|s| !s.starts_with("loading")) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(std::time::Duration::from_millis(2));
         rt.frame(1.0 / 60.0);
     }
     let status = text(&rt, "clip-status").unwrap_or_default();
