@@ -77,7 +77,8 @@ export const make = Effect.fnUntraced(function*(options: Options = {}) {
   const unavailable = (event: ServerRequestEvent) => {
     const exchange = new Exchange(id, event)
     const headers: Pairs = [["cache-control", "no-store"], ["retry-after", "1"]]
-    exchange.respond(503, undefined, headers, encoder.encode("service unavailable"), false).done.catch(() => {})
+    const body = event.method === "HEAD" ? undefined : encoder.encode("service unavailable")
+    exchange.respond(503, undefined, headers, body, false).done.catch(() => {})
     exchange.discard()
   }
   let pumping = true
