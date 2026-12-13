@@ -135,9 +135,11 @@ describe("RuneHttpServer", () => {
       assert.strictEqual(stream.body, "ab")
       assert.isTrue(stream.ended)
       assert.strictEqual(none.status, 204)
+      assert.strictEqual(none.body, "")
       assert.isUndefined(none.headers["content-length"])
       assert.strictEqual(died.status, 500)
       assert.strictEqual(head.status, 200)
+      assert.strictEqual(head.body, "")
       assert.strictEqual(head.headers["content-length"], "2")
     }))
 

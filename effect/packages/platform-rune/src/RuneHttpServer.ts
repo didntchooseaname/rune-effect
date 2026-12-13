@@ -178,6 +178,7 @@ const handleResponse = (
     }
     const body = response.body
     const bodiless = request.method === "HEAD" || Response.omitsBody(response)
+    if (bodiless) return send(new Uint8Array(0))
     switch (body._tag) {
       case "Empty":
         return send(new Uint8Array(0))
@@ -226,7 +227,7 @@ const writeStream = (
       })
     ),
     Effect.tapCause((cause) =>
-      Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logDebug("response stream failed", cause)
+      Cause.hasInterruptsOnly(cause) ? Effect.void : Effect.logError("response stream failed", cause)
     )
   )
 }
