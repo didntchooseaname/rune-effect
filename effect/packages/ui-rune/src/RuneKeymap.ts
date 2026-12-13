@@ -62,7 +62,7 @@ register(Install, "keymap", (ok) => ok?.labels ?? {})
 register(Dispatch, "keymapDispatch")
 
 const handlersOf = <A, B, C>(options: Partial<Handlers<A, B, C>> | undefined) =>
-  handle(options?.onSuccess && options.onFailure ? (options as Handlers<A, B, C>) : undefined)
+  handle(options)
 
 export interface Options {
   /** Milliseconds a sequence waits for its next chord (one second by default). */

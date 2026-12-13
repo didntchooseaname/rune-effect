@@ -110,7 +110,7 @@ register(SetCursor, "windowCursor")
 type Done<B, C> = Partial<Handlers<void, B, C>>
 
 const done = <B, C>(handlers: Done<B, C> | undefined) =>
-  handle(handlers?.onSuccess && handlers.onFailure ? (handlers as Handlers<void, B, C>) : undefined)
+  handle(handlers)
 
 /**
  * Changes the window keyed `window` (`main`, or a `window` element's `id`): title, size, limits,

@@ -22,11 +22,13 @@ export interface Handlers<A, B, C> {
   readonly onFailure: (error: ServiceErrorType) => C
 }
 
-const ignored = { onSuccess: () => Component.noop, onFailure: () => Component.noop }
+const noop = () => Component.noop
 
-/** Maps an outcome with `handlers`, or drops it without. */
-export const handle = <A, B, C>(handlers: Handlers<A, B, C> | undefined): Handlers<A, B, C> =>
-  (handlers ?? ignored) as Handlers<A, B, C>
+/** Fills the side a partial `handlers` leaves out, so the side it names still runs. */
+export const handle = <A, B, C>(handlers: Partial<Handlers<A, B, C>> | undefined): Handlers<A, B, C> => ({
+  onSuccess: handlers?.onSuccess ?? (noop as unknown as (value: A) => B),
+  onFailure: handlers?.onFailure ?? (noop as unknown as (error: ServiceErrorType) => C)
+})
 
 /** A fold or hinge across the main window (foldable Android phones), in the window's points. */
 export const DisplayFeature = Schema.Struct({
@@ -246,7 +248,7 @@ export const keepAwake = <B = Component.Noop, C = Component.Noop>(
   options?: { readonly window?: string | undefined } & Partial<Handlers<void, B, C>>
 ) =>
   KeepAwake.make({ on, window: options?.window ?? "main" }).pipe(
-    Command.match(handle(options?.onSuccess && options.onFailure ? (options as Handlers<void, B, C>) : undefined))
+    Command.match(handle(options))
   )
 
 /** Opens `path` with its app, or with `reveal` shows it in the file manager. */
@@ -255,7 +257,7 @@ export const openPath = <B = Component.Noop, C = Component.Noop>(
   options?: { readonly reveal?: boolean | undefined } & Partial<Handlers<void, B, C>>
 ) =>
   OpenPath.make({ path, reveal: options?.reveal ?? false }).pipe(
-    Command.match(handle(options?.onSuccess && options.onFailure ? (options as Handlers<void, B, C>) : undefined))
+    Command.match(handle(options))
   )
 
 /**
@@ -314,7 +316,7 @@ export const keepSystemAwake = <B = Component.Noop, C = Component.Noop>(
   } & Partial<Handlers<void, B, C>>
 ) =>
   KeepSystemAwake.make({ id, on, scope: options?.scope ?? "system", reason: options?.reason ?? "Working" }).pipe(
-    Command.match(handle(options?.onSuccess && options.onFailure ? (options as Handlers<void, B, C>) : undefined))
+    Command.match(handle(options))
   )
 
 /**
