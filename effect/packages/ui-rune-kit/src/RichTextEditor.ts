@@ -21,10 +21,36 @@ export type RichTextEditorEvents = typeof RichTextEditorEvents.Type
 
 const Selection = Schema.Struct({ marks: Schema.Array(Schema.String), block: Schema.String, link: Schema.NullOr(Schema.String) })
 
+const FormatAction = Schema.Literals([
+  "bold",
+  "italic",
+  "underline",
+  "strike",
+  "code",
+  "link",
+  "color",
+  "paragraph",
+  "bullet",
+  "numbered",
+  "quote",
+  "codeBlock",
+  "rule",
+  "indent",
+  "outdent",
+  "undo",
+  "redo",
+  "heading1",
+  "heading2",
+  "heading3",
+  "heading4",
+  "heading5",
+  "heading6"
+])
+
 const RichTextEditorMessage = UiSchema.TaggedEnum({
   Typed: { value: Schema.String, text: Schema.String },
   Moved: { marks: Schema.Array(Schema.String), block: Schema.String, link: Schema.NullOr(Schema.String) },
-  PressedAction: { action: Schema.String, value: Schema.UndefinedOr(Schema.String) },
+  PressedAction: { action: FormatAction, value: Schema.UndefinedOr(Schema.String) },
   Formatted: { found: Schema.Boolean }
 })
 
@@ -59,7 +85,7 @@ export const RichTextEditor = Rune.component({
       $.props.readOnly === true
         ? $.model
         : $.run(
-          RuneContent.format(editorRef, m.action as RuneContent.FormatAction, (s) =>
+          RuneContent.format(editorRef, m.action, (s) =>
             Option.match(s, {
               onNone: () => RichTextEditorMessage.Formatted({ found: false }),
               onSome: (s) => RichTextEditorMessage.Moved({ marks: s.marks, block: s.block, link: s.link ?? null })
