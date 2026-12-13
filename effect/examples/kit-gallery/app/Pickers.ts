@@ -50,7 +50,7 @@ const PickersMessage = UiSchema.TaggedEnum({
 
 const field = { h: 30, px: 8, radius: 6, border: "separator", fill: "bg", w: 220 } as const
 const popup = { pad: 4, gap: 2, radius: 8, fill: "card", border: "card-border", minW: 220, maxH: 220 } as const
-const option = (h: Rune.H<any>, on: boolean) => h.row.style({ px: 8, py: 5, radius: 5, hover: "hover", gap: 6, align: "center", ...(on ? { fill: "press" } : {}) })
+const option = <Msg>(h: Rune.H<Msg>, on: boolean) => h.row.style({ px: 8, py: 5, radius: 5, hover: "hover", gap: 6, align: "center", ...(on ? { fill: "press" } : {}) })
 
 export const Pickers = Rune.component({
   name: "Pickers",

@@ -18,11 +18,11 @@ const questions = [
 ]
 const toppings = ["cheese", "olives", "basil"]
 
-const box = (h: Rune.H<any>, on: boolean, mixed = false) =>
+const box = <Msg>(h: Rune.H<Msg>, on: boolean, mixed = false) =>
   h.view.style({ w: 16, h: 16, radius: 4, border: on || mixed ? "accent" : "separator", borderWidth: 1.5, center: true, fill: on ? "accent" : "transparent" })
     .children(mixed ? h.view.style({ w: 8, h: 2, fill: "accent" }) : on ? h.view.style({ w: 6, h: 6, radius: 1, fill: "white" }) : null)
 
-const segment = (h: Rune.H<any>, id: string, on: boolean) =>
+const segment = <Msg>(h: Rune.H<Msg>, id: string, on: boolean) =>
   h.row.style({ id, px: 10, py: 5, radius: 6, hover: "hover", ...(on ? { fill: "press" } : {}) })
 
 export const Groups = Rune.component({

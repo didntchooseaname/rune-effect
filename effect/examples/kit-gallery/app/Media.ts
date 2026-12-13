@@ -20,7 +20,7 @@ const MediaMessage = UiSchema.TaggedEnum({
   RejectedFileDrop: { files: Schema.Array(Schema.String), reason: Schema.String }
 })
 
-const person = (h: Rune.H<any>, id: string, src: string | Uint8Array | undefined, initials: string) =>
+const person = <Msg>(h: Rune.H<Msg>, id: string, src: string | Uint8Array | undefined, initials: string) =>
   Avatar(h, {
     key: id,
     props: src === undefined ? {} : { src },

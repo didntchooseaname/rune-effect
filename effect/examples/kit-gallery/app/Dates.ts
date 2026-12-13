@@ -45,11 +45,11 @@ const rangeLook = (state: RangeCalendarDayState) => ({
   ...(state.rangeStart || state.rangeEnd ? { fill: "accent" } : {})
 }) as const
 
-const dayText = (h: Rune.H<any>, on: boolean, outside: boolean) =>
+const dayText = <Msg>(h: Rune.H<Msg>, on: boolean, outside: boolean) =>
   h.text.style({ size: 12, ...(on ? { color: "white" } : outside ? { color: "text-secondary" } : {}) })
 
 const field = { h: 30, px: 8, radius: 6, border: "separator", fill: "bg", w: 150 } as const
-const state = (h: Rune.H<any>, id: string, text: string) => h.text.style({ id, size: 11, color: "text-secondary" }).children(text)
+const state = <Msg>(h: Rune.H<Msg>, id: string, text: string) => h.text.style({ id, size: 11, color: "text-secondary" }).children(text)
 
 export const Dates = Rune.component({
   name: "Dates",
