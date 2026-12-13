@@ -57,9 +57,20 @@ export class RuneWorker {
     this.#listeners.add(listener)
     const pending = this.#pending.splice(0)
     for (const event of pending) this.#emit(event.type, event.value)
-    if (this.#exitCode !== undefined) listener.exit?.(this.#exitCode)
+    if (this.#exitCode !== undefined) this.#notifyExit(this.#exitCode)
     return () => {
       this.#listeners.delete(listener)
+    }
+  }
+
+  #notifyExit(code: number): void {
+    this.#exitCode = code
+    for (const listener of this.#listeners) {
+      try {
+        listener.exit?.(code)
+      } catch (error) {
+        console.error(error)
+      }
     }
   }
 
@@ -94,8 +105,7 @@ export class RuneWorker {
         this.#emit("error", new Error(event.message))
         return
       case "exit":
-        this.#exitCode = event.code
-        for (const listener of this.#listeners) listener.exit?.(event.code)
+        this.#notifyExit(event.code)
     }
   }
 
