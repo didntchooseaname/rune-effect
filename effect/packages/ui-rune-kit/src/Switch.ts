@@ -16,7 +16,11 @@ export interface SwitchProps {
   readonly uncheckedValue?: string | undefined
 }
 
-type Builder = { style(options: Rune.Style): any; on(event: "press", handler: any): any }
+type Builder = {
+  style(options: Rune.Style): any
+  on(event: "press", handler: any): any
+  readonly handlers: Readonly<Record<string, unknown>>
+}
 
 export interface SwitchParts {
   readonly checked: boolean
@@ -40,7 +44,7 @@ export const Switch = <Msg, A>(
   _h: Rune.H<Msg>,
   options: {
     readonly props: SwitchProps
-    readonly onToggle?: ((change: { readonly checked: boolean }) => Msg) | undefined
+    readonly onToggle?: ((change: { readonly checked: boolean }) => Msg | undefined) | undefined
     readonly view: (parts: SwitchParts) => A
   }
 ): A => {
@@ -68,6 +72,9 @@ export const Switch = <Msg, A>(
         ...field,
         ...constraintStyle(validity, required, !disabled)
       })
+      if (interactive && b.handlers.press !== undefined) {
+        throw new Error("Switch: the element already handles press, which onToggle would replace; use onToggle or the handler, not both")
+      }
       return interactive ? el.on("press", () => onToggle({ checked: !props.checked })) : el
     },
     thumb: (b) => b.style({ layout: true })

@@ -40,5 +40,8 @@ export const Input = <Msg>(
     ...constraintStyle(Validity.text(props.value, props), props.required === true, !disabled)
   }).value(props.value)
   const onUpdate = options.onUpdate
+  if (!disabled && onUpdate !== undefined && typed.handlers.input !== undefined) {
+    throw new Error("Input: the element already handles input, which onUpdate would replace; use onUpdate or the handler, not both")
+  }
   return !disabled && onUpdate !== undefined ? el.on("input", (p) => onUpdate({ value: p.value })) : el
 }
