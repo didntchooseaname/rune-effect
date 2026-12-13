@@ -565,6 +565,12 @@ impl EffectUi {
             if self.js.answering(id) {
                 continue;
             }
+            let live = self.bridge.tree.borrow().get(id).is_some_and(|n| {
+                inputs::is_field(n) || n.tag().is_some_and(content::is_editor)
+            });
+            if !live && !self.edits.contains_key(&id) {
+                continue;
+            }
             let tag = self.tag_of(id);
             let want = self.bridge.tree.borrow().get(id).and_then(|n| n.prop(Prop::Value).cloned());
             let text = match want {
