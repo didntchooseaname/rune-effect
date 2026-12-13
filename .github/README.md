@@ -104,7 +104,7 @@ Colours are palette names that follow light and dark mode (`bg`, `card`, `card-b
 
 Events: `press`, `doublepress`, `middlepress`, `hover`, `pointermove`, `focus`, `blur`, `focuswithin`, `keydown`, `keyup`, `wheel`, `longpress`, `pressing`, `touch`, `magnify`, `rotate`, `animcomplete`, `intersection`, `contextmenu`, `layout`, `drag`, `drop`, `drophover`, `dragout` and `action` on every element; `input`, `inputpress`, `submit`, `select` and `paste` on fields; `rows` on virtual lists (with the first row's offset); `scrollsnap` on snapping scrolls; `step` and `setvalue` on value controls; `scroll` on `scroll`; `load` on `image`; `dismiss` and `place` on overlays; `link`, `select`, `toggle`, `sort`, `timeupdate`, `ended` and `error` on content; `window` on `window`.
 
-Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `scrollToItem`, `act` (scroll to center or bottom, page, stop scrolling, release a stuck bottom, select text, focus with a ring, forward the wheel, scroll to an anchor, ...), `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`, `reportValidity` and `focusInvalid` (form constraints). Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`.
+Host Commands (`RuneCommand`): `focus`, `blur`, `scrollIntoView`, `scrollTo`, `scrollToItem`, `act` (scroll to center or bottom, page, stop scrolling, release a stuck bottom, select text, focus with a ring, forward the wheel, scroll to an anchor, ...), `measure`, `writeClipboard`, `readClipboard` (a `ClipboardError` in its error channel when the clipboard can't be read), `openUrl`, `announce`, `setTitle`, `quit`, `formData`, `reportValidity` and `focusInvalid` (form constraints). Window Subscriptions (`RuneSubscription`): `shortcuts` (with `whileTyping` and `repeat` rows), `onKeyDown`, `onResize`, `onAppearance`, `onReducedMotion`, `onKeyboard`.
 
 Desktop services, each a Command or Subscription with typed errors (`Unsupported` where a platform has no equivalent):
 
@@ -128,7 +128,7 @@ Anchored elements take `anchor` (an element id or a window rect), `side`, `ancho
 
 ## Components
 
-`@effect/ui-rune-kit` follows the API of `effect/ui/kit`: the same component names, props, events and parts, applied to Rune builders. Behavior comes from Rune itself (focus groups with type-to-select, modal focus traps, anchored popups that flip to fit, slider keyboard and assistive actions).
+`@effect/ui-rune-kit` follows the API of `effect/ui/kit` for the components it shares: the same names and message and event shapes, with Rune-specific props such as `id` and form constraints, and parts where the host differs. Behavior comes from Rune itself (focus groups with type-to-select, modal focus traps, anchored popups that flip to fit, slider keyboard and assistive actions).
 
 ```ts
 Switch(h, {
@@ -149,7 +149,7 @@ Switch(h, {
 | Disclosure and navigation | `Accordion`, `Collapsible`, `Tabs`, `NavigationMenu`, `NavigationLinks` |
 | Menus | `Menu`, `ContextMenu`, `Menubar` |
 | Overlays | `Dialog`, `AlertDialog`, `Drawer`, `Popover`, `PreviewCard`, `Tooltip`, `Toast` and `Toaster` |
-| Data and media | `ScrollArea`, `VirtualList`, `VirtualGrid`, `SortableList`, `Avatar`, `FileDrop`, `Progress`, `Meter`, `Separator` |
+| Data and media | `ScrollArea`, `VirtualList`, `VirtualGrid`, `SortableList`, `DataTable`, `TreeView`, `MediaPlayer`, `RichTextEditor`, `Avatar`, `FileDrop`, `Progress`, `Meter`, `Separator` |
 | Environment | `DirectionProvider`, `VirtualKeyboard` |
 
 The kit draws on these parts of the vocabulary: `image` (a URL, path or bytes, with `fit`, reporting `load`), the `contextmenu`, `scroll`, `layout`, `drop` and `drophover` events, `at` to place an element at a point, `activeDescendant` for inputs that keep focus over a list, light dismissal of non-modal popups, and the `scrollTo` command. Where Rune has no equivalent of a browser feature, a component does the closest thing: `Form` submits the inputs it names and, with `validate`, checks their constraints (required, length, pattern, range and step, dates) before it submits, `FileDrop` gives paths instead of `File` objects, and parts return values instead of CSS variables. Dates, times and numbers are formatted by the engine's `Intl`, compiled from ICU4X and checked against Node's.
