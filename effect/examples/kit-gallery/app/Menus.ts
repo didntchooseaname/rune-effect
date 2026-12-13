@@ -32,10 +32,10 @@ const opened = (menu: string) => ({
   RequestedClose: () => MenusMessage.RequestedCloseMenu({ menu })
 })
 
-const popup = (h: Rune.H<any>, id: string) =>
+const popup = <Msg>(h: Rune.H<Msg>, id: string) =>
   h.col.style({ id, pad: 4, gap: 1, radius: 8, fill: "card", border: "card-border", minW: 160 })
 
-const entry = (h: Rune.H<any>, id: string) => h.row.style({ id, px: 10, py: 5, radius: 5, gap: 8, align: "center", hover: "hover" })
+const entry = <Msg>(h: Rune.H<Msg>, id: string) => h.row.style({ id, px: 10, py: 5, radius: 5, gap: 8, align: "center", hover: "hover" })
 
 const actions: ReadonlyArray<MenuItem> = [
   { value: "duplicate", label: "Duplicate" },
@@ -79,7 +79,7 @@ export const Menus = Rune.component({
                 ),
                 nav.open && nav.positioner(h.view).children(
                   nav.popup(popup(h, "nav-popup")).children(
-                    ...(panels[nav.value!] ?? []).map((page) =>
+                    ...(nav.value === null ? [] : panels[nav.value] ?? []).map((page) =>
                       nav.link({ element: entry(h, `nav-${page.toLowerCase()}`) }).children(h.text(page))
                     )
                   )

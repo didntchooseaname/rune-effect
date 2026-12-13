@@ -134,7 +134,7 @@ export const Gallery = Rune.component({
                     Slider(h, {
                       key: "volume",
                       props: { value: model.volume, step: 5, id: "volume" },
-                      onEmit: { Moved: ({ value }) => GalleryMessage.MovedVolumeSlider({ value: value as number }), Committed: () => undefined },
+                      onEmit: { Moved: ({ value }) => GalleryMessage.MovedVolumeSlider({ value: typeof value === "number" ? value : value[0]! }), Committed: () => undefined },
                       view: (slider) =>
                         slider.root(h.col.style({ gap: 6 })).children(
                           slider.value(h.text.style({ id: "volume-text" })).children(`Volume ${slider.values[0]}`),

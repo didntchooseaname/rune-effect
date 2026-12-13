@@ -29,7 +29,8 @@ export const Lists = Rune.component({
         chores: (chores) => {
           const next = [...chores]
           const [moved] = next.splice(m.from, 1)
-          next.splice(m.to, 0, moved!)
+          if (moved === undefined) return chores
+          next.splice(m.to, 0, moved)
           return next
         }
       })

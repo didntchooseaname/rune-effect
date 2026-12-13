@@ -57,7 +57,7 @@ const ContentMessage = UiSchema.TaggedEnum({
   PickedColor: { value: Schema.String },
   MovedSplit: { value: Schema.Number },
   TypedQuery: { value: Schema.String },
-  Found: { count: Schema.Number },
+  Found: { query: Schema.String, count: Schema.Number },
   PressedSuggest: {},
   Suggested: { words: Schema.Array(Schema.String) },
   OpenedRow: { key: Schema.String }
@@ -101,8 +101,8 @@ export const Content = Rune.component({ name: "Content", model: ContentModel, me
     PickedColor: ($, { value }) => $.evolve({ color: () => value }),
     MovedSplit: ($, { value }) => $.evolve({ ratio: () => value }),
     TypedQuery: ($, { value }) =>
-      $.evolve({ query: () => value }).run(RuneContent.findText(article, value, (ranges) => ContentMessage.Found({ count: ranges.length }))),
-    Found: ($, { count }) => $.evolve({ found: () => count }),
+      $.evolve({ query: () => value }).run(RuneContent.findText(article, value, (ranges) => ContentMessage.Found({ query: value, count: ranges.length }))),
+    Found: ($, m) => m.query === $.model.query ? $.evolve({ found: () => m.count }) : $.model,
     PressedSuggest: ($) => $.run(RuneContent.spellSuggestions("recieve", (words) => ContentMessage.Suggested({ words: [...words] }))),
     Suggested: ($, { words }) => $.evolve({ suggestions: () => words.length === 0 ? "No suggestions" : words.join(", ") }),
     OpenedRow: ($, { key }) => $.evolve({ opened: () => key })
