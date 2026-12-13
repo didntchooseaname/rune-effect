@@ -57,7 +57,7 @@ pub(crate) struct Server {
 impl Server {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            events: Mailbox::new(usize::MAX),
+            events: Mailbox::new(256),
             next_request: AtomicU64::new(0),
             state: Mutex::new(State {
                 phase: Phase::Open,
@@ -196,7 +196,7 @@ impl Server {
     }
 
     /// Graceful close: stops accepting, closes idle connections and lets busy ones finish.
-    fn close(&self, done: Option<Completer>) {
+    fn close(self: &Arc<Self>, done: Option<Completer>) {
         let mut state = self.state.lock().unwrap();
         match &mut state.phase {
             Phase::Closed => {
@@ -216,12 +216,13 @@ impl Server {
             slot.conn.shutdown(Shutdown::Both);
         }
         drop(state);
-        self.wake_accept();
+        let server = Arc::clone(self);
+        let _ = spawn_thread("http-wake", move || server.wake_accept());
         self.settle();
     }
 
     /// Closes every connection now, abandoning requests in flight.
-    fn destroy(&self) {
+    fn destroy(self: &Arc<Self>) {
         self.close(None);
         let mut state = self.state.lock().unwrap();
         for slot in state.conns.values() {
