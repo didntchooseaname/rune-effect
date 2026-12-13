@@ -1,10 +1,10 @@
+import { assert, describe, it } from "@effect/vitest"
 import * as Effect from "effect/Effect"
 import * as HttpServer from "effect/http/HttpServer"
 import { HttpServerRequest } from "effect/http/HttpServerRequest"
 import * as HttpServerResponse from "effect/http/HttpServerResponse"
 import * as Layer from "effect/Layer"
 import * as Stream from "effect/Stream"
-import { describe, expect, it } from "vitest"
 import type { Pairs, ServerRequestEvent } from "../src/internal/native.ts"
 import * as RuneHttpServer from "../src/RuneHttpServer.ts"
 
@@ -115,40 +115,51 @@ const app = Effect.gen(function*() {
 }).pipe(Effect.orDie)
 
 describe("RuneHttpServer", () => {
-  it("turns responses into host answers", async () => {
-    const program = Effect.scoped(Effect.gen(function*() {
-      const server = yield* HttpServer.HttpServer
-      yield* HttpServer.serveEffect(app)
-      const ids = [send("GET", "/text"), send("POST", "/body", "ping"), send("GET", "/stream"), send("GET", "/none"), send("GET", "/die"), send("HEAD", "/text")]
-      return [HttpServer.formatAddress(server.address), yield* answered(ids)] as const
-    })).pipe(Effect.provide(RuneHttpServer.layerServer()))
-    const [address, [text, body, stream, none, died, head]] = await Effect.runPromise(program)
-    expect(address).toBe("http://127.0.0.1:8080")
-    expect(text).toMatchObject({ status: 200, body: "hi", headers: { "x-test": "1", "content-type": "text/plain", "content-length": "2" } })
-    expect(text.cookies).toEqual(["a=1"])
-    expect(body.body).toBe("POST ping from Some")
-    expect(stream).toMatchObject({ status: 200, body: "ab", ended: true })
-    expect(none.status).toBe(204)
-    expect(none.headers["content-length"]).toBeUndefined()
-    expect(died.status).toBe(500)
-    expect(head).toMatchObject({ status: 200, headers: { "content-length": "2" } })
-  })
+  it.live("turns responses into host answers", () =>
+    Effect.gen(function*() {
+      const [address, [text, body, stream, none, died, head]] = yield* Effect.scoped(Effect.gen(function*() {
+        const server = yield* HttpServer.HttpServer
+        yield* HttpServer.serveEffect(app)
+        const ids = [send("GET", "/text"), send("POST", "/body", "ping"), send("GET", "/stream"), send("GET", "/none"), send("GET", "/die"), send("HEAD", "/text")]
+        return [HttpServer.formatAddress(server.address), yield* answered(ids)] as const
+      })).pipe(Effect.provide(RuneHttpServer.layerServer()))
+      assert.strictEqual(address, "http://127.0.0.1:8080")
+      assert.strictEqual(text.status, 200)
+      assert.strictEqual(text.body, "hi")
+      assert.strictEqual(text.headers["x-test"], "1")
+      assert.strictEqual(text.headers["content-type"], "text/plain")
+      assert.strictEqual(text.headers["content-length"], "2")
+      assert.deepStrictEqual(text.cookies, ["a=1"])
+      assert.strictEqual(body.body, "POST ping from Some")
+      assert.strictEqual(stream.status, 200)
+      assert.strictEqual(stream.body, "ab")
+      assert.isTrue(stream.ended)
+      assert.strictEqual(none.status, 204)
+      assert.isUndefined(none.headers["content-length"])
+      assert.strictEqual(died.status, 500)
+      assert.strictEqual(head.status, 200)
+      assert.strictEqual(head.headers["content-length"], "2")
+    }))
 
-  it("answers a handler interrupted with its scope", async () => {
-    let hung = 0
-    await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
-      yield* HttpServer.serveEffect(app)
-      hung = send("GET", "/hang")
-      yield* Effect.sleep("10 millis")
-    })).pipe(Effect.provide(RuneHttpServer.layerServer())))
-    expect(answers.get(hung)).toMatchObject({ status: 503, ended: true })
-  })
+  it.live("answers a handler interrupted with its scope", () =>
+    Effect.gen(function*() {
+      let hung = 0
+      yield* Effect.scoped(Effect.gen(function*() {
+        yield* HttpServer.serveEffect(app)
+        hung = send("GET", "/hang")
+        yield* Effect.sleep("10 millis")
+      })).pipe(Effect.provide(RuneHttpServer.layerServer()))
+      assert.strictEqual(answers.get(hung)?.status, 503)
+      assert.isTrue(answers.get(hung)?.ended)
+    }))
 
-  it("answers 503 while nothing serves", async () => {
-    const unserved = await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
-      yield* Layer.build(RuneHttpServer.layerServer())
-      return yield* answered([send("GET", "/text")])
-    })))
-    expect(unserved[0]).toMatchObject({ status: 503, body: "service unavailable" })
-  })
+  it.live("answers 503 while nothing serves", () =>
+    Effect.gen(function*() {
+      const unserved = yield* Effect.scoped(Effect.gen(function*() {
+        yield* Layer.build(RuneHttpServer.layerServer())
+        return yield* answered([send("GET", "/text")])
+      }))
+      assert.strictEqual(unserved[0]?.status, 503)
+      assert.strictEqual(unserved[0]?.body, "service unavailable")
+    }))
 })
