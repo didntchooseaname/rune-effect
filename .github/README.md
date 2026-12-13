@@ -128,7 +128,7 @@ Anchored elements take `anchor` (an element id or a window rect), `side`, `ancho
 
 ## Components
 
-`@effect/ui-rune-kit` follows the API of `effect/ui/kit` for the components it shares: the same names and message and event shapes, with Rune-specific props such as `id` and form constraints, and parts where the host differs. Behavior comes from Rune itself (focus groups with type-to-select, modal focus traps, anchored popups that flip to fit, slider keyboard and assistive actions).
+`@effect/ui-rune-kit` follows the API of `effect/ui/kit` for the components it shares: the same component names with the message and event shapes the host can support, Rune-specific props such as `id` and form constraints, and parts where the host differs. Behavior comes from Rune itself (focus groups with type-to-select, modal focus traps, anchored popups that flip to fit, slider keyboard and assistive actions).
 
 ```ts
 Switch(h, {
