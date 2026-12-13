@@ -7,17 +7,17 @@ export const DesktopMessage = UiSchema.TaggedEnum({
   ClosedInspector: {},
   PressedMenu: {},
   PressedNotify: {},
-  Picked: { item: Schema.String },
-  Heard: { what: Schema.String },
-  SucceededNotify: {},
-  FailedService: { reason: Schema.String }
+  PickedMenuItem: { item: Schema.String },
+  HeardNotificationResponse: { what: Schema.String },
+  SucceededNotifyDesktop: {},
+  FailedNotifyDesktop: { reason: Schema.String }
 })
 export type DesktopMessage = typeof DesktopMessage.Type
 
 const menu: ReadonlyArray<RuneMenu.MenuItem<DesktopMessage>> = [
   { id: "inspector", label: "Toggle inspector", message: DesktopMessage.ToggledInspector(), shortcut: "mod+i" },
   { separator: true },
-  { id: "hello", label: "Say hello", message: DesktopMessage.Picked({ item: "hello" }) }
+  { id: "hello", label: "Say hello", message: DesktopMessage.PickedMenuItem({ item: "hello" }) }
 ]
 
 const button = (h: Rune.H<DesktopMessage>, id: string, label: string, message: DesktopMessage) =>
@@ -46,21 +46,21 @@ export const Desktop = Rune.component({
             actions: [{ id: "inspector", label: "Open inspector" }]
           },
           {
-            onSuccess: () => DesktopMessage.SucceededNotify(),
-            onFailure: (error) => DesktopMessage.FailedService({ reason: error._tag })
+            onSuccess: () => DesktopMessage.SucceededNotifyDesktop(),
+            onFailure: (error) => DesktopMessage.FailedNotifyDesktop({ reason: error._tag })
           }
         )
       ),
-    Picked: ($, { item }) => $.evolve({ status: `Picked ${item}` }),
-    Heard: ($, { what }) => $.evolve({ status: what }),
-    SucceededNotify: ($) => $.evolve({ notified: (n) => n + 1, status: "Notified" }),
-    FailedService: ($, { reason }) => $.evolve({ status: `Failed: ${reason}` })
+    PickedMenuItem: ($, { item }) => $.evolve({ status: `Picked ${item}` }),
+    HeardNotificationResponse: ($, { what }) => $.evolve({ status: what }),
+    SucceededNotifyDesktop: ($) => $.evolve({ notified: (n) => n + 1, status: "Notified" }),
+    FailedNotifyDesktop: ($, { reason }) => $.evolve({ status: `Failed: ${reason}` })
   },
   subscriptions: () => [
     RuneTray.item({ id: "desktop", title: "Desktop", tooltip: "Effect UI desktop", menu, onActivate: DesktopMessage.ToggledInspector() }),
     RuneMenu.menuBar([{ title: "Window", items: menu }]),
     RuneNotification.onResponse((r) =>
-      r.action === "inspector" ? DesktopMessage.ToggledInspector() : DesktopMessage.Heard({ what: `Clicked ${r.id}` })
+      r.action === "inspector" ? DesktopMessage.ToggledInspector() : DesktopMessage.HeardNotificationResponse({ what: `Clicked ${r.id}` })
     )
   ],
   view: (h, model) =>
