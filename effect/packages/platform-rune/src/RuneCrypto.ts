@@ -7,7 +7,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom"
 import * as Effect from "effect/Effect"
 import * as Hex from "effect/encoding/Hex"
 import * as Layer from "effect/Layer"
-import { natives } from "./internal/native.ts"
+import { messageOf, natives } from "./internal/native.ts"
 
 // The engine has no `crypto.subtle`: digests, MACs, key derivation and AEAD run natively,
 // and the rest (Cipher, Signature, KeyAgreement, KeyWrap) are not provided.
@@ -66,9 +66,15 @@ export const layerKdf: Layer.Layer<Kdf.Kdf> = Layer.succeed(Kdf.Kdf, Kdf.Kdf.of(
             crypto.hkdf(algorithm.hash.name, secret, options.salt, options.info ?? new Uint8Array(0), options.length)
           )
         case "Pbkdf2":
-          return Effect.promise(() =>
-            crypto.pbkdf2(algorithm.hash.name, secret, options.salt, algorithm.iterations, options.length)
-          )
+          return Effect.tryPromise({
+            try: () => crypto.pbkdf2(algorithm.hash.name, secret, options.salt, algorithm.iterations, options.length),
+            catch: (cause) =>
+              new CryptoError.CryptoError({
+                module: "Kdf",
+                method: "derive",
+                reason: new CryptoError.InvalidArgument({ description: messageOf(cause), cause })
+              })
+          })
       }
     })
 }))
