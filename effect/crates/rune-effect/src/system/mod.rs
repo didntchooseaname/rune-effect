@@ -435,7 +435,13 @@ impl EffectUi {
         }
         for note in self.system.inbox.take() {
             match note {
-                Note::Event(event, payload) => self.system.events.push((event, payload)),
+                Note::Event(event, payload) => {
+                    if let Some(slot) = self.system.events.iter_mut().find(|(name, _)| *name == event) {
+                        slot.1 = payload;
+                    } else {
+                        self.system.events.push((event, payload));
+                    }
+                }
                 Note::Reply(token, outcome) => {
                     if let Some(done) = self.system.pending.remove(&token) {
                         settle(done, outcome);
