@@ -3592,6 +3592,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "parking_lot",
  "pollster",
+ "procwatch",
  "raw-window-metal",
  "rune-core",
  "rune-staging",
@@ -3735,8 +3736,12 @@ dependencies = [
 name = "rune-mermaid"
 version = "0.0.1"
 dependencies = [
+ "js-sys",
  "procwatch",
  "rune",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -3754,6 +3759,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "js-sys",
  "objc2 0.6.5",
+ "rune-core",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows",
@@ -3824,8 +3830,10 @@ version = "0.0.1"
 dependencies = [
  "block2 0.6.2",
  "js-sys",
+ "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "procwatch",
  "rune-core",
  "rustc-hash 2.1.3",
  "spellbook",
