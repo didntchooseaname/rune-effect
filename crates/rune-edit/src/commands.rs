@@ -165,8 +165,12 @@ impl TextEdit {
             EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), parley::Affinity::Downstream), extend, false, layout),
             EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), parley::Affinity::Downstream), extend, true, layout),
             EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), parley::Affinity::Downstream), extend, false, layout),
-            EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => self.set(self.line_edge(layout, false), extend),
-            EditCmd::MoveToEndOfLine { extend } | EditCmd::MoveToRightEndOfLine { extend } => self.set(self.line_edge(layout, true), extend),
+            EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => {
+                self.set_with_affinity(self.line_edge_with_affinity(layout, false), extend);
+            }
+            EditCmd::MoveToEndOfLine { extend } | EditCmd::MoveToRightEndOfLine { extend } => {
+                self.set_with_affinity(self.line_edge_with_affinity(layout, true), extend);
+            }
             EditCmd::MoveToBeginningOfParagraph { extend } => self.set(self.paragraph_start(self.focus), extend),
             EditCmd::MoveToEndOfParagraph { extend } => self.set(self.paragraph_end(self.focus), extend),
             EditCmd::MoveParagraphBackward { extend } => {
@@ -297,9 +301,8 @@ impl TextEdit {
         {
             return pill.start..pill.end;
         }
-        use unicode_segmentation::UnicodeSegmentation;
         let mut prev: Option<Range<usize>> = None;
-        for (i, w) in self.text.split_word_bound_indices() {
+        for (i, w) in rune_text::segmenter::split_word_bound_indices(&self.text) {
             let r = i..i + w.len();
             if r.start <= at && at < r.end {
                 if w.trim().is_empty()

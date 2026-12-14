@@ -2,18 +2,6 @@
 //! video/native surfaces, borders, effect slots, focus rings/outlines and leaf content.
 use super::*;
 
-/// Physical drawn pixel bounds for a video/native surface, or `None` when empty or non-finite.
-#[cfg(feature = "media")]
-#[inline]
-pub(super) fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
-    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| {
-        (
-            w.ceil().clamp(1.0, 16384.0) as u32,
-            h.ceil().clamp(1.0, 16384.0) as u32,
-        )
-    })
-}
-
 /// Everything `RuntimeCore::paint_node_box` reads about one node's paint: its pose, clip,
 /// opacity, interaction tracks and the frame's shared ranges and counters.
 pub(super) struct NodePaint<'a> {
@@ -187,6 +175,24 @@ impl RuntimeCore {
         // Shadows keep circular corners; the element's own shapes take the sign, and
         // negative radii draw continuous corners (shader.wgsl `sd_rounded`).
         let radii = if n.vis_flags.continuous_corners() { radii.map(|v| -v) } else { radii };
+        let content_clip = if n.collapsing() && !n.clips_both_axes() {
+            intersect(clip, r)
+        } else {
+            clip
+        };
+        let has_native_view = n.cold.get().is_some_and(|c| c.native_view.is_some());
+        let under_punched = if has_native_view {
+            let in_isolated_layer = in_open_layer || isolate || in_cache || turn_index != 0;
+            let turned_clip = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)).map(|t| (t.bbox(r), t.outer_clip));
+            self.record_native_view_draw(i, r, radii, effective_opacity, pinh_clip, content_clip, fade, fade_origin, vp, turned_clip, in_isolated_layer)
+        } else {
+            false
+        };
+        let n = &self.tree.nodes[i];
+        let stuck_shadows: (f32, &[crate::el::Shadow]) = match &n.sticky {
+            Some(s) if stuck_k > 0.0 => (stuck_k, &s.shadows),
+            _ => (0.0, &[]),
+        };
         let mut overlay = [0.0f32; 4];
         if let Some(c) = n.focus.highlight && self.highlight_visible(i) {
             overlay = over(premul(c, 1.0, srgb), overlay);
@@ -202,7 +208,7 @@ impl RuntimeCore {
         }
         let layered = n.vis.gradient.is_some() || n.vis.radial.is_some() || n.vis.has_surface();
         let base_color = |c: Color| blend::flat_base(c, srgb, !layered && n.vis.border_width() == 0.0 && c.a * o < 1.0);
-        let base = if native_material.is_some() { [0.0; 4] } else { base_color(resolved_fill) };
+        let base = if native_material.is_some() || under_punched { [0.0; 4] } else { base_color(resolved_fill) };
         let fill = if layered { base } else { over(overlay, base) }.map(|c| c * o);
         let bw = pixel_snap::line_width(n.vis.border_width() * target_s) * stroke_user_sc;
         let focus_border = n.focus.border.filter(|_| self.focus_ring_visible(i));
@@ -400,27 +406,34 @@ impl RuntimeCore {
             }
             #[cfg(feature = "media")]
             if let Some((surface, fit)) = &n.vis.surface {
-                let drawn_px = drawn_pixel_size(w, h);
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
-                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
-                    // A clip whose next picture isn't due for a while wakes the window
-                    // then, instead of drawing every refresh in between.
-                    let wait = pulled.due.map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
-                    match wait {
-                        Some(wait) if pulled.active && wait > crate::video::WAKE_MIN => {
-                            let wake = self.clock + wait;
-                            self.paint.keep.cycles.other_deadline();
-                            self.motion.arm_loop_wake(wake, now + wait * self.time_scale as f64);
-                        }
-                        _ => self.paint.videos_active |= pulled.active,
-                    }
-                    *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
-                }
                 let invert_surface = self.host.system_invert_colors && n.ignores_invert_colors();
-                self.surfaces.push(crate::native_surface::SurfaceDraw {
-                    surface: surface.clone(), fit: *fit, place: n.vis.surface_place, filter: n.vis.image_filter, before_instance: self.instances.len() as u32,
-                    rect: [r[0], r[1], w, h], radii, clip, fade: crate::render::pack_fade(fade, fade_origin, clip), opacity: o,
-                }.with_invert_colors(invert_surface));
+                crate::runtime::hooks::paint_surface_leaf(
+                    crate::runtime::paint::content::video::SurfacePaintCtx {
+                        surfaces: &mut self.surfaces,
+                        paint: &mut self.paint,
+                        motion: &mut self.motion,
+                        waker: self.frame.live.waker(),
+                        clock: self.clock,
+                        time_scale: self.time_scale,
+                    },
+                    surface,
+                    crate::runtime::paint::content::video::SurfaceLeafArgs {
+                        fit: *fit,
+                        place: n.vis.surface_place,
+                        filter: n.vis.image_filter,
+                        before_instance: self.instances.len() as u32,
+                        invert_surface,
+                        rect: [r[0], r[1], w, h],
+                        radii,
+                        clip,
+                        fade,
+                        fade_origin,
+                        opacity: o,
+                        now,
+                    },
+                    video_clock,
+                    video_signature,
+                );
             }
             #[cfg(not(feature = "media"))]
             let _ = (now, fade_origin, video_clock, video_signature);
@@ -525,13 +538,7 @@ impl RuntimeCore {
                 });
             }
         }
-        let content_clip = if n.collapsing() && !n.clips_both_axes() {
-            intersect(clip, r)
-        } else {
-            clip
-        };
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
-        let has_native_view = n.cold.get().is_some_and(|c| c.native_view.is_some());
         let web_border_inset = if border_a > 0.0005 || dashed.is_some() { padding } else { [0.0; 4] };
         let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
@@ -663,7 +670,7 @@ impl RuntimeCore {
         let icon_start = self.paint.keep.cycles.icons.len();
         let leaf_cycle_eligible = !recorded_plain_rect && !rot_has_children && !isolate && !in_cache
             && !skip_paint && loop_vis && !turned && cover.is_none() && !layered && !apart
-            && focus_ring.is_none() && overlay == [0.0; 4];
+            && focus_ring.is_none() && overlay == [0.0; 4] && !has_native_view;
         let rotated = turn_index
             .checked_sub(1)
             .and_then(|k| self.paint.turn_scratch.get(k as usize))
@@ -741,10 +748,7 @@ impl RuntimeCore {
         if has_web_image {
             self.record_web_image(i, r, radii, web_border_inset, effective_opacity, pinh_clip, content_clip, turn_index);
         }
-        if has_native_view {
-            let turned_clip = turn_index.checked_sub(1).and_then(|k| self.paint.turn_scratch.get(k as usize)).map(|t| (t.bbox(r), t.outer_clip));
-            self.record_native_view_draw(i, r, radii, effective_opacity, pinh_clip, content_clip, vp, turned_clip);
-        }
+        #[cfg(any(feature = "devtools", debug_assertions, test))]
         if self.paint.paint_rank.is_some() && !in_cache && !skip_paint && unscaled && (scale_motion == ScaleMotion::Still || moving_to_one) && !turned && cover.is_none() && self.tree.nodes[i].vis.cold.get().is_none_or(|c| c.growth_card.is_none()) { self.record_pixel_probe(i, raw_edges.map(|v| v * s), r, content_start); }
         (faded_slot, text_start)
     }

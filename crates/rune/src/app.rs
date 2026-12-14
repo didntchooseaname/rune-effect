@@ -39,6 +39,7 @@ pub(crate) mod config;
 pub(crate) mod dev_state;
 mod frame_sink;
 mod handle;
+mod headless;
 mod hooks;
 mod keymap;
 mod observability;
@@ -70,13 +71,13 @@ pub use web_island::{IslandHandle, WebIsland};
 pub(crate) use web_island::IslandControl;
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) use web_island::RedrawKey;
-
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))] pub(crate) use web_island::{WebWindowEventTarget, classify_web_window_event};
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, OnFrameLanded, RuntimeConfig};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use dev_state::DevState;
 pub(crate) use hooks::TurnScope;
 pub(crate) use quit_request::{QuitCleanupHook, QuitRequestHook};
-pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
+pub(crate) use requests::{window_request_order, Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use saved_state::SavedStateHooks;
 pub(crate) use web::{DEFAULT_TEST_ID_ATTRIBUTE, OnGpuFallback};
 #[cfg(test)]
@@ -90,6 +91,9 @@ pub(crate) type OnWindow = Box<dyn FnMut(&crate::WindowHandle)>;
 /// `App::on_display_close`'s hook, run once on the UI thread before the event loop drops windows
 /// and closes the native display connection.
 pub(crate) type OnDisplayClose = Box<dyn FnOnce()>;
+/// Default key identifying an app's primary window when [`App::window_key`] is unset.
+pub(crate) const DEFAULT_WINDOW_KEY: &str = "main";
+
 /// `App::on_displays`'s hook, run on the UI thread whenever connected displays change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Display])>;
@@ -218,9 +222,12 @@ pub struct App<S: 'static> {
     pub(crate) wide_color_depth: crate::WideColorDepth,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) vsync: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
     pub(crate) gpu: Option<crate::render::Gpu>,
     pub(crate) compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     pub(crate) window_options: crate::WindowOptions,
+    pub(crate) window_key: Option<String>,
     pub(crate) canvas_id: Option<String>,
     pub(crate) full_viewport: bool,
     pub(crate) fit_content_height: bool,
@@ -363,9 +370,11 @@ impl<S: 'static> App<S> {
             wide_color_blend: crate::WideColorBlend::Linear,
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
+            present_mode: None,
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),
+            window_key: None,
             canvas_id: None,
             full_viewport: false,
             fit_content_height: false,
@@ -408,6 +417,11 @@ impl<S: 'static> App<S> {
     /// Equivalent to `App::new(spec).init(init)`.
     pub fn new_with(spec: AppSpec<S>, init: impl FnOnce() -> S + 'static) -> Self {
         Self::new(spec).init(init)
+    }
+
+    /// Resolved key for this app's primary window (`App::window_key`, defaulting to `"main"`).
+    pub(crate) fn primary_window_key(&self) -> &str {
+        self.window_key.as_deref().unwrap_or(DEFAULT_WINDOW_KEY)
     }
 
     /// Adds a transparent overlay with its own state, hidden until `OverlayHandle::show`.
@@ -627,6 +641,13 @@ impl<S: 'static> App<S> {
     }
 }
 
+mod memory;
+pub use memory::{
+    IslandMemory, IslandMemorySharing, RuntimeMemory, SharedIslandMemory, SurfaceConfigSummary,
+};
+
+#[cfg(test)]
+mod memory_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]

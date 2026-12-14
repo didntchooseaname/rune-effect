@@ -1,7 +1,7 @@
 use super::*;
 use crate::el::ElFlags;
 
-pub(super) mod virtuals;
+pub(in crate::runtime) mod virtuals;
 pub(in crate::runtime) use virtuals::collect_virtual_inputs;
 pub(in crate::runtime) use virtuals::resize_proportion::ResizeProportions;
 
@@ -100,6 +100,7 @@ impl RuntimeCore {
         let _blend = crate::theme::scope(self.paint.srgb_blend());
         let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
         let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
+        let _focus_keys = self.scope_focus_target_keys();
         let selection = self.selection_by_path();
         let (m, text) = self.measurement(app, committing);
         Measured { selection, ..m.finish_from(text, tx, passes) }
@@ -113,7 +114,7 @@ impl RuntimeCore {
             self.tree.nodes.len(),
             self.tree.nodes.as_ptr() as usize,
         );
-        self.tree.nodes_changed();
+        self.advance_measure_nodes_gen();
         if summary_ok {
             self.commit.apply_scratch.prev_summary.advance_gen(self.tree.nodes_gen(), committing);
         } else {
@@ -150,12 +151,17 @@ impl RuntimeCore {
                 None, None, empty_layout_rects(), false, true,
             ),
         };
+        let selection_active =
+            full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
+            selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
+            prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
+            eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
@@ -175,6 +181,8 @@ impl RuntimeCore {
             released_layouts: &mut self.commit.apply_scratch.released_layouts,
             panic: &mut self.commit.panic,
             frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
+            reflow_widths: full.then_some(&self.motion.reflow_widths),
+            motion: full.then_some(&self.motion),
         });
         if !full {
             (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);
@@ -230,6 +238,7 @@ impl Measurement<'_> {
             system_languages: self.system_languages.clone(),
             system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
+            double_click_interval: self.double_click_interval,
             pointer_locked: self.pointer_locked,
             pointer_mode: self.pointer_mode,
             reduced_motion: self.system_reduced_motion,
@@ -257,9 +266,8 @@ impl Measurement<'_> {
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
             shader_status_reads: Default::default(),
-            network_status: self.network_status.clone(),
-            network_status_read: std::cell::Cell::new(false),
-            clock_generation: self.clock_generation.clone(),
+            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false),
+            clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
             wall_wake: std::cell::Cell::new(None),
             display_features: self.display_features.clone(),
@@ -438,6 +446,7 @@ impl Measurement<'_> {
         let mut cx = fresh_cx(self);
         let mut memo = self.enter_memo(emptied, &cx);
         if self.app.has_panic_fallback() {
+            let _scope = panic_recovery::RecoveryScopeGuard::enter();
             let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.lend_built(&mut *text, tx, force_all, keep_windows, |this| {
                     let (root, cx) = this.app.panic_fallback(report, cx, this.viewport).expect("has_panic_fallback guarantees Some");
@@ -484,9 +493,8 @@ impl Measurement<'_> {
         bits
     }
 
-    pub(in crate::runtime) fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured {
-        self.finish_from(text, tx, 0)
-    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime) fn finish(self, text: &mut TextSystem, tx: &Tx) -> Measured { self.finish_from(text, tx, 0) }
 
     pub(in crate::runtime) fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
         let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height } = loop {
@@ -521,6 +529,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
@@ -530,7 +539,8 @@ impl Measurement<'_> {
             above_fit_styles,
             root_authored_height,
             retained_rebuilt: 0,
-            retained_window_reads: Vec::new(),
+            retained_region_reads: Vec::new(),
+            eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
@@ -628,6 +638,7 @@ impl Measurement<'_> {
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
             self.network_status_read = cx.network_status_read.get() || replayed.network_status;
+            self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -656,6 +667,7 @@ impl Measurement<'_> {
                 reused.clear();
                 let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
                 path_buf.clear();
+                self.memo.parked.begin_flatten();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,
@@ -709,7 +721,7 @@ impl Measurement<'_> {
                 }
             }
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &taffy, &pending, self.text_epoch, self.commits);
+                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();
@@ -751,6 +763,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
     pub(in crate::runtime) network_status_read: Option<bool>,
+    pub(in crate::runtime) clock_generation_read: Option<bool>,
     pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
@@ -766,28 +779,11 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) root_authored_height: Option<Dimension>,
     /// Dirty [`RetainedRegion`](crate::RetainedRegion) builders executed when `kind == CommitKind::Retained`.
     pub(in crate::runtime) retained_rebuilt: u64,
-    pub(in crate::runtime) retained_window_reads: Vec<(u64, cx::WindowSizeRead)>,
+    pub(in crate::runtime) retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
+    pub(in crate::runtime) eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
     pub(in crate::runtime) virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>,
     #[cfg(debug_assertions)]
     pub(in crate::runtime) retained_snapshots: Vec<(u64, Vec<String>)>,
-}
-
-/// A horizontal scroll viewport's content without a width of its own, or one filling the
-/// viewport (`w_full`), takes its natural one, unwrapped, and at least the viewport's (CSS
-/// `width: max-content; min-width: 100%`). Any other width stays as set, narrower than the
-/// viewport too. The content never shrinks. The viewport lays it out as a row, where taffy
-/// measures a max-content main size unwrapped (a column measures its height wrapped at the
-/// viewport's width). With vertical scrolling too it keeps its natural height instead of
-/// stretching to the viewport's.
-pub(in crate::runtime) fn unwrapped_width(style: &mut CompactStyle, vertical: bool) {
-    let w = style.size().width;
-    if w.is_auto() || w == Dimension::percent(1.0) {
-        style.set_width(Dimension::max_content());
-        if style.flex_basis() == Dimension::ZERO { style.set_flex_basis(auto()); }
-        if style.min_size().width.is_auto() { style.set_min_width(percent(1.0)); }
-    }
-    style.set_flex_shrink(0.0);
-    if vertical && style.align_self().is_none() { style.set_align_self(Some(AlignSelf::FLEX_START)); }
 }
 
 #[cfg(test)]

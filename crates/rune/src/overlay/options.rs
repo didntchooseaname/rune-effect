@@ -447,6 +447,7 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) wide_color_blend: crate::WideColorBlend,
     pub(crate) wide_color_depth: crate::WideColorDepth,
     pub(crate) vsync: bool,
+    pub(crate) present_mode: Option<wgpu::PresentMode>,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
     pub(crate) on_materials: Option<crate::system_material::OnMaterials>,
@@ -652,13 +653,6 @@ pub(crate) fn place_at_pointer(
         }
         _ => (max_x / 2.0, max_y / 2.0),
     }
-}
-
-/// Clamps an overlay of logical `size` anchored at `pointer` + `offset` inside logical `area`.
-/// Falls back to centering inside `area` when `pointer` is absent or non-finite.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn clamp_at_pointer(size: (f32, f32), offset: (f32, f32), pointer: Option<(f32, f32)>, area: (f32, f32)) -> (f32, f32) {
-    place_at_pointer(size, offset, pointer, area, PointerEdgePolicy::Clamp)
 }
 
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)

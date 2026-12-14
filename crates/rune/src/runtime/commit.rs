@@ -10,6 +10,7 @@ macro_rules! measurement {
             window_key: $core.host.window_key.clone(),
             current_url: $core.host.current_url.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
+            double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
             pointer_mode: $core.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.
@@ -71,6 +72,11 @@ mod prepare;
 pub(super) mod apply;
 pub(super) mod apply_scratch;
 mod device;
+pub(super) mod eager_scroll_cull;
+#[cfg(test)]
+mod eager_scroll_cull_edge_tests;
+#[cfg(test)]
+mod eager_scroll_cull_tests;
 mod fired;
 mod measurement;
 pub(super) mod flatten;
@@ -166,8 +172,10 @@ pub(crate) struct CommitState {
     pub(crate) defaults: cx::ViewDefaults,
     pub(in crate::runtime) reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
+    pub(in crate::runtime) eager_scroll_cull: eager_scroll_cull::EagerScrollCullState,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
+    pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
     /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
@@ -221,8 +229,10 @@ impl CommitState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             layout: LayoutEngine::new(),
+            eager_scroll_cull: eager_scroll_cull::EagerScrollCullState::default(),
             gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
+            a11y_reused: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
             commits: 0,
@@ -360,25 +370,50 @@ impl CommitState {
 
     pub(in crate::runtime) fn rest(&mut self) {
         self.memo.rest();
+        self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
+        for v in self.virtuals.values_mut() {
+            v.rest();
+        }
         self.layout_seen.flush_cold();
         self.layout.trim_in_place(true);
         self.shrink_tables();
         self.sync_layout_gauge();
     }
 
+    /// Estimated retained CPU heap bytes across Taffy layout storage, apply scratch, and
+    /// layout-read tables.
+    #[inline]
+    fn layout_estimated_bytes(&self) -> usize {
+        self.layout
+            .storage_stats()
+            .total_retained_bytes
+            .saturating_add(self.apply_scratch.estimated_bytes())
+            .saturating_add(self.layout_seen.estimated_bytes())
+            .saturating_add(self.a11y_reused.heap_bytes())
+            .saturating_add(self.eager_scroll_cull.estimated_bytes())
+    }
+
+    /// Estimated retained CPU heap bytes across layout arenas and mounted/parked virtual lists.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn layout_and_virtuals_bytes(&self) -> usize {
+        self.layout_estimated_bytes().saturating_add(
+            parked_virtuals::virtuals_estimated_bytes(
+                &self.virtuals,
+                &self.recent_virtuals,
+                &self.virtual_culled,
+                &self.virtual_inputs,
+            ),
+        )
+    }
+
     /// Syncs `rune.runtime.layout` and `rune.runtime.virtuals` (exact on `trim_unused`/`rest`, commit-sampled otherwise).
     #[inline]
     pub(in crate::runtime) fn sync_layout_gauge(&mut self) {
         if procwatch::gauges_enabled() {
-            self.gauges.set_layout(
-                self.layout
-                    .storage_stats()
-                    .total_retained_bytes
-                    .saturating_add(self.apply_scratch.estimated_bytes())
-                    .saturating_add(self.layout_seen.estimated_bytes()),
-            );
+            self.gauges.set_layout(self.layout_estimated_bytes());
         }
         self.sync_virtuals_gauge();
     }
@@ -406,6 +441,7 @@ impl CommitState {
     fn shrink_tables(&mut self) {
         use crate::runtime::rest::{shrink_map, shrink_set};
         self.apply_scratch.rest();
+        self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
         self.layout_fired.rest();
         self.screen_fired.rest();
@@ -548,7 +584,7 @@ impl CommitState {
     }
 }
 
-pub(super) use measure::{Measured, unwrapped_width};
+pub(super) use measure::Measured;
 pub(super) use measurement::Measurement;
 use fired::Fired;
 
@@ -596,7 +632,16 @@ impl RuntimeCore {
         } else {
             tx
         };
-        self.kbd.focus_before_commit = self.kbd.focus.owned();
+        match (self.kbd.focus.path(), self.kbd.focus_before_commit.as_mut()) {
+            (Some(path), Some(buf)) => {
+                if buf.as_str() != path {
+                    buf.clear();
+                    buf.push_str(path);
+                }
+            }
+            (Some(path), None) => self.kbd.focus_before_commit = Some(path.to_owned()),
+            (None, _) => self.kbd.focus_before_commit = None,
+        }
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
         if measured.caret_read && self.caret_moved(Some(&measured.nodes)) {
@@ -638,8 +683,8 @@ impl RuntimeCore {
                 if let Some(n) = nodes.get_mut(me as usize) { n.taffy = slot; }
             });
         }
-        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
+        if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
         if !pruned { self.prune_text_selection(); }
@@ -670,7 +715,7 @@ impl RuntimeCore {
 
     /// Remounts virtual windows after a scroll request moved a viewport, without re-running
     /// `view` when nothing the view reads has changed since the last commit.
-    pub(in crate::runtime) fn commit_virtual_scroll(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
+    pub(in crate::runtime) fn commit_virtual_scroll_impl(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
         self.commit.set_state_unchanged(!self.commit.dirty && !self.commit.relayout && self.commit.commits > 0);
         if self.settled && !tx.commit.lands() {
             let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
@@ -686,6 +731,15 @@ impl RuntimeCore {
 
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
+    /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
+    /// `a11y_reused` chained across the logically unchanged `tree.nodes` slice.
+    #[inline]
+    pub(super) fn advance_measure_nodes_gen(&mut self) {
+        let before_gen = self.tree.nodes_gen();
+        self.tree.nodes_changed();
+        self.commit.a11y_reused.on_identity_gen(before_gen, self.tree.nodes_gen());
+    }
+
     #[inline]
     pub(super) fn discard_measured(&mut self, measured: Measured) {
         self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
@@ -694,7 +748,7 @@ impl RuntimeCore {
     #[inline]
     pub(super) fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
-        self.tree.nodes_changed();
+        self.advance_measure_nodes_gen();
         self.commit.discard_measured(
             &mut self.tree.nodes,
             &mut self.tree.spare_nodes,

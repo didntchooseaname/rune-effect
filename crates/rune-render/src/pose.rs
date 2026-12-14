@@ -55,6 +55,26 @@ impl Renderer {
         )
     }
 
+    /// Hash of `image_structural_gen` plus per-page `image_bind_version(page)` for every image
+    /// page referenced by the currently armed `PoseGpuState::image_binds`. Advances whenever any
+    /// armed page texture is recreated, replaced, unbound, or rotated in `page_rings`, while
+    /// staying unchanged across in-place disjoint shelf writes and unrelated offscreen page appends.
+    #[inline]
+    pub fn armed_pose_image_binding_hash(&self) -> u64 {
+        let Some(pose) = self.pose.as_deref() else {
+            return 0;
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ self.layers.image_structural_gen;
+        for (page, bind) in pose.image_binds.iter().enumerate() {
+            if bind.is_some() {
+                let ver = self.layers.page_bindings.image_bind_version(page);
+                h = ((h ^ (page as u64)).wrapping_mul(0x0000_0100_0000_01b3) ^ ver)
+                    .wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
     /// Charges the lazily allocated 16-byte pose projection uniform buffer (when present) to the
     /// R3 residency ledger under `ResourceOwner::InstanceBuffers`.
     #[inline]
@@ -229,6 +249,7 @@ impl Renderer {
             || prefix.len() != plan.prefix_end as usize
             || plan.retained_start != plan.prefix_end
             || plan.retained_end as usize != prefix.len().saturating_add(retained.len())
+            || self.has_active_surfaces()
             || slices_have_pose_incompatible_markers(prefix, retained, suffix)
         {
             self.disarm_pose();
@@ -257,24 +278,10 @@ impl Renderer {
         self.uploads.next = None;
         self.forget_instances();
         let _ = self.prepare_inner_for_pose_arm(device, queue, atlas, &all, viewport, byte_source);
-        // Preserve exact bilinear filtering on retained `Kind::Image` records under fractional-DPI
-        // pose translation by restoring un-promoted raw retained instances when any image inside
-        // the retained slice was promoted to `IMAGE_FLAG_NEAREST`.
-        if retained.iter().any(image_fast::is_promotable_unit_image) {
-            let staging = self.uploads.staging(device, queue);
-            let byte_offset =
-                (plan.retained_start as usize * std::mem::size_of::<Instance>()) as u64;
-            staging.write_buffer(
-                self.instances.buffer(),
-                byte_offset,
-                bytemuck::cast_slice(retained),
-            );
-        }
         all.clear();
         self.uploads.lists = all;
         self.uploads.occlusion.invalidate();
-        self.uploads.invalidate_ui_baseline();
-        self.uploads.sync_gauge();
+        self.uploads.invalidate_run_bounds();
 
         if !self.layers.plan_disjoint_from_pose_range(
             plan.retained_start as usize,
@@ -288,8 +295,26 @@ impl Renderer {
             || self.has_active_surfaces()
         {
             self.disarm_pose();
+            self.forget_instances();
+            self.uploads.next_prefix = None;
             return false;
         }
+
+        // Preserve exact bilinear filtering on retained `Kind::Image` records under fractional-DPI
+        // pose translation by restoring un-promoted raw retained instances when any image inside
+        // the retained slice was promoted to `IMAGE_FLAG_NEAREST`.
+        if retained.iter().any(image_fast::is_promotable_unit_image) {
+            let staging = self.uploads.staging(device, queue);
+            let byte_offset =
+                (plan.retained_start as usize * std::mem::size_of::<Instance>()) as u64;
+            staging.write_buffer(
+                self.instances.buffer(),
+                byte_offset,
+                bytemuck::cast_slice(retained),
+            );
+        }
+        self.uploads.invalidate_ui_baseline();
+        self.uploads.sync_gauge();
 
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let format = self.format;

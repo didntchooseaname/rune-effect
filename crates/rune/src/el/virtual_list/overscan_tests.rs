@@ -78,12 +78,15 @@ fn custom_overscan_controls_mounted_range_edge_and_budget() {
     assert!(!tight.needs_window(offset - 49.0, false));
     assert!(tight.needs_window(offset - 51.0, false));
 
-    // Budget caps new rows per side to INDEXED_BUDGET.min(overscan_vp).
+    // When the scroll budget does not throttle custom overscan (`cap >= overscan_vp`),
+    // select the full overscan window directly without pixel-truncating 1 row short or
+    // arming a spurious `OverscanFill::Deferred` pass.
     let empty = HashSet::default();
     let mut small = make(clamp_virtual_overscan(0.25, 0.1));
     small.select(offset, false, Some(&empty));
     // Viewport (10) + 0.25 vp above (2.5 -> 3) + 0.25 vp below (3) = 16 rows max.
-    assert!(small.range.len() <= 16, "budget respected smaller overscan: {:?}", small.range);
+    assert_eq!(small.range, 197..213, "unthrottled custom overscan mounts full target window");
+    assert!(!small.has_deferred_overscan_fill());
     assert!(!small.needs_window(offset, false));
 
     // Viewport-only (0.0, 0.0): mounts exactly the 10 visible rows, never oscillates.
@@ -505,51 +508,60 @@ fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
 fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
     let empty = HashSet::default();
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, true, false, &empty),
+        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, true, false, VirtualFill::Budgeted, &empty),
         SelectBudget::UnpinnedFirst(_),
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, true, true, true, false, true, false, &empty),
+        SelectBudget::for_window(true, true, false, false, false, true, true, true, false, true, false, VirtualFill::Budgeted, &empty),
+        SelectBudget::None,
+    ));
+    // Lazy allows UnpinnedFirst even with no_anchor (e.g. filterable lists); Eager always returns None.
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, false, true, true, true, false, true, false, VirtualFill::Lazy, &empty),
+        SelectBudget::UnpinnedFirst(_),
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, true, false, VirtualFill::Eager, &empty),
         SelectBudget::None,
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, false, false, &empty),
+        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, false, false, VirtualFill::Budgeted, &empty),
         SelectBudget::None,
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, false, true, &empty),
+        SelectBudget::for_window(true, true, false, false, false, false, true, true, false, false, true, VirtualFill::Budgeted, &empty),
         SelectBudget::Scroll(_),
     ));
     // Fresh unpinned Commit::Instant / Commit::Unprompted (!lands) also uses UnpinnedFirst.
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, false, false, false, true, false, true, false, &empty),
+        SelectBudget::for_window(true, true, false, false, false, false, false, true, false, true, false, VirtualFill::Budgeted, &empty),
         SelectBudget::UnpinnedFirst(_),
     ));
     // Early Pass::Retry on a fresh unpinned window stays viewport-first instead of falling back
     // to SelectBudget::None (full 2.0x overscan), while non-fresh retries and late retries widen.
     assert!(matches!(
-        SelectBudget::for_window(true, false, true, false, false, false, false, true, false, true, false, &empty),
+        SelectBudget::for_window(true, false, true, false, false, false, false, true, false, true, false, VirtualFill::Budgeted, &empty),
         SelectBudget::UnpinnedFirst(_),
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, false, true, false, false, false, false, true, false, false, false, &empty),
+        SelectBudget::for_window(true, false, true, false, false, false, false, true, false, false, false, VirtualFill::Budgeted, &empty),
         SelectBudget::None,
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, false, false, false, false, false, false, true, false, true, false, &empty),
+        SelectBudget::for_window(true, false, false, false, false, false, false, true, false, true, false, VirtualFill::Budgeted, &empty),
         SelectBudget::None,
     ));
     // Fresh pinned windows use PinnedFirst even when !lands (including early fresh retries).
     assert!(matches!(
-        SelectBudget::for_window(true, true, false, false, true, false, false, true, false, true, false, &empty),
+        SelectBudget::for_window(true, true, false, false, true, false, false, true, false, true, false, VirtualFill::Budgeted, &empty),
         SelectBudget::PinnedFirst(_),
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, false, true, false, true, false, false, true, false, true, false, &empty),
+        SelectBudget::for_window(true, false, true, false, true, false, false, true, false, true, false, VirtualFill::Budgeted, &empty),
         SelectBudget::PinnedFirst(_),
     ));
     assert!(matches!(
-        SelectBudget::for_window(true, false, true, false, true, false, true, true, false, true, false, &empty),
+        SelectBudget::for_window(true, false, true, false, true, false, true, true, false, true, false, VirtualFill::Budgeted, &empty),
         SelectBudget::PinnedFirst(_),
     ));
 
@@ -582,4 +594,133 @@ fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
     assert!(!v.has_deferred_overscan_fill());
     assert!(!v.needs_window(offset, false), "list settles idle after Frame 1");
     assert_eq!(v.unfilled(offset, false), 0);
+}
+
+#[test]
+fn large_custom_overscan_covered_jump_burst_recovers_within_fill_budget() {
+    // Viewport 200 pt, 20 pt rows (10 rows/vp), custom (8.0, 7.5) overscan (80 rows/side).
+    let mut v = VirtualList { viewport: 200.0, indexed: true, ..Default::default() };
+    v.set_estimate(20.0);
+    v.set_overscan(clamp_virtual_overscan(8.0, 7.5));
+    v.set_keys((0..1000).map(|i| format!("r{i}")).collect(), 0, None);
+    v.select(0.0, false, None);
+    v.commit_mounted();
+    assert_eq!(v.range, 0..90);
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+
+    // Covered 7.5-viewport jump: visible rows 75..85 stay inside 0..90 (`!viewport_uncovered`),
+    // while trailing buffer falls to 0.5 vp < buffer_floor (1.0 vp). `low_buffer` must keep
+    // burst recovery active in `scroll_fill` so full 8.0 vp overscan completes well inside
+    // `FILL_FRAMES` (12).
+    let jump = 7.5 * 200.0;
+    assert!(!v.viewport_uncovered(jump, false));
+    assert!(v.needs_window(jump, false));
+
+    let mut passes = 0usize;
+    while v.needs_window(jump, false) {
+        let shown = std::mem::take(&mut v.shown);
+        v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+        v.shown = shown;
+        v.commit_mounted();
+        passes += 1;
+        if passes == 1 {
+            assert_eq!(
+                v.overscan_fill(),
+                OverscanFill::Deferred { pinned: false },
+                "covered low-buffer jump under throttled (8.0, 7.5) overscan must arm Deferred",
+            );
+        }
+        assert!(passes <= 12, "covered (8.0, 7.5) burst recovery must finish in <= 12 passes, stuck at {:?}", v.range);
+    }
+    assert!(passes <= 6, "covered 7.5-vp jump should converge in <= 6 passes, took {passes}");
+    assert_eq!(v.range, 0..165);
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+    assert!(!v.has_deferred_overscan_fill());
+    assert!(!v.needs_window(jump, false));
+}
+
+#[test]
+fn exact_stride_scroll_settles_small_overscan_in_one_pass_and_keeps_large_jumps_budgeted() {
+    // Known-height indexed list (`virtual_row_heights`): 80 strips * 480 pt in a 720 pt viewport
+    // with `(2.0, 0.5)` overscan -> target window is <= 8 strips (`<= MAX_INSTANT_POSE_ROWS`),
+    // so `SelectBudget::Scroll` settles `OverscanFill::Settled` in one pass to unlock `PoseOnly`.
+    let mut v = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
+    v.set_estimate(480.0);
+    v.set_overscan(Some((2.0, 0.5)));
+    v.set_keys((0..80).map(|i| format!("ms-{i}")).collect(), 0, None);
+    v.set_known_heights(false, |_| Some(480.0));
+    v.select(0.0, false, None);
+    v.commit_mounted();
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+
+    let step_offset = 1_800.0;
+    assert!(v.fits_instant_pose_overscan(step_offset, false));
+    assert!(!v.fits_instant_pose_overscan(step_offset, true), "pinned lists stay excluded");
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(step_offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled, "exact known heights settle directly before layout");
+    v.commit_mounted();
+    assert_eq!(v.overscan_fill(), OverscanFill::Settled);
+    assert!(!v.has_deferred_overscan_fill());
+    assert!(!v.needs_window(step_offset, false));
+
+    // Unmeasured virtual grid (`grid_cols > 0`) enters `Verifying` pre-layout and settles in
+    // `commit_mounted` when measured row heights match estimates.
+    let mut grid = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
+    grid.set_estimate(262.0);
+    grid.set_grid_cols(5);
+    grid.set_overscan(Some((2.0, 0.5)));
+    grid.set_keys((0..1_000).map(|i| format!("u-{i}")).collect(), 0, None);
+    grid.select(0.0, false, None);
+    grid.commit_mounted();
+    let grid_step = 1_440.0;
+    assert!(grid.fits_instant_pose_overscan(grid_step, false));
+    let shown = std::mem::take(&mut grid.shown);
+    grid.select_with(grid_step, false, SelectBudget::Scroll(&shown), true);
+    grid.shown = shown;
+    assert!(
+        matches!(grid.overscan_fill(), OverscanFill::Verifying { pinned: false, .. }),
+        "unmeasured grid rows must verify post-layout instead of settling early",
+    );
+    grid.commit_mounted();
+    assert_eq!(grid.overscan_fill(), OverscanFill::Settled);
+    assert!(!grid.has_deferred_overscan_fill());
+
+    // Partially known heights: if a newly mounted estimated row shrinks during layout so another
+    // row now fits in the target overscan, `Verifying` catches it and re-arms `Deferred`.
+    let mut partial = VirtualList { viewport: 720.0, indexed: true, ..Default::default() };
+    partial.set_estimate(480.0);
+    partial.set_overscan(Some((2.0, 0.5)));
+    partial.set_keys((0..80).map(|i| format!("p-{i}")).collect(), 0, None);
+    partial.set_known_heights(false, |i| (i < 5).then_some(480.0));
+    partial.select(0.0, false, None);
+    partial.commit_mounted();
+    let shown = std::mem::take(&mut partial.shown);
+    partial.select_with(step_offset, false, SelectBudget::Scroll(&shown), true);
+    partial.shown = shown;
+    assert!(matches!(partial.overscan_fill(), OverscanFill::Verifying { pinned: false, .. }));
+    partial.set_height("p-8", 80.0);
+    partial.commit_mounted();
+    assert_eq!(
+        partial.overscan_fill(),
+        OverscanFill::Deferred { pinned: false },
+        "post-layout shrink on partially known list must re-arm Deferred",
+    );
+
+    // Dense known-height jump requiring > MAX_INSTANT_POSE_ROWS (12) unmounted rows stays budgeted.
+    let mut dense = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    dense.set_estimate(30.0);
+    dense.set_overscan(Some((2.0, 0.5)));
+    dense.set_keys((0..500).map(|i| format!("d-{i}")).collect(), 0, None);
+    dense.set_known_heights(false, |_| Some(30.0));
+    dense.select(0.0, false, None);
+    dense.commit_mounted();
+    let big_jump = 6_000.0;
+    assert!(!dense.fits_instant_pose_overscan(big_jump, false));
+    let shown = std::mem::take(&mut dense.shown);
+    dense.select_with(big_jump, false, SelectBudget::Scroll(&shown), true);
+    dense.shown = shown;
+    dense.commit_mounted();
+    assert_eq!(dense.overscan_fill(), OverscanFill::Deferred { pinned: false });
 }

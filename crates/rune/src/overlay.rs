@@ -78,6 +78,8 @@ mod app;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/backdrop.rs"]
 mod backdrop;
+#[path = "overlay/committed.rs"]
+mod committed;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/cpu.rs"]
 mod cpu;
@@ -158,6 +160,7 @@ pub(crate) use app::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use frame::{OverlayRenderArgs, idle_after, render_frame};
+pub use committed::CommittedOutcome;
 pub use handle::OverlayHandle;
 #[allow(unused_imports)]
 pub(crate) use handle::{Shared, SharedCore};
@@ -329,6 +332,9 @@ struct Live {
     /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
     #[cfg(target_os = "windows")]
     native_views: crate::native_view::windows::NativeViews,
+    /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer; drops before `surface`.
+    #[cfg(target_os = "windows")]
+    compositor_pace: crate::window::CompositorPace,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]
@@ -453,7 +459,7 @@ pub(in crate::overlay) struct OverlayCore {
     hidden_pace: crate::window::HiddenPace,
     /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
     app_woken: Option<crate::window::WakeGate>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
     #[cfg(target_os = "windows")]
@@ -491,6 +497,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) wide_color_depth: crate::WideColorDepth,
     /// `OverlaySpec::vsync`, read when the surface is made.
     pub(in crate::overlay) vsync: bool,
+    /// `OverlaySpec::present_mode`, read when the surface is made.
+    pub(in crate::overlay) present_mode: Option<wgpu::PresentMode>,
     /// `OverlaySpec::keyboard_dispatch`.
     pub(in crate::overlay) keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.
@@ -536,6 +544,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) after_hidden: after_hidden::AfterHiddenState,
     /// In-flight one-shot `Tx::after_presented` / `OverlayHandle::after_presented` batches.
     pub(in crate::overlay) after_presented: crate::frame::after_presented::AfterPresentedTracker,
+    /// In-flight one-shot `OverlayHandle::after_committed` batches.
+    pub(in crate::overlay) after_committed: committed::AfterCommittedState,
     /// In-flight non-blocking `OverlayHandle::activation_token` requests.
     pub(in crate::overlay) activation_tokens: requests::ActivationTokens,
     /// Wayland layer-shell outside-press catcher namespace from `OverlaySpec::outside`.
@@ -595,6 +605,12 @@ pub(in crate::overlay) struct OverlayCore {
     /// Test hooks for Wayland frame callbacks, activation tokens, and headless window-backed drag assertions.
     #[cfg(test)]
     layer_frame_pending: bool,
+    #[cfg(test)]
+    pub(in crate::overlay) test_presented_once: bool,
+    #[cfg(test)]
+    pub(in crate::overlay) test_present_mode: Option<wgpu::PresentMode>,
+    #[cfg(test)]
+    pub(in crate::overlay) test_layer_can_present: Option<bool>,
     #[cfg(test)]
     test_window_backing: bool,
     #[cfg(test)]

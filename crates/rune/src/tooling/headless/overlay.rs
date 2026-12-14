@@ -55,12 +55,15 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
         self.overlay.new_gate(hz)
     }
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
         self.overlay.gate_before(gate);
     }
+    #[cfg(any(feature = "devtools", debug_assertions, test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
         self.overlay.gate_frame(gate, awake);
     }
@@ -133,6 +136,7 @@ impl HostedWindow {
             shortcuts,
             menus,
             transparent: true,
+            cpu_first: crate::CpuFirst::Auto,
             resize_anchor: crate::ResizeAnchor::TopLeft,
             app_options,
             keep_running: true,
@@ -156,6 +160,7 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
+            #[cfg(any(feature = "devtools", debug_assertions, test))]
             inspect: Default::default(),
         })
     }
@@ -199,7 +204,7 @@ impl HostedWindow {
                 .rt_mut()
                 .refuse_file_dialog_unsupported("cannot open a file dialog while the overlay is hidden");
         }
-        Some(WindowChanges { front, keys, quit: false, place: None })
+        Some(WindowChanges { front, keys, ..WindowChanges::default() })
     }
 
     pub(super) fn z_rank(&self) -> u8 {

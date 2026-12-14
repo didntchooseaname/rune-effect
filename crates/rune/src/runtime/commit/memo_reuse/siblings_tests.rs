@@ -134,6 +134,7 @@ fn test_inherited() -> InheritedFlatten {
         in_secure: false,
         flow: crate::el::Flow::Ltr,
         directed: false,
+        in_whole_rows: false,
         trace_namespace: None,
         scale_bits: 1.0f32.to_bits(),
         foreground: None,
@@ -147,7 +148,7 @@ fn stub_node(id: u64) -> Node {
     Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
-        key: None,
+        key: types::NodeKey::NONE,
         handlers: Default::default(),
         cold: Default::default(),
         vis: Visual::default(),

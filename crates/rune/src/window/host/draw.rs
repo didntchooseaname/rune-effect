@@ -24,9 +24,11 @@ use crate::window::surface::acquire;
 use crate::window::surface::{
     Backoff, BackoffEffect, BackoffEvent, Missed, Presented, SurfaceRetries, Win, reblend_core,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::window::surface::RedrawEvent;
 #[cfg(target_os = "macos")]
 use crate::window::surface::{
-    RedrawEvent, TIMEOUT_RETRY, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
+    TIMEOUT_RETRY, TIMER_FRAME, TimeoutCause, acquire_with_cause, configure,
     frame_needs_drawable_copy_src, sync_metal_copy_src_before_acquire, upgrade_metal_copy_src,
 };
 #[cfg(target_os = "windows")]
@@ -39,10 +41,7 @@ mod quiet_app;
 mod reacquire;
 pub(super) mod settle;
 pub(in crate::window) mod settle_pace;
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos")),
-    allow(unused_imports)
-)]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) use quiet::loop_step;
 #[cfg(test)]
 pub(in crate::window) use frame::macos_live_resize_transaction;
@@ -213,6 +212,8 @@ impl Host {
         self.meter.set_pacing(l.pacing_state(!occluded));
         if occluded {
             self.app.set_live_visible(false);
+            #[cfg(target_os = "macos")]
+            self.shrink_macos_unseen_drawable();
         }
     }
 
@@ -244,6 +245,7 @@ impl Host {
             self.clipboard.flush_core(self.app.rt_mut());
             crate::haptics::flush_live(self.app.rt_mut(), false);
         }
+        self.frame_reports.skipped(crate::FrameSkip::Timeout);
         self.meter.set_pacing(l.pacing_state(true));
     }
 
@@ -276,6 +278,8 @@ impl Host {
             self.frame_reports.skipped(crate::FrameSkip::Covered);
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
+        #[cfg(target_os = "macos")]
+        self.shrink_macos_unseen_drawable();
         self.apply_post_frame_cold_trim();
     }
 
@@ -296,7 +300,7 @@ impl Host {
     }
 
     fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
-        let Some(mut guard) = frame::DrawGuard::enter(self) else { return };
+        let Some(guard) = frame::DrawGuard::enter(self) else { return };
         #[cfg(target_os = "macos")]
         objc2::rc::autoreleasepool(|_| guard.host.draw_inner(resizing, from_display_tick));
         #[cfg(not(target_os = "macos"))]
@@ -380,6 +384,8 @@ struct FrameState {
     #[cfg(target_os = "macos")]
     used_copy_src: bool,
     #[cfg(target_os = "macos")]
+    used_metal_alpha: bool,
+    #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
     frame_decision: crate::window::surface::FrameDecision,
     pose_plan: Option<crate::present::PosePlan>,
@@ -420,6 +426,8 @@ struct FrameState {
         ),
     ))]
     external_wake: bool,
+    #[cfg(target_os = "windows")]
+    under_alpha_checked: bool,
     #[cfg(target_os = "windows")]
     win32_ime: reacquire::DeferredIme,
 }
@@ -597,7 +605,7 @@ impl WindowFrame<'_> {
         let has_compositor = self.host.app.has_compositor();
         let size = (l.config.width, l.config.height);
         let has_alpha = l.alpha.is_some();
-        match sync_metal_copy_src_before_acquire(
+        let ok = match sync_metal_copy_src_before_acquire(
             surface,
             gpu,
             &mut l.config,
@@ -638,7 +646,8 @@ impl WindowFrame<'_> {
                     ));
                 false
             }
-        }
+        };
+        ok && self.sync_metal_alpha_pre_acquire()
     }
 
     #[cfg(target_os = "macos")]
@@ -693,31 +702,7 @@ impl WindowFrame<'_> {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn record_copy_src_usage(&mut self) {
-        self.state.used_copy_src = self
-            .host
-            .win
-            .as_ref()
-            .is_some_and(|l| l.native.copy_src.tracks_presented())
-            && self.frame_needs_copy_src();
-    }
 
-    #[cfg(target_os = "macos")]
-    fn settle_launch_drawables(&mut self, now: Instant) {
-        let Some(l) = self.host.win.as_mut() else {
-            return;
-        };
-        if self.state.hidden || !l.native.launch_drawables.is_capped() {
-            return;
-        }
-        let Some(steady) = l.native.launch_drawables.settle(self.host.idle, now) else {
-            return;
-        };
-        if steady != l.config.desired_maximum_frame_latency {
-            self.host.apply_frame_latency(steady);
-        }
-    }
 }
 
 /// Pre-acquire readiness decision for a window surface before calling `surface::acquire`.

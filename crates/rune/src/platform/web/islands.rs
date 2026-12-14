@@ -9,11 +9,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use winit::event::WindowEvent;
-use winit::event_loop::EventLoopProxy;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::platform::web::WindowExtWebSys;
 use winit::window::{Window, WindowId};
 
-use crate::app::{IslandControl, SharedCore};
+use crate::app::{IslandControl, SharedCore, WebWindowEventTarget, classify_web_window_event};
 use crate::time::Instant;
 
 use super::web_math::islands::IslandRegistry;
@@ -28,36 +28,38 @@ pub(crate) use pending::{PendingIsland, pending_from_app};
 pub(super) use pending::pending_from_shared;
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
-/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue.
+/// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue
+/// with the target-sized `profile` negotiated by `health::probe_webgpu_canvas`.
 fn share_webgpu_canvas(
-    shared: &crate::render::Gpu,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    profile: web_math::WebGpuCanvasProfile,
     canvas: &web_sys::HtmlCanvasElement,
 ) -> Result<gpu::ReadyGpu, String> {
-    let surface = shared
-        .instance
+    let surface = instance
         .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
         .map_err(|e| e.to_string())?;
-    let gpu = crate::render::Gpu::from_device(
-        shared.instance.clone(),
-        shared.adapter.clone(),
-        shared.device.clone(),
-        shared.queue.clone(),
-    );
+    let gpu = crate::render::Gpu::from_device(instance, adapter, device, queue);
+    gpu.set_web_canvas_profile(profile);
     Ok(gpu::ReadyGpu { gpu, surface, renderer: None })
 }
 
 /// Clones the WebGPU handles from `gpu` when its backend is `BrowserWebGpu` so sibling islands
 /// can create surfaces on the same device without requesting a second adapter or device.
-pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<crate::render::Gpu> {
+pub(super) fn clone_shared_webgpu(gpu: &crate::render::Gpu) -> Option<super::SharedWebGpu> {
     if gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu {
         return None;
     }
-    Some(crate::render::Gpu::from_device(
+    let cloned = crate::render::Gpu::from_device(
         gpu.instance.clone(),
         gpu.adapter.clone(),
         gpu.device.clone(),
         gpu.queue.clone(),
-    ))
+    );
+    cloned.set_web_canvas_profile(gpu.web_canvas_profile());
+    Some(super::SharedWebGpu::new(cloned))
 }
 
 struct IslandSlot {
@@ -73,12 +75,14 @@ struct IslandSlot {
     resize_redraw: frame::ResizeRedraw,
     start: super::Start,
     adopted_gpu: bool,
+    shared_gpu_device: bool,
     fonts: Rc<RefCell<Option<Vec<Vec<u8>>>>>,
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
+    on_gpu_fallback: Option<crate::app::OnGpuFallback>,
     occluded: bool,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
-    _panic_target: super::panic_hook::TargetGuard,
+    panic_target: super::panic_hook::TargetGuard,
 }
 
 impl IslandSlot {
@@ -250,6 +254,33 @@ impl IslandManager {
         }
     }
 
+    /// Routes `event` for `window_id`: dispatches live sibling-island events (exiting the loop if
+    /// the last island unmounts with no live primary), drops stale events from closed islands or
+    /// retired primary windows, and returns `Some(event)` only when `window_id` matches the active
+    /// primary window.
+    pub(super) fn filter_primary_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        primary_window_id: Option<WindowId>,
+        window_id: WindowId,
+        event: WindowEvent,
+        proxy: &EventLoopProxy<Wake>,
+        shared_webgpu: &mut Option<super::SharedWebGpu>,
+    ) -> Option<WindowEvent> {
+        match classify_web_window_event(self.has_window(window_id), primary_window_id, window_id) {
+            WebWindowEventTarget::Island => {
+                self.drain_lost_devices(shared_webgpu);
+                self.window_event(window_id, event, proxy);
+                if self.should_exit_loop() {
+                    event_loop.exit();
+                }
+                None
+            }
+            WebWindowEventTarget::Stale => None,
+            WebWindowEventTarget::Primary => Some(event),
+        }
+    }
+
     pub(super) fn window_event(&mut self, window_id: WindowId, event: WindowEvent, proxy: &EventLoopProxy<Wake>) -> bool {
         let Some(idx) = self.slots.iter().position(|s| s.window_id == window_id) else {
             return false;
@@ -298,7 +329,10 @@ impl IslandManager {
             r.frame_reports.note_input_dispatch(at);
             r.note_frame_cap_input(&slot.window, at);
         }
-        if r.window_input(&event, &slot.window) {
+        if frame::run_with_island_recovery(r, &slot.window, crate::PanicPhase::Handler, |r| {
+            r.window_input(&event, &slot.window)
+        }) == Some(true)
+        {
             r.request_redraw(&slot.window);
             return true;
         }
@@ -424,6 +458,7 @@ impl IslandManager {
             {
                 let Ok(mut running) = slot.running.try_borrow_mut() else { continue };
                 let Some(r) = &mut *running else { continue };
+                let _island = r.panic_target.enter();
                 let now = Instant::now();
                 let hidden = !slot.shared.is_visible();
                 let covered = web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended);
@@ -489,6 +524,8 @@ impl IslandManager {
                 !slot.shared.is_visible(),
                 r.suspended,
             );
+            let _island = r.panic_target.enter();
+            let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Poll);
             if covered {
                 if r.handle_covered_timer_wake(&slot.window, now) {
                     to_unmount.push(slot.id);

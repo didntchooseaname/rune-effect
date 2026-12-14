@@ -184,6 +184,7 @@ impl Browser {
             None
         };
         let mut pending = self.app.take().expect("one canvas initialization");
+        let window_key = std::mem::take(&mut pending.window_key);
         #[cfg(debug_assertions)]
         let dev_state_key = pending.dev_state_key.take();
         let fit_height = pending.fit_height;
@@ -199,7 +200,7 @@ impl Browser {
             crate::text::register_lazy_font_with(font);
         }
         let on_demand_proxy = self.proxy.clone();
-        full_faces::install_on_demand(!self.document, move || {
+        full_faces::install_on_demand(!self.document, Some(window_key.clone()), move || {
             on_demand_proxy.send_event(Wake::App).ok();
             on_demand_proxy.send_event(Wake::Islands).ok();
         });
@@ -239,6 +240,11 @@ impl Browser {
         let live_wake: crate::Waker = Arc::new(move || {
             live_proxy.send_event(Wake::Live).ok();
         });
+        let target_ref = self
+            .panic_target
+            .as_ref()
+            .expect("primary panic target registered before start_app")
+            .target_ref();
         let app::StartedWebApp {
             mut app,
             menus,
@@ -246,13 +252,17 @@ impl Browser {
             fonts: spec_fonts,
             observability,
             prewarm_shaders,
-        } = pending.start(
-            fonts,
-            (size.width as f32 / scale, size.height as f32 / scale),
-            Env::new(dark, scale),
-            wake.clone(),
-            live_wake.clone(),
-        );
+        } = {
+            let _island = target_ref.enter();
+            let _phase = panic_hook::enter_phase(crate::PanicPhase::View);
+            pending.start(
+                fonts,
+                (size.width as f32 / scale, size.height as f32 / scale),
+                Env::new(dark, scale),
+                wake.clone(),
+                live_wake.clone(),
+            )
+        };
         if let Some(href) = super::current_url() {
             crate::platform::web_history::set_live_page_url(Some(&href));
         }
@@ -261,7 +271,7 @@ impl Browser {
             on_frame_encoded,
             observability.wants_stages(),
             observability.observation_slot(),
-            None,
+            Some(&window_key),
         );
         // A page brings its own fonts for its mirror; an app's are the page's (`page_fonts`).
         let page_fonts = if document { &[][..] } else { spec_fonts };
@@ -277,7 +287,12 @@ impl Browser {
                 rt.host.set_fit_height(true);
                 rt.set_viewport((w, spec_size.1), scale);
             }
-            let h = app.content_height();
+            let h = {
+                let _island = target_ref.enter();
+                let _phase = panic_hook::enter_phase(crate::PanicPhase::View);
+                let _startup = observability.scope_stages(None);
+                app.content_height()
+            };
             app.rt_mut().set_viewport((w, h), scale);
             size.height = (h * scale).round().max(1.0) as u32;
             if let Some(canvas) = window.canvas() {
@@ -311,6 +326,7 @@ impl Browser {
         let queued_shared = app.take_queued_web_islands();
         let mut started_webgl = false;
         let mut owns_gpu_device = true;
+        let mut shares_gpu_device = false;
         let initial_suspended = window.canvas().as_ref().is_some_and(|c| {
             web_math::initial_web_suspended(health::canvas_hidden_or_detached(c), css, fit_height)
         });
@@ -343,7 +359,11 @@ impl Browser {
                         if self.shared_webgpu.is_none() {
                             self.shared_webgpu = Some(shared);
                         }
-                        owns_gpu_device = false;
+                        shares_gpu_device = self
+                            .shared_webgpu
+                            .as_ref()
+                            .is_some_and(|s| side.gpu.device == s.device);
+                        owns_gpu_device = !shares_gpu_device;
                     }
                     app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                     Draw::Gpu(side)
@@ -454,10 +474,8 @@ impl Browser {
         });
         let _location_watch =
             location::LocationWatch::start(std::rc::Rc::downgrade(&self.running), window.clone());
-        let _panic_cleanup =
-            panic_hook::register_canvas_cleanup(input.handle.clone(), _font_watch.panic_dispose());
-        let in_canvas = windows::WebWindows::new(
-            "main",
+        let mut in_canvas = windows::WebWindows::new(
+            &window_key,
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
             scale,
             dark,
@@ -468,7 +486,15 @@ impl Browser {
             initial_in_canvas,
             initial_overlays,
         );
-        *self.running.borrow_mut() = Some(Running {
+        in_canvas.manager.set_wall_start(now);
+        app.rt_mut().set_gpu_resources_hosted(true);
+        let window_handle = crate::WindowHandle::new(&window_key);
+        let _memory = super::memory::Registration::register(
+            Some(self.shared.id()),
+            None,
+            std::rc::Rc::downgrade(&self.running),
+        );
+        let mut run = Running {
             draw,
             app,
             shared: self.shared.clone(),
@@ -495,8 +521,11 @@ impl Browser {
             presented: false,
             cpu_blocked_on_gpu: false,
             last_presented: None,
-            window_key: "main".into(),
+            window_key: window_key.clone(),
+            window_handle,
             owns_gpu_device,
+            shares_gpu_device,
+            gpu_device_lost: false,
             band: None,
             size: physical,
             on_ready,
@@ -506,16 +535,24 @@ impl Browser {
             fonts: page_fonts,
             cursor,
             lifecycle,
+            quit_consent: Default::default(),
             _network,
             #[cfg(debug_assertions)]
             _dev_state,
             _font_watch,
             _location_watch,
-            _panic_cleanup,
+            panic_target: target_ref,
+            _gpu_panic_cleanup: None,
             _menus: menus,
             shortcuts,
             prewarm_shaders,
-        });
+            _memory,
+        };
+        run.sync_gpu_panic_state();
+        if run.pinch_zoom_eligible() && run.input.pinch_scale > 1.0 {
+            let _ = run.sync_surface_scale(&window);
+        }
+        *self.running.borrow_mut() = Some(run);
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {
@@ -530,7 +567,7 @@ impl Browser {
                 rune_core::diagnostic::DiagnosticSubsystem::Surface,
                 rune_core::diagnostic::DiagnosticSeverity::Degraded,
                 rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
-                Some("main"),
+                Some(window_key.as_str()),
                 format!("the page draws on the CPU ({why})"),
             );
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &why);

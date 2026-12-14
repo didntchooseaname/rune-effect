@@ -139,6 +139,7 @@ impl HostedWindow {
             shortcuts,
             menus,
             transparent,
+            cpu_first: crate::CpuFirst::Auto,
             resize_anchor: spec.resize_anchor,
             app_options: spec.options,
             keep_running: spec.keep_running,
@@ -162,7 +163,8 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
-            #[cfg(not(target_arch = "wasm32"))] inspect: Default::default(),
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))]
+            inspect: Default::default(),
         }
     }
 }

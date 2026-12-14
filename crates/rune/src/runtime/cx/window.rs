@@ -51,13 +51,21 @@ impl CxCore {
         crate::memo::read_window_height(self.window_size.1);
         self.window_size.1
     }
+
+    #[inline(never)]
+    pub(crate) fn popup_menu_fallback_open(&self) -> bool {
+        let open = self.popup_fallback_open.get();
+        crate::memo::read_popup_open(&self.popup_fallback_open, open);
+        open
+    }
 }
 
 impl<S> Cx<S> {
     /// The key of the window this view is building for: the key passed to
     /// [`SharedWindowSpec::new`](crate::SharedWindowSpec::new) or
-    /// [`WindowSpec::new`](crate::WindowSpec::new), `"main"` for [`App::run`](crate::App::run)
-    /// (matching [`WindowHandle::key`](crate::WindowHandle::key) and
+    /// [`WindowSpec::new`](crate::WindowSpec::new), [`App::window_key`](crate::App::window_key)
+    /// (defaulting to `"main"` for [`App::run`](crate::App::run), matching
+    /// [`WindowHandle::key`](crate::WindowHandle::key) and
     /// [`FrameEncoded::window`](crate::FrameEncoded::window)), or the `canvas_id` of a shared
     /// [`WebIsland`](crate::WebIsland).
     ///
@@ -549,11 +557,7 @@ impl<S> Cx<S> {
     /// assert!(rt.find("closed").is_some());
     /// ```
     #[inline]
-    pub fn popup_menu_fallback_open(&self) -> bool {
-        let open = self.core.popup_fallback_open.get();
-        crate::memo::read_popup_open(&self.core.popup_fallback_open, open);
-        open
-    }
+    pub fn popup_menu_fallback_open(&self) -> bool { self.core.popup_menu_fallback_open() }
     /// Whether the active surface and OS/compositor can currently activate `backdrop`, even while
     /// [`WindowBackdrop::None`](crate::WindowBackdrop::None) is selected.
     ///

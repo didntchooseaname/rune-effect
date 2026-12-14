@@ -81,7 +81,17 @@
 ///   pacing animated frames by timer backoff and painting degradable `NeedsGpu` features without
 ///   their GPU-only modifier. [`CpuFirst::Off`] (or `RUNE_CPU_FIRST=0` / `off`) skips the CPU
 ///   renderer and returns the GPU startup error if no Metal device exists.
-/// - **iOS and headless**: ignored (windows open on the GPU as before).
+/// - **Headless**: honored when no hard GPU host feature is active (no custom `Compositor`, no
+///   `GpuFrameSink`, no caller-provided `App::gpu`, no `--cpu-boot`, and non-HDR capture).
+///   [`CpuFirst::Only`] (or `RUNE_CPU_FIRST=only`) selects `CpuPainter` directly without GPU
+///   initialization. Under [`CpuFirst::Auto`] or [`CpuFirst::Gpu`] with automatic adapter selection
+///   (`WGPU_ADAPTER_NAME` unset, `RUNE_GPU_BACKEND` not `gl`/`gles`, `WGPU_BACKEND` not `gl`),
+///   hardware GPUs and primary software GPUs (`lavapipe` Vulkan, Windows WARP) stay on `wgpu`,
+///   while Vulkan-less hosts whose only fallback would be software GL (`llvmpipe`/`softpipe`/`swrast`)
+///   fall back to `CpuPainter` (painting degradable `NeedsGpu` modifiers with a one-time diagnostic
+///   and lazily promoting to `wgpu` only if a non-degradable blocker such as `SlugText` appears).
+///   [`CpuFirst::Off`] (`RUNE_CPU_FIRST=0`/`off`) keeps `wgpu` including software GL.
+/// - **iOS**: ignored (windows open on the GPU as before).
 ///
 /// # First-frame GPU waits and diagnostics
 ///
@@ -232,12 +242,25 @@ impl CpuFirst {
         ready_and_due && !matches!(self, Self::Only)
     }
 
-    /// Whether a Linux visible transparent window whose pre-swapchain GPU startup failed may fall
-    /// back to `CpuPainter` (starting with `GpuJob::Failed`, never retrying Vulkan).
+    /// Whether a Linux window may open on `CpuPainter` given its initial visibility and display
+    /// server.
     ///
-    /// - Returns `false` for opaque or hidden windows, under `CpuFirst::Off` (explicit GPU-only
-    ///   opt-out), under `Policy::Pinned` (`WGPU_ADAPTER_NAME` explicitly requested a GPU), or
-    ///   after a swapchain has been configured / on transient device errors.
+    /// Wayland defers `visible(false)` window creation until first `open()` / `show()`, so only
+    /// visible Wayland windows open here. X11 (`!wayland`) creates hidden windows at startup and
+    /// allows them to open on `CpuPainter` while staying `Life::Unopened` with zero redraws.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) const fn linux_can_open_on_cpu(visible: bool, wayland: bool) -> bool {
+        visible || !wayland
+    }
+
+    /// Whether a Linux transparent window eligible for CPU open (`can_open_cpu`, from
+    /// [`Self::linux_can_open_on_cpu`]) whose pre-swapchain GPU startup failed may fall back to
+    /// `CpuPainter` (starting with `GpuJob::Failed`, never retrying Vulkan).
+    ///
+    /// - Returns `false` for opaque windows, displays/states where CPU open is ineligible (such as
+    ///   hidden Wayland), under `CpuFirst::Off` (explicit GPU-only opt-out), under `Policy::Pinned`
+    ///   (`WGPU_ADAPTER_NAME` explicitly requested a GPU), or after a swapchain has been configured
+    ///   / on transient device errors.
     /// - Returns `true` only under `CpuFirst::Auto`, `CpuFirst::Gpu`, or `CpuFirst::Only` with
     ///   `Policy::Automatic` on pre-swapchain failures (`SurfaceCreate`, `DeviceCreate`,
     ///   `SurfaceUnsupported`).
@@ -245,13 +268,13 @@ impl CpuFirst {
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) const fn transparent_gpu_fallback(
         self,
-        visible: bool,
+        can_open_cpu: bool,
         transparent: bool,
         policy: crate::gpu::fallback::Policy,
         failure: crate::gpu::fallback::Failure,
     ) -> bool {
         use crate::gpu::fallback::{Failure, Policy};
-        if !visible || !transparent {
+        if !can_open_cpu || !transparent {
             return false;
         }
         if matches!(self, Self::Off) || matches!(policy, Policy::Pinned) {
@@ -586,8 +609,7 @@ impl WebStart {
 /// Threads the CPU renderer paints on: the UI thread and up to eleven workers that park between
 /// frames.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
-pub(in crate::window) fn painter_threads() -> usize {
+pub(crate) fn painter_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12)
 }
 

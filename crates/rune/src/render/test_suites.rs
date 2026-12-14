@@ -113,7 +113,10 @@ mod draw_suite {
     use rune_render::draw::*;
     mod compact_glyph_lcd_tests;
     mod compact_glyph_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod frame_tests;
     mod glyph_pack_tests;
+    mod hoist_tests;
     mod outline_rgb_tests;
 
     #[path = "."]
