@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 
+use super::slot::reserve_quarter_octave;
 use super::tables::{FxU64, detailed_grid_info_bytes, key_map_bytes, remap_key_map, shrink_key_map};
 use super::*;
 
@@ -81,7 +82,7 @@ impl LayoutStore {
         let mut new_slot_keys = Vec::with_capacity(cap);
         let mut new_live_slots = Vec::with_capacity(cap);
         let mut new_zero_key_slot = None;
-        let new_dense_cap = new_slots.capacity().saturating_mul(4).max(256);
+        let new_dense_cap = new_slots.capacity().saturating_mul(2).max(256);
         let mut new_dense: Vec<u32> = Vec::new();
         let mut new_dense_live = 0usize;
         let mut new_sparse: KeyMap<u32> = KeyMap::default();
@@ -107,6 +108,8 @@ impl LayoutStore {
                 && k < new_dense_cap
             {
                 if k >= new_dense.len() {
+                    let extra = (k + 1) - new_dense.len();
+                    reserve_quarter_octave(&mut new_dense, extra);
                     new_dense.resize(k + 1, UNMOUNTED);
                 }
                 new_dense[k] = new_s;
@@ -165,8 +168,10 @@ impl LayoutStore {
         *dense_by_key = new_dense;
         *dense_live = new_dense_live;
         *sparse_by_key = new_sparse;
+        if idle_rest || box_written_slots.iter().any(|&w| w != 0) {
+            *boxes_clean_since_apply = false;
+        }
         box_written_slots.clear();
-        *boxes_clean_since_apply = false;
         *free = Vec::new();
     }
 
