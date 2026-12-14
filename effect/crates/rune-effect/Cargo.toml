@@ -9,7 +9,7 @@ license.workspace = true
 default = ["intl", "kit", "media", "spell"]
 intl = ["rune-effect-js/intl"]
 # Charts, tables, trees, image zoom, search and rune-kit's widgets (no lexers).
-kit = ["dep:rune-kit"]
+kit = ["dep:rune-kit", "rune-kit/studio"]
 # Highlighted code (80 languages), the code editor and the diff view.
 code = ["kit", "rune-kit/syntax"]
 # Markdown, with highlighted code blocks.
