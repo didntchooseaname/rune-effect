@@ -51,6 +51,7 @@ lto = false
 
 # Rune's [patch.crates-io] list (a dependency's patches don't apply to other workspaces).
 [patch.crates-io]
+wgpu = { path = "../vendor/wgpu" }
 wgpu-hal = { path = "../vendor/wgpu-hal" }
 naga = { path = "../vendor/naga" }
 winit = { path = "../vendor/winit" }
