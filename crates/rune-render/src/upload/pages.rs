@@ -2,7 +2,7 @@
 
 use rune_staging::Staging;
 
-use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS, Atlas, Renderer};
+use crate::{ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS, GlyphAtlas, Renderer};
 
 /// Largest rectangle gathered into rows for a glyph atlas upload before the whole dirty row band
 /// goes up instead: the scratch stays under a megabyte, and a page-sized update copies no more.
@@ -22,7 +22,7 @@ impl Renderer {
     /// Writes rows `y0..y1` of `texture` from its tightly packed CPU copy `data`.
     pub fn write_rows(
         staging: &Staging,
-        texture: &wgpu::Texture,
+        texture: &rune_gpu::Texture,
         data: &[u8],
         (y0, y1): (u32, u32),
     ) {
@@ -43,7 +43,7 @@ impl Renderer {
     /// full-width rows or a rectangle past [`RECT_GATHER_MAX`] copy the rows as they are.
     pub(super) fn write_rect(
         staging: &Staging,
-        texture: &wgpu::Texture,
+        texture: &rune_gpu::Texture,
         data: &[u8],
         (x0, y0, x1, y1): (u32, u32, u32, u32),
         scratch: &mut Vec<u8>,
@@ -77,8 +77,8 @@ impl Renderer {
     /// bordered icon updates, or full-page resends).
     pub(super) fn upload_atlas_page(
         staging: &Staging,
-        texture: &wgpu::Texture,
-        atlas: &mut Atlas,
+        texture: &rune_gpu::Texture,
+        atlas: &mut dyn GlyphAtlas,
         page: usize,
         force_full: bool,
         scratch: &mut Vec<u8>,
@@ -99,7 +99,7 @@ impl Renderer {
                 false
             }
         } else {
-            atlas.drain_sparse_uploads(page, force_full, scratch, |x, y, w, h, bytes| {
+            atlas.drain_sparse_uploads(page, force_full, scratch, &mut |x, y, w, h, bytes| {
                 wrote = true;
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             })
@@ -116,9 +116,9 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_glyph_atlas_pages(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         staging_lost: bool,
         retain_cpu: bool,
         allow_lcd_frame: bool,
@@ -129,11 +129,10 @@ impl Renderer {
         let mut pre_pages = Self::snapshot_atlas_page_states(atlas);
         let mut existing_atlas_changed = atlas_changed;
         let rows = atlas.page_rows(0);
-        let filled = self.uber.outlines().is_some();
         if rows > self.atlas.height() {
             self.submit_fills();
             let height = rows.next_power_of_two().clamp(ATLAS_PAGE0_START_ROWS, ATLAS_SIZE);
-            let grown = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, height));
+            let grown = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, height));
             let old = std::mem::replace(&mut self.atlas, grown);
             if self.can_copy_grown_atlas_page(atlas, 0, &old, staging_lost) {
                 staging.copy_texture_rows(&old, &self.atlas, old.height());
@@ -149,14 +148,14 @@ impl Renderer {
         {
             // Emptied shelf-managed page 0: shrink straight back to `ATLAS_PAGE0_START_ROWS` on all backends (zero `COPY_SRC`).
             self.submit_fills();
-            self.atlas = Self::atlas_texture(device, filled, ATLAS_PAGE0_START_ROWS).into();
+            self.atlas = self.new_atlas_texture(device, ATLAS_PAGE0_START_ROWS).into();
             self.uploads.set_atlas_page_state(0, (0, 0));
             self.rebind_all(device);
             atlas_mutated = true;
         }
-        atlas.outlines.set_support(self.effective_outline_support(retain_cpu));
-        let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted);
-        self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd;
+        atlas.outlines_mut().set_support(self.effective_outline_support(retain_cpu));
+        let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted());
+        self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd();
         let mut atlas_overwrote = false;
         let (wrote0, overwrote0) = Self::upload_atlas_page(
             staging,
@@ -171,27 +170,27 @@ impl Renderer {
         }
         atlas_mutated |= wrote0;
         atlas_overwrote |= overwrote0;
-        if self.atlas_pages.len() > atlas.pages.len() {
-            self.atlas_pages.truncate(atlas.pages.len());
+        if self.atlas_pages.len() > atlas.overflow_page_count() {
+            self.atlas_pages.truncate(atlas.overflow_page_count());
             self.uploads
                 .atlas_external_rows
-                .truncate(1 + atlas.pages.len());
+                .truncate(1 + atlas.overflow_page_count());
             self.uploads
                 .atlas_page_epochs
-                .truncate(1 + atlas.pages.len());
-            self.layers.truncate_glyph_versions(atlas.pages.len());
+                .truncate(1 + atlas.overflow_page_count());
+            self.layers.truncate_glyph_versions(atlas.overflow_page_count());
             glyph_dropped_or_replaced = true;
             atlas_changed = true;
             existing_atlas_changed = true;
         }
-        for index in 0..atlas.pages.len() {
+        for index in 0..atlas.overflow_page_count() {
             let page_rows = atlas.page_rows(index + 1);
             let needed = page_rows
                 .next_power_of_two()
                 .clamp(ATLAS_START_ROWS, ATLAS_SIZE);
             let mut created = false;
             if index >= self.atlas_pages.len() {
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
+                let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, needed));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
@@ -212,7 +211,7 @@ impl Renderer {
                 created = true;
             } else if needed > self.atlas_pages[index].0.height() {
                 self.submit_fills();
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, needed));
+                let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, needed));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,
@@ -241,7 +240,7 @@ impl Renderer {
                 && self.atlas_pages[index].0.height() > ATLAS_START_ROWS
             {
                 self.submit_fills();
-                let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(device, filled, ATLAS_START_ROWS));
+                let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(device, ATLAS_START_ROWS));
                 let bind = Self::bind_group(
                     device,
                     &self.bind_layout,

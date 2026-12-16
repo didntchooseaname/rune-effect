@@ -43,7 +43,7 @@ impl WideWriteStats {
 #[inline]
 pub(super) fn stage_wide(
     batch: &mut StagingWriteGuard<'_>,
-    inst_buf: &wgpu::Buffer,
+    inst_buf: &rune_gpu::Buffer,
     stats: &mut WideWriteStats,
     track: bool,
     off: u64,
@@ -53,23 +53,6 @@ pub(super) fn stage_wide(
         stats.observe(bytes);
     }
     batch.write_buffer(inst_buf, off, bytes);
-}
-
-/// Earliest slot in `dirty_spans` overlapping `wide_skipped` or containing a glyph/layer marker
-/// (valid when `prev_len == instances.len()` and `!rebatch`, so `old.params == new.params`).
-#[inline]
-pub(super) fn first_compact_dirty_in_spans(
-    instances: &[Instance],
-    dirty_spans: &[(Range<usize>, SpanImageScan)],
-    wide_skipped: &[Range<u32>],
-) -> Option<usize> {
-    dirty_spans.iter().find_map(|(span, _)| {
-        (compact_glyph::span_overlaps_ranges(wide_skipped, span)
-            || instances[span.clone()]
-                .iter()
-                .any(compact_glyph::affects_compact_plan))
-        .then_some(span.start)
-    })
 }
 
 /// Flushes `dirty_spans` to the wide instance buffer (skipping `new_skipped` compact runs
@@ -228,7 +211,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_compact_and_flush_wide(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &Staging,
         instances: &[Instance],
         dirty_spans: &[(Range<usize>, SpanImageScan)],

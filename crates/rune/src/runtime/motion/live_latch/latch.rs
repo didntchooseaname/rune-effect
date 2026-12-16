@@ -7,6 +7,7 @@ impl timer_wake::FrameState {
     /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
     /// Only `nodes[..present_len]` are mounted in `taffy`; retired exiting nodes at
     /// `i >= present_len` keep updating their text in place without touching `taffy`.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn latch_live(
         &mut self,
@@ -474,7 +475,7 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
     if !crate::runtime::commit::live_size::is_fixed_length(sz.width)
         || !crate::runtime::commit::live_size::is_fixed_length(sz.height)
         || st.aspect_ratio().is_some()
-        || st.align_self() == Some(taffy::style::AlignSelf::BASELINE)
+        || st.align_self() == Some(AlignSelf::BASELINE)
     {
         return false;
     }
@@ -483,7 +484,7 @@ fn fixed_taffy_box(taffy: &LayoutEngine, nodes: &[Node], i: usize) -> bool {
             .get(p)
             .and_then(|pn| taffy.mounted_style(pn.id.0, pn.taffy))
             .is_some_and(|pst| {
-                taffy::style::FlexboxContainerStyle::align_items(pst) != taffy::style::AlignItems::BASELINE
+                FlexboxContainerStyle::align_items(pst) != AlignItems::BASELINE
             })
     })
 }

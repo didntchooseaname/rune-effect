@@ -14,10 +14,24 @@ use crate::popup_menu::PopupAnchor;
 use crate::runtime::Waker;
 
 pub(crate) mod incoming;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+pub(crate) mod macos {
+    #[inline(always)]
+    pub(crate) fn forget(_sharing: &super::Sharing) {}
+}
+#[cfg(all(feature = "desktop-shell", target_arch = "wasm32"))]
 pub(crate) mod web;
+#[cfg(all(not(feature = "desktop-shell"), target_arch = "wasm32"))]
+pub(crate) mod web {
+    #[inline(always)]
+    pub(crate) fn show(shown: super::Shown) {
+        shown.reply.send(Err(super::ShareError::Unsupported(
+            "share sheet requires the `desktop-shell` feature".into(),
+        )));
+    }
+}
 
 pub use incoming::SharedContent;
 
@@ -28,7 +42,7 @@ pub use incoming::SharedContent;
 /// let share = Share::new().text("Notes from today").url("https://example.com/notes/42");
 /// assert!(!share.is_empty());
 /// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Share {
     pub(crate) title: Option<String>,
     pub(crate) text: Option<String>,
@@ -74,6 +88,8 @@ impl Share {
             && self.files.is_empty()
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let files: Vec<_> = self.files.iter().map(|f| f.display().to_string()).collect();
         serde_json::json!({ "title": self.title, "text": self.text, "url": self.url, "files": files })
@@ -172,7 +188,20 @@ impl Tx {
 
     /// Non-generic body of [`Self::share`], shared by every app state and anchor type.
     fn push_share(&mut self, share: Share, anchor: PopupAnchor, on_done: DoneFn) {
+        crate::runtime::hooks::register_share();
         self.cold_mut().shares.push(Call(Rc::new(RefCell::new(Some(Request { share, anchor, on_done })))));
+    }
+}
+
+impl Default for Share {
+    fn default() -> Self {
+        crate::runtime::hooks::register_share();
+        Self {
+            title: None,
+            text: None,
+            url: None,
+            files: Vec::new(),
+        }
     }
 }
 
@@ -361,7 +390,7 @@ impl Sharing {
     /// Closes the native pickers showing this runtime's shares, which it answers itself.
     #[cfg(target_os = "macos")]
     pub(crate) fn forget_native(&self) {
-        macos::forget(self);
+        crate::runtime::hooks::share_forget_native(self);
     }
 
     pub(crate) fn dismiss(&mut self, on_answer: impl FnMut(DoneFn, ShareResult)) {
@@ -376,6 +405,9 @@ impl Sharing {
     /// Drains what the hosts' sheets answered since the last frame. Returns `true` when at least
     /// one active share answer was delivered to `on_answer`.
     pub(crate) fn take_answers(&mut self, mut on_answer: impl FnMut(DoneFn, ShareResult)) -> bool {
+        if !crate::runtime::hooks::share_registered() {
+            return false;
+        }
         let answered = std::mem::take(&mut *self.answered.borrow_mut());
         let mut any = false;
         for (id, result) in answered {
@@ -384,6 +416,8 @@ impl Sharing {
         any
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> Option<serde_json::Value> {
         match &self.state {
             State::Idle => None,
@@ -428,27 +462,34 @@ impl Sharing {
     }
 }
 
-/// Shows a window's requested share: the picker on macOS, a refusal on Windows and Linux.
+/// Shows a window's requested share through `SHARE_HOOK`: no-op when no share API was used.
 /// Returns `true` when an answer was queued immediately and the window should redraw to deliver it.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline]
 pub(crate) fn show_in_window(
     rt: &mut crate::runtime::RuntimeCore,
     window: Option<&winit::window::Window>,
     wake: impl FnOnce() -> Waker,
 ) -> bool {
-    if !rt.share_requested() {
-        return false;
-    }
-    #[cfg(target_os = "macos")]
+    crate::runtime::hooks::share_show_in_window(rt, window, wake)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) fn show_in_window_impl(
+    rt: &mut crate::runtime::RuntimeCore,
+    window: Option<&winit::window::Window>,
+    wake: Waker,
+) -> bool {
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     {
         if let Some(window) = window
-            && let Some(shown) = rt.take_share(wake())
+            && let Some(shown) = rt.take_share(wake)
         {
             macos::show(shown, window);
         }
         false
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(feature = "desktop-shell", target_os = "macos")))]
     {
         let _ = (window, wake);
         rt.refuse_share("this platform has no share sheet Rune can show");

@@ -11,22 +11,24 @@ use std::cell::RefCell;
 use std::os::fd::AsFd;
 use std::sync::{Arc, mpsc};
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
-use wayland_backend::client::Backend;
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
-use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::backend::Backend;
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_data_device::{self, WlDataDevice};
+use rune_core::linux_wayland::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use rune_core::linux_wayland::protocol::wl_data_offer::{self, WlDataOffer};
+use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::{self, WlSeat};
+use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use std::borrow::Cow;
 
@@ -36,12 +38,16 @@ use super::machine::{
 };
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
-use super::watch::{WakePool, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
+use super::watch::{
+    WakePool, destroy_globals, has_viewporter_global, seat_globals, wayland_ids,
+    wayland_surface_id,
+};
 use crate::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
 use crate::platform::wayland::drag_source::machine::DragId;
 use crate::platform::wayland::drag_source::mime::OfferedMime;
+use crate::platform::wayland::drag_source::report_done;
 use crate::platform::wayland::serial;
 use crate::platform::wayland::drag_source::wire::{Done, DragSourceWire};
 use crate::runtime::Waker;
@@ -119,11 +125,11 @@ pub(crate) fn begin_drag(
     done: Done,
 ) {
     let Some((display_ptr, surface_id, surface_obj_id)) = wayland_surface_id(window) else {
-        done(DragOutcome::Cancelled);
+        report_done(done, DragOutcome::Cancelled);
         return;
     };
     let Some(captured) = serial::wire::latest_press(display_ptr, surface_id) else {
-        done(DragOutcome::Cancelled);
+        report_done(done, DragOutcome::Cancelled);
         return;
     };
     let mut done_opt = Some(done);
@@ -134,7 +140,7 @@ pub(crate) fn begin_drag(
             controller.begin_drag(captured.seat, captured.serial, surface_id, surface_obj_id, within_app, offers, actions_mask, icon, done);
         }
     });
-    if let Some(done) = done_opt { done(DragOutcome::Cancelled); }
+    if let Some(done) = done_opt { report_done(done, DragOutcome::Cancelled); }
 }
 
 /// Whether `window`'s display controller currently has an outgoing Wayland drag in flight.
@@ -142,6 +148,18 @@ pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
     let Some((display_ptr, _)) = wayland_ids(window) else { return false };
     CONTROLLERS.try_with(|map| {
         map.borrow().get(&display_ptr).is_some_and(|c| c.state.drag_source.is_active() || c.state.app_drag.is_active())
+    }).unwrap_or(false)
+}
+
+/// Whether `window`'s live display controller currently advertises `wp_viewporter`.
+pub(crate) fn has_viewporter(window: &winit::window::Window) -> bool {
+    let Some((display_ptr, _)) = wayland_ids(window) else { return false };
+    CONTROLLERS.try_with(|map| {
+        map.borrow()
+            .get(&display_ptr)
+            .filter(|c| !c.is_dead())
+            .and_then(|c| c.globals.as_ref())
+            .is_some_and(has_viewporter_global)
     }).unwrap_or(false)
 }
 
@@ -371,6 +389,8 @@ impl Dispatch<WlShm, ()> for QueueState { fn event(_: &mut Self, _: &WlShm, _: w
 impl Dispatch<WlShmPool, ()> for QueueState { fn event(_: &mut Self, _: &WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<WlBuffer, ()> for QueueState { fn event(_: &mut Self, _: &WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<WlSurface, ()> for QueueState { fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WpViewporter, ()> for QueueState { fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WpViewport, ()> for QueueState { fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 
 impl Dispatch<WlDataSource, DragId> for QueueState {
     fn event(
@@ -445,7 +465,7 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
         }
     }
 
-    wayland_client::event_created_child!(QueueState, WlDataDevice, [
+    rune_core::linux_wayland::event_created_child!(QueueState, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }
@@ -502,6 +522,7 @@ impl Dispatch<WlDataOffer, ()> for QueueState {
 
 struct Controller {
     display_ptr: usize,
+    liveness: Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
@@ -521,6 +542,7 @@ struct Controller {
 impl Controller {
     #[allow(unsafe_code)]
     fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr as usize);
         // SAFETY: winit owns `wl_display` for the life of the event loop, and this controller is
         // removed and dropped before `wl_display` closes (or marked dead on display teardown).
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
@@ -553,7 +575,7 @@ impl Controller {
         state.needs_flush = false;
         queue.flush().ok();
         Some(Self {
-            display_ptr: display_ptr as usize, conn, globals: Some(globals), queue, state,
+            display_ptr: display_ptr as usize, liveness, conn, globals: Some(globals), queue, state,
             reply_rx, clipboard_holds: Vec::new(), clipboard_token: 1 << 63,
             clipboard_rx: None, display_clipboard: false, clipboard_serial: None, dead: false,
         })
@@ -602,7 +624,7 @@ impl Controller {
         seat: u32,
         serial: u32,
         origin_surface: SurfaceId,
-        origin_obj_id: wayland_backend::client::ObjectId,
+        origin_obj_id: rune_core::linux_wayland::backend::ObjectId,
         within_app: bool,
         offers: Vec<OfferedMime>,
         actions_mask: u32,
@@ -610,16 +632,16 @@ impl Controller {
         done: Done,
     ) {
         let Ok(origin_wl_surface) = WlSurface::from_id(&self.conn, origin_obj_id) else {
-            done(DragOutcome::Cancelled);
+            report_done(done, DragOutcome::Cancelled);
             return;
         };
         if self.state.manager.is_none() || !self.state.seats.contains_key(&seat) {
-            done(DragOutcome::Cancelled);
+            report_done(done, DragOutcome::Cancelled);
             return;
         }
         self.state.cancel_app_drag_for_drag_out();
         let (Some(manager), Some(seat_dev)) = (&self.state.manager, self.state.seats.get(&seat)) else {
-            done(DragOutcome::Cancelled);
+            report_done(done, DragOutcome::Cancelled);
             return;
         };
         let qh = self.queue.handle();
@@ -635,6 +657,7 @@ impl Controller {
     fn pump(&mut self) -> bool {
         if self.is_dead() {
             self.mark_dead_and_abandon_clipboard(true);
+            self.state.drag_source.abandon_dead_display();
             self.state.on_app_drag_display_lost();
             return true;
         }
@@ -651,7 +674,7 @@ impl Controller {
         let lost = dispatch_err || cmds_err || flush_err || crate::platform::wayland::foreign_connection_is_dead(&self.conn);
         if lost {
             self.mark_dead_and_abandon_clipboard(true);
-            self.state.drag_source.on_display_lost(&self.state.wakers, &mut self.state.needs_flush);
+            self.state.drag_source.on_display_lost();
             self.state.on_app_drag_display_lost();
         }
         lost

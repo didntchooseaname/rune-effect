@@ -394,9 +394,8 @@ pub fn validate_prefix_proof_with_mode_and_context(
         return rej(RejectReason::StreamOrPaintMismatch);
     };
     let ctx = scope_ctx.copied().unwrap_or_default();
-    if env.target_viewport != stamp.target_viewport
-        || proof.paint_vp_bits != stamp.paint_vp_bits
-        || proof.scale_bits != stamp.scale_bits
+    // Instances store device pixels normalized by Globals.viewport, so viewport resizes stay valid.
+    if proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
         || !spans::clean_spans_clear_of_custom_draws(
             proof,
@@ -694,6 +693,9 @@ impl Renderer {
         for d in &ly.pending_backdrop_filters {
             note_idx(d.instance);
         }
+        for d in &ly.effect_backdrops.pending {
+            note_idx(d.at);
+        }
         let baseline_has_effect_or_backdrop = !self.effects.is_empty() || self.backdrop_used;
         let baseline_nonlayered = !self.uploads.has_layers
             && !baseline_has_effect_or_backdrop
@@ -749,7 +751,8 @@ impl Renderer {
             && self.layers.pending_motion_blurs.is_empty()
             && self.layers.pending_scroll_fade_blurs.is_empty()
             && self.layers.pending_drop_shadows.is_empty()
-            && self.layers.pending_backdrop_filters.is_empty();
+            && self.layers.pending_backdrop_filters.is_empty()
+            && self.layers.effect_backdrops.pending.is_empty();
         self.uploads.shadow_stamp = Some(ShadowPrefixStamp {
             device_key: self.device_key,
             buffer_gen: self.uploads.buffer_gen,

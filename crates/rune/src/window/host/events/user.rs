@@ -84,6 +84,7 @@ impl Host {
                     WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
                     WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
                     WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::InhibitShortcuts(_, inhibit) => self.set_inhibit_shortcuts(inhibit),
                     WakeEvent::SystemChrome(_, chrome) => self.set_system_chrome(chrome),
                     WakeEvent::Opacity(_, req) => self.set_window_opacity_immediate(req),
 
@@ -106,6 +107,10 @@ impl Host {
                 return;
             };
             if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
+                return;
+            }
+            if self.can_skip_host_draw_for_metal_pose_lease() {
+                self.drain_frame_presented();
                 return;
             }
             if let Some(w) = self.win.as_mut() {
@@ -159,6 +164,11 @@ impl Host {
             // `Windows::user_event` coalesces and defers `DisplayTick` to `about_to_wait` so
             // same-turn input and wake events land in the current tick before drawing here.
             WakeEvent::DisplayTick(_) => {
+                #[cfg(target_os = "macos")]
+                if self.can_skip_host_draw_for_metal_pose_lease() {
+                    self.drain_frame_presented();
+                    return;
+                }
                 #[cfg(target_os = "macos")]
                 self.sync_macos_full_screen_if_changed();
                 #[cfg(target_os = "macos")]
@@ -218,23 +228,38 @@ impl Host {
                 self.set_logical_position(event_loop, position)
             }
             WakeEvent::OuterFrame(_, position, size) => {
-                self.set_outer_frame(event_loop, position, size)
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.set_outer_frame(event_loop, position, size);
             }
-            WakeEvent::Zoom(_) => self.zoom(),
-            WakeEvent::Place(_, place) => self.place(event_loop, *place),
+            WakeEvent::Zoom(_) => {
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.zoom();
+            }
+            WakeEvent::Place(_, place) => {
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.place(event_loop, *place);
+            }
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
             WakeEvent::ColorScheme(_, scheme) => self.set_color_scheme(scheme),
             WakeEvent::WindowBackdrop(_, backdrop) => {
-                self.set_window_backdrop(event_loop, backdrop)
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.set_window_backdrop(event_loop, backdrop);
             }
             WakeEvent::WindowTransparent(_, transparent) => {
-                self.set_window_transparent(event_loop, transparent)
+                #[cfg(target_os = "macos")]
+                self.revoke_metal_pose_lease();
+                self.set_window_transparent(event_loop, transparent);
             }
             WakeEvent::ResizeAnchor(_, anchor) => self.set_resize_anchor(anchor),
             WakeEvent::SizeLimits(_, limits) => self.set_size_limits(limits),
             WakeEvent::AspectRatio(_, ratio) => self.set_aspect_ratio(ratio),
             WakeEvent::KeepAwake(_, keep_awake) => self.set_keep_awake(keep_awake),
+            WakeEvent::InhibitShortcuts(_, inhibit) => self.set_inhibit_shortcuts(inhibit),
             WakeEvent::SystemChrome(_, chrome) => self.set_system_chrome(chrome),
             WakeEvent::Opacity(_, req) => self.queue_opacity_request(req),
             WakeEvent::BindOpacity(_, bound) => self.bind_window_opacity(*bound),
@@ -309,6 +334,26 @@ impl Host {
             WakeEvent::ResizeSync(_) => self.handle_resize_sync_wake(),
             #[cfg(not(target_os = "windows"))]
             WakeEvent::ResizeSync(_) => {}
+            #[cfg(target_os = "windows")]
+            WakeEvent::Paste(_) => {
+                let n = self
+                    .win
+                    .as_ref()
+                    .map_or(0, |w| crate::platform::win32::wm_paste::take(&w.window));
+                if n > 0 && self.life.shown() && !self.native_handle.is_concealed() {
+                    let _ = self.run_immediate_dispatch(event_loop);
+                    if self.life.shown() && !self.native_handle.is_concealed() {
+                        self.app.driver(|rt, app| {
+                            for _ in 0..n {
+                                rt.perform_edit_action(app, crate::runtime::EditAction::Paste);
+                            }
+                        });
+                        self.clipboard.flush_core(self.app.rt_mut());
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            WakeEvent::Paste(_) => {}
             #[cfg(target_os = "macos")]
             WakeEvent::EdrChanged(_) => self.handle_edr_changed_wake(),
             #[cfg(not(target_os = "macos"))]
@@ -319,7 +364,7 @@ impl Host {
             WakeEvent::SessionRevalidate => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
-            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             WakeEvent::InspectSocket => {}
             WakeEvent::Reopen
             | WakeEvent::Turn

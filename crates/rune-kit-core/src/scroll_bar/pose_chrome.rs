@@ -30,6 +30,7 @@ impl ScrollBarStyle {
             && (self.width - self.hover_width).abs() <= 1e-4
             && (self.track.area_reveals || self.track.effective_hold().is_zero());
         !self.track.x
+            && !self.track.start_edge
             && self.arrows.is_none()
             && self.track.arrow == 0.0
             && self.track_fill.is_none()
@@ -134,7 +135,7 @@ impl ScrollChromeDriver for NativeBarChromeDriver {
                 // Overlay fade opacity (`200 ms` `CSS_FADE`) and delayed `press-hover` hit gate
                 // are handled on `PoseOnly` without blocking arming; only thumb geometry/fill must
                 // be settled.
-                if !settled_visuals() {
+                if !settled_thumb() {
                     return None;
                 }
                 true

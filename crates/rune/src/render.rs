@@ -6,8 +6,6 @@
 //! [`rune_render::RendererCore`] with Rune's optional [`gpu_loss::GpuHost`] attachment and
 //! `Runtime`-facing offscreen/subtree-capture entry points.
 
-use crate::pixels::ImageAtlas;
-use crate::text::Atlas;
 
 mod device;
 mod facade;
@@ -122,19 +120,23 @@ mod warm_tests;
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 
 pub use device::{
-    Gpu, prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
+    Gpu, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
+    set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(target_os = "linux")]
 pub(crate) use device::set_linux_display_handle;
-pub(crate) use device::{choose_gpu_backend, discard_prewarm};
+pub(crate) use device::choose_gpu_backend;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use device::discard_prewarm;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu_loss::RecoverWake;
 pub use loss_latch::GpuLossPolicy;
 pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, write_png};
 pub(crate) use subtree_readback::SubtreeCapture;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface_setup::format_window_setup_error;
@@ -161,6 +163,9 @@ pub use rune_render::DXBC_PINNED_KINDS;
 #[doc(hidden)]
 pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
+pub use cpu_boot::{
+    CpuBackdrop, CpuEffectHook, CpuEffectSite, CpuEffectTarget, CpuPixelFormat,
+};
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
 pub use rune_render::EffectPhase;
@@ -170,6 +175,8 @@ pub use rune_render::FillDrift;
 pub use rune_render::LayerStats;
 #[doc(hidden)]
 pub use rune_render::BackdropFilterDraw;
+#[doc(hidden)]
+pub use rune_render::EffectBackdropDraw;
 pub use rune_render::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render::PINNED_KINDS;
@@ -224,6 +231,20 @@ pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render::layers::mask::{layer_mask_abi_hash, source as layer_mask_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::cutout::{cutout_abi_hash, source as cutout_wgsl};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::drop_shadow::{
+    ALPHA_BLUR_WGSL as drop_shadow_alpha_blur_wgsl,
+    composite_source as drop_shadow_composite_wgsl,
+    drop_shadow_alpha_blur_abi_hash,
+    drop_shadow_composite_abi_hash,
+};
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::layers::motion_blur::{motion_blur_abi_hash, source as motion_blur_wgsl};
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render::layers::scroll_fade_blur::{
@@ -289,7 +310,7 @@ pub mod metal {
 /// remote-session transport).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
-pub(crate) fn render_tier_for_adapter(info: &wgpu::AdapterInfo) -> RenderTier {
+pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> RenderTier {
     #[cfg(not(target_arch = "wasm32"))]
     let software = crate::gpu::pick::is_software_info(info);
     #[cfg(target_arch = "wasm32")]
@@ -335,55 +356,6 @@ pub struct Renderer {
     pub(self) gpu_host: Option<gpu_loss::GpuHost>,
 }
 
-impl Renderer {
-    #[doc(hidden)]
-    pub fn make_compact_glyph_unfaded(&self, device: &wgpu::Device) {
-        self.core.make_compact_glyph_unfaded(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_unfaded(&self, device: &wgpu::Device) {
-        self.core.make_compact_glyph_lcd_unfaded(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_gray(&self, device: &wgpu::Device) {
-        self.core.make_compact_glyph_lcd_gray(device);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[doc(hidden)]
-    pub fn make_image_fast(&self, device: &wgpu::Device) {
-        self.core.make_image_fast(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_backdrop_filter_composite(&self, device: &wgpu::Device) {
-        self.core.make_backdrop_filter_composite(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_affine_layer(&self, device: &wgpu::Device) {
-        self.core.make_affine_layer(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_layer_mask(&self, device: &wgpu::Device) {
-        self.core.make_layer_mask(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_scroll_fade_blur_pass1(&self, device: &wgpu::Device) {
-        self.core.make_scroll_fade_blur_pass1(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_scroll_fade_blur_composite(&self, device: &wgpu::Device) {
-        self.core.make_scroll_fade_blur_composite(device);
-    }
-}
-
-#[cfg(test)]
 impl std::ops::Deref for Renderer {
     type Target = rune_render::RendererCore;
     #[inline]
@@ -392,7 +364,6 @@ impl std::ops::Deref for Renderer {
     }
 }
 
-#[cfg(test)]
 impl std::ops::DerefMut for Renderer {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {

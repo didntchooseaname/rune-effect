@@ -4,22 +4,34 @@
 //! Rune values so both winit and DOM-bridge callers share one translation and unit tests run
 //! natively.
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::event::{ElementState, MouseScrollDelta, TouchPhase};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::keyboard::{ModifiersState, PhysicalKey};
 
-use crate::runtime::{AppDriver, RuntimeCore, Unhandled};
-use crate::window::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
+use crate::runtime::RuntimeCore;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use crate::runtime::{AppDriver, Unhandled};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use crate::window::{
+    consumed_mods_for_key, key_base_from, key_without_modifiers_ref, map_key_event_with_mods,
+    map_mods, platform_text,
+};
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod ime;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
 pub(crate) use ime::*;
 mod pointer;
+#[allow(unused_imports)]
 pub(crate) use pointer::*;
 mod wheel;
 #[allow(unused_imports)]
 pub(crate) use wheel::*;
 
 /// Host-neutral key input over plain Rune types.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) struct KeyInput {
     pub physical: Option<crate::PhysicalKeyCode>,
     pub logical: Option<crate::KeyEvent>,
@@ -34,6 +46,65 @@ pub(crate) struct KeyInput {
     pub consumed_mods: crate::Mods,
 }
 
+/// Compact 4-byte `Option<f32>` storing `None` as `f32::NAN` so [`WheelInput`] stays `<= 36 B`
+/// (keeping popup backend/wire event enums `<= 56 B`). Wheel ticks are always finite when present.
+#[derive(Clone, Copy)]
+pub(crate) struct CompactOptF32(f32);
+
+impl CompactOptF32 {
+    pub(crate) const NONE: Self = Self(f32::NAN);
+
+    #[inline]
+    pub(crate) const fn some(v: f32) -> Self {
+        Self(v)
+    }
+
+    #[inline]
+    pub(crate) const fn from_option(v: Option<f32>) -> Self {
+        match v {
+            Some(x) => Self(x),
+            None => Self::NONE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(self) -> Option<f32> {
+        if self.0.is_nan() { None } else { Some(self.0) }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_none(self) -> bool {
+        self.0.is_nan()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_none_or(self, f: impl FnOnce(f32) -> bool) -> bool {
+        self.get().is_none_or(f)
+    }
+}
+
+impl PartialEq for CompactOptF32 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl PartialEq<Option<f32>> for CompactOptF32 {
+    #[inline]
+    fn eq(&self, other: &Option<f32>) -> bool {
+        self.get() == *other
+    }
+}
+
+impl std::fmt::Debug for CompactOptF32 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
 /// Host-neutral wheel input in window points (before dividing by `rt.zoom()`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WheelInput {
@@ -42,7 +113,10 @@ pub(crate) struct WheelInput {
     /// Raw vertical wheel ticks (notches for line-delta wheels, page counts for browser
     /// `DOM_DELTA_PAGE`), independent of OS scroll-lines scaling and preserved under Shift
     /// re-routing and page-scroll modes; `None` for pixel-precise deltas.
-    pub ticks: Option<f32>,
+    pub ticks: CompactOptF32,
+    /// Raw horizontal wheel ticks (notches for line-delta wheels, page counts for browser
+    /// `DOM_DELTA_PAGE`), independent of OS scroll-chars scaling; `None` for pixel-precise deltas.
+    pub ticks_x: CompactOptF32,
     /// Pre-shift vertical delta in window points (before dividing by `rt.zoom()`) when Shift
     /// re-routed a vertical wheel delta into `dx`; `None` when no Shift re-routing occurred.
     pub unrouted_dy: Option<f32>,
@@ -60,6 +134,8 @@ pub(crate) struct WheelInput {
     pub pinch: bool,
 }
 
+const _: () = assert!(std::mem::size_of::<WheelInput>() <= 36);
+
 /// How [`wheel_core`] handled a wheel input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WheelOutcome {
@@ -75,6 +151,7 @@ pub(crate) enum WheelOutcome {
 ///
 /// `TouchPhase::Cancelled` keeps `GesturePhase::Ended` so exhaustive matches on
 /// `GesturePhase` remain unchanged while setting `cancelled = true`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
     match phase {
         TouchPhase::Started => (crate::GesturePhase::Began, false),
@@ -85,12 +162,14 @@ pub(crate) fn gesture_step(phase: TouchPhase) -> (crate::GesturePhase, bool) {
 }
 
 /// Maps a winit touch/gesture phase to Rune's `GesturePhase`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn gesture_phase(phase: TouchPhase) -> crate::GesturePhase {
     gesture_step(phase).0
 }
 
 /// Builds a `ModifiersState` from individual shift/ctrl/alt/meta flags.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn modifiers_from_flags(shift: bool, ctrl: bool, alt: bool, meta: bool) -> ModifiersState {
     let mut state = ModifiersState::empty();
@@ -102,6 +181,7 @@ pub(crate) fn modifiers_from_flags(shift: bool, ctrl: bool, alt: bool, meta: boo
 }
 
 /// Builds a `ModifiersState` from browser DOM modifier and lock flags (`getModifierState`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn modifiers_from_web_flags(
@@ -126,6 +206,7 @@ pub(crate) fn modifiers_from_web_flags(
 
 /// Extracts extended lock and modifier flags (`CapsLock`, `NumLock`, `ScrollLock`, `AltGraph`,
 /// `Hyper`, and XKB `Meta`) from a winit `ModifiersState`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn map_key_modifier_state(m: ModifiersState) -> crate::KeyModifierState {
     crate::KeyModifierState::default()
         .with_caps_lock(m.caps_lock())
@@ -142,6 +223,7 @@ pub(crate) fn map_key_modifier_state(m: ModifiersState) -> crate::KeyModifierSta
 /// `SuperLeft`). When `Meta` only appears as a shifted level on an `Alt` key (e.g. XKB's
 /// default `[ Alt_L, Meta_L ]`), `key_without_modifiers` is `NamedKey::Alt` and this returns
 /// `None` so `Shift+Alt` still pairs cleanly as `AltLeft`/`AltRight`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn logical_modifier_from_winit(
     key: &winit::keyboard::Key,
     location: winit::keyboard::KeyLocation,
@@ -168,6 +250,7 @@ pub(crate) fn logical_modifier_from_winit(
 }
 
 /// Notifies the runtime of the current modifier state; returns whether a redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn modifiers_core(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -177,6 +260,7 @@ pub(crate) fn modifiers_core(
 }
 
 /// Updates tracked modifiers and notifies the runtime; returns whether a redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn modifiers(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -190,6 +274,7 @@ pub(crate) fn modifiers(
 
 /// Updates tracked modifiers and notifies the runtime only when `next` differs from `*mods`.
 /// Used where both DOM capture refresh and winit's `ModifiersChanged` report the same transition.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn sync_modifiers(
     rt: &mut RuntimeCore,
@@ -203,6 +288,7 @@ pub(crate) fn sync_modifiers(
 
 /// Translates a host-neutral key input into runtime physical/logical key calls. Returns whether a
 /// redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyboard_core(
     rt: &mut RuntimeCore,
@@ -214,6 +300,7 @@ pub(crate) fn keyboard_core(
 
 /// [`keyboard_core`] with a layout-level logical modifier override (such as
 /// [`Modifier::AltGraph`](crate::Modifier::AltGraph)).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyboard_core_with_modifier(
     rt: &mut RuntimeCore,
@@ -226,6 +313,7 @@ pub(crate) fn keyboard_core_with_modifier(
 
 /// [`keyboard_core_with_modifier`] carrying platform text-editing selector commands (such as
 /// macOS AppKit `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn keyboard_core_with_commands(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -269,6 +357,7 @@ pub(crate) fn keyboard_core_with_commands(
 
 /// Translates a non-synthetic winit `KeyboardInput` into runtime physical/logical key calls.
 /// Returns whether a redraw is needed.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn keyboard(
     rt: &mut RuntimeCore,
@@ -283,6 +372,8 @@ pub(crate) fn keyboard(
 
 /// [`keyboard`] carrying platform text-editing selector commands (such as macOS AppKit
 /// `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn keyboard_with_commands(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -292,26 +383,44 @@ pub(crate) fn keyboard_with_commands(
     suppress_logical: bool,
     commands: crate::edit::KeyCommands,
 ) -> bool {
+    keyboard_with_pre_mapped(rt, app, event, mods, map_mods(mods), None, unhandled, suppress_logical, commands)
+}
+
+/// Single-pass keyboard dispatch reusing pre-mapped `mapped_mods` and optional pre-translated
+/// `pre_mapped_logical` (`Some(logical)` when the caller already mapped this key press),
+/// borrowing `event.key_without_modifiers` directly with zero clones.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn keyboard_with_pre_mapped(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    event: &winit::event::KeyEvent,
+    mods: ModifiersState,
+    mapped_mods: crate::Mods,
+    pre_mapped_logical: Option<Option<crate::KeyEvent>>,
+    unhandled: Option<Unhandled>,
+    suppress_logical: bool,
+    commands: crate::edit::KeyCommands,
+) -> bool {
     rt.set_key_modifier_state(map_key_modifier_state(mods));
     let pressed = event.state == ElementState::Pressed;
-    let logical = (!suppress_logical && (pressed || rt.wants_key_up()))
-        .then(|| map_key_event(event, mods))
-        .flatten()
-        .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    let key_without_mods = {
-        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-        Some(event.key_without_modifiers())
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let key_without_mods: Option<winit::keyboard::Key> = None;
-    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods.as_ref());
+    let logical = if suppress_logical || !(pressed || rt.wants_key_up()) {
+        None
+    } else {
+        match pre_mapped_logical {
+            Some(pre) => pre,
+            None => map_key_event_with_mods(event, mods, mapped_mods),
+        }
+    }
+    .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
+    let key_without_mods = key_without_modifiers_ref(event);
+    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods);
     let physical = match event.physical_key {
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,
     };
     let text = (!suppress_logical).then(|| platform_text(event)).flatten();
-    let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
+    let consumed_mods = consumed_mods_for_key(mapped_mods, text.as_deref(), key_without_mods);
     let commands = if pressed && !suppress_logical { commands } else { crate::edit::KeyCommands::default() };
     keyboard_core_with_commands(
         rt,
@@ -319,8 +428,8 @@ pub(crate) fn keyboard_with_commands(
         KeyInput {
             physical,
             logical,
-            base: key_base(event, mods),
-            mods: map_mods(mods),
+            base: key_base_from(event, key_without_mods, mapped_mods),
+            mods: mapped_mods,
             pressed,
             repeat: event.repeat,
             unhandled: (!suppress_logical).then_some(unhandled).flatten(),
@@ -334,6 +443,7 @@ pub(crate) fn keyboard_with_commands(
 
 /// Releases held keys, cancels active pointer/drag capture, finishes open IME composition,
 /// and clears host modifier/control-click tracking when a host hides without a blur.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn hide_reset(
     rt: &mut RuntimeCore,
@@ -354,7 +464,7 @@ pub(crate) fn hide_reset(
 /// Called on window and overlay construction and before reveal so non-activating hosts—which never
 /// receive `WindowEvent::Focused` and have no native handle to hear `WM_SETTINGCHANGE` before
 /// creation or while parked—reflect current preferences on their first draw.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
     rt.set_system_caret_blink(crate::platform::caret_blink::current());
@@ -379,7 +489,7 @@ pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
 }
 
 /// Refreshes OS accessibility and appearance preferences sampled on window/overlay focus changes.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn refresh_focus_preferences(
     rt: &mut RuntimeCore,
     scroll_bars_override: Option<crate::platform::scroll_bars::ScrollBars>,

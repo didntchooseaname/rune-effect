@@ -8,10 +8,12 @@ macro_rules! measurement {
         Measurement {
             env: $core.env,
             window_key: $core.host.window_key.clone(),
+            window_title: $core.host.window_title.current(),
             current_url: $core.host.current_url.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
             double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
+            window_focused: $core.host.window_focused == Some(true),
             pointer_mode: $core.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
@@ -22,7 +24,7 @@ macro_rules! measurement {
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),
             shader_statuses: $core.host.shader_statuses.clone(),
-            network_status: $core.host.network_status.clone(),
+            network_status: $core.host.network_status.clone(), shortcuts_inhibit_status: $core.host.shortcuts_inhibit_status.clone(),
             clock_generation: {
                 $core.host.wall_now_ns.set($core.frame.wall_now_ns($core.clock));
                 $core.host.clock_generation.clone()
@@ -32,12 +34,14 @@ macro_rules! measurement {
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
             has_native_menubar: $core.host.has_native_menubar,
+            app_menu_title: $core.host.app_menu_title.clone(),
             keep_awake: $core.host.keep_awake,
             system_chrome: $core.host.system_chrome_cell.clone(),
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
             render_tier: $core.host.render_tier,
+            gpu_adapter_info: $core.host.gpu_adapter_info.clone(),
             caption: $core.host.titlebar.caption,
             caption_dark: $core.caption_dark(),
             server_resize_edges: $core.host.titlebar.server_resize_edges,
@@ -78,6 +82,7 @@ mod eager_scroll_cull_edge_tests;
 #[cfg(test)]
 mod eager_scroll_cull_tests;
 mod fired;
+pub(in crate::runtime) use fired::ArmedUnmount;
 mod measurement;
 pub(super) mod flatten;
 pub(in crate::runtime) mod inline;
@@ -175,6 +180,7 @@ pub(crate) struct CommitState {
     pub(in crate::runtime) eager_scroll_cull: eager_scroll_cull::EagerScrollCullState,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,
+    pub(in crate::runtime) memo_reuse: memo_reuse::MemoReuseCache,
     pub(in crate::runtime) a11y_reused: memo_reuse::A11yReusedTracker,
     apply_scratch: apply_scratch::ApplyScratch,
     pub(in crate::runtime) watch: crate::tooling::perf_warn::Watch,
@@ -209,7 +215,11 @@ pub(crate) struct CommitState {
     /// Live (non-exiting, non-unmounted) elements whose `El::on_mount` has already fired.
     mounted_seen: HashSet<NodeId>,
     mounted_seen_spare: HashSet<NodeId>,
-    /// Commit generation at which `mounted_seen` was last completely synchronized.
+    /// Live (non-exiting, non-unmounted) elements armed with an `El::on_unmount` handler.
+    unmount_armed: Fired<ArmedUnmount>,
+    /// FIFO queue of triggered `El::on_unmount` callbacks awaiting delivery in `deliver_mounts`.
+    pending_unmounts: Vec<ArmedUnmount>,
+    /// Commit generation at which `mounted_seen` and `unmount_armed` were last synchronized.
     mounted_gen: u64,
     /// Whether layout feedback may still cause a commit (see `layout_read`).
     feedback: layout_read::Feedback,
@@ -232,6 +242,7 @@ impl CommitState {
             eager_scroll_cull: eager_scroll_cull::EagerScrollCullState::default(),
             gauges: parked_virtuals::CommitGauges::new(),
             memo: Default::default(),
+            memo_reuse: Default::default(),
             a11y_reused: Default::default(),
             memo_since: 0,
             apply_scratch: Default::default(),
@@ -269,6 +280,8 @@ impl CommitState {
             ring_owners: std::cell::RefCell::default(),
             mounted_seen: HashSet::default(),
             mounted_seen_spare: HashSet::default(),
+            unmount_armed: Fired::default(),
+            pending_unmounts: Vec::new(),
             mounted_gen: 0,
             feedback: Default::default(),
             panic: Default::default(),
@@ -328,7 +341,7 @@ impl CommitState {
     pub(in crate::runtime) fn note_commit_kind(&mut self, kind: &'static str) {
         self.last_commit_kind = Some(kind);
     }
-    pub(crate) fn take_commit_kind(&mut self) -> Option<&'static str> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn take_commit_kind(&mut self) -> Option<&'static str> {
         self.last_commit_kind.take()
     }
 
@@ -345,7 +358,9 @@ impl CommitState {
     }
 
     pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
-        self.memo.trim_unused(now_s);
+        self.flush_dead_built_ids();
+        let expired = self.memo.trim_unused(now_s);
+        self.memo_reuse.trim_unused(now_s, &self.memo, expired);
         self.retained.trim_unused();
         self.recent_virtuals.trim_unused(now_s);
         self.layout_seen.trim_unused(now_s);
@@ -359,7 +374,9 @@ impl CommitState {
     /// virtual lists, and layout state intact.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(in crate::runtime) fn trim_after_view_close(&mut self) {
-        self.memo.flush_cold_after_view_close();
+        self.flush_dead_built_ids();
+        let flushed = self.memo.flush_cold_after_view_close();
+        self.memo_reuse.rest(&self.memo, flushed);
         self.retained.trim_unused();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
@@ -369,7 +386,9 @@ impl CommitState {
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
-        self.memo.rest();
+        self.flush_dead_built_ids();
+        let flushed = self.memo.rest();
+        self.memo_reuse.rest(&self.memo, flushed);
         self.a11y_reused.rest();
         self.retained.rest();
         self.recent_virtuals.clear();
@@ -439,7 +458,7 @@ impl CommitState {
     pub(in crate::runtime) fn scene_gauge_bytes(&self) -> usize { self.gauges.scene_bytes() }
 
     fn shrink_tables(&mut self) {
-        use crate::runtime::rest::{shrink_map, shrink_set};
+        use crate::runtime::rest::{shrink_map, shrink_set, shrink_vec};
         self.apply_scratch.rest();
         self.eager_scroll_cull.shrink();
         self.layout_seen.shrink_tables();
@@ -450,6 +469,8 @@ impl CommitState {
         *self.ring_owners.get_mut() = RingOwners::default();
         shrink_set(&mut self.mounted_seen, 64);
         shrink_set(&mut self.mounted_seen_spare, 64);
+        self.unmount_armed.rest();
+        shrink_vec(&mut self.pending_unmounts, 16);
         shrink_map(&mut self.virtuals, 16);
         self.virtual_items.rest();
         self.resize_proportions.rest();
@@ -491,8 +512,22 @@ impl CommitState {
     }
 
     #[inline]
+    fn flush_dead_built_ids(&mut self) {
+        if !self.memo.dead_built_ids().is_empty() {
+            self.memo_reuse.evict_built_ids(self.memo.dead_built_ids());
+            self.memo.clear_dead_built_ids();
+        }
+    }
+    #[inline]
+    fn keep_memo_since(&mut self, since: u64, now_s: f64) {
+        self.flush_dead_built_ids();
+        if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo); }
+        self.memo_reuse.sync_tables_gauge();
+    }
+    #[inline]
     pub(crate) fn clear_memo(&mut self) {
         self.memo.clear();
+        self.memo_reuse.clear();
         self.recent_virtuals.clear();
         self.layout_seen.flush_cold();
         for v in self.virtuals.values_mut() {
@@ -501,8 +536,11 @@ impl CommitState {
         self.sync_layout_gauge();
     }
     #[inline] pub(crate) fn memo_counts(&self) -> (u64, u64) { (self.memo.hits, self.memo.misses) }
-    #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() }
-    #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) { self.memo.evict_prefix(prefix); }
+    #[inline] pub(crate) fn memo_has_pixels(&self) -> bool { self.memo.has_pixels() || self.memo_reuse.has_pixels() }
+    #[inline] pub(crate) fn evict_memo_prefix(&mut self, prefix: &str) {
+        self.flush_dead_built_ids();
+        if self.memo.evict_prefix(prefix) { self.memo_reuse.prune_after_prefix_evict(&self.memo); }
+    }
     #[cfg(test)] #[inline] pub(in crate::runtime) fn memo_builds(&self) -> usize { self.memo.builds }
     #[cfg(test)] #[inline] pub(crate) fn memo_len(&self) -> usize { self.memo.len() }
     #[cfg(test)] #[inline] pub(crate) fn memo_live_len(&self) -> usize { self.memo.live_len() }
@@ -551,15 +589,16 @@ impl CommitState {
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
-        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused);
+        memo_reuse::restore_moved_nodes(old_nodes, &mut measured.nodes, &measured.memo_reused, &mut self.apply_scratch.departing_glides);
         measured.nodes.clear();
         *spare_nodes = measured.nodes;
         if let Some(mut pending) = measured.memo_flattened {
             pending.clear();
-            self.memo.pending_scratch = pending;
+            self.memo_reuse.pending_scratch = pending;
         }
         measured.memo_reused.clear();
-        self.memo.reused_scratch = measured.memo_reused;
+        self.memo_reuse.reused_scratch = measured.memo_reused;
+        self.memo_reuse.sync_tables_gauge();
         if let Some(checkpoint) = measured.virtual_splice_rollback.take() {
             checkpoint.rollback(
                 &mut self.virtuals,
@@ -612,8 +651,8 @@ impl RuntimeCore {
             }
         }
         self.note_drawn_rows();
-        self.capture_resize_proportions(tx);
-        self.commit.apply_scratch.released_layouts.clear();
+        self.capture_resize_proportions(tx); self.capture_reflow_caret(tx);
+        self.commit.apply_scratch.released_layouts.clear(); self.commit.apply_scratch.departing_glides.clear();
         self.edit.selectable.unfroze_dirty = false;
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
@@ -673,7 +712,7 @@ impl RuntimeCore {
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
         let cold_now_s = self.memo_cold_clock();
-        self.commit.memo.keep_since(self.commit.memo_since, cold_now_s);
+        self.commit.keep_memo_since(self.commit.memo_since, cold_now_s);
         self.commit.recent_virtuals.stamp_pending(cold_now_s);
         self.commit.layout_seen.stamp_pending_cold(cold_now_s);
         if self.commit.layout.needs_compact() {
@@ -693,15 +732,27 @@ impl RuntimeCore {
     }
 
     /// Settles `measured`'s layout reads, then re-measures (up to 4 times) while a requested
-    /// focus moves into a node the last pass hadn't mounted.
+    /// focus moves into a node the last pass hadn't mounted or a focus callback mutates state
+    /// or redirects focus.
     fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
         let mut measured = self.settle_layout_reads(app, measured, tx);
-        for _ in 0..4 {
-            if !self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue) { break; }
+        for pass in 0..4 {
+            let changed = self.sync_requested_focus(
+                app,
+                &mut measured.nodes,
+                &measured.memo_reused,
+                measured.defaults.no_focus_rescue,
+                pass > 0,
+            );
+            if !changed {
+                if self.kbd.focus_request.is_some() {
+                    continue;
+                }
+                break;
+            }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
-            if self.kbd.focus_request.is_none() { break; }
         }
         measured
     }
@@ -732,12 +783,20 @@ impl RuntimeCore {
     /// Restores any nodes moved out of `self.nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
     /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
-    /// `a11y_reused` chained across the logically unchanged `tree.nodes` slice.
+    /// `a11y_reused`, `paint.keep`, and `prev_summary` chained across the logically unchanged
+    /// `tree.nodes` slice.
     #[inline]
     pub(super) fn advance_measure_nodes_gen(&mut self) {
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
-        self.commit.a11y_reused.on_identity_gen(before_gen, self.tree.nodes_gen());
+        let after_gen = self.tree.nodes_gen();
+        self.commit.a11y_reused.on_identity_gen(before_gen, after_gen);
+        self.paint.keep.on_identity_nodes_gen(before_gen, after_gen);
+        if self.commit.apply_scratch.prev_summary.matches(
+            before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
+        ) {
+            self.commit.advance_summary_gen(after_gen, false);
+        }
     }
 
     #[inline]

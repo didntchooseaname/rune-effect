@@ -7,6 +7,7 @@ use std::fmt;
 use crate::el::Tx;
 use crate::runtime::RuntimeCore;
 
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 use super::{css, page_with_limit};
 
 /// Default maximum combined UTF-8 byte length for a runtime static HTML/CSS snapshot (512 KiB).
@@ -27,24 +28,15 @@ pub(crate) type StaticHtmlReadFn = Box<
     ),
 >;
 
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 type StaticHtmlSnapshotFn =
     fn(&RuntimeCore, StaticHtmlOptions) -> Result<StaticHtmlSnapshot, StaticHtmlError>;
 
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 static STATIC_HTML_SNAPSHOT_HOOK: std::sync::OnceLock<StaticHtmlSnapshotFn> =
     std::sync::OnceLock::new();
 
-/// Registers the static-HTML snapshot builder on first [`Tx::snapshot_static_html`] /
-/// [`Tx::snapshot_static_html_erased`] use so `RuntimeCore::run_pick_reads` does not root
-/// `runtime::web::export` (and transitively `runtime::web::a11y`) into native apps that never
-/// capture static HTML snapshots.
-#[inline]
-pub(crate) fn register_static_html_snapshot() {
-    if STATIC_HTML_SNAPSHOT_HOOK.get().is_some() {
-        return;
-    }
-    register_static_html_snapshot_cold();
-}
-
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 #[cold]
 #[inline(never)]
 fn register_static_html_snapshot_cold() {
@@ -60,19 +52,33 @@ pub(crate) fn dispatch_static_html_snapshot(
     rt: &RuntimeCore,
     opts: StaticHtmlOptions,
 ) -> Result<StaticHtmlSnapshot, StaticHtmlError> {
-    let Some(run) = STATIC_HTML_SNAPSHOT_HOOK.get().copied() else {
-        debug_assert!(
-            false,
-            "PickRead::StaticHtml dispatched without STATIC_HTML_SNAPSHOT_HOOK registered"
-        );
-        return Err(StaticHtmlError::Empty);
-    };
-    run(rt, opts)
+    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
+    {
+        if STATIC_HTML_SNAPSHOT_HOOK.get().is_none()
+            && crate::el::used::USED_STATIC_HTML_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            register_static_html_snapshot_cold();
+        }
+        let Some(run) = STATIC_HTML_SNAPSHOT_HOOK.get().copied() else {
+            debug_assert!(
+                false,
+                "PickRead::StaticHtml dispatched without STATIC_HTML_SNAPSHOT_HOOK registered"
+            );
+            return Err(StaticHtmlError::Empty);
+        };
+        run(rt, opts)
+    }
+    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)))]
+    {
+        let _ = (rt, opts);
+        Err(StaticHtmlError::Empty)
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn static_html_snapshot_hook_registered() -> bool {
     STATIC_HTML_SNAPSHOT_HOOK.get().is_some()
+        || crate::el::used::USED_STATIC_HTML_SNAPSHOT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Configuration for capturing a static `[data-rune-static]` first-frame snapshot at runtime.
@@ -276,6 +282,7 @@ pub(crate) fn fill_template(template: &str, css: &str, body: &str) -> String {
     }
 }
 
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
 impl RuntimeCore {
     /// Captures the current laid-out frame as a static `[data-rune-static]` HTML + CSS snapshot
     /// without mutating layout, viewport, scroll, or animations.

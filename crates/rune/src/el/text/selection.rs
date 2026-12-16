@@ -26,10 +26,10 @@ impl El {
     /// [`El::selectable`] in place.
     pub fn set_selectable(&mut self, on: bool) -> &mut Self {
         if let Some(t) = &mut self.text {
-            if self.cold.input.is_some() || t.redacted || t.has_text_path() { return self; }
+            if t.redacted || t.has_text_path() || record_input_selectable(&mut self.cold, on, true) { return self; }
             if on {
-                crate::clipboard::register_clipboard();
-                crate::runtime::hooks::register_selection();
+                crate::el::used::mark_clipboard();
+                crate::el::used::mark_selection();
             }
             t.selectable = on;
             if on && self.handlers.cursor.is_none() {
@@ -46,11 +46,11 @@ impl El {
     /// fallback UI (such as panic recovery) never statically roots `runtime::selection` into
     /// apps that do not otherwise use text selection.
     pub(crate) fn set_selectable_if_hooked(&mut self) {
-        if !crate::runtime::hooks::selection_registered() {
+        if !crate::el::used::selection_used() {
             return;
         }
         if let Some(t) = &mut self.text {
-            if self.cold.input.is_some() || t.redacted || t.has_text_path() {
+            if t.redacted || t.has_text_path() || record_input_selectable(&mut self.cold, true, false) {
                 return;
             }
             t.selectable = true;
@@ -68,7 +68,7 @@ impl El {
     /// isn't selectable (a list marker) is skipped. Outside a group each text is its own.
     pub fn selection_group(mut self, on: bool) -> Self {
         if on {
-            crate::runtime::hooks::register_selection();
+            crate::el::used::mark_selection();
         }
         self.flags.set(ElFlags::SELECTION_GROUP, on);
         self
@@ -95,7 +95,7 @@ impl El {
     /// ```
     pub fn caret_browsing(mut self, on: bool) -> Self {
         if on {
-            crate::runtime::hooks::register_selection();
+            crate::el::used::mark_selection();
         }
         if on || self.cold.get().is_some() {
             self.cold_mut().focus.caret_browsing = on;
@@ -124,7 +124,7 @@ impl El {
     /// [`TextSelection::text`]: crate::TextSelection::text
     /// [`TextSelection::truncated`]: crate::TextSelection::truncated
     pub fn selection_copy(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_selection();
         self.handlers.selection_copy = Some(Rc::new(f));
         self
     }
@@ -143,7 +143,7 @@ impl El {
     /// # ;
     /// ```
     pub fn selection_copy_html(mut self, f: impl Fn(&crate::TextSelection) -> Option<String> + 'static) -> Self {
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_selection();
         self.handlers.selection_copy_html = Some(Rc::new(f));
         self
     }
@@ -211,7 +211,7 @@ impl El {
         revision: u64,
         f: impl Fn(&crate::VirtualDocumentCopyRange) -> Option<String> + 'static,
     ) -> Self {
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_selection();
         self.handlers.virtual_document_copy = Some(VirtualDocumentCopy {
             revision,
             call: Rc::new(f),
@@ -266,7 +266,7 @@ impl El {
     ///
     /// [`SelectionChange`]: crate::SelectionChange
     pub fn on_selection_change<S: 'static>(mut self, f: impl Fn(&mut S, &crate::SelectionChange, &mut Tx) + 'static) -> Self {
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_selection();
         self.handlers.on_selection_change = Some(Rc::new(move |s, change, tx| f(downcast::<S>(s), change, tx)));
         self
     }
@@ -330,6 +330,20 @@ impl El {
 /// [`EditLens::new_opt`] need, so Rust ties the returned borrow to the state:
 /// `.on_edit_opt(edit_access_opt(move |s: &mut App| s.rows.get_mut(i)))`.
 pub fn edit_access_opt<S, F: for<'a> Fn(&'a mut S) -> Option<&'a mut TextEdit>>(f: F) -> F {
-    crate::runtime::hooks::register_edit();
+    crate::el::used::mark_edit();
     f
+}
+
+/// Records [`El::selectable`] on a [`text_input`](crate::text_input)'s [`InputSpec`] without
+/// setting `TextSpec::selectable` until flatten demotes an eligible read-only field.
+fn record_input_selectable(cold: &mut ElColdSlot, on: bool, register: bool) -> bool {
+    let Some(inp) = cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) else {
+        return false;
+    };
+    if on && register {
+        crate::el::used::mark_clipboard();
+        crate::el::used::mark_selection();
+    }
+    inp.selectable = on;
+    true
 }

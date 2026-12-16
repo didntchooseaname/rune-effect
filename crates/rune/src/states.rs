@@ -16,16 +16,15 @@ impl<'a> States<'a> {
         States { app, extra: None }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn two(app: &'a mut dyn Any, extra: &'a mut dyn Any) -> Self {
         States { app, extra: Some(extra) }
     }
 
     /// None when neither is an `S`: a deferred callback whose stage the playground has dropped.
+    #[inline]
     pub(crate) fn cast<S: 'static>(self) -> Option<&'a mut S> {
-        if self.app.is::<S>() {
-            return self.app.downcast_mut();
-        }
-        self.extra?.downcast_mut()
+        self.app.downcast_mut().or_else(|| self.extra?.downcast_mut())
     }
 
     pub(crate) fn reborrow(&mut self) -> States<'_> {
@@ -49,6 +48,7 @@ impl<'a> StatesRef<'a> {
         StatesRef { app, extra: None }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn two(app: &'a dyn Any, extra: &'a dyn Any) -> Self {
         StatesRef { app, extra: Some(extra) }
     }

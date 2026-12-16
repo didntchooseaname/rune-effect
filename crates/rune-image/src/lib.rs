@@ -14,13 +14,21 @@ mod blocks;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "bmp", feature = "ico")))]
 mod bmp;
 mod cache;
+#[cfg(any(
+    not(feature = "icc"),
+    not(any(test, all(target_os = "macos", feature = "pdf-preview")))
+))]
+mod codec_stubs;
 #[doc(hidden)]
 pub mod color_info;
+mod contain;
 mod cover;
 mod decode;
 mod decoded;
 #[cfg(all(test, feature = "png", feature = "gif"))]
 mod decode_tests;
+#[cfg(test)]
+mod downsample_tests;
 mod exr;
 mod freedesktop;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
@@ -32,19 +40,29 @@ mod gpu_only_tests;
 mod gpu_upload;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 mod gpu_upload_tests;
-#[cfg(any(test, feature = "svg", all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+#[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 mod gzip;
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
 mod header;
 mod heif;
+#[cfg(feature = "icc")]
 mod icc;
+#[cfg(not(feature = "icc"))]
+#[allow(unused_imports)]
+pub(crate) use codec_stubs::icc;
+#[cfg(test)]
+#[path = "fixtures_tests.rs"]
+pub(crate) mod test_fixtures;
 #[cfg(all(test, feature = "icc", feature = "png"))]
 mod icc_tests;
+#[cfg(all(test, feature = "icc"))]
+mod icc_engine_tests;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "ico"))]
 mod ico;
 #[cfg(test)]
 mod codec_feature_tests;
 mod image;
+mod jpeg_encode;
 mod jxl;
 pub(crate) mod ktx2;
 mod limits;
@@ -52,11 +70,15 @@ mod lottie;
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif"))]
 mod mip_tests;
 mod mips;
+#[cfg(any(test, all(target_os = "macos", feature = "pdf-preview")))]
 mod pdf;
+#[cfg(not(any(test, all(target_os = "macos", feature = "pdf-preview"))))]
+pub(crate) use codec_stubs::pdf;
 #[doc(hidden)]
 pub mod pixels;
 #[doc(hidden)]
 pub mod place;
+mod png_encode;
 mod probe;
 mod readback;
 mod residency;
@@ -69,10 +91,145 @@ mod scaled;
 mod scaled_tests;
 mod shelf;
 mod slots;
+#[cfg(feature = "svg")]
 mod svg;
+#[cfg(not(feature = "svg"))]
+mod svg {
+    use std::sync::Arc;
+
+    use crate::{ImageError, ImageLimits};
+
+    #[cfg(any(
+        test,
+        all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")
+    ))]
+    pub(crate) mod header;
+    pub(crate) mod sanitize;
+
+    /// Options for rasterizing an SVG or SVGZ document with [`crate::svg_rgba_with_options`].
+    #[derive(Clone, Debug)]
+    #[allow(dead_code)]
+    pub struct SvgRasterOptions {
+        max_side: u32,
+        limits: ImageLimits,
+        fonts: Vec<Arc<[u8]>>,
+        fallback_family: Option<Box<str>>,
+    }
+
+    impl SvgRasterOptions {
+        pub fn new(max_side: u32) -> Self {
+            Self {
+                max_side,
+                limits: ImageLimits::new(),
+                fonts: Vec::new(),
+                fallback_family: None,
+            }
+        }
+
+        pub fn font_bytes(mut self, bytes: impl Into<Arc<[u8]>>) -> Self {
+            self.fonts.push(bytes.into());
+            self
+        }
+
+        pub fn fallback_family(mut self, family: impl AsRef<str>) -> Self {
+            let trimmed = family.as_ref().trim();
+            if !trimmed.is_empty() {
+                self.fallback_family = Some(trimmed.into());
+            }
+            self
+        }
+
+        pub fn limits(mut self, limits: ImageLimits) -> Self {
+            self.limits = limits;
+            self
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn svg_disabled_error() -> ImageError {
+        ImageError("SVG images need rune's `svg` feature".into())
+    }
+
+    pub fn svg_rgba(_: &[u8], _: u32) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn svg_rgba_with_size(
+        _: &[u8],
+        _: u32,
+    ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+    #[allow(dead_code)]
+    pub(crate) fn svg_preflight_dimensions(
+        bytes: &[u8],
+        limits: ImageLimits,
+    ) -> Result<(u32, u32), ImageError> {
+        header::probe_dimensions(bytes, limits)
+    }
+
+    #[cfg(not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
+    #[allow(dead_code)]
+    pub(crate) fn svg_preflight_dimensions(
+        _: &[u8],
+        _: ImageLimits,
+    ) -> Result<(u32, u32), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn svg_rgba_with_size_and_limits(
+        _: &[u8],
+        _: u32,
+        _: ImageLimits,
+    ) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    pub fn svg_rgba_cover(_: &[u8], _: u32) -> Result<Vec<u8>, ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    pub fn svg_rgba_with_options(
+        _: &[u8],
+        _: &SvgRasterOptions,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        Err(svg_disabled_error())
+    }
+
+    pub(crate) fn clear_compiled_svg_cache() {}
+
+    pub(crate) fn svg_mip_chain_alive(
+        _: &[u8],
+        _: u32,
+        _: ImageLimits,
+        _: &dyn Fn() -> bool,
+    ) -> Option<Result<crate::Decoded, ImageError>> {
+        Some(Err(svg_disabled_error()))
+    }
+}
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
+#[cfg(feature = "webp")]
 mod webp;
+#[cfg(not(feature = "webp"))]
+mod webp {
+    use crate::ImageError;
+
+    #[cold]
+    #[inline(never)]
+    pub fn encode_webp_lossless(
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<Vec<u8>, ImageError> {
+        Err(ImageError("WebP encoding needs rune's `webp` feature".into()))
+    }
+}
 
 pub use animated::AnimationControl;
 pub use app_icon::app_icon_rgba;
@@ -84,6 +241,7 @@ pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,
 };
+pub use contain::raster_rgba_contain;
 pub use cover::raster_rgba_cover;
 pub use decode::{RgbaImage, RgbaPixel};
 #[cfg(feature = "png")]
@@ -116,10 +274,11 @@ pub use heif::HeifError;
 pub use heif::heif_available;
 pub use heif::heif_release;
 pub use image::Image;
+pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;
 pub use lottie::{Lottie, LottieCache, LottieCacheConfig, LottieCacheStats, LottieId, LottieStatus, LottieUrlPolicy};
-#[doc(hidden)]
-pub use mips::downsample_rgba_to as downsample_rgba;
+pub use mips::downsample_rgba;
+pub use mips::mip_chain_bytes;
 #[doc(hidden)]
 pub use mips::scaled_dimensions;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -131,6 +290,7 @@ pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
+pub use png_encode::encode_png_rgba8;
 pub use probe::{RasterFormat, RasterInfo, probe_raster, probe_raster_with_format};
 #[doc(hidden)]
 pub use readback::CopyPixels;
@@ -159,6 +319,17 @@ pub use svg::sanitize::{
     SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
 };
 pub use svg::{SvgRasterOptions, svg_rgba_with_options};
+#[cfg(feature = "svg")]
+#[doc(hidden)]
+pub mod native_svg {
+    pub use crate::svg::{
+        svg_preflight_dimensions, svg_rgba, svg_rgba_cover, svg_rgba_with_options,
+        svg_rgba_with_size, svg_rgba_with_size_and_limits,
+    };
+}
+#[cfg(feature = "svg")]
+#[doc(hidden)]
+pub use svg::svg_icon_compile_options;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
@@ -257,6 +428,62 @@ pub(crate) enum Followers {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const WAIT_PENDING: u8 = 0;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const WAIT_DEFERRED: u8 = 1;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const WAIT_READY: u8 = 2;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+type ReadyWait = (std::sync::Mutex<u8>, std::sync::Condvar);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+std::thread_local! {
+    /// Stack of `ReadyWait` allocation addresses whose post-ready notifications
+    /// (`pixels.notify_all`, follower drains, cache `waker`) are currently running on this thread
+    /// so a re-entrant `Image::wait()` on the same image returns immediately instead of
+    /// deadlocking. Keeping `ReadyWait` in its own `Arc` lets workers drop their last strong
+    /// `Arc<State>` before invoking `waker` while preventing ABA address reuse until drop.
+    static ACTIVE_READY_NOTIFY: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Owned RAII guard for decode-completion notification windows. Tracks re-entrant `Image::wait()`
+/// calls on the current thread without holding a strong `Arc<State>`, and unconditionally
+/// broadcasts `target_wait` (`WAIT_READY` or `WAIT_DEFERRED`) on drop, even if a subscriber or
+/// waker panics.
+pub(crate) struct ReadyNotifyGuard {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    ready_wait: Arc<ReadyWait>,
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    target_wait: u8,
+}
+
+impl Drop for ReadyNotifyGuard {
+    fn drop(&mut self) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let ptr = Arc::as_ptr(&self.ready_wait).addr();
+            ACTIVE_READY_NOTIFY
+                .try_with(|stack| {
+                    let mut stack = stack.borrow_mut();
+                    if let Some(pos) = stack.iter().rposition(|&p| p == ptr) {
+                        stack.remove(pos);
+                    }
+                })
+                .ok();
+            let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+            if self.target_wait == WAIT_READY {
+                *state = WAIT_READY;
+                self.ready_wait.1.notify_all();
+            } else if *state == WAIT_PENDING {
+                *state = WAIT_DEFERRED;
+                self.ready_wait.1.notify_all();
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Allocates a strictly increasing draw/request epoch sequence number for LIFO decode priority.
@@ -274,7 +501,7 @@ pub(crate) struct State {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     last_requested_seq: std::sync::atomic::AtomicU64,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    ready_wait: (std::sync::Mutex<()>, std::sync::Condvar),
+    ready_wait: Arc<ReadyWait>,
     reload: std::sync::Mutex<Option<ReloadSpec>>,
     gpu: Arc<gpu_upload::GpuResidentSlot>,
     waker: Option<rune_core::Waker>,
@@ -309,7 +536,7 @@ impl State {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            ready_wait: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+            ready_wait: Arc::new((std::sync::Mutex::new(WAIT_PENDING), std::sync::Condvar::new())),
             reload: std::sync::Mutex::new(reload),
             gpu: Arc::new(gpu_upload::GpuResidentSlot::new()),
             waker,
@@ -387,26 +614,60 @@ impl State {
         self.last_requested_seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Atomically flips `ready` from `false` to `true` and wakes any `Image::wait` threads.
-    /// Returns `true` only for the winning transition so callers wake once.
-    pub(crate) fn mark_ready(&self) -> bool {
+    /// Atomically flips `ready` from `false` to `true` and enters the unwind-safe notification
+    /// window: re-entrant `Image::wait()` calls on this thread return immediately, while external
+    /// waiters unblock once the returned guard drops (including on subscriber/waker panic).
+    /// The guard holds only `Arc<ReadyWait>`, allowing callers to drop their last `Arc<State>`
+    /// before invoking a waker.
+    pub(crate) fn begin_ready_notify(&self) -> Option<ReadyNotifyGuard> {
+        if self.ready.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let _guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        let won = !self.ready.swap(true, std::sync::atomic::Ordering::AcqRel);
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        if won {
+        {
+            let ready_wait = Arc::clone(&self.ready_wait);
+            let ptr = Arc::as_ptr(&ready_wait).addr();
+            ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr)).ok();
+            Some(ReadyNotifyGuard { ready_wait, target_wait: WAIT_READY })
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            Some(ReadyNotifyGuard {})
+        }
+    }
+
+    /// Enters an unwind-safe notification window for a GPU-budget-deferred decode: re-entrant
+    /// `Image::wait()` on this thread returns immediately and `WAIT_DEFERRED` is broadcast on drop.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn begin_deferred_notify(&self) -> ReadyNotifyGuard {
+        let ready_wait = Arc::clone(&self.ready_wait);
+        let ptr = Arc::as_ptr(&ready_wait).addr();
+        ACTIVE_READY_NOTIFY.try_with(|stack| stack.borrow_mut().push(ptr)).ok();
+        ReadyNotifyGuard { ready_wait, target_wait: WAIT_DEFERRED }
+    }
+
+    /// Records that CPU decode completed while GPU tail publication is deferred, so pure-CPU
+    /// `Image::wait` callers can return without deadlocking when no live uploader is registered.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn notify_wait_deferred(&self) {
+        let mut state = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == WAIT_PENDING {
+            *state = WAIT_DEFERRED;
             self.ready_wait.1.notify_all();
         }
-        won
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn wait_ready(&self) {
-        if self.is_ready() || !self.has_any_live_uploader() {
+        let ptr = Arc::as_ptr(&self.ready_wait).addr();
+        if ACTIVE_READY_NOTIFY
+            .try_with(|stack| stack.borrow().contains(&ptr))
+            .unwrap_or(false)
+        {
             return;
         }
         let mut guard = self.ready_wait.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.is_ready() && self.has_any_live_uploader() {
+        while *guard == WAIT_PENDING || (*guard == WAIT_DEFERRED && self.has_any_live_uploader()) {
             let (next, _) = self
                 .ready_wait
                 .1

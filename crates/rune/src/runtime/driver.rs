@@ -107,10 +107,10 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_panic(&mut self, report: &super::PanicReport, tx: &mut Tx);
     fn playground(&self) -> Option<&dyn PlaygroundDriver>;
     fn playground_mut(&mut self) -> Option<&mut dyn PlaygroundDriver>;
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_apply(&mut self, clock: f64) -> bool;
     fn playground_typing(&self) -> bool;
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_played(&self) -> u64;
     /// Records that app state `S` may have been mutated during this driver borrow so any peer
     /// windows sharing `S` mark dirty and wake for the next frame.
@@ -119,7 +119,7 @@ pub(crate) trait AppDriver: ViewDriver {
 
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) enum HotSlotPoll {
+pub(crate) enum HotSlotPoll {
     /// No hot slot attached, no staged cdylib, or swap finished/ignored without requiring restart.
     Continue,
     /// State schema changed (`ReloadOutcome::RestartRequired`): skip re-running stale `setup`
@@ -663,7 +663,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         self.hooks.playground.as_deref_mut().map(crate::playground::Live::driver_mut)
     }
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_apply(&mut self, clock: f64) -> bool {
         self.hooks.playground.as_deref_mut().is_some_and(|p| p.apply(clock, self.state))
     }
@@ -672,7 +672,7 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
         self.hooks.playground.as_deref().is_some_and(|p| p.typing(self.state))
     }
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn playground_played(&self) -> u64 {
         match self.hooks.playground.as_deref() {
             Some(p) => p.played,

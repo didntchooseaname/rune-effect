@@ -144,6 +144,31 @@ html_token_enum! {
         /// Delivers the text to its target, such as a chat message (`enterkeyhint="send"`).
         Send => "send",
     }
+
+    /// Virtual keyboard auto-capitalization mode for a text field ([`El::autocapitalize`]),
+    /// following HTML's `autocapitalize` attribute.
+    ///
+    /// Defaults to unset on the element, preserving each platform's [`InputMode`] default.
+    /// Ignored on [`El::secure`] password and PIN fields.
+    ///
+    /// ```
+    /// # use rune::{Autocapitalize, TextEdit, TextStyle, text_input};
+    /// # let edit = TextEdit::default();
+    /// let username = text_input(&edit, TextStyle::new(14.0, 400.0))
+    ///     .single_line()
+    ///     .autocapitalize(Autocapitalize::None);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Autocapitalize ("The corresponding HTML `autocapitalize` attribute value.") {
+        /// Disables automatic capitalization (`autocapitalize="none"`).
+        None => "none",
+        /// Capitalizes the first letter of each word (`autocapitalize="words"`).
+        Words => "words",
+        /// Capitalizes the first letter of each sentence (`autocapitalize="sentences"`).
+        Sentences => "sentences",
+        /// Capitalizes every character (`autocapitalize="characters"`).
+        Characters => "characters",
+    }
 }
 
 /// Snapshot of the app-owned [`TextEdit`] flags that focus sync inspects or writes,
@@ -228,6 +253,23 @@ impl TextGeometryLine {
         }
     }
 
+    /// Resolves `(visual_line_index, [x, y, h])` for display byte `at` with `side` affinity in
+    /// field-local logical points, using the visual line chosen by [`Self::visual_line`] so a
+    /// shared soft-wrap boundary returns the preceding line's end X for `Affinity::Upstream` and
+    /// the following line's start X for `Affinity::Downstream`.
+    pub(crate) fn caret_with_affinity(
+        lines: &[TextGeometryLine],
+        content: &str,
+        at: usize,
+        side: crate::text::Affinity,
+    ) -> Option<(usize, [f32; 3])> {
+        let (li, _) = Self::visual_line(lines, content, at, side)?;
+        let l = lines.get(li)?;
+        let clamped = at.clamp(l.range.start, l.range.end).min(content.len());
+        let caret = l.line_caret(content, clamped)?;
+        Some((li, caret))
+    }
+
     /// 0-based visual line `(line, total)` holding display byte `at` with `side` affinity.
     /// At a soft-wrap boundary (preceding line does not end with `\n`), `Affinity::Upstream`
     /// resolves to the preceding line and `Affinity::Downstream` to the following line.
@@ -235,9 +277,9 @@ impl TextGeometryLine {
         lines: &[TextGeometryLine],
         content: &str,
         at: usize,
-        side: crate::text::parley::Affinity,
+        side: crate::text::Affinity,
     ) -> Option<(usize, usize)> {
-        use crate::text::parley::Affinity;
+        use crate::text::Affinity;
         let n = lines.len();
         if n == 0 {
             return None;
@@ -307,7 +349,9 @@ pub struct InputSpec {
     pub(crate) concealed_override: Option<Vec<std::ops::Range<usize>>>,
     pub(crate) replacements_override: Option<Vec<(std::ops::Range<usize>, String)>>,
     pub(crate) byte_order_override: Option<bool>,
-    pub(crate) decorations: Vec<Span>,
+    /// [`El::viewport_text_fill`]: override for viewport-bounded background shaping and off-screen eviction (`None` auto-enables at `>= 64 KiB`).
+    pub(crate) viewport_text_fill: Option<bool>,
+    pub(crate) decorations: SharedSpans,
     /// [`El::strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_strikes: Vec<(u32, u32, Option<Color>)>,
     /// [`El::double_strike`] ranges over `edit.text`, mapped onto the drawn text with the spans.
@@ -369,8 +413,12 @@ pub struct InputSpec {
     pub(crate) multi_caret_click: MultiCaretClick,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
     pub(crate) read_only: bool,
+    /// `El::selectable`: opts a read-only field into selectable-text demotion for `El::selection_group`.
+    pub(crate) selectable: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
     pub(crate) local_only: bool,
+    /// `El::secure`: mirrors inherited secure ancestry onto offscreen virtual inputs.
+    pub(crate) secure: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     pub(crate) selection_style: Option<SelectionStyle>,
     /// [`El::input_mode`]: virtual keyboard / input mode hint (HTML `inputmode`).
@@ -379,6 +427,10 @@ pub struct InputSpec {
     pub(crate) enter_key_hint: Option<EnterKeyHint>,
     /// [`El::autofill`]: browser/OS autofill hint (HTML `autocomplete`).
     pub(crate) autofill: Option<Autofill>,
+    /// [`El::autocapitalize`]: virtual keyboard auto-capitalization override (HTML `autocapitalize`).
+    pub(crate) autocapitalize: Option<Autocapitalize>,
+    /// [`El::autocorrect`]: virtual keyboard autocorrection, suggestions, and smart punctuation override.
+    pub(crate) autocorrect: Option<bool>,
     /// [`El::text_substitutions`] / [`El::smart_quotes`] / [`El::smart_dashes`] /
     /// [`El::text_replacement`]: explicit text-substitution settings (`None` leaves the model's
     /// own `TextEdit::substitutions` untouched, off by default).
@@ -513,7 +565,7 @@ impl From<bool> for MultiCaretClick {
 
 impl InputSpec {
     pub(crate) fn new(edit: TextEdit, model_flags: InputModelFlags) -> Self {
-        crate::runtime::hooks::register_edit();
+        crate::el::used::mark_edit();
         Self {
             animate_layout: false,
             edit,
@@ -536,7 +588,8 @@ impl InputSpec {
             concealed_override: None,
             replacements_override: None,
             byte_order_override: None,
-            decorations: Vec::new(),
+            viewport_text_fill: None,
+            decorations: SharedSpans::EMPTY,
             decoration_strikes: Vec::new(),
             decoration_double_strikes: Vec::new(),
             decoration_double_underlines: Vec::new(),
@@ -575,11 +628,15 @@ impl InputSpec {
             accepts_text_drop: true,
             multi_caret_click: MultiCaretClick::Off,
             read_only: false,
+            selectable: false,
             local_only: false,
+            secure: false,
             selection_style: None,
             input_mode: InputMode::Text,
             enter_key_hint: None,
             autofill: None,
+            autocapitalize: None,
+            autocorrect: None,
             substitutions_override: None,
             text_replacements: None,
             geometry: None,
@@ -592,7 +649,7 @@ impl InputSpec {
     /// and overrides strictly outside any pool borrow while keeping `edit.text`'s heap capacity.
     /// Returns `false` if `self.edit.is_secure()` so secure specs drop and wipe immediately.
     pub(crate) fn reset_for_pool(&mut self) -> bool {
-        if !self.edit.reset_for_non_secure_pool() {
+        if self.secure || !self.edit.reset_for_non_secure_pool() {
             return false;
         }
         self.animate_layout = false;
@@ -615,7 +672,8 @@ impl InputSpec {
         self.concealed_override = None;
         self.replacements_override = None;
         self.byte_order_override = None;
-        self.decorations = Vec::new();
+        self.viewport_text_fill = None;
+        self.decorations = SharedSpans::EMPTY;
         self.decoration_strikes = Vec::new();
         self.decoration_double_strikes = Vec::new();
         self.decoration_double_underlines = Vec::new();
@@ -654,11 +712,15 @@ impl InputSpec {
         self.accepts_text_drop = true;
         self.multi_caret_click = MultiCaretClick::Off;
         self.read_only = false;
+        self.selectable = false;
         self.local_only = false;
+        self.secure = false;
         self.selection_style = None;
         self.input_mode = InputMode::Text;
         self.enter_key_hint = None;
         self.autofill = None;
+        self.autocapitalize = None;
+        self.autocorrect = None;
         self.substitutions_override = None;
         self.text_replacements = None;
         self.geometry = None;

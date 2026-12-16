@@ -52,7 +52,7 @@ fn struct_sizes_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144);
+    assert_eq!(std::mem::size_of::<Node>(), 136);
 }
 
 #[test]
@@ -171,7 +171,6 @@ fn mixed_size_row_chip_and_nested_container_align_at_1x_and_2x() {
         assert!((jt - b_title).abs() <= 0.02, "scale={scale}: tree title={jt} vs painted={b_title}");
         assert!((jt - jw).abs() <= 0.02, "scale={scale}: tree title={jt} vs word={jw}");
         assert!((jt - jct).abs() <= 0.02, "scale={scale}: tree title={jt} vs chip-text={jct}");
-        #[cfg(not(feature = "baseline-taffy"))]
         {
             let jc = tree_el(&tree, "chip")["baseline"].as_f64().expect("chip baseline") as f32;
             let jn = tree_el(&tree, "nested-row")["baseline"].as_f64().expect("nested-row baseline") as f32;

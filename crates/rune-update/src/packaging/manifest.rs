@@ -6,10 +6,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use rune_base64::STANDARD;
+use rune_sha::Sha256;
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::model::{Checksum, PatchFormat, UpdateError, encode_hex};
@@ -68,11 +67,11 @@ impl Ed25519Keypair {
     }
 }
 
-/// Generates a fresh Ed25519 keypair from OS cryptographic randomness (`getrandom`), keeping the
+/// Generates a fresh Ed25519 keypair from OS cryptographic randomness (`rune-rand`), keeping the
 /// seed inside [`Zeroizing`] from creation through drop.
 pub fn generate_keypair() -> Result<Ed25519Keypair, UpdateError> {
     let mut secret_key = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *secret_key)
+    rune_rand::fill_os_random(&mut *secret_key)
         .map_err(|e| UpdateError::io(format!("generating Ed25519 keypair from OS CSPRNG: {e}")))?;
     Ok(Ed25519Keypair::from_secret(secret_key))
 }
@@ -81,7 +80,35 @@ pub fn generate_keypair() -> Result<Ed25519Keypair, UpdateError> {
 pub fn sha256_checksum(bytes: &[u8]) -> Checksum {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    Checksum::Sha256(hasher.finalize().into())
+    Checksum::Sha256(hasher.finalize())
+}
+
+const STREAM_HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Streams `reader` in 64 KiB chunks, returning its exact byte length and [`Checksum::Sha256`]
+/// without allocating a buffer proportional to the full file size.
+pub fn sha256_reader(reader: &mut dyn std::io::Read) -> Result<(u64, Checksum), UpdateError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_HASH_CHUNK_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.checked_add(n as u64).ok_or_else(|| {
+                    UpdateError::format("artifact byte length overflow while computing SHA-256")
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(UpdateError::io(format!(
+                    "reading artifact while computing SHA-256: {e}"
+                )));
+            }
+        }
+    }
+    Ok((total, Checksum::Sha256(hasher.finalize())))
 }
 
 /// Input describing a binary delta patch (`rnpatch-v1` or `ocpatch-v1`) attached to a target.

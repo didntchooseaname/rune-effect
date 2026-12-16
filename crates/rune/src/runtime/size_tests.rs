@@ -18,15 +18,15 @@ fn elements_and_nodes_stay_small() {
         std::mem::size_of::<crate::TextStyle>(),
         std::mem::size_of::<crate::text::TextDir>(),
         std::mem::size_of::<crate::el::Visual>(),
-        std::mem::size_of::<rune_taffy::CompactStyle>(),
+        std::mem::size_of::<rune_layout::CompactStyle>(),
         std::mem::size_of::<super::paint::keep::PaintRec>(),
     );
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(el, 160, "El must stay packed at 160 bytes");
-        assert_eq!(node, 144, "Node must stay packed at 144 bytes");
+        assert_eq!(node, 136, "Node must stay packed at 136 bytes");
         assert_eq!(std::mem::size_of::<crate::el::Visual>(), 32, "Visual must stay packed at 32 bytes");
-        assert_eq!(std::mem::size_of::<rune_taffy::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
+        assert_eq!(std::mem::size_of::<rune_layout::CompactStyle>(), 48, "CompactStyle must stay packed at 48 bytes");
         assert!(std::mem::size_of::<super::types::NodeCold>() <= 160, "NodeCold must stay compact (<= 160 bytes)");
         assert!(std::mem::size_of::<crate::el::Handlers>() <= 128, "Handlers must stay compact (<= 128 bytes)");
         assert!(std::mem::size_of::<crate::el::VisualCold>() <= 128, "VisualCold must stay compact (<= 128 bytes)");
@@ -34,7 +34,7 @@ fn elements_and_nodes_stay_small() {
         assert_eq!(std::mem::size_of::<crate::el::TextSpec>(), 112, "TextSpec must stay packed at 112 bytes");
         assert!(std::mem::size_of::<super::paint::keep::PaintRec>() <= 64, "PaintRec must stay packed to <= 64 bytes");
     }
-    assert!(el <= 160 && node <= 144, "El is {el} bytes and Node {node}");
+    assert!(el <= 160 && node <= 136, "El is {el} bytes and Node {node}");
 }
 
 #[test]
@@ -411,9 +411,14 @@ fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
         "non-modal modifiers must not CoW-clone shared Handlers"
     );
     let h = non_modal.handlers.get().expect("on_press allocates Handlers");
+    assert!(h.mid.is_empty(), "hot press/cursor/press_scale must not allocate HandlersMid");
     assert!(h.rare.is_empty(), "hot press/cursor/press_scale must not allocate HandlersRare");
     let dbl = non_modal.on_double_press(|_: &mut ()| {});
-    assert!(!dbl.handlers.get().unwrap().rare.is_empty(), "rare handler allocates HandlersRare");
+    let dbl_h = dbl.handlers.get().unwrap();
+    assert!(!dbl_h.mid.is_empty(), "mid handler allocates HandlersMid");
+    assert!(dbl_h.rare.is_empty(), "on_double_press must not allocate HandlersRare");
+    let dragged = dbl.on_drag(|_: &mut (), _, _| {});
+    assert!(!dragged.handlers.get().unwrap().rare.is_empty(), "rare handler allocates HandlersRare");
 
     // 2. VisualCold: clip_rounded/group_opacity/hover_fill/press_fill stay in VisualCold without
     // allocating VisualRare, and clearers / no-op default setters keep VisualRare unallocated.

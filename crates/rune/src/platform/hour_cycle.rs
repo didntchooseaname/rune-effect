@@ -171,11 +171,11 @@ pub(crate) fn is_cached() -> bool {
 }
 
 /// Registers `window` to redraw whenever the OS broadcasts a live 12/24-hour clock-format change.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn follow(window: &std::sync::Arc<winit::window::Window>) {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "macos")]
     apple::follow(window);
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(target_os = "macos"))]
     let _window = window;
 }
 
@@ -391,10 +391,10 @@ fn gnome_clock_format() -> Option<HourCycle> {
             |gio, settings, key_ptr| {
                 let get = gio
                     .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(
-                        b"g_settings_get_string\0",
+                        c"g_settings_get_string",
                     )
                     .ok()?;
-                let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(b"g_free\0").ok()?;
+                let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(c"g_free").ok()?;
                 let ptr = get(settings, key_ptr);
                 if ptr.is_null() {
                     return None;

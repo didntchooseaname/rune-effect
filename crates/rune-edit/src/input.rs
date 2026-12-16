@@ -1,7 +1,7 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
-use parley::Layout;
-use rune_text::{Flow, Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{Flow, TextFlow};
 
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
@@ -9,9 +9,24 @@ use crate::display_map::{TransformShift, push_transform_shift};
 mod motion;
 mod paste;
 
+/// Steps `at` back by one byte when it lands strictly between `\r` and `\n`.
+#[inline]
+pub(super) fn snap_mid_crlf(bytes: &[u8], at: usize) -> usize {
+    if at > 0 && bytes.get(at - 1) == Some(&b'\r') && bytes.get(at) == Some(&b'\n') {
+        at - 1
+    } else {
+        at
+    }
+}
+
 pub(super) fn str_line_edge(s: &str, at: usize, end: bool) -> usize {
+    let bytes = s.as_bytes();
+    let at = snap_mid_crlf(bytes, s.floor_char_boundary(at.min(s.len())));
     if end {
-        s[at..].find('\n').map_or(s.len(), |i| at + i)
+        s[at..].find('\n').map_or(s.len(), |i| {
+            let nl = at + i;
+            if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl }
+        })
     } else {
         s[..at].rfind('\n').map_or(0, |i| i + 1)
     }
@@ -107,10 +122,10 @@ impl TextEdit {
         self.snap_to_pills();
         self.snap_to_display_transforms();
         self.typing = Typing::Inherited;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
     }
 
-    pub(super) fn set_with_affinity(&mut self, (i, side): (usize, parley::Affinity), extend: bool) {
+    pub(super) fn set_with_affinity(&mut self, (i, side): (usize, Affinity), extend: bool) {
         self.set(i, extend);
         if self.focus == i {
             self.affinity = side;
@@ -119,13 +134,13 @@ impl TextEdit {
 
     /// Moves the caret to `i` (on `side` of it, from a visual step), or collapses a selection to
     /// the end the arrow points at (`right`).
-    pub(super) fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
+    pub(super) fn move_h(&mut self, (i, side): (usize, Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
         let (a, b) = self.range();
         if !extend && a != b {
             let to = self.collapse_to(layout, right);
             self.anchor = to;
             self.focus = to;
-            self.affinity = parley::Affinity::Downstream;
+            self.affinity = Affinity::Downstream;
         } else {
             self.set_with_affinity((i, side), extend);
         }
@@ -145,7 +160,7 @@ impl TextEdit {
     }
 
     /// Applies one key. `layout` is the field's layout for the current text (device px).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&Layout<Ink>>) -> EditOutcome {
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
         self.key_in(ev, layout.map(TextFlow::Single))
     }
 
@@ -205,16 +220,18 @@ impl TextEdit {
                         self.insert("");
                         return out;
                     }
+                    if !self.secondary.is_empty() {
+                        self.multi_delete_to_end(layout, false);
+                        return out;
+                    }
                     let (a, b) = self.range();
-                    let end = if a == b { self.line_edge(layout, true) } else { b };
-                    let to = if end > a {
-                        end
-                    } else if a < self.text.len() && self.text.as_bytes()[a] == b'\n' {
-                        next_char(&self.text, a)
+                    let (from, to) = if a == b {
+                        let end = self.line_edge(layout, true);
+                        self.kill_to_end_range(a, end, true)
                     } else {
-                        a
+                        (a, b)
                     };
-                    if to > a { self.replace((a, to), "", EditKind::DeleteRun); }
+                    if to > from { self.replace((from, to), "", EditKind::DeleteRun); }
                     return out;
                 }
             };
@@ -257,6 +274,11 @@ impl TextEdit {
         } else {
             m.cmd && !m.ctrl && !m.logo
         };
+        let paragraph = if macos {
+            m.alt && !m.ctrl && !m.cmd && !m.logo
+        } else {
+            m.ctrl && !m.alt && !m.logo
+        };
         match &ev.key {
             Key::Text(_) | Key::Enter | Key::Tab | Key::Backspace | Key::Delete if read_only => {}
             // A composition's Return and Escape are the input method's.
@@ -297,7 +319,7 @@ impl TextEdit {
             Key::Tab => {
                 if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
                     if self.active_block() == Block::Code && !m.shift {
-                        self.replace(self.range(), "\t", EditKind::Text);
+                        self.insert_with("\t", EditKind::Text, EditOrigin::User);
                     } else if m.shift {
                         self.outdent_list();
                     } else {
@@ -394,7 +416,7 @@ impl TextEdit {
                     } else {
                         self.prev_visible_char(self.focus)
                     };
-                    self.move_h((i, parley::Affinity::Downstream), m.shift, right, layout);
+                    self.move_h((i, Affinity::Downstream), m.shift, right, layout);
                 }
             }
             // Home and End go to the text's ends on macOS unless `line_home_end` opts into
@@ -412,6 +434,9 @@ impl TextEdit {
                 let mut kept = None;
                 let i = if line || self.is_masked() {
                     if down { n } else { 0 }
+                } else if paragraph {
+                    let j = self.paragraph_jump(self.focus, down, macos);
+                    self.out_of_display_transform(self.out_of_pill(j, down), down)
                 } else if let Some(l) = layout {
                     match l.move_line(self.display_index(self.focus), down, column.goal()) {
                         Some((j, x)) => {
@@ -426,6 +451,7 @@ impl TextEdit {
                 self.finish_vertical_move(i, down, m.shift, kept);
             }
             Key::Command(_) | Key::Function(_) | Key::ContextMenu | Key::Insert | Key::PrintScreen | Key::CapsLock | Key::NumLock | Key::ScrollLock | Key::ModeChange | Key::GroupNext | Key::Pause | Key::Media(_) | Key::BrowserBack | Key::BrowserForward | Key::Modifier { .. } => {}
+            _ => {}
         }
         out
     }

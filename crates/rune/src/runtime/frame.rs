@@ -18,11 +18,21 @@ mod wakes;
 pub(in crate::runtime) struct EndOfFrameRequests {
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
+    pub open_with_paths: Vec<crate::open_path::OpenWithRequest>,
     pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
 
 impl EndOfFrameRequests {
+    #[inline]
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.open_urls.is_empty()
+            && self.open_paths.is_empty()
+            && self.open_with_paths.is_empty()
+            && self.look_ups.is_empty()
+            && self.haptics.is_empty()
+    }
+
     #[inline]
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
         let Some(cold) = tx.cold.as_deref_mut() else {
@@ -31,6 +41,7 @@ impl EndOfFrameRequests {
         Self {
             open_urls: std::mem::take(&mut cold.open_urls),
             open_paths: std::mem::take(&mut cold.open_paths),
+            open_with_paths: std::mem::take(&mut cold.open_with_paths),
             look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
@@ -43,6 +54,7 @@ impl EndOfFrameRequests {
         };
         self.open_urls.extend(std::mem::take(&mut cold.open_urls));
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.open_with_paths.extend(std::mem::take(&mut cold.open_with_paths));
         self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
@@ -50,6 +62,7 @@ impl EndOfFrameRequests {
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
         self.open_urls.extend(other.open_urls);
         self.open_paths.extend(other.open_paths);
+        self.open_with_paths.extend(other.open_with_paths);
         self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
@@ -57,6 +70,7 @@ impl EndOfFrameRequests {
     pub(in crate::runtime) fn restore_into(self, tx: &mut Tx) {
         if self.open_urls.is_empty()
             && self.open_paths.is_empty()
+            && self.open_with_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
         {
@@ -65,6 +79,7 @@ impl EndOfFrameRequests {
         let cold = tx.cold_mut();
         cold.open_urls.extend(self.open_urls);
         cold.open_paths.extend(self.open_paths);
+        cold.open_with_paths.extend(self.open_with_paths);
         cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
@@ -111,11 +126,11 @@ impl RuntimeCore {
             .present
             .as_deref()
             .and_then(crate::present::PresentBridge::armed_pose_layer)
-            .copied()
+            .cloned()
         else {
             return false;
         };
-        let Some(cert) = armed.virtual_window else {
+        let Some(cert) = &armed.virtual_window else {
             return false;
         };
         if cert.commit_gen != self.commit.commit_gen()
@@ -151,7 +166,7 @@ impl RuntimeCore {
                 raw_y.clamp(0.0, max_y)
             };
         }
-        if self.verify_armed_virtual_window_live(&armed, Some((sx, sim_y))).is_err()
+        if self.verify_armed_virtual_window_live_for_slide(&armed, Some((sx, sim_y))).is_err()
             || self.commit.eager_scroll_cull.needs_materialize_at(armed.root_node, sim_y as f32)
             || !self.viewport_allows_pose_only_scroll(armed.root_node)
             || !armed.painted_coverage.covers_scroll_offset(
@@ -173,13 +188,14 @@ impl RuntimeCore {
     pub(crate) fn stale(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
+            || self.mounts_pending()
             || !self.frame.queue.is_empty()
             || self.paint.fast.image_resume_pending
     }
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
     /// waiting for another pass. Used by headless `--settle` to stop early once layout settles.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn layout_settle_pending(&self) -> bool {
         self.needs_commit()
             || self.commit.relayout
@@ -208,7 +224,7 @@ impl RuntimeCore {
 
     /// Runs up to `max_passes` zero-dt passes while [`Self::layout_settle_pending`] holds,
     /// returning the passes run and the latest animating flag.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn settle_layout_passes(
         &mut self,
         app: &mut dyn AppDriver,
@@ -252,6 +268,9 @@ impl RuntimeCore {
     pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] {
         self.paint.backdrop_filters()
     }
+    pub(crate) fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] {
+        self.paint.effect_backdrops()
+    }
     #[inline]
     pub(crate) fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] {
         self.paint.presence_blur_cohort()
@@ -279,13 +298,31 @@ impl RuntimeCore {
             .is_some_and(|reads| reads.has_tracked() && reads.hold())
     }
 
+    /// Invalidates retained text/paint caches alongside commit dirty state so a mid-frame or
+    /// post-paint glyph atlas eviction rebuilds fresh glyph quads on the next frame.
+    pub(crate) fn invalidate_rendered_text(&mut self) {
+        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.invalidate();
+        self.paint.fast.invalidate_idle();
+        self.invalidate();
+    }
+
     /// Invalidates the text atlas for a recreated renderer/surface, also invalidating cached
-    /// runtime instances when GPU-backed outlines had to reset.
+    /// runtime instances and retained paint caches when the atlas or GPU-backed outlines reset.
     pub(crate) fn invalidate_text_atlas(&mut self) {
-        let outlines_before = self.text.atlas.outlines.generation();
+        let before = (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        );
         self.text.atlas.invalidate();
-        if self.text.atlas.outlines.generation() != outlines_before {
-            self.invalidate();
+        if (
+            self.text.atlas.clock(),
+            self.text.atlas.outlines.generation(),
+            self.text.atlas.resets(),
+        ) != before
+        {
+            self.invalidate_rendered_text();
         }
     }
 
@@ -316,7 +353,43 @@ impl RuntimeCore {
     /// the frame's time. Then everything, including what the commit started, steps `dt`. A late
     /// frame or a sleeping host's gap belongs to old tracks, never to targets first observed
     /// on this frame.
+    /// Begins an outer frame scope across both `FrameState` and `TextSystem` (suppressing
+    /// `TextSystem::end_commit` fallback retirement and capping retirement to one slice per
+    /// outer frame). Returns `true` when this call owns the scope.
+    #[inline]
+    pub(in crate::runtime) fn begin_outer_frame_scope(&mut self) -> bool {
+        if !self.frame.begin_outer_frame() {
+            return false;
+        }
+        self.text.begin_runtime_frame();
+        true
+    }
+
+    /// Ends the outer frame scope started by [`Self::begin_outer_frame_scope`].
+    #[inline]
+    pub(in crate::runtime) fn end_outer_frame_scope(&mut self) {
+        self.text.end_runtime_frame();
+        self.frame.end_outer_frame();
+    }
+
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
+        struct Guard<'a> {
+            core: &'a mut RuntimeCore,
+            owned: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if self.owned {
+                    self.core.end_outer_frame_scope();
+                }
+            }
+        }
+        let owned = self.begin_outer_frame_scope();
+        let guard = Guard { core: self, owned };
+        guard.core.frame_split_inner(app, catch_up, dt)
+    }
+
+    fn frame_split_inner(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
         // Like a native shell: the logical clock follows host time (timers, poll), while
         // animations step by the frame's own dt, so idle time never lands on a fresh commit.
         let elapsed = catch_up + dt;
@@ -346,6 +419,7 @@ impl RuntimeCore {
                     Action::HoverChange(..)
                         | Action::PressingChange(..)
                         | Action::LinkHover(..)
+                        | Action::TextHoverOffset(..)
                         | Action::HoverFocus(..)
                         | Action::Layout(..)
                         | Action::ScreenLayout(..)
@@ -445,6 +519,7 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
+    #[inline(never)]
     pub(super) fn poll_frame_staged(
         &mut self,
         app: &mut dyn AppDriver,
@@ -459,6 +534,8 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around the playground `poll()` pass.
+    #[cold]
+    #[inline(never)]
     pub(super) fn poll_playground_staged(
         &mut self,
         app: &mut dyn AppDriver,
@@ -481,6 +558,7 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around follow-up app `poll()` rounds when a follow-up poll is due.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn poll_follow_ups_staged(
         &mut self,
@@ -557,8 +635,31 @@ impl RuntimeCore {
     /// returned: ends pointer capture/hover without re-entrancy and delivers the cancelled
     /// `Phase::Up` drag and hover-leave actions in this same frame. Returns whether a held
     /// drag was cancelled.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flush_cancel_pointer(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+        handler_ran: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) -> bool {
+        if tx.cold().is_none_or(|c| !c.cancel_pointer && c.handoff_drag_out.is_none()) {
+            return false;
+        }
+        self.flush_cancel_pointer_cold(
+            app, tx, ran, ran_shared, why, handler_ran,
+            #[cfg(debug_assertions)] ran_other,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn flush_cancel_pointer_cold(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
@@ -624,6 +725,8 @@ impl RuntimeCore {
     /// Lands a host settle for the tree as it stands before this frame's input, then lets the
     /// input's own commit animate what it changes. `apply` clears the settle latch as this
     /// commit applies it: the settle is spent here, so nothing is deferred or dropped.
+    #[cold]
+    #[inline(never)]
     fn settle_before_input(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, why: &mut u16) {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
@@ -685,3 +788,7 @@ impl RuntimeCore {
         !self.tree.aspect_snap.is_empty()
     }
 }
+
+#[cfg(test)]
+#[path = "frame/cold_outline_guard_tests.rs"]
+mod cold_outline_guard_tests;

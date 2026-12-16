@@ -62,12 +62,12 @@ impl AnyWindowSpec {
 
     /// Whether this window shares app state `S` with a primary window
     /// (`App::shared_window`, `Tx::open_shared_window`, or `AppHandle::open_shared_window`).
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn is_shared(&self) -> bool { self.0.is_shared() }
 
     /// Whether this entry hosts a native overlay (`App::overlay` or `AppHandle::overlay`) in a
     /// headless run.
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn is_overlay(&self) -> bool { self.0.is_overlay() }
 
     /// Whether this window (or any attached secondary window/overlay) creates or prewarms a
@@ -77,8 +77,8 @@ impl AnyWindowSpec {
     pub(crate) fn opens_at_launch(&self) -> bool { self.0.opens_at_launch() }
 
     /// Wraps a native [`OverlayHost`](crate::overlay::OverlayHost) for headless hosting.
-    #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     pub(crate) fn overlay(host: crate::overlay::OverlayHost) -> Self {
         Self(Box::new(ErasedOverlay(host)))
     }
@@ -108,23 +108,23 @@ impl AnyWindowSpec {
         match self.0.into_shared_any() {
             Ok(boxed) => match boxed.downcast::<(super::SharedWindowSpec<S>, crate::WindowHandle)>() {
                 Ok(pair) => Ok(*pair),
-                Err(_) => unreachable!("App<S>::windows only holds SharedWindowSpec<S> for its own S"),
+                Err(_) => shared_spec_type_mismatch(),
             },
             Err(erased) => Err(Self(erased)),
         }
     }
 
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
         self.0.try_resolve_args(inherited)
     }
 
     /// Render this window headless; `scale` converts a physical size option to points.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn headless(self, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> { self.0.headless(args, scale) }
 
     /// Build this window as a hosted window inside a non-`--desktop` headless run.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn into_headless(
         self,
         args: &crate::tooling::Args,
@@ -138,7 +138,7 @@ impl AnyWindowSpec {
     }
 
     /// This window as one member of a `--desktop` composite; `selected` takes `--scene`.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn desktop(self, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         self.0.desktop(args, selected, scale)
     }
@@ -154,7 +154,7 @@ impl AnyWindowSpec {
         self.0.collect_service_messages(out);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn start(self, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         self.0.start(inherited, cx)
     }
@@ -197,13 +197,13 @@ trait ErasedWindow {
     fn is_overlay(&self) -> bool { false }
     fn into_shared_any(self: Box<Self>) -> Result<Box<dyn std::any::Any>, Box<dyn ErasedWindow>>;
     fn take_windows(&mut self) -> Vec<AnyWindowSpec>;
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
-    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError>;
-    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError>;
-    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -213,7 +213,7 @@ trait ErasedWindow {
         dark: bool,
         wake: crate::tooling::HeadlessWake,
     ) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError>;
-    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError>;
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool;
@@ -222,7 +222,7 @@ trait ErasedWindow {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
     fn opens_at_launch(&self) -> bool;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>>;
     #[cfg(any(target_os = "android", test))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
@@ -238,9 +238,9 @@ trait ErasedWindow {
 
 struct Erased<S: 'static> {
     spec: WindowSpec<S>,
-    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
     handle: Option<crate::WindowHandle>,
-    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
     secondary: bool,
 }
 
@@ -261,7 +261,7 @@ fn collect_child_service_messages(windows: &[AnyWindowSpec], out: &mut Vec<Strin
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 #[inline(never)]
 fn take_overlays_core(
     overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
@@ -283,14 +283,14 @@ fn take_overlays_core(
     out
 }
 
-#[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+#[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 #[cold]
 #[inline(never)]
 fn without_tooling_error() -> crate::tooling::StartError {
     crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into())
 }
 
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 fn shared_standalone_headless_error(key: &str) -> crate::tooling::StartError {
@@ -303,6 +303,32 @@ fn shared_standalone_headless_error(key: &str) -> crate::tooling::StartError {
 #[inline(never)]
 fn wants_mobile_prewarm_core(cpu_first: crate::CpuFirst, has_gpu: bool, env_cpu_first: Option<&str>) -> bool {
     cpu_first.resolve(env_cpu_first).mobile_auto_prewarm(has_gpu)
+}
+
+#[cold]
+#[inline(never)]
+fn shared_spec_type_mismatch() -> ! {
+    unreachable!("App<S>::windows only holds SharedWindowSpec<S> for its own S")
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn prepare_web_island_control(
+    canvas_id: Option<&str>,
+) -> Result<(String, std::sync::Arc<crate::app::IslandControl>), String> {
+    let Some(canvas_id) = canvas_id else {
+        return Err("web extra windows without canvas_id must open in-canvas".into());
+    };
+    let canvas_id = canvas_id.to_owned();
+    let control = crate::app::IslandControl::new(canvas_id.clone());
+    Ok((canvas_id, control))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[cold]
+#[inline(never)]
+fn shared_web_island_error() -> String {
+    "shared native windows are unsupported on web; use App::web_island or WebIsland".to_owned()
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -332,11 +358,11 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }
     // Kept empty without `tooling` so `Erased<S>`'s vtable never instantiates `ErasedOverlay` or
     // pulls headless/desktop overlay hosting into a release binary.
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
             let overlays = std::mem::take(&mut self.spec.app.overlays);
             let app = &self.spec.app;
@@ -344,7 +370,7 @@ impl<S: 'static> ErasedWindow for Erased<S> {
                 crate::overlay::headless::overlay_defaults_from_app(app)
             })
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         Vec::new()
     }
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
@@ -353,23 +379,23 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     // A trait object's methods are all linked with it: without the `tooling` feature these
     // bodies (never called then: `run` refuses a headless run first) keep headless rendering
     // out of a release app.
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> {
         crate::tooling::headless_window_spec_keyed(self.spec.key, self.spec.app, self.spec.options, self.handle, self.secondary, args, scale)
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -382,14 +408,14 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         let Erased { spec, handle, secondary } = *self;
         crate::tooling::HostedWindow::from_spec(spec, handle, secondary, args, selected, apply_scene, scale, dark, wake)
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         let Erased { spec, handle, secondary } = *self;
         Ok(Box::new(crate::desktop::Window::try_new(spec, handle, args, selected, !secondary, scale)?))
     }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { self.spec.app.dev_state.is_some() }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         let inherited = secondary_args(self.secondary, &self.spec.key, inherited);
         crate::window::start(self.spec, self.handle, !self.secondary, inherited, cx)
@@ -408,11 +434,8 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
         let Erased { mut spec, .. } = *self;
-        let Some(canvas_id) = spec.app.canvas_id.clone() else {
-            return Err("web extra windows without canvas_id must open in-canvas".into());
-        };
+        let (canvas_id, control) = prepare_web_island_control(spec.app.canvas_id.as_deref())?;
         spec.app.window_options = spec.options;
-        let control = crate::app::IslandControl::new(canvas_id.clone());
         crate::platform::web::pending_island_from_app(canvas_id, spec.key, spec.app, control, false)
     }
     #[cfg(any(target_arch = "wasm32", test))]
@@ -424,9 +447,9 @@ impl<S: 'static> ErasedWindow for Erased<S> {
 
 struct ErasedShared<S: 'static> {
     spec: super::SharedWindowSpec<S>,
-    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
     shared_state: std::rc::Rc<crate::runtime::SharedState<S>>,
-    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", debug_assertions))), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]
     handle: crate::WindowHandle,
 }
 
@@ -445,23 +468,23 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> { Ok(inherited) }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn headless(self: Box<Self>, _args: crate::tooling::Args, _scale: f32) -> Result<(), crate::tooling::StartError> {
         Err(shared_standalone_headless_error(&self.spec.key))
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -474,14 +497,14 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
         let ErasedShared { spec, shared_state, handle } = *self;
         Ok(crate::tooling::HostedWindow::from_shared_spec(spec, shared_state, handle, args, selected, scale, dark, wake))
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         let ErasedShared { spec, shared_state, handle } = *self;
         Ok(Box::new(crate::desktop::Window::new_shared(spec, shared_state, handle, args, selected, scale)))
     }
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool { false }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     fn start(self: Box<Self>, inherited: crate::tooling::Args, cx: crate::window::Start<'_>) -> Option<Box<dyn crate::window::AnyHost>> {
         let inherited = secondary_args(true, &self.spec.key, inherited);
         crate::window::start_shared(self.spec, self.shared_state, self.handle, inherited, cx)
@@ -497,7 +520,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
-        Err("shared native windows are unsupported on web; use App::web_island or WebIsland".into())
+        Err(shared_web_island_error())
     }
     #[cfg(any(target_arch = "wasm32", test))]
     fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
@@ -505,7 +528,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]
 fn secondary_args(secondary: bool, key: &str, mut inherited: crate::tooling::Args) -> crate::tooling::Args {
     // A secondary window is not what --scene, --size or --stage describe unless --window selects it.
@@ -517,12 +540,12 @@ fn secondary_args(secondary: bool, key: &str, mut inherited: crate::tooling::Arg
     inherited
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 struct ErasedOverlay(crate::overlay::OverlayHost);
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 impl ErasedWindow for ErasedOverlay {
     fn key(&self) -> &str { self.0.name() }
     #[cfg(not(target_arch = "wasm32"))]
@@ -534,23 +557,23 @@ impl ErasedWindow for ErasedOverlay {
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
         Ok(inherited)
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         Err(without_tooling_error())
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> {
         crate::tooling::headless_overlay_standalone(self.0, args, scale)
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -562,7 +585,7 @@ impl ErasedWindow for ErasedOverlay {
     ) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
         crate::tooling::HostedWindow::from_overlay(self.0, args, selected, apply_scene, scale, dark, wake)
     }
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         Ok(Box::new(crate::desktop::DesktopOverlay::try_new(self.0, args, selected, scale)?))
     }
@@ -604,13 +627,13 @@ fn flatten_iter(windows: &mut dyn Iterator<Item = AnyWindowSpec>) -> Vec<AnyWind
 
 /// Like [`flatten`], then appends every window's registered and queued overlays after all windows
 /// (for headless `--list-windows`, `--window`, scripting, and `--desktop`).
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 #[inline]
 pub(crate) fn flatten_with_overlays(windows: impl IntoIterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
     flatten_with_overlays_iter(&mut windows.into_iter())
 }
 
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 #[inline(never)]
 fn flatten_with_overlays_iter(windows: &mut dyn Iterator<Item = AnyWindowSpec>) -> Vec<AnyWindowSpec> {
     let mut out = flatten_iter(windows);
@@ -624,7 +647,7 @@ fn flatten_with_overlays_iter(windows: &mut dyn Iterator<Item = AnyWindowSpec>) 
 
 pub(crate) fn validate(windows: &[AnyWindowSpec]) -> Result<(), String> {
     // Window keys are app-defined identifiers, not untrusted input, so FxHash is safe here.
-    let mut keys = rustc_hash::FxHashSet::with_capacity_and_hasher(windows.len(), Default::default());
+    let mut keys = rune_core::fx::FxHashSet::with_capacity_and_hasher(windows.len(), Default::default());
     for window in windows {
         if window.key().is_empty() || !keys.insert(window.key()) { return Err(format!("empty or duplicate window key: {:?}", window.key())); }
     }

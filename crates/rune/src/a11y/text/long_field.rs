@@ -2,7 +2,9 @@
 //! the drawn visual lines inside the clip band (plus an off-screen focused caret line), with IME
 //! preedit folded back into model coordinates so scrolling updates only that container.
 
-use accesskit::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection};
 use std::hash::{Hash, Hasher};
 
 use super::RUN_MAX_BYTES;
@@ -98,7 +100,12 @@ fn fold_line_preedit(
 /// through the on-demand long-field path: past `RUN_MAX_BYTES`, waiting lazy paragraphs,
 /// elided (`truncate` / `max_lines`), or laid-out lines whose end byte does not cover the
 /// drawn text.
+#[inline]
 pub(crate) fn uses_long_field(view: SemanticView<'_>, i: usize) -> bool {
+    crate::runtime::hooks::a11y_uses_long_field(view, i)
+}
+
+pub(crate) fn uses_long_field_impl(view: SemanticView<'_>, i: usize) -> bool {
     let n = &view.nodes()[i];
     let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return false;
@@ -126,9 +133,14 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
 }
 
 /// Lightweight O(1) fingerprint for long field `i`'s `lines_box_id` container (zero text hashing).
+#[inline]
 pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64 {
+    crate::runtime::hooks::a11y_long_field_lines_box_print(view, i, w)
+}
+
+pub(crate) fn lines_box_print_impl(view: SemanticView<'_>, i: usize, w: &Walk) -> u64 {
     let n = &view.nodes()[i];
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = rune_core::fx::FxHasher::default();
     n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
     long_content_key(view, i).hash(&mut h);
     n.text_spec().map_or(0, |t| t.display_str(n.input.as_deref()).len()).hash(&mut h);
@@ -144,9 +156,10 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
     let secure = n.is_secure() || view.node_is_secure(i);
     let read_only = view.is_node_read_only(i);
     (secure, read_only).hash(&mut h);
+    if !secure && let Some(spec) = n.text_spec() { for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } } }
     if let Some(input) = n.input.as_deref() {
         let e = &input.edit;
-        let upstream = e.focused && e.anchor == e.focus && e.affinity == parley::Affinity::Upstream;
+        let upstream = e.focused && e.anchor == e.focus && e.affinity == rune_core::Affinity::Upstream;
         (e.text.len(), e.anchor, e.focus, e.focused, upstream, e.preedit().map(|p| (p.0.len(), p.1))).hash(&mut h);
         input.spellcheck.hash(&mut h);
         if input.spellcheck && !secure && !read_only && !e.is_secure() {
@@ -166,7 +179,12 @@ pub(crate) fn lines_box_print(view: SemanticView<'_>, i: usize, w: &Walk) -> u64
 }
 
 /// Builds `(lines_box_id, box_node)` followed by its drawn `(drawn_line_id, line_node)`s.
+#[inline]
 pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Walk) -> Vec<(AkId, AkNode)> {
+    crate::runtime::hooks::a11y_long_field_build_lines_box(view, i, w)
+}
+
+pub(crate) fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -> Vec<(AkId, AkNode)> {
     let n = &view.nodes()[i];
     let box_id = lines_box_id(n.id);
     let mut box_node = AkNode::new(Role::GenericContainer);
@@ -178,7 +196,7 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
     let upstream = u8::from(
         input.edit.focused
             && input.edit.anchor == input.edit.focus
-            && input.edit.affinity == parley::Affinity::Upstream,
+            && input.edit.affinity == rune_core::Affinity::Upstream,
     );
     box_node.set_author_id(format!("{content_key:x}:{upstream}"));
 
@@ -288,6 +306,31 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
             }
         }
     }
+    if !drawn.is_empty()
+        && !n.is_secure()
+        && !view.node_is_secure(i)
+        && let Some(spec) = n.text_spec()
+        && super::lang::has_span_lang(&spec.cold.span_styles)
+    {
+        let flat = super::lang::flatten_lang_ranges(&spec.cold.span_styles);
+        if let Some(el) = n.elided {
+            let drawn_len = drawn_text.len();
+            let mut mapped = Vec::with_capacity(flat.len());
+            for (da, db, lang) in flat {
+                for (pa, pb) in el.visible_parts(da, db).into_iter().flatten() {
+                    if pb <= drawn_len
+                        && drawn_text.floor_char_boundary(pa) == pa
+                        && drawn_text.floor_char_boundary(pb) == pb
+                    {
+                        mapped.push((pa, pb, lang));
+                    }
+                }
+            }
+            drawn = super::lang::split_lines_for_lang_ranges(None, drawn, &mapped, MAX_DRAWN_RUNS, false);
+        } else {
+            drawn = super::lang::split_lines_for_lang_ranges(None, drawn, &flat, MAX_DRAWN_RUNS, false);
+        }
+    }
     drawn.truncate(MAX_DRAWN_RUNS);
 
     let preedit_info = input.edit.preedit().map(|(p, cur)| {
@@ -340,6 +383,9 @@ pub(in crate::a11y) fn build_lines_box(view: SemanticView<'_>, i: usize, w: &Wal
         }
         if l.spelling_error {
             line_node.set_is_spelling_error();
+        }
+        if let Some(lang) = l.lang {
+            line_node.set_language(lang.as_str());
         }
         let bounds = AkRect {
             x0: round(f64::from(l.rect[0]) + w.shift[0]), y0: round(f64::from(l.rect[1]) + w.shift[1]),
@@ -439,7 +485,7 @@ fn drawn_lines(
             .elided
             .map_or(raw_caret, |el| el.drawn(raw_caret, false))
             .min(content.len());
-        let upstream = input.edit.anchor == input.edit.focus && input.edit.affinity == parley::Affinity::Upstream;
+        let upstream = input.edit.anchor == input.edit.focus && input.edit.affinity == rune_core::Affinity::Upstream;
         let covered = out.iter().any(|l| line_covers_caret(l, caret, upstream, content));
         if !covered {
             if let crate::text::TextFlow::Custom(custom) = layout {

@@ -118,11 +118,14 @@ impl HubCore {
         self.control.call(move |engine| Ok(engine.owner(&shortcut))).ok().flatten()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> {
         self.fire_phase(shortcut, ShortcutPhase::Pressed)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        super::register_shortcuts();
         let shortcut = shortcut.clone();
         let (id, sink) = self.control.call(move |engine| {
             let id = engine.bindings.find(&shortcut).ok_or(ShortcutError::UnknownId)?;
@@ -135,6 +138,7 @@ impl HubCore {
 
     #[cfg(test)]
     pub(crate) fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        super::register_shortcuts();
         let (id, sink) = self.control.call(move |engine| {
             let id = engine.bindings.find_double_press(modifier).ok_or(ShortcutError::UnknownId)?;
             Ok((id, engine.sink.clone()))
@@ -146,10 +150,12 @@ impl HubCore {
 
 impl<S: 'static> Hub<S> {
     pub(in crate::shortcuts) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
+        super::register_shortcuts();
         self.pending.lock().unwrap().push((trigger, details, handler));
     }
 
     pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
+        super::register_shortcuts();
         let (id, stamp) = self.core.prepare_register(&trigger)?;
         self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
         if let Err(e) = self.core.commit_register(id, trigger, details, stamp) {
@@ -173,6 +179,9 @@ impl<S: 'static> Hub<S> {
             }
         }))
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_pending(&self) -> bool { !self.pending.lock().unwrap().is_empty() }
 
     pub(super) fn register_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());

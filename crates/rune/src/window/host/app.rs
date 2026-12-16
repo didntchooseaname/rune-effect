@@ -57,24 +57,30 @@ pub(super) fn drain_startup_queue<T>(
     }
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
 #[inline(never)]
 pub(super) fn sync_native_menubar_startup(
     core: &mut RuntimeCore,
-    menus: &crate::native_menu::MenuGuard,
+    menus: &mut crate::native_menu::MenuGuard,
 ) {
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
     core.set_has_native_menubar(menus.has_native_menubar());
+    menus.sync_app_menu_title(core);
 }
 
-#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
 #[inline(never)]
 pub(super) fn sync_native_menubar_after_drain(
     core: &mut RuntimeCore,
-    menus: &crate::native_menu::MenuGuard,
+    menus: &mut crate::native_menu::MenuGuard,
 ) -> bool {
-    let before = core.needs_commit();
-    core.set_has_native_menubar(menus.has_native_menubar());
-    !before && core.needs_commit()
+    #[allow(unused_mut)]
+    let mut dirtied = menus.sync_app_menu_title(core);
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    {
+        let before = core.needs_commit();
+        core.set_has_native_menubar(menus.has_native_menubar());
+        dirtied |= !before && core.needs_commit();
+    }
+    dirtied
 }
 
 /// Non-generic arguments passed to [`WindowApp::render_compositor`], which constructs
@@ -86,8 +92,10 @@ pub(crate) type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'
 /// returns whether the view became stale and needs a redraw. When the callback returns `false`,
 /// flushes pending `Tx::wake_after` / keyed wakes so they do not stall on a loop-only window.
 pub(in crate::window) fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
+    let dirty_before = app.rt().needs_commit();
     app.rt_mut().trim_unused();
-    let stale = app.run_on_active_trim();
+    let rt_dirty = !dirty_before && app.rt().needs_commit();
+    let stale = app.run_on_active_trim() || rt_dirty;
     if !stale {
         app.rt_mut().schedule_pending_wakes();
     }
@@ -95,12 +103,25 @@ pub(in crate::window) fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
 }
 
 /// Runs the runtime and app half of [`crate::window::RestEffect::GiveBackUnused`] (`all == false`)
-/// or [`crate::window::RestEffect::GiveBackAll`] (`all == true`): drops images on unseen
-/// non-launcher windows, trims Rune's rest caches, invokes `on_rest` (if any), and returns whether
-/// a still-visible window (`!all`) became stale and needs a redraw.
+/// or [`crate::window::RestEffect::GiveBackAll`] (`all == true`).
+///
+/// For visible idle rest (`!all`), invokes `on_rest` **before** `RuntimeCore::rest()` so any
+/// `Pixels` / tile handles dropped by the app's `on_rest` hook immediately observe
+/// `strong_count == 0` inside `ImageAtlas::rest_with_moves()` and release their `4 MiB` GPU shelf
+/// pages on the exact same rest turn. For unseen rest (`all == true`), drops unseen images and
+/// trims the runtime first, runs `on_rest`, and sweeps any remaining atlas pages if `on_rest`
+/// dropped handles. Returns whether a still-visible window (`!all`) became stale and needs a redraw.
 pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
-    if all && !launcher {
-        if rune_image::gpu_budget_active() {
+    if !all {
+        let stale = app.run_on_rest();
+        let dirty_before = app.rt().needs_commit();
+        app.rt_mut().rest();
+        let rt_dirty = !dirty_before && app.rt().needs_commit();
+        return stale || rt_dirty;
+    }
+    let unseen_budgeted = !launcher && rune_image::gpu_budget_active();
+    if !launcher {
+        if unseen_budgeted {
             app.rt_mut().rest_unseen();
         } else {
             app.rt_mut().drop_images();
@@ -109,33 +130,48 @@ pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launc
     } else {
         app.rt_mut().rest();
     }
-    let stale = app.run_on_rest();
-    !all && stale
+    let _ = app.run_on_rest();
+    app.rt_mut().sweep_images_after_on_rest(unseen_budgeted);
+    false
 }
 
-/// Runs the runtime and app half of a desktop OS memory-pressure warning: drops images on unseen
-/// non-launcher windows (or demotes/evicts budgeted heads according to severity), trims Rune's
-/// rest caches, invokes `on_rest` (if any) followed by `on_memory_warning` (if any), and returns
-/// whether a still-visible window (`!all`) became stale and needs a redraw.
+/// Runs the runtime and app half of a desktop OS memory-pressure warning: for visible windows
+/// (`!all`), invokes `on_rest` followed by `on_memory_warning` **before** trimming the runtime so
+/// handles dropped by either hook reclaim atlas pages on the same turn; for unseen windows
+/// (`all == true`), drops unseen images and trims first, runs both hooks, and sweeps any remaining
+/// atlas pages. Returns whether a still-visible window (`!all`) became stale and needs a redraw.
 pub(crate) fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
     let critical =
         crate::platform::memory_pressure::current_level() == crate::platform::memory_pressure::MemoryPressure::Critical;
+    if !all {
+        let rest_stale = app.run_on_rest();
+        let warn_stale = app.run_on_memory_warning();
+        let dirty_before = app.rt().needs_commit();
+        if rune_image::gpu_budget_active() {
+            app.rt_mut().on_memory_pressure(critical, false);
+        }
+        app.rt_mut().rest();
+        let rt_dirty = !dirty_before && app.rt().needs_commit();
+        return rest_stale || warn_stale || rt_dirty;
+    }
+    let unseen_budgeted = !launcher && rune_image::gpu_budget_active();
     if rune_image::gpu_budget_active() {
-        app.rt_mut().on_memory_pressure(critical, all && !launcher);
-        if all && !launcher {
+        app.rt_mut().on_memory_pressure(critical, !launcher);
+        if !launcher {
             app.rt_mut().rest_unseen();
         } else {
             app.rt_mut().rest();
         }
     } else {
-        if all && !launcher {
+        if !launcher {
             app.rt_mut().drop_images();
         }
         app.rt_mut().rest();
     }
-    let rest_stale = app.run_on_rest();
-    let warn_stale = app.run_on_memory_warning();
-    !all && (rest_stale || warn_stale)
+    let _ = app.run_on_rest();
+    let _ = app.run_on_memory_warning();
+    app.rt_mut().sweep_images_after_on_rest(unseen_budgeted);
+    false
 }
 
 /// Everything the non-generic window host needs of its typed app state `S`.
@@ -190,16 +226,19 @@ pub(crate) trait WindowApp {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn close_shared(&mut self);
     fn has_compositor(&self) -> bool;
-    fn compositor_features(&self) -> wgpu::Features;
+    fn compositor_supports_cpu(&self) -> bool;
+    fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn compositor_draws_own(&self) -> bool;
     /// `Compositor::partial_frames`.
     fn compositor_partial_frames(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;
+    fn render_cpu_compositor(&mut self, args: crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome;
     fn compositor_offscreen_pending(&self) -> bool;
     fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate>;
     fn compositor_offscreen_wake_finished(&mut self);
     fn release_compositor_gpu(&mut self);
+    fn has_frame_drawn_hook(&self) -> bool;
     fn inspect_frame(&mut self);
     fn text_idle_owed(&self) -> bool;
     fn text_idle_turn(&mut self) -> bool;

@@ -189,12 +189,12 @@ impl Measurement<'_> {
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
-        nodes.reserve(old_len.max(32));
-        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        types::reserve_quarter_octave(&mut nodes, old_len.max(32));
+        let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
         pending.clear();
-        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
         reused.clear();
-        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        let mut old_to_new = std::mem::take(&mut self.memo_reuse.remount_old_to_new);
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
 
@@ -212,7 +212,7 @@ impl Measurement<'_> {
 
         let root_id = nodes[0].taffy;
         let mut skipped_solve = false;
-        let (layout, mut nodes, above_fit_styles) = if can_skip_solve {
+        let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_skip_solve {
             for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
                 n.local = old.local;
                 n.target = old.target;
@@ -245,7 +245,7 @@ impl Measurement<'_> {
                         .saturating_add(text_visited);
                 }
                 skipped_solve = true;
-                (taffy, nodes, Vec::new())
+                (taffy, nodes, Vec::new(), false)
             } else {
                 for n in nodes.iter().filter(|n| n.text().is_some()) {
                     taffy.mark_dirty_and_ancestors(
@@ -262,27 +262,25 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
+        self.memo_reuse.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, false, None) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
             }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            nodes.clear(); *self.spare_nodes = nodes;
+            pending.clear(); reused.clear();
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
-            self.memo.remount_clean_scrollport = None;
+            self.memo_reuse.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
-            self.memo.remount_clean_scrollport = None;
+            self.memo_reuse.remount_clean_scrollport = None;
             if skipped_solve {
                 self.stats.layout_commit_kind = Some("remount_empty");
             } else {
@@ -302,10 +300,11 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
@@ -315,6 +314,7 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
@@ -384,6 +384,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
+            self.window_focused,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -401,7 +402,7 @@ impl Measurement<'_> {
                         let v = self.virtuals.get_mut(&plan.path).unwrap();
                         if let Some(i) = plan.focused {
                             let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
-                            measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, self.virtual_inputs);
+                            measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, plan.in_secure, self.virtual_inputs);
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
                                 selectable::virtual_selection::collect_row_into_pins_with_state(
@@ -412,7 +413,7 @@ impl Measurement<'_> {
                                     i,
                                     plan.list_group.as_deref(),
                                     plan.inert,
-                                    plan.selection_off,
+                                    plan.selection_off, plan.in_secure,
                                     state,
                                 );
                                 if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
@@ -434,7 +435,7 @@ impl Measurement<'_> {
                                 i,
                                 plan.list_group.as_deref(),
                                 plan.inert,
-                                plan.selection_off,
+                                plan.selection_off, plan.in_secure,
                                 state,
                             );
                             if let Some(fm) = self.frozen_texts && let Some((texts, _)) = v.selection.pins.text_buffers() {
@@ -463,14 +464,16 @@ impl Measurement<'_> {
                                     nested_virtual = true;
                                     break;
                                 }
-                                if plan.pinned_header == Some(row_i) {
-                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, Some((plan.pinned_top, v.pad_left, v.pad_right)));
+                                if let Some(ppos) = plan.pinned_headers.position(row_i) {
+                                    let pinned_top = plan.pinned_tops.as_slice()[ppos];
+                                    let depth = v.sticky_header_depth(row_i).unwrap_or(0);
+                                    crate::el::virtual_rows::prepare_sticky_row(&mut row, depth, Some((pinned_top, v.pad_left, v.pad_right)));
                                 } else {
                                     if v.is_grid_full_row(row_i) {
                                         crate::el::virtual_rows::prepare_grid_full_row(&mut row, v.grid_full_row_width());
                                     }
-                                    if v.is_sticky_header(row_i) {
-                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, None);
+                                    if let Some(depth) = v.sticky_header_depth(row_i) {
+                                        crate::el::virtual_rows::prepare_sticky_row(&mut row, depth, None);
                                     }
                                 }
                                 plan.built_rows.push((pos, row_i, row));
@@ -522,7 +525,7 @@ impl Measurement<'_> {
         } else { build_rows(); }
         let (memo, replayed) = memo.finish();
         drop(view_time);
-        *self.memo = memo;
+        self.restore_memo(memo);
         if let Some(path) = retained_blocker {
             self.virtual_items.clear_staged();
             return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
@@ -538,11 +541,13 @@ impl Measurement<'_> {
         }
         self.caret_read |= replayed.caret;
         self.window_size_read = self.window_size_read.merge(replayed.window_size);
+        self.window_focused_read |= replayed.window_focused;
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= replayed.network_status;
+        self.shortcuts_inhibit_status_read |= replayed.shortcuts_inhibit_status;
         self.clock_generation_read |= replayed.clock_generation;
         if let Some(replayed_wake) = replayed.wall_wake {
             self.view_wall_wake = Some(match self.view_wall_wake {
@@ -554,20 +559,33 @@ impl Measurement<'_> {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
+        let mut remount_uniform_grid: Option<(NodeId, u64, u32)> = None;
+        let single_plan = plans.len() == 1;
         for plan in &mut plans {
             if let Plan::List(plan) = plan {
                 let v = self.virtuals.get_mut(&plan.path).unwrap();
                 plan.quiet = plan.mounted_indices().map(|i| v.mounts_quietly(i, self.commits)).collect();
+                let mut u_ok = single_plan && v.is_grid() && !v.has_grid_full_rows() && v.pinned_headers.is_empty() && !self.nodes[plan.old_list_idx].in_whole_rows();
+                let mut u_hb: Option<u32> = None;
                 for (pos, row_i, row) in &mut plan.built_rows {
                     v.set_row_no_anchor(*row_i, row.cold.scroll_edges.no_anchor);
                     row.flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, plan.quiet[*pos]);
+                    if u_ok {
+                        match measure::virtuals::fixed_uniform_cell_height(row) {
+                            Some(h) if u_hb.is_none() || u_hb == Some(h.to_bits()) => u_hb = Some(h.to_bits()),
+                            _ => u_ok = false,
+                        }
+                    }
+                }
+                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, v, plan, hb) {
+                    remount_uniform_grid = Some((self.nodes[plan.old_list_idx].id, self.commits, hb));
                 }
                 v.reanchor_if_excluded();
             }
         }
 
         let old_len = self.nodes.len();
-        let mut on_spine = std::mem::take(&mut self.memo.remount_spine);
+        let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
         for plan in &plans {
@@ -600,14 +618,14 @@ impl Measurement<'_> {
         taffy.begin_commit();
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
-        nodes.reserve(old_len.max(32));
-        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        types::reserve_quarter_octave(&mut nodes, old_len.max(32));
+        let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
         pending.clear();
-        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
         reused.clear();
-        let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
+        let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
         path_buf.clear();
-        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        let mut old_to_new = std::mem::take(&mut self.memo_reuse.remount_old_to_new);
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
@@ -648,13 +666,14 @@ impl Measurement<'_> {
         } = emit;
 
         on_spine.clear();
-        self.memo.remount_spine = on_spine;
+        types::reserve_quarter_octave(&mut on_spine, nodes.len());
+        self.memo_reuse.remount_spine = on_spine;
         path_buf.clear();
-        self.memo.path_scratch = path_buf;
+        self.memo_reuse.path_scratch = path_buf;
         taffy.finish_flatten();
         let root_id = nodes[0].taffy;
-        let mut solved_boundary: Option<(usize, crate::memo::CleanScrollport)> = None;
-        let (mut layout, mut nodes, above_fit_styles) = if let Some(eb) = emit_boundary {
+        let mut solved_boundary: Option<(usize, memo_reuse::CleanScrollport)> = None;
+        let (mut layout, mut nodes, above_fit_styles, carried_non_reused) = if let Some(eb) = emit_boundary {
             let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
             match self.try_solve_remount_boundary(
                 text,
@@ -678,7 +697,7 @@ impl Measurement<'_> {
                             }
                         }
                     }
-                    (taffy, nodes, preserved_above_fit)
+                    (taffy, nodes, preserved_above_fit, false)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
@@ -703,37 +722,37 @@ impl Measurement<'_> {
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
+        types::reserve_quarter_octave(&mut old_to_new, nodes.len());
+        self.memo_reuse.remount_old_to_new = old_to_new;
+        measure::virtuals::set_uniform_grid_cell_h(remount_uniform_grid);
         if self.measure_virtuals(&nodes, false, None) {
             if !allow_retry_preserve
                 && let Some((b_idx, _)) = solved_boundary
             {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
             }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            nodes.clear(); *self.spare_nodes = nodes;
+            pending.clear(); reused.clear();
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
-            self.memo.remount_clean_scrollport = None;
+            self.memo_reuse.remount_clean_scrollport = None;
             *self.layout = layout;
             return RemountOutcome::Retry;
         }
         if self.committing {
             if let Some((_, clean)) = solved_boundary {
-                self.memo.remount_clean_scrollport =
+                self.memo_reuse.remount_clean_scrollport =
                     (clean.scroll_id != NodeId(0)).then_some(clean);
                 self.stats.bounded_remounts += 1;
                 self.stats.layout_commit_kind = Some("remount_bounded");
             } else {
-                self.memo.remount_clean_scrollport = None;
+                self.memo_reuse.remount_clean_scrollport = None;
                 if let Some(blocker) = pre_blocker {
                     blocker.record(self.stats);
                 }
@@ -753,10 +772,11 @@ impl Measurement<'_> {
             caret_read: self.caret_read,
             window_size_read: Some(self.window_size_read),
             wm_state_read: None,
+            window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: None,
@@ -766,6 +786,7 @@ impl Measurement<'_> {
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
+            carried_non_reused,
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),

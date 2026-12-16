@@ -6,7 +6,7 @@ mod shaped;
 
 use crate::text::TextFlow;
 pub(super) use shaped::{chunk_lines, push_chunked_line, strip_trailing_break};
-use shaped::{finish_piece_newline, push_piece_runs};
+use shaped::{A11Y_MAX_CHARS, RawCluster, finish_piece_newline, push_piece_runs};
 
 /// One laid-out run or visual line: its bytes in the drawn text and each character's place in points.
 pub(crate) struct Line {
@@ -25,6 +25,7 @@ pub(crate) struct Line {
     pub rtl: bool,
     pub continues_line: bool,
     pub spelling_error: bool,
+    pub lang: Option<crate::text::Language>,
 }
 
 /// `content`'s BiDi-split `TextRun`s from `layout` (device px at `s`), placed from `origin` in points.
@@ -34,7 +35,14 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     if let TextFlow::Custom(c) = layout {
         return custom_lines(c, content, s, origin);
     }
-    let mut out = Vec::new();
+    let line_hint = match layout {
+        TextFlow::Single(l) => l.len(),
+        TextFlow::Columns(c) => c.layout.len(),
+        TextFlow::Paragraphs(pl) => pl.paragraphs.len(),
+        TextFlow::Custom(_) => 0,
+    };
+    let mut out = Vec::with_capacity(line_hint.min(A11Y_MAX_CHARS * 16));
+    let mut raw_clusters: Vec<RawCluster> = Vec::new();
     let waiting = match layout {
         TextFlow::Paragraphs(pl) => pl.waiting_ascii(),
         TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
@@ -42,22 +50,27 @@ pub(crate) fn lines(layout: TextFlow<'_>, content: &str, pills: &[crate::text::P
     let mut y_acc = 0.0f64;
     for p in layout.pieces() {
         if !p.shaped {
-            let Some(ascii) = waiting else { break };
-            let (mut at, mut ok) = (p.start, true);
-            for raw in content.get(p.start..p.end).unwrap_or_default().split('\n') {
-                let words = if at + raw.len() < p.end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
-                let (ls, le, py) = (at, at + words.len(), y_acc.round() as f32);
-                at += raw.len() + 1;
+            let (TextFlow::Paragraphs(pl), Some(ascii)) = (layout, waiting) else { break };
+            let mut ok = true;
+            let handled = pl.for_each_waiting_a11y_line(&p, |ls, le, pos, sw, col, tc, ms, ts| {
                 y_acc += f64::from(ascii.height);
-                if !push_waiting_ascii_line(words, (ls, le), py, ascii, content, s, origin, &mut out) {
-                    ok = false;
-                    break;
+                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), pos, ascii, Some((col, tc, ms, ts)), sw, content, s, origin, &mut out);
+                ok
+            });
+            if !handled {
+                let mut at = p.start;
+                for raw in content.get(p.start..p.end).unwrap_or_default().split('\n') {
+                    let words = if at + raw.len() < p.end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
+                    let (ls, le, pos) = (at, at + words.len(), [pl.waiting_line_x_offset(&p, words), y_acc.round() as f32]);
+                    at += raw.len() + 1;
+                    y_acc += f64::from(ascii.height);
+                    if !push_waiting_ascii_line(words, (ls, le), pos, ascii, None, false, content, s, origin, &mut out) { ok = false; break; }
                 }
             }
             if !ok { break; }
         } else {
             let blank_dx = layout.blank_line_layout_x(&p) / s;
-            push_piece_runs(p, content, pills, s, origin, blank_dx, &mut out);
+            push_piece_runs(p, content, pills, s, origin, blank_dx, &mut raw_clusters, &mut out);
             y_acc += f64::from(p.height);
         }
     }
@@ -83,7 +96,7 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
             rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
             lengths, positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
             widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
-            word_starts, rtl: false, continues_line: false, spelling_error: false,
+            word_starts, rtl: false, continues_line: false, spelling_error: false, lang: None,
         }, content, &mut out);
     }
     out
@@ -91,16 +104,25 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
 
 #[allow(clippy::too_many_arguments)]
 fn push_waiting_ascii_line(
-    words: &str, (line_start, line_end): (usize, usize), py: f32, ascii: &crate::text::AsciiLine,
-    content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
+    words: &str, (line_start, line_end): (usize, usize), [px, py]: [f32; 2], ascii: &crate::text::AsciiLine,
+    mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
 ) -> bool {
     let n = words.len();
     let (mut lengths, mut positions, mut widths) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
-    let (mut cx, mut max_x) = (0.0f32, 0.0f32);
-    for b in words.bytes() {
-        if !(0x20..0x7f).contains(&b) { return false; }
-        let adv = ascii.advance[(b - 0x20) as usize];
-        let (vis_left, vis_w) = (cx / s, adv / s);
+    let (mut cx, mut max_x, wb) = (px, 0.0f32, words.as_bytes());
+    let after = soft_wrap.then(|| content.as_bytes().get(line_end).copied()).flatten();
+    for (i, &b) in wb.iter().enumerate() {
+        let adv = if b == b'\t' {
+            let Some((col, tc, ms, ts)) = tab.as_mut() else { return false };
+            let fill = if *ms && *tc > 1 { let st = u32::from(*tc); st - (*col % st) } else { 1 };
+            *col = col.saturating_add(fill);
+            let cell = ascii.advance[0];
+            if fill <= 1 || cell <= 0.0 || !ts.is_finite() || *ts <= 0.0 { cell } else { cell + ((fill - 1) as f32 * (cell / *ts)) * *ts }
+        } else if (0x20..0x7f).contains(&b) {
+            if let Some((col, ..)) = tab.as_mut() { *col = col.saturating_add(1); }
+            ascii.exact_char_advance(b, wb.get(i + 1).copied().or(after))
+        } else { return false };
+        let (vis_left, vis_w) = ((cx - px) / s, adv / s);
         max_x = max_x.max(vis_left + vis_w.max(0.0));
         lengths.push(1);
         positions.push(vis_left.max(0.0));
@@ -111,11 +133,7 @@ fn push_waiting_ascii_line(
     if !out.is_empty() && words.bytes().next().is_some_and(|b| !b.is_ascii_whitespace()) && word_starts.first() != Some(&0) {
         word_starts.insert(0, 0);
     }
-    let br = if content.as_bytes().get(line_end..line_end + 2) == Some(b"\r\n") {
-        2
-    } else {
-        usize::from(content.as_bytes().get(line_end) == Some(&b'\n'))
-    };
+    let br = if soft_wrap { 0 } else if content.as_bytes().get(line_end..line_end + 2) == Some(b"\r\n") { 2 } else { usize::from(content.as_bytes().get(line_end) == Some(&b'\n')) };
     if br > 0 {
         lengths.push(br as u8);
         positions.push(max_x);
@@ -123,8 +141,8 @@ fn push_waiting_ascii_line(
     }
     out.push(Line {
         range: line_start..(line_end + br), text: None, raw_offsets: None,
-        rect: [origin[0], origin[1] + py / s, max_x, ascii.height / s],
-        lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false,
+        rect: [origin[0] + px / s, origin[1] + py / s, max_x, ascii.height / s],
+        lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false, lang: None,
     });
     true
 }
@@ -232,23 +250,37 @@ fn push_span_chunks_in(
     }
 }
 
+type VisualCluster = (std::ops::Range<usize>, f32, f32, bool);
+
 pub(super) fn build_visual_line(
     p: &crate::text::Piece<'_>,
-    line: parley::layout::Line<'_, crate::text::Ink>,
+    line: crate::text::LineView<'_>,
     content: DrawnText<'_>,
     s: f32,
     origin: [f32; 2],
 ) -> Option<Line> {
+    let mut raw_clusters = Vec::new();
+    build_visual_line_with(p, line, content, s, origin, &mut raw_clusters)
+}
+
+fn build_visual_line_with(
+    p: &crate::text::Piece<'_>,
+    line: crate::text::LineView<'_>,
+    content: DrawnText<'_>,
+    s: f32,
+    origin: [f32; 2],
+    raw_clusters: &mut Vec<VisualCluster>,
+) -> Option<Line> {
     let m = line.metrics();
     let range = p.content(line.text_range().start)..p.content(line.text_range().end);
     if range.end > content.len() { return None; }
-    let mut raw_clusters = Vec::new();
+    raw_clusters.clear();
+    raw_clusters.reserve(range.len().min(A11Y_MAX_CHARS));
     let line_rtl = p.flow == crate::el::Flow::Rtl;
     let line_start = m.inline_min_coord + m.offset;
     let mut max_right = line_start;
     for run in line.runs() {
-        let mut cx = m.inline_min_coord
-            + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset);
+        let mut cx = run.offset();
         for cl in run.visual_clusters() {
             let adv = cl.advance();
             let r = cl.text_range();
@@ -261,10 +293,15 @@ pub(super) fn build_visual_line(
         }
     }
     raw_clusters.sort_by_key(|(r, _, _, _)| r.start);
-    let (mut lengths, mut positions, mut widths, mut word_starts) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let cap = (raw_clusters.len() + 1).min(A11Y_MAX_CHARS);
+    let (mut lengths, mut positions, mut widths, mut word_starts) = (
+        Vec::with_capacity(cap),
+        Vec::with_capacity(cap),
+        Vec::with_capacity(cap),
+        Vec::new(),
+    );
     let mut at = range.start;
-    for (r, vis_pos, vis_w, wb) in raw_clusters {
+    for (r, vis_pos, vis_w, wb) in raw_clusters.drain(..) {
         if r.end <= at { continue; }
         let start = r.start.max(at);
         if start > at {
@@ -295,7 +332,7 @@ pub(super) fn build_visual_line(
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
     let rect = [origin[0] + line_start / s, origin[1] + top, (max_right - line_start).max(0.0) / s, height];
-    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false })
+    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false, lang: None })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -326,7 +363,7 @@ pub(super) fn push_piece_lines_in(
                 word_starts: Vec::new(),
                 rtl: p.flow == crate::el::Flow::Rtl,
                 continues_line: false,
-                spelling_error: false,
+                spelling_error: false, lang: None,
             });
             if let DrawnText::Full(s) = content {
                 finish_piece_newline(&p, s, first, true, false, out);
@@ -352,6 +389,8 @@ pub(super) fn push_piece_lines_in(
         }
         None => start,
     };
+    out.reserve(total.saturating_sub(lo).min(max_out.saturating_sub(out.len())));
+    let mut raw_clusters = Vec::new();
     let mut last_built = None;
     for li in lo..total {
         if out.len() >= max_out { break; }
@@ -361,7 +400,7 @@ pub(super) fn push_piece_lines_in(
         {
             break;
         }
-        if let Some(built) = build_visual_line(&p, ln, content, s, origin) {
+        if let Some(built) = build_visual_line_with(&p, ln, content, s, origin, &mut raw_clusters) {
             out.push(built);
             last_built = Some(li);
         } else {
@@ -382,7 +421,7 @@ pub(super) fn push_piece_lines_in(
             word_starts: Vec::new(),
             rtl: p.flow == crate::el::Flow::Rtl,
             continues_line: false,
-            spelling_error: false,
+            spelling_error: false, lang: None,
         });
         if let DrawnText::Full(s) = content {
             finish_piece_newline(&p, s, first, true, false, out);
@@ -667,7 +706,7 @@ pub(super) fn build_custom_line_in(
         word_starts,
         rtl,
         continues_line: false,
-        spelling_error: false,
+        spelling_error: false, lang: None,
     })
 }
 

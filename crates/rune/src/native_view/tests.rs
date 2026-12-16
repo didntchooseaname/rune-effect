@@ -61,12 +61,15 @@ fn handle_clone_identity_equality_hash_and_support() {
     assert!(dbg.contains("NativeView"));
     assert_eq!(
         NativeView::is_supported(),
-        cfg!(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows",
-            target_arch = "wasm32",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        cfg!(all(
+            feature = "desktop-shell",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "windows",
+                target_arch = "wasm32",
+                all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            )
         ))
     );
     assert!(!a.in_window());
@@ -552,7 +555,7 @@ fn accessibility_tree_exposes_native_view_host_as_group() {
         .find(|(_, node)| node.label() == Some("City map"));
     assert!(found.is_some(), "hosted native view node must appear in accessibility tree");
     if let Some((_, node)) = found {
-        assert_eq!(node.role(), accesskit::Role::Group);
+        assert_eq!(node.role(), rune_a11y::Role::Group);
     }
 }
 
@@ -616,14 +619,14 @@ fn paint_order_dedup_matching_and_transaction_settle_gate() {
 fn presented_detects_native_view_changes_without_retaining_slot() {
     use crate::window::Presented;
 
-    let cfg = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
         width: 200,
         height: 100,
-        present_mode: wgpu::PresentMode::Fifo,
+        present_mode: rune_gpu::PresentMode::Fifo,
         desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
         view_formats: Vec::new(),
         color_space: Default::default(),
     };

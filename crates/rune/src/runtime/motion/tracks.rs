@@ -6,8 +6,10 @@ mod growth;
 mod loops;
 mod reveals;
 mod scrolling;
+mod wrap_glide;
 
 pub(in crate::runtime) use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
+pub(in crate::runtime) use wrap_glide::{DepartingGlide, DepartingGlides, record_departing_glide};
 pub(in crate::runtime) use scrolling::{
     SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
     virtual_layout_origin_between_in, virtual_omitted_under_in,
@@ -98,6 +100,7 @@ pub(crate) struct MotionState {
     pub(super) ride_dy: HashMap<NodeId, f32>,
     /// Last wrapped width and live-layout flag of text following an active frame spring.
     pub(in crate::runtime) reflow_widths: HashMap<NodeId, ReflowState>,
+    pub(in crate::runtime) wrap_glides: HashMap<NodeId, wrap_glide::WrapGlide>,
     /// What this frame's commits held at their landing width (`El::hold_landing_width`).
     pub(super) landing_holds: landing_hold::LandingHolds,
     /// Intentional cuts landed on the current frame while tracing (`--trace`).
@@ -116,13 +119,13 @@ pub(crate) struct MotionState {
     /// `motion_elements`' per-node scratch, kept so a frame doesn't allocate.
     pub(in crate::runtime) motion_scratch: std::cell::RefCell<Vec<(u32, u16, bool)>>,
     /// The recorder `Tx::record_rewind` attached (`runtime/motion/rewind.rs`).
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) rewind: Option<crate::rewind::Rewind>,
     /// Monotonic per-window writer ID for shared `Rewind` resync tracking.
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     rewind_writer_id: u64,
     /// Per-commit sparse `(StableKey, tape_slot)` cache for `record_rewind`.
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) rewind_cache: std::cell::RefCell<rewind::RewindTargetCache>,
     /// One-shot `Tx::on_anim_complete` callbacks and drained `MotionEvent::Completed` events.
     pub(in crate::runtime) completions: completion::CompletionState,
@@ -138,7 +141,7 @@ impl MotionState {
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
     pub(in crate::runtime) fn new() -> Self {
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         let rewind_writer_id = {
             static NEXT_REWIND_WRITER_ID: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);
@@ -170,6 +173,7 @@ impl MotionState {
             fold_headers: HashMap::default(),
             ride_dy: HashMap::default(),
             reflow_widths: HashMap::default(),
+            wrap_glides: HashMap::default(),
             landing_holds: Default::default(),
             landed: Default::default(),
             reveals: HashMap::default(),
@@ -179,11 +183,11 @@ impl MotionState {
             handovers: Vec::new(),
             loop_clock: Default::default(),
             motion_scratch: Default::default(),
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             rewind: None,
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             rewind_writer_id,
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             rewind_cache: Default::default(),
             completions: Default::default(),
             #[cfg(debug_assertions)]
@@ -227,6 +231,7 @@ impl MotionState {
         self.ride_dy.retain(|id, _| node_index.contains_key(id));
         shrink_map(&mut self.ride_dy, 16);
         shrink_map(&mut self.reflow_widths, 16);
+        shrink_map(&mut self.wrap_glides, 16);
         self.landing_holds.rest();
         self.landed.rest();
         shrink_map(&mut self.reveals, 32);
@@ -237,7 +242,7 @@ impl MotionState {
         if let Ok(mut scratch) = self.motion_scratch.try_borrow_mut() {
             shrink_clear(&mut scratch, 32);
         }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Ok(mut cache) = self.rewind_cache.try_borrow_mut() {
             cache.rest();
         }
@@ -248,13 +253,13 @@ impl MotionState {
     /// Active soft trim: O(1) 2× hysteresis slack shrink for the attached `Rewind` tape.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::runtime) fn trim_unused(&mut self) {
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(rewind) = &self.rewind {
             rewind.trim_unused();
         }
     }
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline]
     pub(crate) fn rewind_writer_id(&self) -> u64 {
         self.rewind_writer_id
@@ -296,19 +301,21 @@ impl MotionState {
             .saturating_add(mb(&self.fold_headers))
             .saturating_add(mb(&self.ride_dy))
             .saturating_add(mb(&self.reflow_widths))
+            .saturating_add(mb(&self.wrap_glides))
+            .saturating_add(self.wrap_glides.values().map(|g| g.retained_bytes()).sum::<usize>())
             .saturating_add(mb(&self.reveals))
             .saturating_add(vb(&self.reveals_kept))
             .saturating_add(vb(&self.matched))
             .saturating_add(vb(&self.handovers))
             .saturating_add(self.motion_scratch.try_borrow().map_or(0, |v| vb(&v)))
             .saturating_add({
-                #[cfg(any(feature = "devtools", debug_assertions, test))]
+                #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
                 {
                     self.rewind_cache
                         .try_borrow()
                         .map_or(0, |c| c.retained_bytes())
                 }
-                #[cfg(not(any(feature = "devtools", debug_assertions, test)))]
+                #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
                 {
                     0
                 }
@@ -494,6 +501,7 @@ impl MotionState {
         &mut self.flight_clips
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
         self.launches.take_trace_events()
     }
@@ -548,7 +556,7 @@ impl MotionState {
         self.handovers.push(h);
     }
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     #[inline]
     pub(in crate::runtime) fn set_rewind(&mut self, rewind: Option<crate::rewind::Rewind>) {
         let changed = match (&self.rewind, &rewind) {
@@ -575,6 +583,7 @@ impl MotionState {
 
     /// Drops landed matched/launch flights from `flying` and `launches`; returns
     /// `(any_pruned, any_gate_flipped)`.
+    #[inline]
     pub(in crate::runtime) fn prune_landed_flights(
         &mut self,
         scene: &Scene,
@@ -583,6 +592,12 @@ impl MotionState {
         if self.flying.is_empty() {
             return (false, false);
         }
+        self.prune_landed_flights_cold(scene, tracing)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prune_landed_flights_cold(&mut self, scene: &Scene, tracing: bool) -> (bool, bool) {
         let before = self.flying.len();
         // Screen travel ends once it lands and no ancestor still moves. An exiting flight
         // stays lifted until it's gone.

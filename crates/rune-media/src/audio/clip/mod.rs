@@ -8,7 +8,9 @@
 
 mod bounds;
 mod decode;
+mod gain;
 mod player;
+mod rate;
 mod trim;
 
 pub use bounds::AudioLoopBounds;
@@ -369,5 +371,7 @@ pub(crate) fn validate_format(
 mod bounds_tests;
 #[cfg(test)]
 mod decode_tests;
+#[cfg(test)]
+mod gain_tests;
 #[cfg(test)]
 mod tests;

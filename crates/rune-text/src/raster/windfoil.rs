@@ -122,10 +122,10 @@ impl TextSystem {
                 .or_insert_with(|| coords.into());
         }
         let key = outline::Key { font: face_key.0, index: face_key.1, glyph, coords: face.coords_key, skew, hinted: hint.key() };
-        let found = match self.atlas.outlines.glyph(key, || {
-            let _built = rune_core::marks::Timed::start("text.outline_ns", true);
-            outline::extract(&font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint)
-        }) {
+        let found = match outline::extract_into_store(
+            &mut self.atlas.outlines, key, &font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
+            || rune_core::marks::Timed::start("text.outline_ns", true),
+        ) {
             outline::Found::Outline(g) => Found::Draws(g, matches!(hint, outline::Hinting::TrueType(_))),
             outline::Found::Empty => Found::Blank,
             outline::Found::Full => Found::Elsewhere,
@@ -228,7 +228,11 @@ impl TextSystem {
         if support == outline::Support::MasksOnly || (support.queues_fills() && !bgr) {
             // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3 RGB;
             // coverage 5 BGR under CPU `MasksOnly` so parallel `fill_masks` swaps R/B off-thread).
-            return Some(match self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill) {
+            let reserved = self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill);
+            if reserved.is_some() && gpu_mask_needs_cg_hint(key.apple()) {
+                self.atlas.note_cg_hint_pipeline(self.apple.pipeline());
+            }
+            return Some(match reserved {
                 Some(mask) => Rasterized::Placed(mask),
                 None => Rasterized::Unplaced,
             });
@@ -268,9 +272,8 @@ impl TextSystem {
             .get(&(key.font, key.index, key.coords))
             .map_or(&[], |c| c.as_ref());
         let hinting = outline::Hinting::from_key(key.hinted);
-        let built = outline::extract(&font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting)?;
         let mut store = outline::OutlineStore::default();
-        let record = match store.glyph(key, || Some(built)) {
+        let record = match outline::extract_into_store(&mut store, key, &font_ref, key.font, key.index, coords, key.glyph as u16, key.skew, hinting, || ()) {
             outline::Found::Outline(g) => g.record,
             _ => return None,
         };
@@ -287,23 +290,23 @@ impl TextSystem {
     /// a settled `Residency::GpuMask(g)` entry whose `OutlineStore` record was already released,
     /// using the retained font blob (`masks.fonts`) and variation coordinates (`outline_coords`).
     pub(crate) fn reconstruct_gpu_mask(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
+        self.reconstruct_gpu_mask_at(key, g, [0, 0])
+    }
+
+    pub(crate) fn reconstruct_gpu_mask_at(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
+        let cg_pipeline = if gpu_mask_needs_cg_hint(key.apple()) {
+            Some(self.atlas.cg_hint_pipeline()?)
+        } else {
+            None
+        };
         let blob = self.mask_font_blob(key.font)?;
         let coords: &[i16] = self
             .outline_coords
             .get(&(key.font, key.index(), key.coords))
             .map_or(&[], |c| c.as_ref());
         let mut scratch = GpuMaskScratch::unbounded();
-        reconstruct_gpu_mask_inner(
-            &mut scratch,
-            key,
-            u32::from(g.w),
-            u32::from(g.h),
-            g.lcd,
-            blob.as_ref(),
-            coords,
-            CgHintSource::Live(&self.apple),
-        )
-        .then_some(scratch.bytes)
+        reconstruct_gpu_mask_inner(&mut scratch, key, at, u32::from(g.w), u32::from(g.h), g.lcd, blob.as_ref(), coords, CgHintSource::Live(&self.apple, cg_pipeline))
+            .then_some(scratch.bytes)
     }
 
     /// Copies `quad`'s grayscale coverage mask (`w × h` bytes, `0..=255`, row-major) into `out`.
@@ -440,7 +443,7 @@ pub(crate) fn gpu_mask_needs_cg_hint(tag: u8) -> bool {
 }
 
 enum CgHintSource<'a> {
-    Live(&'a super::macos::smoothing::Smoothing),
+    Live(&'a super::macos::smoothing::Smoothing, Option<ApplePipeline>),
     OffThread(Option<ApplePipeline>),
 }
 
@@ -464,6 +467,7 @@ pub(crate) fn reconstruct_gpu_mask_with_scratch(
     reconstruct_gpu_mask_inner(
         scratch,
         key,
+        [0, 0],
         raw_w,
         h,
         lcd,
@@ -477,6 +481,7 @@ pub(crate) fn reconstruct_gpu_mask_with_scratch(
 fn reconstruct_gpu_mask_inner(
     scratch: &mut GpuMaskScratch,
     key: &GlyphKey,
+    at: [u32; 2],
     raw_w: u32,
     h: u32,
     lcd: bool,
@@ -537,9 +542,10 @@ fn reconstruct_gpu_mask_inner(
         None
     } else {
         match cg_hint {
-            CgHintSource::Live(apple) => apple
-                .hint_readonly(&font_ref, (key.font, index, key.coords), coords, f64::from(ppem), radius)
+            CgHintSource::Live(apple, Some(pipeline)) => apple
+                .hint_readonly(pipeline, &font_ref, (key.font, index, key.coords), coords, f64::from(ppem), radius)
                 .map(|t| t.values),
+            CgHintSource::Live(_, None) | CgHintSource::OffThread(None) => None,
             CgHintSource::OffThread(Some(pipeline)) => {
                 let ppem_f64 = f64::from(ppem);
                 if pipeline.hint && super::macos::smoothing::hint_eligible(ppem_f64) {
@@ -559,7 +565,6 @@ fn reconstruct_gpu_mask_inner(
                     None
                 }
             }
-            CgHintSource::OffThread(None) => None,
         }
     };
     let okey = outline::Key {
@@ -678,7 +683,7 @@ fn reconstruct_gpu_mask_inner(
     }
     scratch.bytes.clear();
     scratch.bytes.reserve(need);
-    outline::fill_mask(store, &fill, [0, 0], raw_w, h, &mut scratch.bytes);
+    outline::fill_mask(store, &fill, at, raw_w, h, &mut scratch.bytes);
     scratch.bytes.len() == need
 }
 
@@ -747,15 +752,6 @@ fn rebuild_outline_for_face(
     fill: &Fill,
 ) -> Option<(outline::OutlineStore, Fill)> {
     let font_ref = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index).ok()?;
-    let built = outline::extract(
-        &font_ref,
-        face.font.data.id(),
-        face.font.index,
-        coords,
-        glyph as u16,
-        face.skew,
-        hinting,
-    )?;
     let key = outline::Key {
         font: face.font.data.id(),
         index: face.font.index,
@@ -765,7 +761,7 @@ fn rebuild_outline_for_face(
         hinted: hinting.key(),
     };
     let mut store = outline::OutlineStore::default();
-    let record = match store.glyph(key, || Some(built)) {
+    let record = match outline::extract_into_store(&mut store, key, &font_ref, key.font, key.index, coords, glyph as u16, face.skew, hinting, || ()) {
         outline::Found::Outline(g) => g.record,
         _ => return None,
     };

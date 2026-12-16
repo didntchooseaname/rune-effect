@@ -1,7 +1,7 @@
 //! The incremental accessibility walk over [`WalkCache`]: matches last turn's nodes, propagates
 //! clean subtrees bottom-up, and walks top-down reusing every subtree that didn't change.
 
-use accesskit::Role;
+use rune_a11y::Role;
 
 use super::super::super::key_index::{NodeIx, Relations};
 use super::super::super::node::{self, A11yModalMask};
@@ -627,6 +627,8 @@ pub(in crate::a11y::tree) fn walk_cached(
         }
     }
 
+    let same_commits = can_use_prev && commits == cache.prev_commits;
+    let modal_changed = !can_use_prev || modal_active != cache.prev_modal_active;
     std::mem::swap(&mut cache.prev, &mut cache.next);
     cache.focus = proxy_focus.unwrap_or(focus).0;
     cache.proxy_focus = proxy_focus;
@@ -650,8 +652,14 @@ pub(in crate::a11y::tree) fn walk_cached(
     cache.prev_has_exiting = has_any_exiting;
     cache.prev_has_non_contiguous = has_non_contiguous;
     cache.prev_focused = focused.and_then(NodeIx::from_usize);
-    for &mut (i, ref mut s0, ref mut s1, ref mut hash) in &mut cache.live_geom_watch {
-        let slots = &cache.prev.slots[cache.prev.nodes[i].slots.range()];
+    let prev = &cache.prev;
+    let step1_flags = &cache.step1_flags;
+    cache.live_geom_watch.retain_mut(|(i, s0, s1, hash)| {
+        let i = *i;
+        let slots = &prev.slots[prev.nodes[i].slots.range()];
+        if slots.is_empty() && (step1_flags[i] & S1_IN_CLIP) == 0 {
+            return false;
+        }
         let first = slots.iter().filter_map(|s| s.element).find(|&e| e != i);
         let last = first.and_then(|f| {
             slots
@@ -663,10 +671,15 @@ pub(in crate::a11y::tree) fn walk_cached(
         *s0 = first.map_or(NONE, |e| e as u32);
         *s1 = last.map_or(NONE, |e| e as u32);
         *hash = live_geom_hash(view, i, *s0, *s1);
-    }
+        true
+    });
 
     A11yWalkOutcome {
         relations_dirty: full || relations_dirty,
+        same_commits,
+        tree_changed: full || tree_changed,
+        caret_dirty: full || caret_dirty,
+        modal_changed,
         #[cfg(test)]
         stats,
     }

@@ -12,14 +12,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use rune_taffy::prelude::*;
+use rune_layout::prelude::*;
 
 use super::{El, TextSpec, base};
 use crate::color::Color;
 use crate::shape::Shape;
-use parley::Layout;
+use crate::text::BrokenParagraph;
 
-use crate::text::{Ink, Span};
+use crate::text::{Span};
 use crate::tok::TextStyle;
 
 /// One row of a [`grid`]. Build it once per row the terminal shows and hand the same `Rc` back
@@ -29,12 +29,16 @@ pub struct GridRow {
     pub(crate) cells: Vec<GridCell>,
     pub(crate) fills: Vec<GridFill>,
     pub(crate) over: Option<Shape>,
+    /// [`GridRow::reading_line`].
+    pub(crate) reading_line: Option<Box<str>>,
     /// The row's shaped line and cells at the scale, width, and text epoch they were shaped for.
     pub(crate) laid: RefCell<Option<LaidRow>>,
     /// What the row drew last, to draw again while nothing it depends on changed.
     pub(crate) drawn: RefCell<Option<DrawnRow>>,
     /// [`GridRow::wraps`].
     pub(crate) wraps: bool,
+    /// [`GridRow::wrap_spacer`].
+    pub(crate) wrap_spacer: bool,
     /// [`GridRow::byte_order`].
     pub(crate) byte_order: bool,
 }
@@ -99,8 +103,8 @@ pub(crate) struct LaidRow {
     pub(crate) width: u32,
     pub(crate) epoch: u64,
     pub(crate) flow: crate::el::Flow,
-    pub(crate) line: Rc<Layout<Ink>>,
-    pub(crate) cells: Vec<Rc<Layout<Ink>>>,
+    pub(crate) line: Rc<BrokenParagraph>,
+    pub(crate) cells: Vec<Rc<BrokenParagraph>>,
 }
 
 impl GridRow {
@@ -112,7 +116,7 @@ impl GridRow {
     }
 
     fn new_inner(content: super::TextStr, spans: Vec<Span>, style: TextStyle) -> GridRow {
-        crate::runtime::hooks::register_grid();
+        crate::el::used::mark_grid();
         let mut line = TextSpec::new(content);
         if !spans.is_empty() {
             let flat = if super::spans_already_flat(&spans) {
@@ -130,9 +134,11 @@ impl GridRow {
             cells: Vec::new(),
             fills: Vec::new(),
             over: None,
+            reading_line: None,
             laid: RefCell::new(None),
             drawn: RefCell::new(None),
             wraps: false,
+            wrap_spacer: false,
             byte_order: false,
         }
     }
@@ -186,21 +192,18 @@ impl GridRow {
     /// Vector strokes and fills over the text, in the row's points (box drawing, curly and
     /// double underlines, strikethrough).
     pub fn shape(mut self, shape: Shape) -> GridRow {
-        crate::runtime::hooks::register_vector();
+        crate::el::used::mark_vector();
         self.over = (!shape.is_empty()).then_some(shape);
         self
     }
 
-    /// What a reader reads of the row: the line with each pinned cell's text in its columns,
-    /// trailing spaces dropped, and for each character the column it starts in and how many it
-    /// spans.
+    /// What a reader reads of the row: [`Self::reading_line`] (or the drawn line) with each
+    /// pinned cell's text in its columns, trailing spaces dropped, and for each character the
+    /// column it starts in and how many it spans.
     pub(crate) fn reading(&self) -> (String, Vec<(u16, u16)>) {
-        let mut cols: Vec<(&str, u16)> = self
-            .line
-            .content
-            .char_indices()
-            .map(|(i, c)| (&self.line.content[i..i + c.len_utf8()], 1))
-            .collect();
+        let line = self.reading_line.as_deref().unwrap_or(&self.line.content);
+        let mut cols: Vec<(&str, u16)> = line
+            .char_indices().map(|(i, c)| (&line[i..i + c.len_utf8()], 1)).collect();
         for c in &self.cells {
             let (at, w) = (usize::from(c.col), usize::from(c.width));
             if cols.len() < at + w {
@@ -231,12 +234,6 @@ pub(crate) struct Grid {
     pub(crate) caret: Option<(u16, u16)>,
 }
 
-impl std::fmt::Debug for Grid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Grid").field("cell", &self.cell).field("rows", &self.rows.len()).finish()
-    }
-}
-
 impl GridRow {
     fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
@@ -249,6 +246,9 @@ impl GridRow {
         if let Some(shape) = &self.over {
             bytes = bytes.saturating_add(shape.retained_bytes());
         }
+        if let Some(reading) = &self.reading_line {
+            bytes = bytes.saturating_add(reading.len());
+        }
         if let Ok(drawn) = self.drawn.try_borrow()
             && let Some(d) = drawn.as_ref()
         {
@@ -259,7 +259,7 @@ impl GridRow {
         if let Ok(laid) = self.laid.try_borrow()
             && let Some(l) = laid.as_ref()
         {
-            bytes = bytes.saturating_add(l.cells.capacity().saturating_mul(std::mem::size_of::<Rc<Layout<Ink>>>()));
+            bytes = bytes.saturating_add(l.cells.capacity().saturating_mul(std::mem::size_of::<Rc<BrokenParagraph>>()));
         }
         bytes
     }
@@ -289,7 +289,7 @@ impl Grid {
 /// height are clipped by it as any content is. Accessibility reads it as a terminal with a
 /// text line per row, each ending in a line break unless it [wraps](GridRow::wraps) on.
 pub fn grid(cols: u16, cell_w: f32, cell_h: f32, rows: Vec<Rc<GridRow>>) -> El {
-    crate::runtime::hooks::register_grid();
+    crate::el::used::mark_grid();
     let mut e = base(FlexDirection::Row);
     e.vis.cold_mut().grid = Some(Rc::new(Grid { cols, cell: [cell_w, cell_h], rows, caret: None }));
     e.set_role_name("terminal");
@@ -301,7 +301,7 @@ impl El {
     /// caret: it reads the character there and moves from it by character, word and line. It
     /// draws nothing; leave it unset while the program hides its cursor.
     pub fn grid_caret(mut self, col: u16, row: u16) -> Self {
-        crate::runtime::hooks::register_grid();
+        crate::el::used::mark_grid();
         if let Some(g) = self.vis.cold_mut().grid.as_mut().and_then(Rc::get_mut) {
             g.caret = Some((col, row));
         }
@@ -309,11 +309,38 @@ impl El {
     }
 }
 
+impl std::fmt::Debug for Grid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grid").field("cell", &self.cell).field("rows", &self.rows.len()).finish()
+    }
+}
+
 impl GridRow {
+    /// Marks the row's last column as left empty so a wide glyph could start the next row.
+    /// When paired with [`Self::wraps`], accessibility padding stops at `cols - 1` instead of
+    /// inserting a trailing space for that column.
+    pub fn wrap_spacer(mut self) -> GridRow {
+        self.wrap_spacer = true;
+        self
+    }
+
+    /// Text a reader reads in place of the drawn line: one scalar per column (for example a
+    /// vector glyph's character drawn via [`Self::shape`], or a space elsewhere). Pinned cells
+    /// still supply their own text and widths, and painting stays unchanged.
+    #[inline]
+    pub fn reading_line(mut self, text: impl Into<Box<str>>) -> GridRow {
+        self.set_reading_line_inner(text.into());
+        self
+    }
+
+    fn set_reading_line_inner(&mut self, text: Box<str>) {
+        self.reading_line = Some(text);
+    }
+
     /// The index in [`Self::reading`]'s text of the character at column `col`: the one that
     /// starts there or covers it, or the end of the text past it.
     pub(crate) fn char_at(places: &[(u16, u16)], col: u16) -> usize {
-        places.iter().position(|&(c, w)| c + w.max(1) > col).unwrap_or(places.len())
+        places.iter().position(|&(c, w)| c.saturating_add(w.max(1)) > col).unwrap_or(places.len())
     }
 }
 

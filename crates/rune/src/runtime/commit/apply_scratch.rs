@@ -151,6 +151,8 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) time_scales: Vec<f32>,
     pub(in crate::runtime) arrivals: Vec<(Rc<str>, usize, bool)>,
     pub(in crate::runtime) mounted: Vec<bool>,
+    /// Per node: inside an `El::mount_whole` subtree on its mounting (or reviving) commit.
+    pub(in crate::runtime) whole_mounted: Vec<bool>,
     pub(in crate::runtime) slid: Vec<bool>,
     pub(in crate::runtime) top_moved: Vec<f32>,
     pub(in crate::runtime) rides_y: Vec<bool>,
@@ -213,6 +215,7 @@ pub(crate) struct ApplyScratch {
     pub(in crate::runtime) exit_parent_map: HashMap<usize, usize>,
     /// Reusable `(old_parent_idx, rank) -> next_live_id` map for multi-parent `plan_exit_slots`.
     pub(in crate::runtime) exit_next_by_parent: HashMap<(usize, (i16, u8)), NodeId>,
+    pub(in crate::runtime) departing_glides: crate::runtime::motion::tracks::DepartingGlides,
 }
 
 /// Registered virtual-list ownership for a scroll viewport (`scroll_path`), populated at commit.
@@ -222,7 +225,7 @@ pub(in crate::runtime) enum VirtualScrollOwner {
     /// this nearest enclosing viewport.
     Single {
         list_id: NodeId,
-        list_path: Rc<str>,
+        list_path: types::NodePath,
     },
     /// Multiple direct virtual lists, a nested virtual list sharing this viewport, or a
     /// `virtual_items` container sit beneath this scroll viewport (fail-closed against `PoseOnly`).
@@ -282,6 +285,47 @@ impl CommitState {
     pub(crate) fn unseen_sweep_runs(&self) -> u64 {
         self.apply_scratch.unseen.sweep_runs
     }
+    #[cfg(test)] #[inline] pub(crate) fn unseen_visited_nodes(&self) -> u64 { self.apply_scratch.unseen.visited_nodes }
+    #[cfg(test)] #[inline] pub(crate) fn old_finder_map_builds(&self) -> usize { self.apply_scratch.old_finder.map_builds() }
+    #[cfg(test)] #[inline] pub(crate) fn old_finder_indexed_nodes(&self) -> u64 { self.apply_scratch.old_finder.indexed_nodes() }
+    #[cfg(test)] #[inline] pub(crate) fn unseen_last_old_at(&self, i: usize) -> Option<usize> { self.apply_scratch.unseen.olds.get(i).copied().flatten() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn prev_summary_matches(
+        &self,
+        nodes_gen: u64,
+        present_len: usize,
+        total_len: usize,
+        nodes_ptr: usize,
+    ) -> bool {
+        self.apply_scratch
+            .prev_summary
+            .matches(nodes_gen, present_len, total_len, nodes_ptr)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mount_whole_buffer_caps(&self) -> (usize, usize, usize, usize, usize, usize) {
+        let p = &self.apply_scratch.prev_summary.mount_whole;
+        let n = &self.apply_scratch.next_summary.mount_whole;
+        let w = &self.apply_scratch.whole_mounted;
+        (p.capacity(), p.as_ptr() as usize, n.capacity(), n.as_ptr() as usize, w.capacity(), w.as_ptr() as usize)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_steady_mount_whole(&self, nodes: &[Node], scene: &Scene) -> (bool, usize) {
+        let mut out = Vec::new();
+        let before = crate::tooling::test_alloc::allocs();
+        mark_mounting_whole_subtrees(
+            nodes,
+            &self.apply_scratch.prev_summary.mount_whole,
+            &self.apply_scratch.prev_summary.flags.portal_roots,
+            self.apply_scratch.prev_summary.flags.has_non_preorder(),
+            scene,
+            &mut out,
+        );
+        (out.is_empty() && out.capacity() == 0, crate::tooling::test_alloc::allocs() - before)
+    }
 }
 
 impl ApplyScratch {
@@ -308,6 +352,7 @@ impl ApplyScratch {
         shrink_clear(&mut self.time_scales, 64);
         shrink_clear(&mut self.arrivals, 64);
         shrink_clear(&mut self.mounted, 64);
+        shrink_clear(&mut self.whole_mounted, 64);
         shrink_clear(&mut self.slid, 64);
         shrink_clear(&mut self.top_moved, 64);
         shrink_clear(&mut self.rides_y, 64);
@@ -332,16 +377,13 @@ impl ApplyScratch {
         self.next_summary.rest_clear();
         shrink_set(&mut self.entering_ids, 16);
         crate::runtime::rest::shrink_map(&mut self.virtual_scroll_owners, 16);
-        self.exit_live_slots.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_live_slots, 16);
-        self.exit_slots_prev.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_slots_prev, 16);
+        self.exit_live_slots.clear(); crate::runtime::rest::shrink_map(&mut self.exit_live_slots, 16);
+        self.exit_slots_prev.clear(); crate::runtime::rest::shrink_map(&mut self.exit_slots_prev, 16);
         shrink_clear(&mut self.exit_slot_parents, 16);
         shrink_clear(&mut self.exit_next_ranked, 16);
-        self.exit_parent_map.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_parent_map, 16);
-        self.exit_next_by_parent.clear();
-        crate::runtime::rest::shrink_map(&mut self.exit_next_by_parent, 16);
+        self.exit_parent_map.clear(); crate::runtime::rest::shrink_map(&mut self.exit_parent_map, 16);
+        self.exit_next_by_parent.clear(); crate::runtime::rest::shrink_map(&mut self.exit_next_by_parent, 16);
+        self.departing_glides.clear(); crate::runtime::rest::shrink_map(&mut self.departing_glides, 16);
     }
 
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
@@ -362,6 +404,7 @@ impl ApplyScratch {
             + self.time_scales.capacity() * size_of::<f32>()
             + self.arrivals.capacity() * size_of::<(Rc<str>, usize, bool)>()
             + self.mounted.capacity() * size_of::<bool>()
+            + self.whole_mounted.capacity() * size_of::<bool>()
             + self.slid.capacity() * size_of::<bool>()
             + self.top_moved.capacity() * size_of::<f32>()
             + self.rides_y.capacity() * size_of::<bool>()
@@ -388,6 +431,7 @@ impl ApplyScratch {
             + self.exit_next_ranked.capacity() * size_of::<((i16, u8), NodeId)>()
             + self.exit_parent_map.capacity() * (size_of::<(usize, usize)>() + 1)
             + self.exit_next_by_parent.capacity() * (size_of::<((usize, (i16, u8)), NodeId)>() + 1)
+            + self.departing_glides.capacity() * (size_of::<(NodeId, crate::runtime::motion::tracks::DepartingGlide)>() + 1)
             + self.prev_summary.estimated_bytes()
             + self.next_summary.estimated_bytes()
     }
@@ -426,14 +470,14 @@ impl RuntimeCore {
                         saw_resolved_ancestor = true;
                         match owners.entry(sid) {
                             std::collections::hash_map::Entry::Vacant(e) => {
-                                let rc = ln
-                                    .path
-                                    .as_rc()
-                                    .cloned()
-                                    .unwrap_or_else(|| Rc::from(list_path.as_str()));
+                                let path = if !ln.path.is_empty() {
+                                    ln.path.clone()
+                                } else {
+                                    types::NodePath::from(list_path.as_str())
+                                };
                                 e.insert(VirtualScrollOwner::Single {
                                     list_id,
-                                    list_path: rc,
+                                    list_path: path,
                                 });
                             }
                             std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -521,7 +565,7 @@ pub(in crate::runtime) fn clear_old_nodes(
                 debug_assert!(
                     stub.is_moved_stub()
                         && stub.path.is_empty()
-                        && stub.path.as_rc().is_none()
+                        && stub.path.ptr_addr().is_none()
                         && stub.key.is_none()
                         && stub.text().is_none()
                         && stub.text_layout().is_none()
@@ -592,7 +636,7 @@ pub(in crate::runtime::commit) struct OffsetApply {
 
 impl RuntimeCore {
     /// Updates `prop::OFFSET` (including sequence resting lift, row-reorder slides, and landing
-    /// holds) and returns `(sequence_rest, sequence_playing)` for the rotation pass.
+    /// holds) and returns `(sequence_rest, rotation_playing)` for the rotation pass.
     pub(in crate::runtime::commit) fn apply_node_offset(
         &mut self,
         node: &Node,
@@ -602,20 +646,26 @@ impl RuntimeCore {
     ) -> (Option<rune_motion::Beat>, bool) {
         let shift = node.vis.offset;
         // A moving sequence plays on top of `El::offset` and `El::rotate`; between plays they
-        // aim at its resting pose so a change still springs (`step_loops_into_scene`). While
-        // the sequence actively plays, `step_loops_into_scene` owns both channels so an
+        // aim at its resting pose so a change still springs (`step_loops_into_scene`). While a
+        // moving sequence or a non-icon `Rotation` / `RotationPaced` loop actively plays,
+        // `step_loops_into_scene` owns `prop::ROTATION` (and `prop::OFFSET` for sequences) so an
         // unrelated commit doesn't start a spring back toward `rest`.
         let sequence_rest = match node.looping.as_deref().map(|l| l.kind) {
             Some(rune_motion::LoopKind::Sequence(q)) if q.moves() => Some(q.rest()),
             _ => None,
         };
-        let sequence_playing = sequence_rest.is_some()
+        let non_icon_rotation_loop = node.vis.icon.is_none()
+            && matches!(
+                node.looping.as_deref().map(|l| l.kind),
+                Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. })
+            );
+        let rotation_playing = (sequence_rest.is_some() || non_icon_rotation_loop)
             && !node.looping.as_deref().is_some_and(|l| l.held(self.reduced_motion))
             && self.motion.loop_active(p.id, self.scene.store().node_time(p.id));
         if p.tracing && !p.first && p.was_present && !p.was_exiting && node.instant_changes() && !p.riding {
-            self.note_landed_transforms(node, sequence_rest.map(|b| (b.translate, b.rotate)), sequence_playing, p.reorder_jump);
+            self.note_landed_transforms(node, sequence_rest.map(|b| (b.translate, b.rotate)), rotation_playing, p.reorder_jump);
         }
-        if (node.looping.is_none() || (sequence_rest.is_some() && !sequence_playing))
+        if (node.looping.is_none() || (sequence_rest.is_some() && !rotation_playing))
             && !node.live.iter().any(|b| b.property == crate::live::Property::Offset)
             && (shift != [0.0; 2] || p.reorder_jump != 0.0 || (p.was_present && self.scene.store().has(p.id, prop::OFFSET)))
         {
@@ -658,7 +708,7 @@ impl RuntimeCore {
             if slid.is_empty() { slid.resize(p.node_count, false); }
             slid[p.idx] = true;
         }
-        (sequence_rest, sequence_playing)
+        (sequence_rest, rotation_playing)
     }
 }
 
@@ -698,6 +748,51 @@ pub(in crate::runtime::commit) fn in_vertical_growth_row(
         cur = p;
     }
     false
+}
+
+/// Marks nodes inside any mounting or reviving `El::mount_whole` subtree (and relocated
+/// `El::portal`s owned by it). Leaves `out` empty with zero allocations if none are mounting.
+pub(in crate::runtime::commit) fn mark_mounting_whole_subtrees(
+    nodes: &[Node], mount_whole_indices: &[usize], portal_roots: &[usize],
+    non_preorder: bool, scene: &Scene, out: &mut Vec<bool>,
+) {
+    out.clear();
+    for &mw in mount_whole_indices {
+        let id = nodes[mw].id;
+        if scene.slot_of(id).is_none() || matches!(scene.phase(id), Some(PresencePhase::Exiting { .. })) {
+            if out.is_empty() { out.resize(nodes.len(), false); }
+            out[mw] = true;
+        }
+    }
+    if out.is_empty() { return; }
+    for &pr in portal_roots {
+        if out[pr] { continue; }
+        let Some(owner_path) = nodes[pr].portal_owner_path() else { continue };
+        for &mw in mount_whole_indices {
+            if !out[mw] { continue; }
+            let mw_path = nodes[mw].path.as_str();
+            if owner_path == mw_path || owner_path.strip_prefix(mw_path).is_some_and(|r| r.starts_with('/')) {
+                out[pr] = true;
+                break;
+            }
+        }
+    }
+    if !non_preorder {
+        for i in 0..nodes.len() {
+            if !out[i] && nodes[i].parent().is_some_and(|p| out[p]) { out[i] = true; }
+        }
+    } else {
+        for i in 0..nodes.len() {
+            if out[i] { continue; }
+            let (mut cur, mut steps) = (nodes[i].parent(), 0usize);
+            while let Some(p) = cur {
+                if out[p] { out[i] = true; break; }
+                steps += 1;
+                if steps >= nodes.len() { break; }
+                cur = nodes[p].parent();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

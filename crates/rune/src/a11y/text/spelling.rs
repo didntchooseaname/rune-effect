@@ -1,6 +1,8 @@
 //! Active spellcheck range resolution and `TextRun` splitting for text fields in the accessibility
-//! tree, exposing misspelled words via `accesskit::Node::set_is_spelling_error` while respecting
+//! tree, exposing misspelled words via `rune_a11y::Node::set_is_spelling_error` while respecting
 //! `El::spellcheck_skip`, atomic `Mark::Pill` chips, typing-pause suppression, and `.secure()`.
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 
 use crate::runtime::semantic::SemanticView;
 
@@ -351,7 +353,7 @@ pub(crate) fn split_lines_for_spelling_with(
                 } else {
                     true
                 },
-                spelling_error: seg.err,
+                spelling_error: seg.err, lang: line.lang,
             });
         }
     }

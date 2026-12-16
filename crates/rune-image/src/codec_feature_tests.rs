@@ -155,6 +155,9 @@ fn disabled_png_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(&png, 16, crate::ImageLimits::new())
         .expect_err("cover PNG should fail without `png`");
     assert!(cover_err.0.contains("`png`"), "expected `png` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(&png, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain PNG should fail without `png`");
+    assert!(contain_err.0.contains("`png`"), "expected `png` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "jpeg")))]
@@ -166,6 +169,9 @@ fn disabled_jpeg_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(&jpeg, 16, crate::ImageLimits::new())
         .expect_err("cover JPEG should fail without `jpeg`");
     assert!(cover_err.0.contains("`jpeg`"), "expected `jpeg` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(&jpeg, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain JPEG should fail without `jpeg`");
+    assert!(contain_err.0.contains("`jpeg`"), "expected `jpeg` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "gif")))]
@@ -177,6 +183,9 @@ fn disabled_gif_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(gif, 16, crate::ImageLimits::new())
         .expect_err("cover GIF should fail without `gif`");
     assert!(cover_err.0.contains("`gif`"), "expected `gif` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(gif, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain GIF should fail without `gif`");
+    assert!(contain_err.0.contains("`gif`"), "expected `gif` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "webp")))]
@@ -188,6 +197,9 @@ fn disabled_webp_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(webp, 16, crate::ImageLimits::new())
         .expect_err("cover WebP should fail without `webp`");
     assert!(cover_err.0.contains("`webp`"), "expected `webp` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(webp, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain WebP should fail without `webp`");
+    assert!(contain_err.0.contains("`webp`"), "expected `webp` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "bmp")))]
@@ -199,6 +211,9 @@ fn disabled_bmp_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(bmp, 16, crate::ImageLimits::new())
         .expect_err("cover BMP should fail without `bmp`");
     assert!(cover_err.0.contains("`bmp`"), "expected `bmp` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(bmp, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain BMP should fail without `bmp`");
+    assert!(contain_err.0.contains("`bmp`"), "expected `bmp` in contain error: {contain_err}");
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(feature = "ico")))]
@@ -210,6 +225,9 @@ fn disabled_ico_codec_reports_feature_name() {
     let cover_err = crate::raster_rgba_cover(&ico, 16, crate::ImageLimits::new())
         .expect_err("cover ICO should fail without `ico`");
     assert!(cover_err.0.contains("`ico`"), "expected `ico` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(&ico, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain ICO should fail without `ico`");
+    assert!(contain_err.0.contains("`ico`"), "expected `ico` in contain error: {contain_err}");
 }
 
 #[test]
@@ -230,12 +248,42 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
             "feature `{feat}` must be declared in crates/rune-image/Cargo.toml"
         );
     }
-    for dep in ["zune-jpeg = {", "zune-core = {", "gif = {", "image-webp = {", "moxcms = {", "png = {"] {
+    for dep in ["rune-jpeg = {", "rune-webp = {", "rune-exr = {", "rune-codecs = {"] {
         let first = manifest
             .lines()
             .find(|l| l.trim_start().starts_with(dep))
             .unwrap_or_else(|| panic!("missing dependency `{dep}`"));
         assert!(first.contains("optional = true"), "`{dep}` must be optional: {first}");
+    }
+    for removed in [
+        "png = {",
+        "gif = {",
+        "jpeg = {",
+        "webp = {",
+        "exr = {",
+        "zune-jpeg",
+        "zune-core",
+        "image-webp",
+        "byteorder-lite",
+        "quick-error",
+        "half = {",
+        "zerocopy",
+        "multiversion",
+        "fdeflate",
+        "weezl",
+        "flate2",
+        "miniz_oxide",
+        "crc32fast",
+        "simd-adler32",
+        "adler2",
+    ] {
+        assert!(
+            !manifest.lines().any(|l| {
+                let t = l.trim_start();
+                !t.starts_with('#') && t.starts_with(removed)
+            }),
+            "crates/rune-image/Cargo.toml must not depend on removed external crate `{removed}`"
+        );
     }
     assert!(
         !manifest.contains("jpeg-decoder"),
@@ -260,8 +308,57 @@ fn rune_image_manifest_keeps_default_codecs_on_and_optional() {
         "feature `svg-text` must remain opt-in and off by default: {default_line}"
     );
     assert!(
-        manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "resvg/text"]"#)),
+        manifest.lines().any(|l| l.trim_start().starts_with(r#"svg-text = ["svg", "rune-svg/text"]"#)),
         "feature `svg-text` must be declared in crates/rune-image/Cargo.toml"
+    );
+    assert!(
+        !default_line.contains(r#""jpeg-encode""#),
+        "feature `jpeg-encode` must remain opt-in and off by default: {default_line}"
+    );
+    assert!(
+        manifest.lines().any(|l| l.trim_start().starts_with("jpeg-encode = []")),
+        "feature `jpeg-encode = []` must be declared in crates/rune-image/Cargo.toml"
+    );
+    let jpeg_line = manifest
+        .lines()
+        .find(|l| l.trim_start().starts_with("jpeg = ["))
+        .expect("jpeg feature line");
+    assert!(
+        !jpeg_line.contains("jpeg-encode"),
+        "feature `jpeg` decode must not imply `jpeg-encode`: {jpeg_line}"
+    );
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn encode_png_rgba8_roundtrips_straight_alpha_when_png_enabled() {
+    let rgba = [255u8, 0, 128, 255, 200, 150, 50, 0];
+    let png = crate::encode_png_rgba8(2, 1, &rgba).expect("encode PNG RGBA8");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let decoded = crate::png_rgba8(&png).expect("decode PNG RGBA8");
+    assert_eq!(decoded.dimensions(), (2, 1));
+    assert_eq!(decoded.into_raw(), rgba);
+}
+
+#[cfg(not(feature = "png"))]
+#[test]
+fn disabled_png_encode_reports_feature_name() {
+    let err = crate::encode_png_rgba8(1, 1, &[0, 0, 0, 255])
+        .expect_err("encode_png_rgba8 must fail when `png` is disabled");
+    assert!(
+        err.0.contains("`png`"),
+        "expected `png` in error: {err}"
+    );
+}
+
+#[cfg(not(feature = "jpeg-encode"))]
+#[test]
+fn disabled_jpeg_encode_reports_feature_name() {
+    let err = crate::encode_jpeg_rgb8(1, 1, &[0, 0, 0], 85)
+        .expect_err("encode_jpeg_rgb8 must fail when `jpeg-encode` is disabled");
+    assert!(
+        err.0.contains("`jpeg-encode`"),
+        "expected `jpeg-encode` in error: {err}"
     );
 }
 

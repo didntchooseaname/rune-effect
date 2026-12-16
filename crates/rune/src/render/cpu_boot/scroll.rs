@@ -263,7 +263,7 @@ impl ScrollBlit {
 /// afterwards, and the conservative full changed footprint (`present_rects`) for non-scroll
 /// presenters, captures, and after-present damage tracking.
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,7 +306,7 @@ pub(super) fn blit_for(
 
 /// Whether every rectangle in `rects` is well-formed and clamped strictly inside `size`.
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+    not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
     allow(dead_code)
 )]
 pub(super) fn rects_within_bounds(rects: &[[u32; 4]], size: (u32, u32)) -> bool {
@@ -574,8 +574,8 @@ fn same(
     let marker = matches!(kind, Some(Kind::Layer | Kind::LayerEnd));
     // A turned or cached layer's end composites an offscreen buffer whose source coordinates do
     // not live in the `LayerEnd` marker bytes.
-    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some())
-        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some())) { return false; }
+    if marker && (bins.scope.get(&n).is_some_and(|&p| bins.layers[p as usize].turn.is_some() || bins.layers[p as usize].cache_ref.is_some() || bins.layers[p as usize].cpu_effect)
+        || prev.bins.scope.get(&m).is_some_and(|&q| prev.bins.layers[q as usize].turn.is_some() || prev.bins.layers[q as usize].cache_ref.is_some() || prev.bins.layers[q as usize].cpu_effect)) { return false; }
     if marker {
         let new_ic = bins.scope.get(&n).and_then(|&p| match bins.layers[p as usize].show {
             Show::InlineCutout(slot) => Some((&bins.layers[p as usize], slot)),
@@ -598,10 +598,11 @@ fn same(
         return if marker {
             layer_same(bins, prev, n, m, 0, 0) && layer_covers(scene, bins, n, both, dx, dy)
         } else {
-            flat_over(a, both) || (dx == 0 && rows_alike(a, both)) || (dy == 0 && cols_alike(a, both))
+            flat_over(a, both) || (dx == 0 && rows_alike(a, both, scene.dither)) || (dy == 0 && cols_alike(a, both))
         };
     }
     if !moved_by(a, b, dx, dy) { return false; }
+    if scene.dither && is_dithered(a, kind) && !dither_shift_exact(a, b, dx, dy) { return false; }
     // A glyph atlas reset can reassign an atlas UV rectangle to a different glyph mask, so never
     // treat a shifted `Kind::Glyph` as unchanged across an eviction generation change.
     if kind == Some(Kind::Glyph) && prev.atlas_resets != scene.atlas_resets {
@@ -652,6 +653,34 @@ fn moved_by(a: &Instance, b: &Instance, dx: i32, dy: i32) -> bool {
         && (0..INSTANCE_WORDS).all(|k| {
             k == word::CLIP_X0 || k == word::CLIP_Y0 || k == word::CLIP_X1 || k == word::CLIP_Y1 || wa[k] == ws[k]
         })
+}
+
+/// Whether `i` can emit dithered pixels when `Scene::dither` is enabled at `depth == 0`.
+fn is_dithered(i: &Instance, kind: Option<Kind>) -> bool {
+    match kind {
+        Some(Kind::Shadow) => i.params[2] > 0.5 && i.fill[3] > 0.0,
+        Some(Kind::Inset) => i.params[2] >= shader_consts::INSET_SHARP_SIGMA && i.fill[3] > 0.0,
+        Some(Kind::Gradient) => if i.params[0] > 0.0 { i.border != i.uv } else { i.fill != i.uv },
+        Some(Kind::Dashed) => (i.uv[3] <= 0.5 || i.uv[3].is_nan()) && i.fill != i.border,
+        Some(Kind::Radial) => i.fill != i.border,
+        _ => false,
+    }
+}
+
+/// Whether shifting a dithered instance's origin by `(dx, dy)` stays exact in `f32` on every
+/// moved axis so `grain`'s `floor` bucket cannot flip (e.g. `32.500004_f32 + 64.0 == 96.5`).
+#[inline]
+pub(super) fn dither_shift_exact(a: &Instance, b: &Instance, dx: i32, dy: i32) -> bool {
+    const EXACT_INT_MAX: f32 = 16_777_216.0;
+    let axis = |new: f32, old: f32, d: i32| {
+        d == 0
+            || (new.fract() == 0.0
+                && old.fract() == 0.0
+                && new.abs() <= EXACT_INT_MAX
+                && old.abs() <= EXACT_INT_MAX
+                && new as i64 == old as i64 + i64::from(d))
+    };
+    axis(a.rect[0], b.rect[0], dx) && axis(a.rect[1], b.rect[1], dy)
 }
 
 /// Whether an inline leaf cutout scope moved cleanly by `(dx, dy)` (outer marker, leaf, and holes).
@@ -711,13 +740,13 @@ fn corner_reach(i: &Instance) -> f32 {
 /// Whether an instance in place draws every row of `r` alike: a box or a shadow whose rows
 /// there are all in its straight middle, far enough from its top and bottom edges and corners
 /// that what it draws depends on x alone, inside a clip that cuts them alike.
-fn rows_alike(i: &Instance, r: [f32; 4]) -> bool {
+pub(super) fn rows_alike(i: &Instance, r: [f32; 4], dither: bool) -> bool {
     let (top, bottom) = (r[1] + 0.5, r[3] - 0.5);
     let middle = |margin: f32| top >= i.rect[1] + margin && bottom <= i.rect[1] + i.rect[3] - margin;
     let reach = corner_reach(i);
     let alike = match i.kind() {
         Some(Kind::Rect) => i.uv[2] >= 0.0 && !has_sides(i) && !is_slanted(i) && middle(reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0),
-        Some(Kind::Shadow) => i.uv[2] <= 0.0 && middle(reach + shader_consts::SHADOW_INSIDE_SIGMA * i.params[2].max(shader_consts::SHADOW_MIN_SIGMA) + 1.0),
+        Some(Kind::Shadow) => !(dither && is_dithered(i, Some(Kind::Shadow))) && i.uv[2] <= 0.0 && middle(reach + shader_consts::SHADOW_INSIDE_SIGMA * i.params[2].max(shader_consts::SHADOW_MIN_SIGMA) + 1.0),
         Some(
             Kind::Glyph | Kind::Inset | Kind::Gradient | Kind::Segment | Kind::Triangle
             | Kind::Image | Kind::Layer | Kind::LayerEnd | Kind::Dashed | Kind::Radial

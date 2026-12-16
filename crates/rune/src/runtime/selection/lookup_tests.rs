@@ -117,10 +117,10 @@ fn substring_box<S: 'static>(rt: &Runtime<S>, key: &str, needle: &str) -> [f32; 
         .next()
         .unwrap_or_else(|| panic!("missing range box for {needle:?}"));
     [
-        ox + bb.x0 as f32 / px,
-        oy + bb.y0 as f32 / px,
-        ox + bb.x1 as f32 / px,
-        oy + bb.y1 as f32 / px,
+        ox + bb.x0 / px,
+        oy + bb.y0 / px,
+        ox + bb.x1 / px,
+        oy + bb.y1 / px,
     ]
 }
 
@@ -340,34 +340,5 @@ fn word_at_point_handles_out_of_bounds_non_finite_hidden_inert_and_occluded_text
                 "unexpected lookup hit at ({x}, {y}) over hidden/inert/occluded texts",
             );
         }
-    }
-}
-
-#[test]
-fn vendored_winit_and_patch_preserve_macos_quick_look_support() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let view = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/view.rs"))
-        .expect("read vendor/winit macos/view.rs");
-    let macos_mod = std::fs::read_to_string(root.join("vendor/winit/src/platform_impl/macos/mod.rs"))
-        .expect("read vendor/winit macos/mod.rs");
-    let macos = std::fs::read_to_string(root.join("vendor/winit/src/platform/macos.rs"))
-        .expect("read vendor/winit platform/macos.rs");
-    let patch = std::fs::read_to_string(root.join("vendor/winit.patch"))
-        .expect("read vendor/winit.patch");
-
-    assert!(view.contains("#[unsafe(method(quickLookWithEvent:))]"));
-    assert!(view.contains("static QUICK_LOOK"));
-    assert!(view.contains("pub(crate) fn take_quick_look(window_id: super::WindowId) -> Option<(f64, f64)>"));
-    assert!(macos_mod.contains("take_quick_look"));
-    assert!(macos.contains("pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)>"));
-    for needle in [
-        "#[unsafe(method(quickLookWithEvent:))]",
-        "static QUICK_LOOK",
-        "pub fn take_quick_look(window_id: crate::window::WindowId) -> Option<(f64, f64)>",
-    ] {
-        assert!(
-            patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves macOS Look Up",
-        );
     }
 }

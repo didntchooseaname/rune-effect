@@ -7,6 +7,7 @@ pub(crate) struct PlaceRequest {
     #[cfg(not(target_arch = "wasm32"))]
     pub pointer: Option<(i32, i32)>,
     /// The caller's target, before sampling the pointer; headless runs resolve this.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub requested: crate::DisplayTarget,
 }
 
@@ -77,6 +78,7 @@ impl ResizeEdge {
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl From<ResizeEdge> for winit::window::ResizeDirection {
     fn from(edge: ResizeEdge) -> Self {
         match edge {

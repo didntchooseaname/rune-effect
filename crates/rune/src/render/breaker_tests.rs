@@ -69,14 +69,14 @@ fn draw_refusing(feature: Feature, instances: &[Instance]) -> Option<(Renderer, 
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut out = Vec::new();
     for _ in 0..3 {
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, instances, (32, 16));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
         renderer.submit(&gpu.queue, encoder);
         out = target.read(&gpu.device);
-        let error = pollster::block_on(scope.pop());
+        let error = rune_core::task::block_on(scope.pop());
         assert!(error.is_none(), "a frame set a pipeline the device refused: {error:?}");
     }
     assert!(!matches!(renderer.breakers.health(feature), Health::Working | Health::Untried));
@@ -189,14 +189,14 @@ fn a_refused_blur_atlas_pipeline_falls_back_to_own_target_blur_and_still_blurs()
 
     let mut out = Vec::new();
     for _ in 0..3 {
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, (64, 48));
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
         renderer.submit(&gpu.queue, encoder);
         out = target.read(&gpu.device);
-        let error = pollster::block_on(scope.pop());
+        let error = rune_core::task::block_on(scope.pop());
         assert!(error.is_none(), "refused blur_atlas must never poison command encoder: {error:?}");
     }
 

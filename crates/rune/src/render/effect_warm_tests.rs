@@ -31,7 +31,7 @@ fn backdrop_blur_instance(bounds: [f32; 4], sigma: f32) -> Instance {
 }
 
 #[cfg(feature = "test-gpu-counters")]
-fn live_render_pipelines(device: &wgpu::Device) -> isize {
+fn live_render_pipelines(device: &rune_gpu::Device) -> isize {
     device.get_internal_counters().hal.render_pipelines.read()
 }
 
@@ -748,9 +748,9 @@ fn breaker_refusal_on_background_worker_drops_invalid_pipelines() {
         // never poisons the command encoder.
         let instances = group([4.0, 4.0, 24.0, 8.0], spec, [1.0; 4]);
         for _ in 0..2 {
-            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
             let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &instances);
-            let err = pollster::block_on(scope.pop());
+            let err = rune_core::task::block_on(scope.pop());
             assert!(err.is_none(), "refused warmed {feature:?} poisoned frame: {err:?}");
         }
         assert!(matches!(renderer.breakers.health(feature), breaker::Health::Broken));
@@ -797,9 +797,9 @@ fn classic_to_windfoil_swap_invalidates_stale_warmed_pipelines_and_rewarms() {
         backdrop_blur_instance([0.0, 24.0, 64.0, 24.0], 6.0),
     ];
     mixed.extend(group([8.0, 4.0, 20.0, 12.0], LayerSpec { opacity: 0.5, ..Default::default() }, [1.0; 4]));
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scope = gpu.device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &mixed);
-    let err = pollster::block_on(scope.pop());
+    let err = rune_core::task::block_on(scope.pop());
     assert!(err.is_none(), "Windfoil frame after re-warm had validation error: {err:?}");
     #[cfg(feature = "test-gpu-counters")]
     assert_eq!(live_render_pipelines(&gpu.device) - before, 0, "Windfoil effect frame must reuse re-warmed pipelines");
@@ -927,7 +927,7 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
         );
     }
     #[cfg(target_os = "windows")]
-    if gpu.backend() == wgpu::Backend::Dx12 {
+    if gpu.backend() == rune_gpu::Backend::Dx12 {
         assert_eq!(
             Renderer::clear_dx12_shader_cache(&gpu.device),
             0,
@@ -982,7 +982,7 @@ fn secondary_prewarm_warms_affine_mask_and_scroll_fade_blur_fxc_free() {
             let mask = w.mask.as_ref().expect("SECONDARY must warm MASK");
             let sfb = w.scroll_fade_blur.as_ref().expect("SECONDARY must warm SCROLL_FADE_BLUR");
             #[cfg(target_os = "windows")]
-            if gpu.backend() == wgpu::Backend::Dx12 {
+            if gpu.backend() == rune_gpu::Backend::Dx12 {
                 assert!(affine.used_precompiled_dxbc(), "AFFINE must build from precompiled DXBC on DX12");
                 assert!(mask.used_precompiled_dxbc(), "MASK must build from precompiled DXBC on DX12");
                 assert_eq!(sfb.used_precompiled_dxbc(), (true, true), "SCROLL_FADE_BLUR passes must build from precompiled DXBC on DX12");

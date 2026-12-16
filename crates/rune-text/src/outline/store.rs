@@ -3,6 +3,7 @@
 //! beside them. It only grows within a frame; past its budget it empties at the next frame.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use rune_core::shape::{DiagramPathSpec, DiagramPathTransform, PathBudget, PathFallbackReason};
 
@@ -12,6 +13,34 @@ use super::diagram::{
     ResolvedAnalyticPath, check_compiled_budget, compile_diagram_path_with_scale,
 };
 
+struct DiagramCacheHooks {
+    trim_unused_for: fn(&mut DiagramPathCache, u64),
+    release: fn(&mut DiagramPathCache),
+    clear_residents: fn(&mut DiagramPathCache),
+}
+
+static DIAGRAM_CACHE_HOOK: OnceLock<DiagramCacheHooks> = OnceLock::new();
+
+#[inline]
+fn register_diagram_cache_hooks() {
+    if DIAGRAM_CACHE_HOOK.get().is_some() {
+        return;
+    }
+    register_diagram_cache_hooks_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_diagram_cache_hooks_cold() {
+    DIAGRAM_CACHE_HOOK
+        .set(DiagramCacheHooks {
+            trim_unused_for: DiagramPathCache::trim_unused_for,
+            release: DiagramPathCache::release,
+            clear_residents: DiagramPathCache::clear_residents,
+        })
+        .ok();
+}
+
 mod backing;
 pub use backing::OutlineBacking;
 use backing::push_texels;
@@ -20,11 +49,11 @@ use backing::push_texels;
 #[path = "store_tests.rs"]
 mod store_tests;
 
-static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outline");
+pub(super) static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outline");
 
 /// Texels per row of the store's texture.
 #[doc(hidden)]
-pub const WIDTH: u32 = 1024;
+pub use rune_paint::atlas::OUTLINE_WIDTH as WIDTH;
 /// Rows the store may fill (32 MiB of texels) before it starts again.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ROWS: u32 = 2048;
@@ -66,39 +95,8 @@ pub(crate) struct Glyph {
     pub upem: f32,
 }
 
-/// What the renderer can do with outlines: its shader machine (render/variant.rs) as text sees
-/// it, set at each upload, or `MasksOnly` when the CPU painter fills queued atlas masks.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Support {
-    /// No renderer has said: its shader may still become one that draws outlines.
-    #[default]
-    Untried,
-    /// The renderer fills queued outline masks in batch (`cpu_boot::fill_masks`) and samples
-    /// cached atlas masks for both resting and moving text instead of emitting per-pixel
-    /// `Emit::Outline` primitives.
-    MasksOnly,
-    /// The renderer draws outline glyphs directly and fills queued outline masks.
-    Drawn,
-    /// It can't: text draws from the atlas alone.
-    Unavailable,
-}
-
-impl Support {
-    /// Whether moving text may emit per-pixel `Emit::Outline` primitives (the GPU Windfoil
-    /// shader is built, or untried so it may still adopt one).
-    #[inline]
-    pub const fn draws_outlines(self) -> bool {
-        matches!(self, Self::Untried | Self::Drawn)
-    }
-
-    /// Whether resting outline glyphs queue fills for a batch mask filler (GPU `atlas_fill` or
-    /// CPU `cpu_boot::fill_masks`) rather than filling one by one on the layout thread.
-    #[inline]
-    pub const fn queues_fills(self) -> bool {
-        matches!(self, Self::MasksOnly | Self::Drawn)
-    }
-}
+pub use rune_paint::atlas::OutlineSupport as Support;
 
 /// What [`OutlineStore::glyph`] found.
 pub(crate) enum Found {
@@ -152,7 +150,7 @@ impl Default for OutlineStore {
 impl OutlineStore {
     /// Rows the GPU outline texture starts at and shrinks back to when settled (64 KiB).
     #[doc(hidden)]
-    pub const MIN_ROWS: u32 = 4;
+    pub const MIN_ROWS: u32 = rune_paint::atlas::OUTLINE_MIN_ROWS;
     /// Active soft ceiling (256 rows = 4 MiB) enforced on unpinned frame boundaries so the store
     /// never drifts toward [`MAX_ROWS`] (32 MiB) across long sessions while still permitting
     /// single-frame bursts and pinned text flights up to [`MAX_ROWS`].
@@ -193,7 +191,7 @@ impl OutlineStore {
     }
 
     /// The record of `key`, built by `build` the first time it's asked for.
-    pub(crate) fn glyph(&mut self, key: Key, build: impl FnOnce() -> Option<Built>) -> Found {
+    #[allow(dead_code)] pub(crate) fn glyph(&mut self, key: Key, build: impl FnOnce() -> Option<Built>) -> Found {
         if let Some(g) = self.glyphs.get(&key) {
             return g.map_or(Found::Empty, Found::Outline);
         }
@@ -244,7 +242,7 @@ impl OutlineStore {
         Found::Outline(g)
     }
 
-    fn record_empty_glyph(&mut self, key: Key) {
+    pub(super) fn record_empty_glyph(&mut self, key: Key) {
         if self.empty_glyphs >= MAX_EMPTY_GLYPHS || self.glyphs.len() >= MAX_GLYPHS {
             self.prune_empty_glyphs();
         }
@@ -328,6 +326,7 @@ impl OutlineStore {
     #[doc(hidden)]
     #[inline]
     pub fn diagram_cache_mut(&mut self) -> &mut DiagramPathCache {
+        register_diagram_cache_hooks();
         &mut self.diagrams
     }
 
@@ -374,6 +373,7 @@ impl OutlineStore {
         transform: DiagramPathTransform,
         budget: &PathBudget,
     ) -> DiagramPathResolution {
+        register_diagram_cache_hooks();
         if self.support == Support::Unavailable {
             return DiagramPathResolution::Fallback(PathFallbackReason::OutlinesUnavailable);
         }
@@ -541,7 +541,9 @@ impl OutlineStore {
         self.hints.clear();
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
-        self.diagrams.clear_residents();
+        if let Some(h) = DIAGRAM_CACHE_HOOK.get() {
+            (h.clear_residents)(&mut self.diagrams);
+        }
         self.sync_gauge();
         true
     }
@@ -594,7 +596,9 @@ impl OutlineStore {
         if self.hints.capacity() > hints_cap {
             self.hints.shrink_to(hints_cap);
         }
-        self.diagrams.trim_unused_for(self.generation);
+        if let Some(h) = DIAGRAM_CACHE_HOOK.get() {
+            (h.trim_unused_for)(&mut self.diagrams, self.generation);
+        }
         self.sync_gauge();
     }
 
@@ -625,10 +629,12 @@ impl OutlineStore {
         self.full = false;
         self.generation = self.generation.wrapping_add(1);
         self.diagram_texels_used = 0;
-        if reset_backing {
-            self.diagrams.release();
-        } else {
-            self.diagrams.clear_residents();
+        if let Some(h) = DIAGRAM_CACHE_HOOK.get() {
+            if reset_backing {
+                (h.release)(&mut self.diagrams);
+            } else {
+                (h.clear_residents)(&mut self.diagrams);
+            }
         }
         self.sync_gauge();
     }

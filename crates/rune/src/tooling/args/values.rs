@@ -6,7 +6,7 @@ use crate::runtime::RuntimeCore;
 #[cfg(any(
     not(all(target_arch = "wasm32", not(feature = "tooling"))),
     feature = "devtools",
-    debug_assertions,
+    all(debug_assertions, feature = "json"),
     test,
 ))]
 #[cold]
@@ -27,7 +27,7 @@ pub(crate) struct PreferPrefs {
 
 impl PreferPrefs {
     /// Returns `self` with any unset fields filled from `fallback`.
-    #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(crate) fn merge(self, fallback: Self) -> Self {
         Self {
             reduce_motion: self.reduce_motion.or(fallback.reduce_motion),
@@ -37,6 +37,7 @@ impl PreferPrefs {
     }
 
     /// Applies each `Some` preference onto `rt` through its normal host setters.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn apply_to(self, rt: &mut RuntimeCore) {
         if let Some(v) = self.reduce_motion { rt.set_system_reduced_motion(v); }
         if let Some(v) = self.reduce_transparency { rt.set_system_reduced_transparency(v); }
@@ -46,14 +47,14 @@ impl PreferPrefs {
 
 /// Live host accessibility overrides changed mid-run by script events so windows opened later in
 /// the same headless run inherit them.
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(crate) struct LivePrefs {
     pub(crate) prefer: PreferPrefs,
     pub(crate) text_scale: Option<f32>,
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 impl LivePrefs {
     pub(crate) fn from_prefer(prefer: PreferPrefs) -> Self {
         Self { prefer, text_scale: None }
@@ -81,7 +82,7 @@ impl LivePrefs {
 #[cfg_attr(
     any(
         all(target_arch = "wasm32", not(feature = "tooling")),
-        not(any(feature = "tooling", feature = "devtools", debug_assertions, test)),
+        not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),
     ),
     allow(dead_code)
 )]
@@ -95,7 +96,7 @@ pub(crate) enum Length {
 #[cfg_attr(
     any(
         all(target_arch = "wasm32", not(feature = "tooling")),
-        not(any(feature = "tooling", feature = "devtools", debug_assertions, test)),
+        not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)),
     ),
     allow(dead_code)
 )]
@@ -119,7 +120,7 @@ pub(crate) fn try_num(s: &str) -> Result<f64, String> {
 #[cfg(any(
     not(all(target_arch = "wasm32", not(feature = "tooling"))),
     feature = "devtools",
-    debug_assertions,
+    all(debug_assertions, feature = "json"),
     test,
 ))]
 pub(super) fn positive(s: &str) -> Option<f32> {
@@ -155,7 +156,7 @@ pub(crate) fn parse_tree_at(v: &str) -> Result<Vec<TreeTime>, String> {
 #[cfg(any(
     not(all(target_arch = "wasm32", not(feature = "tooling"))),
     feature = "devtools",
-    debug_assertions,
+    all(debug_assertions, feature = "json"),
     test,
 ))]
 fn parse_dimensions(flag: &str, v: &str) -> Result<(f32, f32), String> {
@@ -167,7 +168,7 @@ fn parse_dimensions(flag: &str, v: &str) -> Result<(f32, f32), String> {
 #[cfg(any(
     not(all(target_arch = "wasm32", not(feature = "tooling"))),
     feature = "devtools",
-    debug_assertions,
+    all(debug_assertions, feature = "json"),
     test,
 ))]
 pub(crate) fn parse_size(v: &str) -> Result<(f32, f32), String> {
@@ -178,7 +179,7 @@ pub(crate) fn parse_size(v: &str) -> Result<(f32, f32), String> {
 #[cfg(any(
     not(all(target_arch = "wasm32", not(feature = "tooling"))),
     feature = "devtools",
-    debug_assertions,
+    all(debug_assertions, feature = "json"),
     test,
 ))]
 pub(crate) fn parse_stage(v: &str) -> Result<(f32, f32), String> {
@@ -194,7 +195,7 @@ pub(crate) fn parse_scale(v: &str) -> Result<f32, String> {
 #[cfg(any(
     not(all(target_arch = "wasm32", not(feature = "tooling"))),
     feature = "devtools",
-    debug_assertions,
+    all(debug_assertions, feature = "json"),
     test,
 ))]
 pub(crate) fn parse_prefer(v: &str) -> Result<PreferPrefs, String> {

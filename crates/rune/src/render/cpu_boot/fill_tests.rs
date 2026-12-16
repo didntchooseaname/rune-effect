@@ -135,95 +135,96 @@ fn group_state_resets_to_pending_on_clear_and_skips_unready_groups() {
 
 #[test]
 fn parallel_bgr_windfoil_rgb_fill_masks_matches_sync_and_swaps_rgb() {
-    use crate::text::{ATLAS_SIZE, GlyphQuad, SubpixelOrder, note_dual_source, outline};
+    use crate::text::{ATLAS_SIZE, GlyphQuad, SubpixelOrder, outline, with_dual_source_for_test};
 
-    note_dual_source(true);
-    let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789";
-    let style = TextStyle::new(15.0, 400.0);
+    with_dual_source_for_test(true, || {
+        let sample = "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789";
+        let style = TextStyle::new(15.0, 400.0);
 
-    let emit = |text: &mut TextSystem| -> Vec<GlyphQuad> {
-        text.begin_frame();
-        let layout = text.layout_rich(sample, &[], style, 1.0, None);
-        let mut quads = Vec::new();
-        text.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], false, &mut quads);
-        quads
-    };
+        let emit = |text: &mut TextSystem| -> Vec<GlyphQuad> {
+            text.begin_frame();
+            let layout = text.layout_rich(sample, &[], style, 1.0, None);
+            let mut quads = Vec::new();
+            text.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], false, &mut quads);
+            quads
+        };
 
-    let read_lcd = |text: &TextSystem, quad: &GlyphQuad| -> Vec<u8> {
-        let page = quad.atlas_page();
-        let [ux, uy] = quad.atlas_uv();
-        let w = quad.rect[2].round() as u32 * 3;
-        let h = quad.rect[3].round() as u32;
-        let data = text.atlas.page_data(page).expect("atlas page present");
-        let stride = ATLAS_SIZE as usize;
-        let mut out = Vec::with_capacity((w * h) as usize);
-        for row in 0..h {
-            let start = (uy as u32 + row) as usize * stride + ux as usize;
-            out.extend_from_slice(&data[start..start + w as usize]);
-        }
-        out
-    };
+        let read_lcd = |text: &TextSystem, quad: &GlyphQuad| -> Vec<u8> {
+            let page = quad.atlas_page();
+            let [ux, uy] = quad.atlas_uv();
+            let w = quad.rect[2].round() as u32 * 3;
+            let h = quad.rect[3].round() as u32;
+            let data = text.atlas.page_data(page).expect("atlas page present");
+            let stride = ATLAS_SIZE as usize;
+            let mut out = Vec::with_capacity((w * h) as usize);
+            for row in 0..h {
+                let start = (uy as u32 + row) as usize * stride + ux as usize;
+                out.extend_from_slice(&data[start..start + w as usize]);
+            }
+            out
+        };
 
-    let mut bgr_parallel = TextSystem::default();
-    let _c1 = bgr_parallel.set_respect_user_font_smoothing(false);
-    attach_text(&mut bgr_parallel.atlas);
-    bgr_parallel.set_font_smoothing(FontSmoothing::WindfoilRgb);
-    assert!(bgr_parallel.set_subpixel_order(SubpixelOrder::Bgr));
-    assert_eq!(bgr_parallel.smoothing, FontSmoothing::WindfoilRgb);
-    assert!(bgr_parallel.atlas.lcd);
+        let mut bgr_parallel = TextSystem::default();
+        let _c1 = bgr_parallel.set_respect_user_font_smoothing(false);
+        attach_text(&mut bgr_parallel.atlas);
+        bgr_parallel.set_font_smoothing(FontSmoothing::WindfoilRgb);
+        assert!(bgr_parallel.set_subpixel_order(SubpixelOrder::Bgr));
+        assert_eq!(bgr_parallel.smoothing, FontSmoothing::WindfoilRgb);
+        assert!(bgr_parallel.atlas.lcd);
 
-    let mut bgr_sync = TextSystem::default();
-    let _c2 = bgr_sync.set_respect_user_font_smoothing(false);
-    bgr_sync.atlas.outlines.set_support(outline::Support::Drawn);
-    bgr_sync.set_font_smoothing(FontSmoothing::WindfoilRgb);
-    assert!(bgr_sync.set_subpixel_order(SubpixelOrder::Bgr));
+        let mut bgr_sync = TextSystem::default();
+        let _c2 = bgr_sync.set_respect_user_font_smoothing(false);
+        bgr_sync.atlas.outlines.set_support(outline::Support::Drawn);
+        bgr_sync.set_font_smoothing(FontSmoothing::WindfoilRgb);
+        assert!(bgr_sync.set_subpixel_order(SubpixelOrder::Bgr));
 
-    let mut rgb_parallel = TextSystem::default();
-    let _c3 = rgb_parallel.set_respect_user_font_smoothing(false);
-    attach_text(&mut rgb_parallel.atlas);
-    rgb_parallel.set_font_smoothing(FontSmoothing::WindfoilRgb);
+        let mut rgb_parallel = TextSystem::default();
+        let _c3 = rgb_parallel.set_respect_user_font_smoothing(false);
+        attach_text(&mut rgb_parallel.atlas);
+        rgb_parallel.set_font_smoothing(FontSmoothing::WindfoilRgb);
 
-    let q_par = emit(&mut bgr_parallel);
-    let q_sync = emit(&mut bgr_sync);
-    let q_rgb = emit(&mut rgb_parallel);
-    assert!(!q_par.is_empty());
-    assert_eq!(q_par.len(), q_sync.len());
-    assert_eq!(q_par.len(), q_rgb.len());
+        let q_par = emit(&mut bgr_parallel);
+        let q_sync = emit(&mut bgr_sync);
+        let q_rgb = emit(&mut rgb_parallel);
+        assert!(!q_par.is_empty());
+        assert_eq!(q_par.len(), q_sync.len());
+        assert_eq!(q_par.len(), q_rgb.len());
 
-    assert!(bgr_parallel.atlas.has_pending_fills(), "MasksOnly BGR must queue parallel fills");
-    assert!(!bgr_sync.atlas.has_pending_fills(), "Drawn BGR fills synchronously");
-    assert!(rgb_parallel.atlas.has_pending_fills(), "MasksOnly RGB queues parallel fills");
+        assert!(bgr_parallel.atlas.has_pending_fills(), "MasksOnly BGR must queue parallel fills");
+        assert!(!bgr_sync.atlas.has_pending_fills(), "Drawn BGR fills synchronously");
+        assert!(rgb_parallel.atlas.has_pending_fills(), "MasksOnly RGB queues parallel fills");
 
-    let mut scratch = FillScratch::default();
-    let rep_bgr = fill_with_scratch(&mut bgr_parallel.atlas, &|n| Spawn(n.min(4)), &mut scratch);
-    let rep_rgb = fill_with(&mut rgb_parallel.atlas, &|n| Spawn(n.min(4)));
-    assert!(rep_bgr.masks > 0);
-    assert_eq!((rep_bgr.masks, rep_bgr.texels), (rep_rgb.masks, rep_rgb.texels));
-    assert!(!bgr_parallel.atlas.has_pending_fills());
+        let mut scratch = FillScratch::default();
+        let rep_bgr = fill_with_scratch(&mut bgr_parallel.atlas, &|n| Spawn(n.min(4)), &mut scratch);
+        let rep_rgb = fill_with(&mut rgb_parallel.atlas, &|n| Spawn(n.min(4)));
+        assert!(rep_bgr.masks > 0);
+        assert_eq!((rep_bgr.masks, rep_bgr.texels), (rep_rgb.masks, rep_rgb.texels));
+        assert!(!bgr_parallel.atlas.has_pending_fills());
 
-    let mut saw_asymmetric = false;
-    for ((pq, sq), rq) in q_par.iter().zip(&q_sync).zip(&q_rgb) {
-        assert!(pq.lcd && sq.lcd && rq.lcd);
-        assert_eq!(pq.rect, sq.rect);
-        let par_bytes = read_lcd(&bgr_parallel, pq);
-        let sync_bytes = read_lcd(&bgr_sync, sq);
-        let rgb_bytes = read_lcd(&rgb_parallel, rq);
-        assert_eq!(par_bytes, sync_bytes, "parallel BGR fill_masks must match sync BGR bit-for-bit");
-        for (b_px, r_px) in par_bytes.as_chunks::<3>().0.iter().zip(rgb_bytes.as_chunks::<3>().0) {
-            assert_eq!(b_px[0], r_px[2]);
-            assert_eq!(b_px[1], r_px[1]);
-            assert_eq!(b_px[2], r_px[0]);
-            if r_px[0] != r_px[2] {
-                saw_asymmetric = true;
+        let mut saw_asymmetric = false;
+        for ((pq, sq), rq) in q_par.iter().zip(&q_sync).zip(&q_rgb) {
+            assert!(pq.lcd && sq.lcd && rq.lcd);
+            assert_eq!(pq.rect, sq.rect);
+            let par_bytes = read_lcd(&bgr_parallel, pq);
+            let sync_bytes = read_lcd(&bgr_sync, sq);
+            let rgb_bytes = read_lcd(&rgb_parallel, rq);
+            assert_eq!(par_bytes, sync_bytes, "parallel BGR fill_masks must match sync BGR bit-for-bit");
+            for (b_px, r_px) in par_bytes.as_chunks::<3>().0.iter().zip(rgb_bytes.as_chunks::<3>().0) {
+                assert_eq!(b_px[0], r_px[2]);
+                assert_eq!(b_px[1], r_px[1]);
+                assert_eq!(b_px[2], r_px[0]);
+                if r_px[0] != r_px[2] {
+                    saw_asymmetric = true;
+                }
             }
         }
-    }
-    assert!(saw_asymmetric, "expected asymmetric LCD subpixel coverage");
+        assert!(saw_asymmetric, "expected asymmetric LCD subpixel coverage");
+    });
 }
 
 #[test]
 fn cpu_fill_and_flush_never_fabricate_zero_masks_for_dropped_outline_records() {
-    use crate::text::{OutlineBacking, SubpixelOrder, note_dual_source};
+    use crate::text::{OutlineBacking, SubpixelOrder, with_dual_source_for_test};
 
     // 1. Alpha/RGB Windfoil fills targeting outline records below texel_base stay Pending for GPU
     //    FillPass instead of being stepped to Uploaded with all-zero bytes.
@@ -274,43 +275,105 @@ fn cpu_fill_and_flush_never_fabricate_zero_masks_for_dropped_outline_records() {
     assert!(!text.atlas.has_pending_fills());
 
     // 2. BGR CPU-only fills whose outline records were dropped must never flush zeros or panic.
-    note_dual_source(true);
-    let mut bgr = TextSystem::default();
-    let _c2 = bgr.set_respect_user_font_smoothing(false);
-    attach_text(&mut bgr.atlas);
-    bgr.set_font_smoothing(FontSmoothing::WindfoilRgb);
-    assert!(bgr.set_subpixel_order(SubpixelOrder::Bgr));
-    let bgr_layout = bgr.layout_rich(sample, &[], style, 1.25, None);
-    let mut bgr_quads = Vec::new();
-    bgr.begin_frame();
-    bgr.glyphs_for_layout(&bgr_layout, 1.25, [0.0, 0.0], true, &mut bgr_quads);
-    assert!(fill_with(&mut bgr.atlas, &|_| Spawn(1)).masks > 0);
+    with_dual_source_for_test(true, || {
+        let mut bgr = TextSystem::default();
+        let _c2 = bgr.set_respect_user_font_smoothing(false);
+        attach_text(&mut bgr.atlas);
+        bgr.set_font_smoothing(FontSmoothing::WindfoilRgb);
+        assert!(bgr.set_subpixel_order(SubpixelOrder::Bgr));
+        let bgr_layout = bgr.layout_rich(sample, &[], style, 1.25, None);
+        let mut bgr_quads = Vec::new();
+        bgr.begin_frame();
+        bgr.glyphs_for_layout(&bgr_layout, 1.25, [0.0, 0.0], true, &mut bgr_quads);
+        assert!(fill_with(&mut bgr.atlas, &|_| Spawn(1)).masks > 0);
 
-    bgr.atlas.outlines.set_backing(OutlineBacking::Gpu);
-    bgr.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
-    assert!(!bgr.atlas.outlines.has_full_cpu_texels());
+        bgr.atlas.outlines.set_backing(OutlineBacking::Gpu);
+        bgr.atlas.outlines.drain_dirty_rects(|_, _, _, _, _| {});
+        assert!(!bgr.atlas.outlines.has_full_cpu_texels());
 
-    bgr_quads.clear();
-    bgr.begin_frame();
-    for x in [0.25f32, 0.5, 0.75] {
-        bgr.glyphs_for_layout(&bgr_layout, 1.25, [x, 0.0], true, &mut bgr_quads);
-    }
-    assert!(bgr.atlas.has_pending_fills());
-    let clock_before = bgr.atlas.clock();
-    assert!(
-        !bgr.atlas.flush_cpu_only_fills(),
-        "flush_cpu_only_fills must not write all-zero BGR masks when CPU outlines are absent",
-    );
-    assert!(
-        !bgr.atlas.has_pending_fills(),
-        "unbacked CPU-only BGR fills must be evicted instead of blocking compaction forever",
-    );
-    assert!(
-        bgr.atlas.clock() > clock_before,
-        "evicting unbacked BGR fills must bump atlas clock so the next frame re-extracts them",
-    );
-    assert!(
-        bgr.atlas.take_fills().is_empty(),
-        "GPU FillPass must not receive CPU-only BGR fills",
-    );
+        bgr_quads.clear();
+        bgr.begin_frame();
+        for x in [0.25f32, 0.5, 0.75] {
+            bgr.glyphs_for_layout(&bgr_layout, 1.25, [x, 0.0], true, &mut bgr_quads);
+        }
+        assert!(bgr.atlas.has_pending_fills());
+        let clock_before = bgr.atlas.clock();
+        assert!(
+            !bgr.atlas.flush_cpu_only_fills(),
+            "flush_cpu_only_fills must not write all-zero BGR masks when CPU outlines are absent",
+        );
+        assert!(
+            !bgr.atlas.has_pending_fills(),
+            "unbacked CPU-only BGR fills must be evicted instead of blocking compaction forever",
+        );
+        assert!(
+            bgr.atlas.clock() > clock_before,
+            "evicting unbacked BGR fills must bump atlas clock so the next frame re-extracts them",
+        );
+        assert!(
+            bgr.atlas.take_fills().is_empty(),
+            "GPU FillPass must not receive CPU-only BGR fills",
+        );
+    });
+}
+
+#[test]
+fn fill_scratch_row_groups_retains_steady_batches_and_trims() {
+    let sample = "The quick brown fox jumps over the lazy dog 0123456789";
+    let queue_phases = |text: &mut TextSystem, s: &str, size: f32| {
+        text.begin_frame();
+        let layout = text.layout_rich(s, &[], TextStyle::new(size, 400.0), 1.0, None);
+        let mut quads = Vec::new();
+        for phase in [0.0f32, 0.25, 0.5] {
+            text.glyphs_for_layout(&layout, 1.0, [phase, 0.0], true, &mut quads);
+        }
+    };
+
+    let mut t1 = TextSystem::default();
+    let _ = t1.set_respect_user_font_smoothing(false);
+    t1.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut t1.atlas);
+    queue_phases(&mut t1, sample, 15.0);
+
+    let mut scratch = FillScratch::default();
+    let r1 = fill_with_scratch(&mut t1.atlas, &|_| Spawn(1), &mut scratch);
+    assert!(r1.masks > 0);
+    assert!(!scratch.groups.is_empty());
+    let steady_group_bytes = scratch.groups.retained_bytes();
+    let steady_total_bytes = scratch.retained_bytes();
+    assert!(steady_group_bytes > 0);
+
+    // Repeat identical steady batch: CSR row-group scratch does not reallocate.
+    let mut t2 = TextSystem::default();
+    let _ = t2.set_respect_user_font_smoothing(false);
+    t2.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut t2.atlas);
+    queue_phases(&mut t2, sample, 15.0);
+    let r2 = fill_with_scratch(&mut t2.atlas, &|_| Spawn(1), &mut scratch);
+    assert_eq!((r2.masks, r2.texels), (r1.masks, r1.texels));
+    assert_eq!(scratch.groups.retained_bytes(), steady_group_bytes);
+    assert_eq!(scratch.retained_bytes(), steady_total_bytes);
+
+    // clear() empties groups while keeping warm allocations.
+    scratch.clear();
+    assert!(scratch.groups.is_empty());
+    assert_eq!(scratch.groups.retained_bytes(), steady_group_bytes);
+
+    // Closing the steady window keeps buffers warm; a tiny next batch shrinks via 2× hysteresis.
+    scratch.trim_unused();
+    assert!(scratch.groups.retained_bytes() > 0);
+
+    let mut t3 = TextSystem::default();
+    let _ = t3.set_respect_user_font_smoothing(false);
+    t3.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    attach_text(&mut t3.atlas);
+    queue_text(&mut t3, "a", 14.0);
+    assert!(fill_with_scratch(&mut t3.atlas, &|_| Spawn(1), &mut scratch).masks > 0);
+    scratch.trim_unused();
+    assert!(scratch.groups.retained_bytes() < steady_group_bytes);
+
+    // release_all() drops row-group and fill scratch buffers to exact 0 B.
+    scratch.release_all();
+    assert_eq!(scratch.groups.retained_bytes(), 0);
+    assert_eq!(scratch.retained_bytes(), 0);
 }

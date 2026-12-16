@@ -230,7 +230,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && (!transparent || w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque)
+                && (!transparent || w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque)
         });
         if needs_attach && let Some(w) = self.win.as_mut() {
             w.native.wayland_backdrop =
@@ -263,7 +263,7 @@ impl Host {
             w.native.wayland_backdrop.is_none()
                 && !cpu
                 && w.surface.is_some()
-                && w.config.alpha_mode != wgpu::CompositeAlphaMode::Opaque
+                && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque
         });
         if !needs_attach {
             return false;
@@ -520,6 +520,8 @@ impl Host {
     }
 
     pub(in crate::window) fn apply_placement(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         let (Some(request), Some(w)) = (&self.placement, &self.win) else { return };
         if is_wayland(event_loop) { return; }
         #[cfg(target_os = "macos")]
@@ -586,8 +588,14 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
-        if !painting && let Some(action) = self.app.rt_mut().take_titlebar_action() && let Some(w) = self.win.as_ref() {
-            w.run_titlebar_action(self.app.rt_mut(), action);
+        if !painting
+            && let Some(action) = self.app.rt_mut().take_titlebar_action()
+            && let Some(w) = self.win.as_mut()
+            && w.run_titlebar_action(self.app.rt_mut(), action)
+            && super::events::finish_host_titlebar_action(&mut *self.app, action)
+        {
+            let focused = w.window.has_focus();
+            w.apply_cursor_core(self.app.rt(), focused);
         }
         self.start_pending_drag_out();
         let Some((request, min)) = take_clamped_frame_request(
@@ -611,10 +619,8 @@ impl Host {
             self.logical_position = Some((f64::from(x), f64::from(y)));
             self.reopen.clear_position();
         }
-        if let Some(edge) = request.resize_drag
-            && self.win.as_ref().is_some_and(|w| w.drag_resize_window(edge))
-        {
-            self.app.rt_mut().cancel_pointer();
+        if let Some(edge) = request.resize_drag && let Some(w) = self.win.as_mut() && w.drag_resize_window(edge) {
+            super::events::finish_os_grab(&mut *self.app, w);
         }
         if !request.has_frame_change() {
             return false;
@@ -641,6 +647,7 @@ impl Host {
     /// surface size changed.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn sync_surface_size(&mut self) -> bool {
+        self.revoke_metal_pose_lease();
         let Some(w) = self.win.as_mut() else { return false };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();

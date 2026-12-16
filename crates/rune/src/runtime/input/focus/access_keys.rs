@@ -67,7 +67,7 @@ pub(in crate::runtime) fn with_keyboard_cues<T>(show: bool, f: impl FnOnce() -> 
 pub(in crate::runtime) fn system_keyboard_cues() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
+        use rune_win32::Win32::UI::WindowsAndMessaging::{
             SPI_GETKEYBOARDCUES, SystemParametersInfoW,
         };
         let mut always: i32 = 0;
@@ -414,6 +414,7 @@ impl RuntimeCore {
                             let took = self.dispatch_menu_bar_key(app, &ev, &mut one);
                             fold_live(live, took, &one);
                             fold_local(local, took, &one);
+                            if took && one.live_only { one.strip_live_only_motion(); }
                             ran = took;
                             merge(tx, one);
                         }

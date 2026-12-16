@@ -56,6 +56,39 @@ fn clear_pending_display_ticks() {
     PENDING_DISPLAY_TICKS.with(|q| q.borrow_mut().clear());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisplayTickRoute {
+    Inline,
+    Defer,
+}
+
+/// Dispatches `WakeEvent::DisplayTick(slot)` inline when `hosts[slot]` is inside a Windows modal
+/// size-move loop (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`), where `about_to_wait` does not run,
+/// and defers it via `defer` otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_or_defer_display_tick(
+    hosts: &mut [Option<Box<dyn AnyHost>>],
+    slot: usize,
+    mut defer: impl FnMut(usize),
+    dispatch: impl FnOnce(&mut dyn AnyHost),
+) -> DisplayTickRoute {
+    if hosts
+        .get(slot)
+        .and_then(Option::as_ref)
+        .is_some_and(|host| host.is_in_win32_size_move())
+    {
+        step_pending_hover(hosts, HoverCoalesceEvent::Flush);
+        if let Some(Some(host)) = hosts.get_mut(slot) {
+            dispatch(&mut **host);
+        }
+        DisplayTickRoute::Inline
+    } else {
+        defer(slot);
+        DisplayTickRoute::Defer
+    }
+}
+
 /// Latest coalesced pure-hover `CursorMoved` payload (verified mouse + arrival timestamp) waiting
 /// to flush before the next non-hover event or `about_to_wait`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -211,7 +244,15 @@ impl ApplicationHandler<WakeEvent> for Windows {
         self.guard(event_loop, |this| {
             let _handling = crate::quit::handling();
             if let WakeEvent::DisplayTick(slot) = event {
-                defer_display_tick(slot);
+                if dispatch_or_defer_display_tick(
+                    &mut this.hosts,
+                    slot,
+                    defer_display_tick,
+                    |host| host.user_event(event_loop, WakeEvent::DisplayTick(slot)),
+                ) == DisplayTickRoute::Inline
+                {
+                    this.cleanup(event_loop);
+                }
                 return;
             }
             step_pending_hover(&mut this.hosts, HoverCoalesceEvent::Flush);
@@ -228,8 +269,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let slot = match &event {
                 WakeEvent::DisplayTick(_) => return,
                 WakeEvent::App(i) | WakeEvent::Live(i) | WakeEvent::Window(i, _) | WakeEvent::Focus(i) | WakeEvent::Flash(i, _)
-                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::SystemChrome(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
-                    | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i, _) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::EdrChanged(i) => *i,
+                    | WakeEvent::Position(i, _) | WakeEvent::LogicalPosition(i, _) | WakeEvent::OuterFrame(i, _, _) | WakeEvent::Zoom(i) | WakeEvent::Level(i, _) | WakeEvent::ExcludeFromCapture(i, _) | WakeEvent::ColorScheme(i, _) | WakeEvent::WindowBackdrop(i, _) | WakeEvent::WindowTransparent(i, _) | WakeEvent::ResizeAnchor(i, _) | WakeEvent::SizeLimits(i, _) | WakeEvent::AspectRatio(i, _) | WakeEvent::KeepAwake(i, _) | WakeEvent::InhibitShortcuts(i, _) | WakeEvent::SystemChrome(i, _) | WakeEvent::Place(i, _) | WakeEvent::Frame(i, _) | WakeEvent::Opacity(i, _) | WakeEvent::BindOpacity(i, _)
+                    | WakeEvent::A11y(i) | WakeEvent::FrameSlot(i, _) | WakeEvent::GpuReady(i) | WakeEvent::ResizeSync(i) | WakeEvent::Paste(i) | WakeEvent::EdrChanged(i) => *i,
                 WakeEvent::Reopen => {
                     this.reopen(event_loop);
                     this.cleanup(event_loop);
@@ -263,9 +304,12 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 WakeEvent::DisplaysChanged => {
                     this.display_watch.refresh(event_loop);
                     #[cfg(target_os = "windows")]
-                    for host in this.hosts.iter_mut().flatten() {
-                        if let Some(window_host) = host.as_inspect_host() {
-                            window_host.revalidate_surface();
+                    {
+                        crate::platform::win32::compositor_clock::notify_display_change();
+                        for host in this.hosts.iter_mut().flatten() {
+                            if let Some(window_host) = host.as_inspect_host() {
+                                window_host.revalidate_surface();
+                            }
                         }
                     }
                     this.cleanup(event_loop);
@@ -321,7 +365,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 WakeEvent::SaveDevState(_) => return,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 WakeEvent::InspectSocket => {
                     if let Some(inspect) = this.inspect.as_mut() {
                         inspect.drain_requests(&mut this.hosts, event_loop, crate::time::now());

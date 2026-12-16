@@ -1,7 +1,7 @@
 //! Cold text fields, their empty defaults, and retained heap accounting.
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
-use crate::el::{Align, LinkFn, LinkFocusFn, LinkHoverFn, LinkSecondaryFn};
+use crate::el::{Align, HoverOffsetFn, LinkFn, LinkFocusFn, LinkHoverFn, LinkSecondaryFn};
 use crate::text::Link;
 
 use super::{LineFill, TextShadow, TextSpec, TextStroke};
@@ -45,12 +45,12 @@ pub(crate) struct TextCold {
     pub(crate) align_y: Align,
     /// Width of each monospace tab stop in space columns (`El::mono_tab_columns`); defaults to 4.
     pub(crate) mono_tab_columns: std::num::NonZeroU8,
-    /// See [`El::link_cursor`](crate::El::link_cursor).
-    pub(crate) link_cursor: Option<crate::el::Cursor>,
     pub(crate) secure_revealed: bool,
     /// Set exclusively by [`TextSpec::conceal`] once `content` has been wiped and replaced with
     /// Rune's static bullet mask; cleared on any content replacement.
     pub(crate) secure_concealed: bool,
+    /// Resolved non-secure content language stamped during flatten (`El::lang`).
+    pub(crate) lang: Option<crate::text::Language>,
 }
 
 impl std::ops::Deref for TextCold {
@@ -74,11 +74,14 @@ pub(crate) struct TextRare {
     pub(crate) live_source: Option<&'static std::panic::Location<'static>>,
     pub(crate) positioned: Option<crate::text::PositionedText>,
     pub(crate) links: Vec<Link>,
+    /// See [`El::link_cursor`](crate::El::link_cursor).
+    pub(crate) link_cursor: Option<crate::el::Cursor>,
     pub(crate) helps: Vec<crate::el::TextHelp>,
     pub(crate) on_link: Option<LinkFn>,
     pub(crate) on_link_secondary: Option<LinkSecondaryFn>,
     pub(crate) on_link_hover: Option<LinkHoverFn>,
     pub(crate) on_link_focus: Option<LinkFocusFn>,
+    pub(crate) on_hover_offset: Option<HoverOffsetFn>,
     pub(crate) advance_in: Option<(crate::text::Run, usize)>,
     pub(crate) caret: Option<Color>,
     pub(crate) caret_style: Option<crate::CaretStyle>,
@@ -122,6 +125,7 @@ pub(crate) struct TextRare {
     pub(crate) code_block_style: crate::edit::CodeBlockStyle,
     pub(crate) text_gradient: Option<Box<crate::Gradient>>,
     pub(crate) text_path: Option<Box<super::TextPath>>,
+    pub(crate) copy_edit: Option<Box<super::RichCopySpec>>,
 }
 
 impl TextCold {
@@ -149,9 +153,9 @@ impl Empty for TextCold {
         copy_breaks: [1, 1],
         align_y: Align::Start,
         mono_tab_columns: crate::text::DEFAULT_MONO_TAB_COLUMNS,
-        link_cursor: None,
         secure_revealed: false,
         secure_concealed: false,
+        lang: None,
     };
 }
 
@@ -160,8 +164,8 @@ impl Empty for TextRare {
         source: None, live: None, live_reflow: false,
         #[cfg(debug_assertions)]
         live_source: None,
-        positioned: None, links: Vec::new(), helps: Vec::new(),
-        on_link: None, on_link_secondary: None, on_link_hover: None, on_link_focus: None,
+        positioned: None, links: Vec::new(), link_cursor: None, helps: Vec::new(),
+        on_link: None, on_link_secondary: None, on_link_hover: None, on_link_focus: None, on_hover_offset: None,
         advance_in: None, caret: None, caret_style: None, selection_style: None,
         uncopied: Vec::new(), rings: Vec::new(),
         hanging_indent: crate::text::HangingIndent::None, line_layouts: Vec::new(),
@@ -179,7 +183,7 @@ impl Empty for TextRare {
         pills: Vec::new(), isolates: Vec::new(), pill_colors: None,
         rich_style: None, text_stroke: None, text_shadows: Vec::new(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
-        text_path: None,
+        text_path: None, copy_edit: None,
     };
 }
 
@@ -201,7 +205,9 @@ impl TextRare {
             + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
             + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.text_gradient)
             + opt_box_bytes(&self.text_path)
-            + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes);
+            + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes)
+            + opt_box_bytes(&self.copy_edit)
+            + self.copy_edit.as_deref().map_or(0, super::RichCopySpec::retained_bytes);
         if let Some(src) = &self.source {
             bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
         }

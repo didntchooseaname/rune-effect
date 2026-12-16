@@ -2,6 +2,8 @@
 //! `El::cache` layers.
 
 mod draw;
+#[cfg(test)]
+pub(super) use draw::{saturate_tile_scissor, tile_scissor};
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -12,7 +14,7 @@ use super::super::{Layers, MAX_RETAINED_TARGETS, Target, slab};
 use super::{
     ActiveTile, ActiveTiledLayer, MAX_VISIBLE_TILES_PER_LAYER, ResidentTileEntry, RetainedTile,
     RetainedTileInfo, TileAdmission, TileGrid, TileKey, TilePlacement, TiledCandidate,
-    TiledFramePlan, evaluate_tile_admission, pack_tile_coord, push_run_index,
+    TiledFramePlan, evaluate_tile_admission, pack_tile_coord, push_run_index, target_is_reusable,
     visit_dirty_tile_instances,
 };
 use crate::{Blend, Instance, LayerSpec, Renderer};
@@ -89,6 +91,7 @@ pub fn scope_is_tileable(
             && c.shader.is_none()
             && c.mask.is_none()
             && c.motion_blur.is_none()
+            && c.drop_shadow.is_none()
             && c.scroll_fade_blur.is_none()
             && c.opacity == 1.0
             && c.blend == Blend::SourceOver
@@ -107,10 +110,33 @@ pub fn scope_is_tileable(
 }
 
 fn take_exact_bucket(pool: &mut Vec<Target>, bucket: [u32; 2]) -> Option<Target> {
-    let pos = pool
-        .iter()
-        .position(|t| t.texture.width() == bucket[0] && t.texture.height() == bucket[1])?;
+    let pos = pool.iter().position(|t| {
+        target_is_reusable(t) && t.texture.width() == bucket[0] && t.texture.height() == bucket[1]
+    })?;
     Some(pool.swap_remove(pos))
+}
+
+pub(super) fn layer_is_plain_tileable(l: &Layer) -> bool {
+    l.blur == 0.0
+        && l.shader.is_none()
+        && l.mask.is_none()
+        && l.motion_blur.is_none()
+        && l.scroll_fade_blur.is_none()
+        && l.drop_shadow.is_none()
+        && l.turn.is_none()
+        && !l.free
+        && l.blend == Blend::SourceOver
+        && l.blend_mode.is_normal()
+}
+
+pub(super) fn has_scroll_fade_blur_ancestor(mut parent: Option<usize>, plan: &[Layer]) -> bool {
+    while let Some(p) = parent {
+        if plan[p].scroll_fade_blur.is_some() {
+            return true;
+        }
+        parent = plan[p].parent;
+    }
+    false
 }
 
 fn has_tiled_ancestor(
@@ -153,7 +179,9 @@ fn trim_retained_inner(
             Some(RetainedPick::Tiled(i)) => {
                 let mut evicted = layers.tiled.retained.swap_remove(i).target;
                 tiled_bytes = tiled_bytes.saturating_sub(Renderer::target_bytes(&evicted));
-                if let Some(pool) = recycled.as_deref_mut() {
+                if let Some(pool) = recycled.as_deref_mut()
+                    && target_is_reusable(&evicted)
+                {
                     evicted.recycle();
                     pool.push(evicted);
                 }
@@ -179,7 +207,9 @@ impl Layers {
                 .any(|t| t.cache.is_some_and(|(n, _)| n == node));
             if is_mono {
                 let evicted = self.tiled.retained.swap_remove(idx).target;
-                self.park(evicted, spare_cap);
+                if target_is_reusable(&evicted) {
+                    self.park(evicted, spare_cap);
+                }
             } else {
                 idx += 1;
             }
@@ -219,11 +249,15 @@ impl Layers {
         self.tiled.by_layer.clear();
         for layer in std::mem::take(&mut self.tiled.active) {
             for tile in layer.tiles {
-                self.park(tile.target, spare_cap);
+                if target_is_reusable(&tile.target) {
+                    self.park(tile.target, spare_cap);
+                }
             }
         }
         for rt in std::mem::take(&mut self.tiled.retained) {
-            self.park(rt.target, spare_cap);
+            if target_is_reusable(&rt.target) {
+                self.park(rt.target, spare_cap);
+            }
         }
     }
 }
@@ -272,6 +306,7 @@ impl Renderer {
             .tiled
             .retained
             .iter()
+            .filter(|rt| rt.is_confirmed())
             .map(|rt| RetainedTileInfo {
                 key: rt.key,
                 tile_size: rt.tile_size,
@@ -295,17 +330,9 @@ impl Renderer {
             if out.accepted.iter().any(|c| c.node == node) {
                 continue;
             }
-            let plain = l.blur == 0.0
-                && l.shader.is_none()
-                && l.mask.is_none()
-                && l.motion_blur.is_none()
-                && l.scroll_fade_blur.is_none()
-                && l.turn.is_none()
-                && !l.free
-                && l.blend == Blend::SourceOver
-                && l.blend_mode.is_normal();
-            let grid = if plain
+            let grid = if layer_is_plain_tileable(l)
                 && !has_tiled_ancestor(l.parent, &self.layers.plan, &out.accepted)
+                && !has_scroll_fade_blur_ancestor(l.parent, &self.layers.plan)
                 && scope_is_tileable(
                     index,
                     &self.layers.plan,
@@ -366,7 +393,7 @@ impl Renderer {
     /// and recycle/allocate exact-bucket targets) so one layer can never evict another's warm hit.
     pub fn commit_tiled_layers(
         &mut self,
-        device: &wgpu::Device,
+        device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
         instances: &[Instance],
         tiled_plan: TiledFramePlan,
@@ -376,6 +403,11 @@ impl Renderer {
             return;
         }
         let mut recycled: Vec<Target> = Vec::new();
+        drain_retained_matching(
+            &mut self.layers.tiled.retained,
+            |rt| !rt.is_confirmed(),
+            &mut recycled,
+        );
         for node in tiled_plan.rejected_nodes {
             drain_retained_matching(
                 &mut self.layers.tiled.retained,
@@ -439,7 +471,8 @@ impl Renderer {
                 };
                 let want = [tp.rect[2], tp.rect[3]];
                 let hit = self.layers.tiled.retained.iter().position(|rt| {
-                    rt.key == key
+                    rt.is_confirmed()
+                        && rt.key == key
                         && rt.tile_size == cand.grid.tile_size
                         && rt.layer_size == cand.grid.layer_size
                         && rt.target.content_size == want
@@ -503,10 +536,12 @@ impl Renderer {
                 let mut t = if let Some(mut r) = take_exact_bucket(&mut recycled, tp.bucket) {
                     self.layers.slabs.reset_slot(r.slab_slot.index());
                     self.rebind_if_stale(device, &mut r);
+                    crate::build_obs::emit_layer_target_allocated(tp.bucket, r.texture.format(), true);
                     r
                 } else if let Some(mut s) = take_exact_bucket(&mut self.layers.spare, tp.bucket) {
                     self.layers.slabs.reset_slot(s.slab_slot.index());
                     self.rebind_if_stale(device, &mut s);
+                    crate::build_obs::emit_layer_target_allocated(tp.bucket, s.texture.format(), true);
                     s
                 } else {
                     let rest_self = &cur.missing[mi + 1..];
@@ -520,6 +555,7 @@ impl Renderer {
                     });
                     self.make_target(device, tp.bucket)
                 };
+                t.invalidate_render_reuse();
                 t.blur = None;
                 t.shader = None;
                 t.cache = Some((node, sig));
@@ -626,7 +662,7 @@ impl Renderer {
     }
 
     /// Rebinds each active tile's composite bind group to its nearest materialized parent target.
-    pub fn rebind_tiled_composites(&mut self, device: &wgpu::Device) {
+    pub fn rebind_tiled_composites(&mut self, device: &rune_gpu::Device) {
         let slab_gen = self.layers.slabs.generation();
         for active_idx in 0..self.layers.tiled.active.len() {
             let layer_index = self.layers.tiled.active[active_idx].layer_index;
@@ -667,52 +703,36 @@ impl Renderer {
         }
     }
 
-    /// Synchronizes per-tile GPU cache residency into `Atlas::resident_cache_tiles`.
-    pub fn sync_resident_cache_tiles(&self, out: &mut HashMap<u64, ResidentTileEntry>) {
-        if !out.is_empty() {
-            out.clear();
-        }
-        if !self.layers.tiled.has_targets() {
+    /// Registers read dependencies on every active tiled cache target with a bound composite quad
+    /// so later frames allocate a fresh target instead of recycling it while `encoder` remains
+    /// unsubmitted.
+    pub(crate) fn record_tiled_layer_reads(&self, encoder: &mut rune_gpu::CommandEncoder) {
+        let count: usize = self.layers.tiled.active.iter().map(|al| al.tiles.len()).sum();
+        if count == 0 {
             return;
         }
-        let is_incomplete = |node: u64| {
-            self.layers
-                .tiled
-                .active
-                .iter()
-                .any(|al| al.node == node && !al.complete)
-        };
+        let mut readers = Vec::with_capacity(count);
         for al in &self.layers.tiled.active {
-            if !al.complete {
-                continue;
-            }
-            let entry = out.entry(al.node).or_insert_with(|| {
-                (
-                    al.sig,
-                    al.tile_size,
-                    al.layer_size,
-                    Vec::with_capacity(al.tiles.len()),
-                )
-            });
             for tile in &al.tiles {
-                entry.3.push(pack_tile_coord(tile.key.col, tile.key.row));
+                if self.layers.slabs.quad_slice(tile.target.slab_slot.index()).is_some() {
+                    readers.push(std::sync::Arc::clone(&tile.target.encode_sync));
+                }
             }
         }
-        for rt in &self.layers.tiled.retained {
-            if is_incomplete(rt.key.node) {
-                continue;
-            }
-            let entry = out
-                .entry(rt.key.node)
-                .or_insert_with(|| (rt.key.sig, rt.tile_size, rt.layer_size, Vec::new()));
-            if entry.0 == rt.key.sig && entry.1 == rt.tile_size && entry.2 == rt.layer_size {
-                entry.3.push(pack_tile_coord(rt.key.col, rt.key.row));
-            }
-        }
-        for (_, _, _, coords) in out.values_mut() {
-            coords.sort_unstable();
-            coords.dedup();
-        }
+        self.layers.encode_tracker.record_readers(encoder, readers);
+    }
+
+    /// Returns whether any active tiled `El::cache` target was scheduled for rendering this frame.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_pending_tile_renders(&self) -> bool {
+        self.layers.tiled.has_pending_renders()
+    }
+
+    /// Synchronizes per-tile GPU cache residency into `Atlas::resident_cache_tiles`, reusing
+    /// existing and pooled `Vec<u64>` coordinate buffers across frames.
+    pub fn sync_resident_cache_tiles(&mut self, out: &mut HashMap<u64, ResidentTileEntry>) {
+        self.layers.tiled.sync_resident_tiles(out);
     }
 }
 
@@ -725,8 +745,11 @@ fn drain_retained_matching(
     while i < retained.len() {
         if pred(&retained[i]) {
             let mut t = retained.swap_remove(i).target;
+            let reusable = target_is_reusable(&t);
             t.recycle();
-            out.push(t);
+            if reusable {
+                out.push(t);
+            }
         } else {
             i += 1;
         }

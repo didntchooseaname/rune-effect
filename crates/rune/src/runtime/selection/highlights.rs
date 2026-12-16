@@ -63,13 +63,13 @@ impl RuntimeCore {
         #[cfg(test)]
         super::links::note_span_box_query();
         let bb = flow.caret(drawn_byte, h.caret_affinity(), style.width * s);
-        let line_h_px = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+        let line_h_px = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
         let px = s / z;
-        let unshifted_x = bb.x0 as f32 / px;
+        let unshifted_x = bb.x0 / px;
         let local_x = if half_pt > 0.0 { (unshifted_x - half_pt).max(0.0) } else { unshifted_x };
         let x0 = ox + local_x;
         let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
-            oy * s + bb.y0 as f32 * z,
+            oy * s + bb.y0 * z,
             line_h_px * z,
             z,
             s,
@@ -297,7 +297,7 @@ impl RuntimeCore {
     /// Reports each text highlight as its own `"mark"` element after its text.
     pub(in crate::runtime) fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
         if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
-        let text_elements: rustc_hash::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+        let text_elements: rune_core::fx::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
         for i in 0..self.tree.nodes.len() {
             if self.tree.node_is_secure(i) { continue; }
             let n = &self.tree.nodes[i];
@@ -399,7 +399,7 @@ pub(super) fn push_replaced_inline_boxes(
         for li in piece.line_range() {
             let Some(line) = piece.layout.get(li) else { continue };
             for item in line.items() {
-                let parley::PositionedLayoutItem::InlineBox(ib) = item else { continue };
+                let crate::text::PositionedItem::InlineBox(ib) = item else { continue };
                 if ib.id & crate::text::INLINE_BOX == 0 || ib.width <= 0.0 {
                     continue;
                 }

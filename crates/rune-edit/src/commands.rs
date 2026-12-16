@@ -120,14 +120,22 @@ impl TextEdit {
         }
     }
 
-    fn kill_to_end(&self, a: usize, end: usize, only_newline: bool) -> usize {
-        if end > a {
+    pub(super) fn kill_to_end_range(&self, a: usize, end: usize, only_newline: bool) -> (usize, usize) {
+        let bytes = self.text.as_bytes();
+        let from = input::snap_mid_crlf(bytes, a);
+        let end = input::snap_mid_crlf(bytes, end);
+        let to = if end > from {
             end
-        } else if a < self.text.len() && (!only_newline || self.text.as_bytes()[a] == b'\n') {
-            next_char(&self.text, a)
+        } else if from < bytes.len()
+            && (!only_newline
+                || bytes[from] == b'\n'
+                || (bytes[from] == b'\r' && bytes.get(from + 1) == Some(&b'\n')))
+        {
+            next_char(&self.text, from)
         } else {
-            a
-        }
+            from
+        };
+        (from, to)
     }
 
     fn apply_command_single(
@@ -161,10 +169,10 @@ impl TextEdit {
             EditCmd::MoveDown { extend } => return self.cmd_key(Key::Down, shift(extend), layout, read_only),
             EditCmd::MoveWordLeft { extend } => return self.cmd_key(Key::Left, alt_shift(extend), layout, read_only),
             EditCmd::MoveWordRight { extend } => return self.cmd_key(Key::Right, alt_shift(extend), layout, read_only),
-            EditCmd::MoveForward { extend } => self.move_h((self.next_visible_char(self.focus), parley::Affinity::Downstream), extend, true, layout),
-            EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), parley::Affinity::Downstream), extend, false, layout),
-            EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), parley::Affinity::Downstream), extend, true, layout),
-            EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), parley::Affinity::Downstream), extend, false, layout),
+            EditCmd::MoveForward { extend } => self.move_h((self.next_visible_char(self.focus), Affinity::Downstream), extend, true, layout),
+            EditCmd::MoveBackward { extend } => self.move_h((self.prev_visible_char(self.focus), Affinity::Downstream), extend, false, layout),
+            EditCmd::MoveWordForward { extend } => self.move_h((self.next_word(self.focus), Affinity::Downstream), extend, true, layout),
+            EditCmd::MoveWordBackward { extend } => self.move_h((self.prev_word(self.focus), Affinity::Downstream), extend, false, layout),
             EditCmd::MoveToBeginningOfLine { extend } | EditCmd::MoveToLeftEndOfLine { extend } => {
                 self.set_with_affinity(self.line_edge_with_affinity(layout, false), extend);
             }
@@ -180,7 +188,11 @@ impl TextEdit {
             }
             EditCmd::MoveParagraphForward { extend } => {
                 let end = self.paragraph_end(self.focus);
-                let to = if end == self.focus && end < self.text.len() { self.paragraph_end((end + 1).min(self.text.len())) } else { end };
+                let to = if end == self.focus && end < self.text.len() {
+                    self.paragraph_end(next_char(&self.text, end))
+                } else {
+                    end
+                };
                 self.set(to, extend);
             }
             EditCmd::MoveToBeginningOfDocument { extend } | EditCmd::MoveToEndOfDocument { extend } => {
@@ -215,12 +227,12 @@ impl TextEdit {
             EditCmd::DeleteToEndOfLine => self.delete_kill_range(
                 true, EditKind::DeleteRun, kill_buffer,
                 |s| s.multi_delete_to_end(layout, false),
-                |s, a| (a, s.kill_to_end(a, s.line_edge(layout, true), true)),
+                |s, a| s.kill_to_end_range(a, s.line_edge(layout, true), true),
             ),
             EditCmd::DeleteToEndOfParagraph => self.delete_kill_range(
                 true, EditKind::DeleteRun, kill_buffer,
                 |s| s.multi_delete_to_end(layout, true),
-                |s, a| (a, s.kill_to_end(a, s.paragraph_end(a), false)),
+                |s, a| s.kill_to_end_range(a, s.paragraph_end(a), false),
             ),
             EditCmd::Transpose => self.transpose_at_caret(),
             EditCmd::Yank => {
@@ -269,12 +281,53 @@ impl TextEdit {
         out
     }
 
-    fn paragraph_start(&self, at: usize) -> usize {
+    pub(super) fn paragraph_start(&self, at: usize) -> usize {
         if self.is_masked() { 0 } else { input::str_line_edge(&self.text, at.min(self.text.len()), false) }
     }
 
     pub(super) fn paragraph_end(&self, at: usize) -> usize {
         if self.is_masked() { self.text.len() } else { input::str_line_edge(&self.text, at.min(self.text.len()), true) }
+    }
+
+    pub(super) fn paragraph_jump(&self, at: usize, down: bool, macos: bool) -> usize {
+        if self.is_masked() {
+            return if down { self.text.len() } else { 0 };
+        }
+        let b = self.text.as_bytes();
+        let at = at.min(b.len());
+        let crlf_end = |pos: usize| {
+            let nl = self.paragraph_end(pos);
+            if nl > pos && nl < b.len() && b[nl] == b'\n' && b[nl - 1] == b'\r' { nl - 1 } else { nl }
+        };
+        let after_break = |end: usize| {
+            if b.get(end) == Some(&b'\r') && b.get(end + 1) == Some(&b'\n') {
+                (end + 2).min(b.len())
+            } else {
+                (end + 1).min(b.len())
+            }
+        };
+        if !down {
+            let start = self.paragraph_start(at);
+            if at > start {
+                start
+            } else if start > 0 {
+                let prev = if start >= 2 && b[start - 2] == b'\r' { start - 2 } else { start - 1 };
+                self.paragraph_start(prev)
+            } else {
+                0
+            }
+        } else if macos {
+            let end = crlf_end(at);
+            if at < end {
+                end
+            } else if end < b.len() {
+                crlf_end(after_break(end))
+            } else {
+                end
+            }
+        } else {
+            after_break(crlf_end(at))
+        }
     }
 
     /// The UAX #29 word range around byte `at` of `self.text` (for `selectWord:`):
@@ -403,11 +456,16 @@ impl TextEdit {
         if self.is_masked() || self.has_display_transforms() || !self.secondary.is_empty() || self.anchor != self.focus {
             return;
         }
-        let pos = self.focus;
+        let pos = input::snap_mid_crlf(self.text.as_bytes(), self.focus);
+        if pos != self.focus {
+            self.anchor = pos;
+            self.focus = pos;
+            self.affinity = Affinity::Downstream;
+        }
         if pos == 0 {
             return;
         }
-        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with('\n') {
+        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with(['\n', '\r']) {
             (prev_char(&self.text, pos), pos, next_char(&self.text, pos))
         } else {
             let p2 = prev_char(&self.text, pos);
@@ -416,7 +474,7 @@ impl TextEdit {
             }
             (prev_char(&self.text, p2), p2, pos)
         };
-        if self.text[a..c].contains('\n') || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
+        if self.text[a..c].contains(['\n', '\r']) || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
             return;
         }
         let mut swapped = String::with_capacity(c - a);

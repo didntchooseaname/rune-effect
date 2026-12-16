@@ -38,6 +38,63 @@ type Job = Box<dyn FnOnce(&mut Engine) + Send>;
 type Job = std::convert::Infallible;
 type Connect = fn(bool, Sink) -> Result<NativeBackend, ShortcutError>;
 
+struct ShortcutsHooks {
+    connect: Connect,
+    system_owner: fn(&super::Shortcut) -> Option<String>,
+    release: fn(&mut Engine),
+    #[cfg(target_os = "linux")]
+    cancel_pending: fn(),
+}
+
+static SHORTCUTS_HOOK: crate::runtime::hooks::HookSlot<ShortcutsHooks> =
+    crate::runtime::hooks::HookSlot::new();
+
+/// Registers the OS global-shortcut backend hooks on first `App::global_shortcut*`,
+/// `App::global_double_press*`, `AppHandle::register_*`, or shortcut query API use.
+#[inline]
+pub(crate) fn register_shortcuts() {
+    if SHORTCUTS_HOOK.get().is_some() {
+        return;
+    }
+    register_shortcuts_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_shortcuts_cold() {
+    rune_render::layers::register_layer_effects();
+    SHORTCUTS_HOOK.register(ShortcutsHooks {
+        connect: super::backend,
+        system_owner: super::system_owner,
+        release: Engine::release,
+        #[cfg(target_os = "linux")]
+        cancel_pending,
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn shortcuts_hook_registered() -> bool {
+    SHORTCUTS_HOOK.get().is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn cancel_pending() {
+    #[cfg(all(feature = "desktop-shell", feature = "dbus"))]
+    super::wayland::cancel_all();
+}
+
+fn connect_via_hook(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
+    let Some(h) = SHORTCUTS_HOOK.get() else {
+        debug_assert!(false, "global shortcut backend connected without SHORTCUTS_HOOK registered");
+        return Err(ShortcutError::Unsupported);
+    };
+    (h.connect)(wayland, sink)
+}
+
+pub(super) fn system_owner_via_hook(shortcut: &super::Shortcut) -> Option<String> {
+    SHORTCUTS_HOOK.get().and_then(|h| (h.system_owner)(shortcut))
+}
+
 /// Host generations, unique across Apps, so the receiving host a thread names is never another
 /// App's.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -226,10 +283,14 @@ struct Attaching {
 }
 
 /// While held, this thread delivers updates for the host that made it.
-pub(crate) struct Receiving(Option<u64>);
+pub(crate) struct Receiving(Option<Option<u64>>);
 
 impl Drop for Receiving {
-    fn drop(&mut self) { RECEIVING.with(|receiving| receiving.set(self.0)); }
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            RECEIVING.with(|receiving| receiving.set(prev));
+        }
+    }
 }
 
 /// A close part-way through.
@@ -242,10 +303,17 @@ struct Closing {
 
 impl Guard {
     pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool) -> Self {
-        Self::attach_with(shared, wake, headless, wayland, super::backend)
+        let attaching = Self::install(shared, wake, headless, wayland, connect_via_hook);
+        #[cfg(target_os = "linux")]
+        if !headless && wayland {
+            return attaching.route_deferred(shared);
+        }
+        attaching.route(shared)
     }
 
+    #[cfg(test)]
     fn attach_with<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool, connect: Connect) -> Self {
+        register_shortcuts();
         Self::install(shared, wake, headless, wayland, connect).route(shared)
     }
 
@@ -305,13 +373,21 @@ impl Guard {
     }
 
     /// Names this host as the one delivering updates on this thread until the result drops.
+    #[inline]
     pub(crate) fn receiving(&self) -> Receiving {
-        Receiving(RECEIVING.with(|receiving| receiving.replace(Some(self.generation))))
+        if SHORTCUTS_HOOK.get().is_none() {
+            return Receiving(None);
+        }
+        Receiving(Some(RECEIVING.with(|receiving| receiving.replace(Some(self.generation)))))
     }
 
+    #[inline]
     pub(crate) fn drain(&self) {
         #[cfg(not(target_os = "linux"))]
         {
+            if SHORTCUTS_HOOK.get().is_none() {
+                return;
+            }
             #[cfg(test)]
             if let Some(pause) = BEFORE_DEQUEUE.with(|hook| hook.borrow_mut().take()) { pause(); }
             // Calls wait for the routed host, so another host leaves them for it. Routing changes
@@ -354,7 +430,16 @@ impl Guard {
                 // The close ends every host counted by now. None installed since this one, or the
                 // slot would hold its engine.
                 closing.ended = self.control.hosts.load(Ordering::Relaxed);
-                own.engine.lock().unwrap().release();
+                if let Some(h) = SHORTCUTS_HOOK.get() {
+                    let mut engine = match own.engine.try_lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            (h.cancel_pending)();
+                            own.engine.lock().unwrap()
+                        }
+                    };
+                    (h.release)(&mut engine);
+                }
             }
         }
     }
@@ -373,7 +458,26 @@ impl Attaching {
         // A host that attached after the close took routing keeps its handlers.
         let cleanup = Box::new(move |ended: u64| handlers.lock().unwrap().retain(|_, (stamp, _)| stamp.load(Ordering::Relaxed) > ended));
         let guard = self.route_core(cleanup);
-        shared.shortcuts.register_pending();
+        if SHORTCUTS_HOOK.get().is_some() {
+            shared.shortcuts.register_pending();
+        }
+        guard
+    }
+
+    /// Defers startup registration onto a short-lived worker thread on Linux Wayland so the
+    /// `GlobalShortcuts` portal consent dialog never stalls the event-loop thread.
+    #[cfg(target_os = "linux")]
+    fn route_deferred<S: 'static>(self, shared: &Arc<Shared<S>>) -> Guard {
+        let handlers = shared.shortcuts.handlers.clone();
+        let cleanup = Box::new(move |ended: u64| handlers.lock().unwrap().retain(|_, (stamp, _)| stamp.load(Ordering::Relaxed) > ended));
+        let guard = self.route_core(cleanup);
+        if SHORTCUTS_HOOK.get().is_some() && shared.shortcuts.has_pending() {
+            let shared = Arc::clone(shared);
+            std::thread::Builder::new()
+                .name("rune-shortcuts-init".into())
+                .spawn(move || shared.shortcuts.register_pending())
+                .ok();
+        }
         guard
     }
 

@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "json", target_arch = "wasm32", test)))]
 use super::Presented;
 use super::{instant_at, metal_presented_instant};
 use crate::frame::stage::CompletedPresentTime;
@@ -448,7 +448,7 @@ impl Log {
     }
 
     /// Drains traced completions into `out` using `clock`.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(feature = "json", target_arch = "wasm32", test)))]
     pub(super) fn take_with(
         &self,
         out: &mut Vec<Presented>,
@@ -484,6 +484,33 @@ impl Log {
                 .drain(..)
                 .map(|(seq, at)| (seq, metal_presented_instant(now, media_now, at))),
         );
+    }
+
+    /// Drains callback completions with `drawable_seq <= max_drawable_seq` into `out`, leaving
+    /// newer (not-yet-registered) completions buffered for a later drain pass, and updates `watch`.
+    pub(crate) fn poll_and_watch_up_to_with(
+        &self,
+        out: &mut Vec<(u64, Option<Instant>)>,
+        watch: bool,
+        max_drawable_seq: u64,
+        clock: impl FnOnce() -> (Instant, f64),
+    ) {
+        let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
+        buf.watch = watch;
+        if !buf.entries.iter().any(|&(seq, _)| seq <= max_drawable_seq) {
+            return;
+        }
+        let (now, media_now) = clock();
+        let mut i = 0;
+        while i < buf.entries.len() {
+            if buf.entries[i].0 <= max_drawable_seq {
+                if let Some((seq, at)) = buf.entries.remove(i) {
+                    out.push((seq, metal_presented_instant(now, media_now, at)));
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Drains recent `(drawable_seq, presented_at)` completions for display-link queue

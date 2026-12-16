@@ -45,24 +45,6 @@ impl Tx {
         self.cold_mut().recover_panic = true;
     }
 
-    /// Opens a secondary native window sharing this window's app state `S`, with its own
-    /// view function, retained tree, focus, clocks, and accessibility tree.
-    ///
-    /// The window starts at the end of the turn. Mutating `S` in either window automatically
-    /// marks the other dirty and wakes it for the next frame. Closing the secondary window drops
-    /// only that window without dropping `S` or closing the primary window, so the same key can
-    /// be opened again later. Its key must differ from every currently open window's key.
-    ///
-    /// On `wasm32` (single-canvas web), returns a handle without opening a window.
-    pub fn open_shared_window<S: 'static>(&mut self, spec: crate::SharedWindowSpec<S>) -> crate::WindowHandle {
-        let handle = crate::WindowHandle::new(&spec.key);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.cold_mut().shared_windows.push(crate::el::SharedWindowRequest::new(spec, handle.clone()));
-        #[cfg(target_arch = "wasm32")]
-        let _ = spec;
-        handle
-    }
-
     /// Requests activation of the currently open window keyed `key` at the end of the turn,
     /// restoring a minimized target and respecting the platform's activation rules.
     ///
@@ -492,6 +474,16 @@ impl Tx {
     /// ```
     pub fn set_keep_awake(&mut self, keep_awake: bool) {
         self.cold_mut().keep_awake = Some(keep_awake);
+    }
+    /// Requests (`true`) or releases (`false`) system keyboard shortcut inhibition while this
+    /// window is focused and visible (default `false`), overriding
+    /// [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
+    ///
+    /// Observe the live platform status with
+    /// [`crate::Cx::shortcuts_inhibit_status`] and read the requested toggle with
+    /// [`WindowHandle::inhibits_shortcuts`](crate::WindowHandle::inhibits_shortcuts).
+    pub fn set_inhibit_shortcuts(&mut self, inhibit: bool) {
+        self.cold_mut().inhibit_shortcuts = Some(inhibit);
     }
 
     /// Updates per-screen mobile system chrome preferences (supported orientations, status bar

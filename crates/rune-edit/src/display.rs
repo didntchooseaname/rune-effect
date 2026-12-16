@@ -86,12 +86,14 @@ impl TextEdit {
         // spans (`Block::Heading` size/bold and `Block::Code` mono) BEFORE inline marks so inline
         // marks layer cleanly on top. Borrow `&self.text` directly when no IME preedit is active.
         let spliced: String;
-        let disp_text: &str = if self.has_display_transforms() || self.preedit().is_some() {
-            spliced = self.display().0;
-            &spliced
-        } else {
-            &self.text
-        };
+        let (disp_text, preedit_range): (&str, Option<(usize, usize)>) =
+            if self.has_display_transforms() || self.preedit().is_some() {
+                let (text, pre) = self.display();
+                spliced = text;
+                (&spliced, pre)
+            } else {
+                (&self.text, None)
+            };
         let map = self.display_map_cow();
         let display_blocks = self.display_blocks(disp_text, &map);
         let bold_weight = (base_style.weight + 250.0).clamp(600.0, 900.0);
@@ -216,11 +218,11 @@ impl TextEdit {
 
         // If IME preedit is active, style the preedit range with `self.active_marks()` (which
         // includes any pending typing style or inherited marks at the caret).
-        if let Some((p, _)) = self.preedit()
-            && !p.is_empty()
+        if let Some((ps, pe)) = preedit_range
+            && ps < pe
         {
-            let ps = self.display_preedit_start() as u32;
-            let pe = ps + p.len() as u32;
+            let ps = ps as u32;
+            let pe = pe as u32;
             let active = self.active_marks();
             for m in active.iter().filter(|m| !m.is_pill() && !matches!(m, Mark::Link(_))) {
                 push_mark_span(ps, pe, m, &mut spans, &mut strikes, &mut links);
@@ -471,7 +473,7 @@ impl TextEdit {
             return match self.preedit() {
                 Some((p, _)) => {
                     let (a, b) = self.range();
-                    let mut s = String::with_capacity(self.text.len() + p.len());
+                    let mut s = String::with_capacity((self.text.len() - (b - a)) + p.len());
                     s.push_str(&self.text[..a]);
                     s.push_str(p);
                     s.push_str(&self.text[b..]);
@@ -483,7 +485,7 @@ impl TextEdit {
         match self.preedit() {
             Some((p, _)) => {
                 let (a, b) = self.range();
-                let mut s = String::with_capacity(self.text.len() + p.len());
+                let mut s = String::with_capacity(self.text.len().saturating_sub(b - a) + p.len());
                 self.push_visible_slice(&mut s, 0, a);
                 let pre_start = s.len();
                 s.push_str(p);
@@ -493,5 +495,71 @@ impl TextEdit {
             }
             None => (self.display_plain(), None),
         }
+    }
+}
+
+/// Spliced display string and certified base/display FxHashes for a non-secure, untransformed
+/// [`TextEdit`] with an active IME preedit.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreeditDisplay {
+    pub text: Box<str>,
+    pub base_hash: u64,
+    pub display_hash: u64,
+    pub at: u32,
+    pub removed: u32,
+    pub inserted: u32,
+}
+
+impl TextEdit {
+    /// Builds an exact-capacity spliced display string for a non-secure, untransformed field with
+    /// an active IME preedit, computing both committed-base and spliced-display FxHashes in one
+    /// pass over the shared 8-byte-aligned prefix and certifying the committed-base hash on `self`.
+    #[doc(hidden)]
+    pub fn certified_preedit_display(&mut self) -> Option<PreeditDisplay> {
+        if self.secure || self.has_display_transforms() {
+            return None;
+        }
+        let (base_len, base_hash, display_hash, at, removed, inserted, text) = {
+            let (p, _) = self.preedit()?;
+            let (a, b) = self.range();
+            let removed_len = b - a;
+            let inserted_len = p.len();
+            let (Ok(at), Ok(removed), Ok(inserted)) = (
+                u32::try_from(a),
+                u32::try_from(removed_len),
+                u32::try_from(inserted_len),
+            ) else {
+                return None;
+            };
+            let base_len = self.text.len();
+            let display_len = (base_len - removed_len).checked_add(inserted_len)?;
+            let mut s = String::with_capacity(display_len);
+            s.push_str(&self.text[..a]);
+            s.push_str(p);
+            s.push_str(&self.text[b..]);
+            debug_assert_eq!(s.len(), display_len);
+            debug_assert_eq!(s.capacity(), display_len);
+            let prefix_end = a & !7;
+            let base_bytes = self.text.as_bytes();
+            let prefix_hash = secure::fx_hash_aligned_prefix(&base_bytes[..prefix_end]);
+            let (base_hash, display_hash) = secure::fx_hash_pair_from_prefix(
+                prefix_hash,
+                &base_bytes[prefix_end..],
+                base_len,
+                &s.as_bytes()[prefix_end..],
+                display_len,
+            );
+            (base_len, base_hash, display_hash, at, removed, inserted, s.into_boxed_str())
+        };
+        self.content_rev.set_certified_hash(base_len, base_hash);
+        Some(PreeditDisplay {
+            text,
+            base_hash,
+            display_hash,
+            at,
+            removed,
+            inserted,
+        })
     }
 }

@@ -8,9 +8,11 @@ use super::*;
 use super::super::*;
 
 impl RuntimeCore {
-    pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
-            i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
+            i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
             radii, w, h, sc, o, effective_opacity, base_opacity, m, clip, hit_clip, rounded,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
@@ -69,7 +71,7 @@ impl RuntimeCore {
                 (c.group_fill, c.group_border, c.group_radius, c.hover_radius)
             });
         let grp_v = if group_fill.is_some() || group_border.is_some() || group_radius.is_some() {
-            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, pinh.group)
+            group_paint_lit(&self.scene, self.kbd.focus.keyboard(), self.kbd.focus.path(), n, self.paint.inh_mod_of(pinh).group)
         } else {
             0.0
         };
@@ -167,7 +169,9 @@ impl RuntimeCore {
                     shape,
                     color: base_c,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
             let grad_keep = (1.0 - fill_replace_w).clamp(0.0, 1.0);
@@ -211,7 +215,9 @@ impl RuntimeCore {
                     shape,
                     color: unpremul_to_color(ov, srgb),
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         } else if has_area {
@@ -231,13 +237,20 @@ impl RuntimeCore {
                     shape,
                     color: final_fill,
                     text_line_index: None,
+                    text_bytes: None,
                     decoration_style: None,
+                    composition_target: false,
                 });
             }
         }
 
         // Border (per-side widths `[top, right, bottom, left]`, single resolved colour, optional dash).
-        let bw_px = pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * sc;
+        let stroke_user_sc = if self.tree.nodes[i].vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units).non_scaling_strokes && sc > 1e-6 {
+            1.0
+        } else {
+            sc
+        };
+        let bw_px = pixel_snap::line_width(self.tree.nodes[i].vis.border_width() * s) * stroke_user_sc;
         let focus_border = self.tree.nodes[i].focus.border.filter(|_| self.focus_ring_visible(i));
         let n = &self.tree.nodes[i];
         let resolve_border = |rest| {
@@ -258,6 +271,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let springing = store.has(node_id, P_BORDER_BOTTOM)
             && (store.is_animating(node_id, P_BORDER_BOTTOM) || store.is_animating(node_id, P_BORDER));
+        let mut border_bot_a = 0.0f32;
         let has_border_grad = bw_px > 0.0
             && focus_border.is_none()
             && (n.vis.border_bottom.is_some() || springing)
@@ -268,17 +282,23 @@ impl RuntimeCore {
                     n.vis.border_bottom.unwrap_or(n.vis.border()),
                 );
                 let bot = resolve_border(rest_bot).0;
+                border_bot_a = bot.a * o;
                 (n.vis.border_bottom.is_some() && border_replace_w < 1.0) || bot != resolved_border
             };
         let sides_px = n
             .vis
             .border_sides
             .filter(|_| bw_px > 0.0)
-            .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * sc));
+            .map(|ws| ws.map(|v| pixel_snap::line_width(v * s) * stroke_user_sc));
         let padding_px = sides_px.unwrap_or([bw_px; 4]);
-        let border_dash = n.vis.border_dash.map(|[d, g]| [d * sc, g * sc]);
+        let border_dash = n.vis.border_dash.map(|[d, g]| [d * stroke_user_sc, g * stroke_user_sc]);
         let border_c = scale_color_alpha(resolved_border, o);
         let border_visible = has_area && bw_px > 0.0 && border_c.a > 0.0005;
+        let border_inset = if has_area && bw_px > 0.0 && border_c.a.max(border_bot_a) > 0.0005 {
+            padding_px
+        } else {
+            [0.0; 4]
+        };
         if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
             if has_border_grad && has_area {
                 rec.warn("border_gradient", key_arc.as_deref());
@@ -347,33 +367,31 @@ impl RuntimeCore {
             self.paint.snapshot_warn("grid", key_arc.as_deref());
         }
 
+        let (pc_rigid_err, pc_phase, pc_phase_err, pc_still_0, pc_contain, pc_steady, pc_corr, pc_gliding) = {
+            let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+            (pc.scroll_rigid_err, pc.snap_phase, pc.snap_phase_err, pc.still.0, pc.snap_contain, pc.snap_steady, pc.rigid_corr, pc.rigid_gliding)
+        };
         let rigid = [
             pixel_snap::quantize_px(pinh.rigid[0] * s),
-            scroll_pose::quantize_rigid_y(
-                pinh.rigid[1],
-                pcold.scroll_rigid_err,
-                pcold.snap_phase,
-                pcold.snap_phase_err,
-                s,
-            ),
+            scroll_pose::quantize_rigid_y(pinh.rigid[1], pc_rigid_err, pc_phase, pc_phase_err, s),
         ];
         let snap_disabled = pinh.snap_off() || self.tree.nodes[i].vis_flags.no_pixel_snap();
         let moving_to_one = scale_motion == ScaleMotion::Moving
             && scale_lands_at_one
-            && (pcold.still.0 - 1.0).abs() <= 1e-5;
-        let contain_px = pcold.snap_contain.map(|v| v * s);
+            && (pc_still_0 - 1.0).abs() <= 1e-5;
+        let contain_px = pc_contain.map(|v| v * s);
         let contain_shift = [
             (contain_px[0] + 0.5).floor() - contain_px[0],
             (contain_px[1] + 0.5).floor() - contain_px[1],
         ];
-        let steady = pcold.snap_steady.map(|v| pixel_snap::quantize_px(v * s));
+        let steady = pc_steady.map(|v| pixel_snap::quantize_px(v * s));
         let exact_off = if pinh.snap_shifted() || un_snapped_offset {
             [0.0; 2]
         } else if let Some(sr) = snap_rest.filter(|_| unscaled) {
             let eo = sr.exact_off(steady);
             [eo[0] + contain_shift[0], eo[1] + contain_shift[1]]
         } else if snaps && !snap_disabled && moving_to_one {
-            let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
+            let eff_shift = pixel_snap::rigid_shift_px(rigid, pc_corr, pc_gliding);
             let rigid_shift: [f32; 2] = core::array::from_fn(|a| {
                 let (rg, st) = (rigid[a], steady[a]);
                 (eff_shift[a] - rg) - ((st + 0.5).floor() - st) + contain_shift[a]
@@ -387,10 +405,10 @@ impl RuntimeCore {
         };
 
         self.fill_visible_by_line(
-            i, r, exact_off, sc, cover, scale_motion, pcold.still.0, moving_to_one, gliding, shown,
+            i, r, exact_off, sc, cover, scale_motion, pc_still_0, moving_to_one, gliding, shown,
         );
 
-        let group = group_lit(&self.scene, &self.tree.nodes[i], pinh.group);
+        let group = group_lit(&self.scene, &self.tree.nodes[i], self.paint.inh_mod_of(pinh).group);
 
         // Vector Shape -> diagnostic.
         if self.tree.nodes[i]
@@ -441,7 +459,7 @@ impl RuntimeCore {
                 press_to,
                 cover,
                 scale_motion,
-                rest: pcold.still.0,
+                rest: pc_still_0,
                 moving_to_one,
                 gliding,
                 caret,
@@ -459,9 +477,8 @@ impl RuntimeCore {
         }
 
         if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
-            let web_inset = if border_visible { padding_px } else { [0.0; 4] };
             self.record_web_image(
-                i, r, radii, web_inset, effective_opacity, pinh_clip, content_clip, turn_index,
+                i, r, radii, border_inset, effective_opacity, pinh_clip, content_clip, turn_index,
             );
             self.paint.snapshot_warn("web_image", key_arc.as_deref());
         }
@@ -471,6 +488,7 @@ impl RuntimeCore {
         {
             rec.pop_one();
         }
+        border_inset
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -488,6 +506,10 @@ impl RuntimeCore {
         s: f32,
         key: Option<&str>,
     ) {
+        if !self.paint.is_masked_snapshot_pass() {
+            let (pid, pgen) = pixels.signature();
+            self.paint.fast.headless_pixels.push((i, pid, pgen));
+        }
         let inv_s = inv_scale(s);
         let n = &self.tree.nodes[i];
         let has_wrap = n.vis.pixels_wrap.is_some();
@@ -598,6 +620,9 @@ impl RuntimeCore {
         let pos = [(r[0] + r[2] - drawn) * 0.5, (r[1] + r[3] - drawn) * 0.5];
         let rect = xywh_pt([pos[0], pos[1], drawn, drawn], inv_s);
         let kind = crate::runtime::hooks::icon_kind_source(&mut self.text, ic);
+        if !self.paint.is_masked_snapshot_pass() && kind == crate::text::IconKind::AnimatedMono {
+            self.observe_headless_animated_icon(i, ic, o, color);
+        }
         let (tint, wrap_alpha) = if kind == crate::text::IconKind::Color && !icon_one_color {
             let a = (color.a * o).clamp(0.0, 1.0);
             (None, a < 0.9999)
@@ -740,7 +765,9 @@ impl RuntimeCore {
                 shape,
                 color,
                 text_line_index: None,
+                text_bytes: None,
                 decoration_style: None,
+                composition_target: false,
             });
         }
         if needs_content_clip {

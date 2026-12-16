@@ -30,7 +30,7 @@ fn approx(a: f32, b: f32, eps: f32) -> bool {
 fn size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -445,12 +445,11 @@ fn cpu_fallback_scaled_paint_and_subtree_capture() {
 #[test]
 fn motion_blur_layer_wgsl_validates_in_naga() {
     let src = source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse motion_blur WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate motion_blur WGSL");
+    rune_gpu::wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_gpu::wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate motion_blur WGSL");
 }
 
 #[test]

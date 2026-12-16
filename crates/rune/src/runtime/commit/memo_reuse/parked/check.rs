@@ -227,11 +227,13 @@ pub(super) fn estimate_nodes_backing_bytes(
     local_seen.clear();
     let mut bytes = 0usize;
     for n in nodes {
-        if let Some(p) = n.path.as_rc() {
-            let addr = std::ptr::from_ref(p.as_ref()).cast::<u8>().addr();
-            if !memo_owned.contains(&addr) && local_seen.insert(addr) {
-                bytes = bytes.saturating_add(rc_hdr).saturating_add(p.len());
-            }
+        if let Some(addr) = n.path.ptr_addr()
+            && !memo_owned.contains(&addr)
+            && local_seen.insert(addr)
+        {
+            bytes = bytes
+                .saturating_add(types::NodePath::HEADER_BYTES)
+                .saturating_add(n.path.len());
         }
         if let Some((_, k)) = n.key.shared_heap_info() {
             let addr = std::ptr::from_ref(k).cast::<u8>().addr();
@@ -249,17 +251,32 @@ pub(super) fn estimate_nodes_backing_bytes(
                     .saturating_add(rc_hdr)
                     .saturating_add(size_of_val(h))
                     .saturating_add(inline_bytes);
-                if let Some(r) = h.rare.get() {
-                    let r_addr = std::ptr::from_ref(r).addr();
-                    if !memo_owned.contains(&r_addr) && local_seen.insert(r_addr) {
-                        let rare_bytes =
+                if let Some(m) = h.mid.get() {
+                    let m_addr = std::ptr::from_ref(m).addr();
+                    if !memo_owned.contains(&m_addr) && local_seen.insert(m_addr) {
+                        let mid_bytes =
                             measure_dedup_against_memo(memo_owned, local_seen, probe, |s| {
-                                r.closure_heap_bytes_dedup(s)
+                                m.own_closure_heap_bytes_dedup(s)
                             });
                         bytes = bytes
                             .saturating_add(rc_hdr)
-                            .saturating_add(size_of_val(r))
-                            .saturating_add(rare_bytes);
+                            .saturating_add(size_of_val(m))
+                            .saturating_add(mid_bytes);
+                        if let Some(r) = m.rare.get() {
+                            let r_addr = std::ptr::from_ref(r).addr();
+                            if !memo_owned.contains(&r_addr) && local_seen.insert(r_addr) {
+                                let rare_bytes = measure_dedup_against_memo(
+                                    memo_owned,
+                                    local_seen,
+                                    probe,
+                                    |s| r.closure_heap_bytes_dedup(s),
+                                );
+                                bytes = bytes
+                                    .saturating_add(rc_hdr)
+                                    .saturating_add(size_of_val(r))
+                                    .saturating_add(rare_bytes);
+                            }
+                        }
                     }
                 }
             }

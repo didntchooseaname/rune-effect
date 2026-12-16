@@ -164,25 +164,6 @@ pub(crate) struct HeadlessOverlayChanges {
     pub(crate) release_keys: bool,
 }
 
-impl OverlayHost {
-    /// This overlay's key (`OverlaySpec::name`).
-    #[inline]
-    pub(crate) fn name(&self) -> &'static str { self.core.name }
-
-    /// Permanently rejects an unstarted headless overlay (for example on a duplicate key).
-    pub(crate) fn reject_headless(mut self, reason: String) {
-        *crate::sync::lock_unpoisoned(&self.core.shared.failure) = Some(reason);
-        self.core.set_availability(Availability::Unavailable);
-        self.core.closed = true;
-        self.core.close_tokens();
-        self.core.drop_injected_pointers();
-        self.app.close_updates();
-        self.app.close_after_hidden();
-        let _closed = self.app.close_after_presented();
-        self.core.close_after_committed(&mut *self.app);
-    }
-}
-
 /// Live headless wrapper around [`OverlayHost`].
 pub(crate) struct HeadlessOverlay {
     host: OverlayHost,
@@ -223,6 +204,7 @@ impl HeadlessOverlay {
             rt.set_window_key(Some(name));
             rt.set_system_dark(dark);
             rt.set_respect_user_font_smoothing(false);
+            rt.set_host_trackpad_momentum(false);
             if let Some(mode) = args.font_smoothing {
                 rt.set_font_smoothing(mode);
             }
@@ -358,14 +340,14 @@ impl HeadlessOverlay {
     }
 
     #[inline] pub(crate) fn has_compositor(&self) -> bool { self.host.app.has_compositor() }
-    #[inline] pub(crate) fn compositor_features(&self) -> wgpu::Features { self.host.app.compositor_features() }
+    #[inline] pub(crate) fn compositor_features(&self) -> rune_gpu::Features { self.host.app.compositor_features() }
     pub(crate) fn render_compositor(&mut self, args: crate::frame::compositor::CompositorArgs<'_>) -> bool { self.host.app.render_compositor(args) }
-    pub(crate) fn compositor_summary(&mut self, device: &wgpu::Device) -> Option<String> { self.host.app.compositor_summary(device) }
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    pub(crate) fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> { self.host.app.compositor_summary(device) }
+    #[cfg(any(feature = "devtools", test))]
     pub(crate) fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler { self.host.app.new_gate(hz) }
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", test))]
     pub(crate) fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) { self.host.app.gate_before(gate); }
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", test))]
     pub(crate) fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) { self.host.app.gate_frame(gate, awake); }
 
     fn notify_created_once(&mut self) {

@@ -6,42 +6,37 @@
 //! live only on the GPU, so the page's CPU copy keeps zeros there, and when the renderer uploads
 //! CPU rows over it (an icon placed beside it, a new texture) it is filled again.
 
+mod cpu_flush;
+mod key;
 mod outline_epoch;
 mod readback;
+
+pub(crate) use cpu_flush::trim_scratch as trim_cpu_flush_scratch;
 
 use crate::*;
 use rune_core::machine::Effects;
 
-/// Coverage mode for RGB LCD subpixel atlas masks (3 texels per pixel, `-1/3, 0, +1/3`).
-pub(crate) const COVERAGE_LCD_RGB: u32 = 3;
-/// Coverage mode for BGR LCD subpixel atlas masks queued for CPU `fill_masks` (3 texels per
-/// pixel, outer R/B subpixels swapped inside parallel CPU workers).
-pub(crate) const COVERAGE_LCD_BGR: u32 = 5;
+pub(crate) use rune_paint::atlas::{COVERAGE_LCD_BGR, COVERAGE_LCD_RGB};
+pub use rune_paint::atlas::{Fill, QueuedFill};
 
-/// One mask the renderer fills: its outline record and hint, scale (px per font unit), dilation
-/// radius (px) and pen relative to the mask's top-left texel (px, y down).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fill {
-    pub record: u32,
-    pub hint: u32,
-    pub scale: f32,
-    pub radius: f32,
-    pub pen: [f32; 2],
-    /// The coverage function (`text::Outline::coverage`).
-    pub coverage: u32,
+/// Tracks the CoreGraphics [`crate::ApplePipeline`] that rasterized GPU-filled Windfoil masks
+/// currently resident in [`Atlas`], so settled `Residency::GpuMask` reconstruction uses the exact
+/// original pipeline or yields `None` (`unavailable`) when conflicting pipelines coexist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CgHintPipeline {
+    #[default]
+    None,
+    Same(crate::ApplePipeline),
+    Mixed,
 }
 
-impl Fill {
-    /// Whether this fill writes a 3-texel-per-pixel horizontal LCD subpixel mask (RGB or BGR).
+impl CgHintPipeline {
     #[inline]
-    pub const fn is_lcd(self) -> bool {
-        self.coverage == COVERAGE_LCD_RGB || self.coverage == COVERAGE_LCD_BGR
-    }
-
-    /// Whether this fill writes a BGR-swapped 3-texel-per-pixel horizontal LCD subpixel mask.
-    #[inline]
-    pub const fn is_lcd_bgr(self) -> bool {
-        self.coverage == COVERAGE_LCD_BGR
+    pub(crate) const fn exact(self) -> Option<crate::ApplePipeline> {
+        match self {
+            Self::Same(pipeline) => Some(pipeline),
+            Self::None | Self::Mixed => None,
+        }
     }
 }
 
@@ -198,14 +193,6 @@ pub(crate) enum OutlineEpochEffect {
     PromoteAndRelease,
 }
 
-/// One fill for the renderer: the mask's place on its page and its outline.
-#[derive(Clone, Copy, Debug)]
-pub struct QueuedFill {
-    /// Texels `[x, y, w, h]`, the one-texel border not included.
-    pub rect: [u32; 4],
-    pub fill: Fill,
-}
-
 impl Atlas {
     /// Room for a `w`×`h` mask the GPU fills, zeroing any already-allocated CPU shadow rows
     /// under it without growing `page.data` on GPU-filled glyphs; queued for the renderer.
@@ -263,11 +250,37 @@ impl Atlas {
     }
 
     #[inline]
+    pub(super) fn set_outline_fills(&mut self, active: bool) {
+        self.outline_fills = active;
+        if !active {
+            self.cg_hint_pipeline = CgHintPipeline::None;
+        }
+    }
+
+    /// Records the CoreGraphics [`crate::ApplePipeline`] used to rasterize a GPU-filled Windfoil
+    /// mask; transitions to [`CgHintPipeline::Mixed`] if a second, distinct pipeline is observed.
+    #[inline]
+    pub(crate) fn note_cg_hint_pipeline(&mut self, pipeline: crate::ApplePipeline) {
+        self.cg_hint_pipeline = match self.cg_hint_pipeline {
+            CgHintPipeline::None => CgHintPipeline::Same(pipeline),
+            CgHintPipeline::Same(prev) if prev == pipeline => CgHintPipeline::Same(prev),
+            CgHintPipeline::Same(_) | CgHintPipeline::Mixed => CgHintPipeline::Mixed,
+        };
+    }
+
+    /// The single CoreGraphics [`crate::ApplePipeline`] that rasterized every CG-hinted GPU mask
+    /// in this atlas, or `None` if none were recorded or conflicting pipelines coexist.
+    #[inline]
+    pub(crate) const fn cg_hint_pipeline(&self) -> Option<crate::ApplePipeline> {
+        self.cg_hint_pipeline.exact()
+    }
+
+    #[inline]
     pub(super) fn dec_gpu_only(&mut self, page: usize) {
         if page < MAX_OVERFLOW_PAGES {
             self.gpu_only_counts[page] = self.gpu_only_counts[page].saturating_sub(1);
         }
-        self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
+        self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
     }
 
     #[inline]
@@ -275,7 +288,7 @@ impl Atlas {
         if page < MAX_OVERFLOW_PAGES {
             self.gpu_only_counts[page] = 0;
         }
-        self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
+        self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
     }
 
     #[cfg(test)]
@@ -321,20 +334,25 @@ impl Atlas {
             }
         }
         if !evicted.is_empty() {
+            let mut evicted_mask = 0u32;
             for key in evicted {
                 if let Some(Residency::GpuMask(g)) = self.map.remove(&key) {
                     let p = usize::from(g.page);
                     self.shelf_mut(p).forget(g);
                     self.dec_gpu_only(p);
+                    if p < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << p;
+                    }
                 }
             }
+            self.note_evicted_slots_on_pages(evicted_mask);
             self.clock += 1;
             self.outlines.bump_generation();
         }
         if !any {
             self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
         }
-        self.outline_fills = any;
+        self.set_outline_fills(any);
         let requeued = !queued.is_empty();
         for key in queued {
             self.queue(page, key);
@@ -358,83 +376,12 @@ impl Atlas {
         self.flush_fills_on_cpu(false)
     }
 
-    /// Flushes all queued `Residency::Pending` Windfoil fills on the CPU (via `outline::fill_mask`
+    /// Flushes all queued `Residency::Pending` Windfoil fills on the CPU (via `outline::fill_shared`
     /// -> `write_cpu_fill`) so software GPU adapters (`DeviceType::Cpu`, e.g. Windows WARP) upload
     /// CPU-rasterized masks and bypass GPU `FillPass` completely.
     #[doc(hidden)]
     pub fn flush_all_fills_on_cpu(&mut self) -> bool {
         self.flush_fills_on_cpu(true)
-    }
-
-    fn flush_fills_on_cpu(&mut self, all: bool) -> bool {
-        if !self.has_pending_fills() {
-            return false;
-        }
-        let mut cpu_filled = Vec::new();
-        let mut evicted = Vec::new();
-        let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
-        for (page, keys) in fills.iter_mut().enumerate() {
-            if keys.is_empty() {
-                continue;
-            }
-            keys.retain(|&key| {
-                let Some(entry) = map.get_mut(&key) else {
-                    return !all;
-                };
-                if let Residency::Pending(g, fill) = *entry
-                    && usize::from(g.page) == page
-                    && (all || fill.is_lcd_bgr())
-                {
-                    if !outlines.has_cpu_record(fill.record, fill.hint) {
-                        evicted.push(key);
-                        return false;
-                    }
-                    let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
-                    let mut bytes = Vec::with_capacity(g.texels() as usize);
-                    crate::outline::fill_mask(outlines, &fill, [rect[0], rect[1]], rect[2], rect[3], &mut bytes);
-                    for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
-                    cpu_filled.push((page, rect, bytes));
-                    false
-                } else {
-                    !all
-                }
-            });
-        }
-        if cpu_filled.is_empty() && evicted.is_empty() {
-            if !self.has_pending_fills() {
-                self.fills.clear();
-            }
-            return false;
-        }
-        for &(page, ..) in &cpu_filled {
-            self.dec_gpu_only(page);
-        }
-        self.evict_pending_fills(evicted);
-        let flushed = !cpu_filled.is_empty();
-        for (page, rect, bytes) in cpu_filled {
-            self.write_cpu_fill(page, rect, &bytes);
-        }
-        if !self.has_pending_fills() {
-            self.fills.clear();
-            self.step_outline_epoch(OutlineEpochEvent::FillsDrained {
-                has_records: self.outlines.has_records(),
-            });
-        }
-        flushed
-    }
-
-    fn evict_pending_fills(&mut self, evicted: Vec<GlyphKey>) {
-        if evicted.is_empty() {
-            return;
-        }
-        for key in evicted {
-            if let Some(Residency::Pending(g, _)) = self.map.remove(&key) {
-                let p = usize::from(g.page);
-                self.shelf_mut(p).forget(g);
-                self.dec_gpu_only(p);
-            }
-        }
-        self.clock += 1;
     }
 
     /// Each page's queued fills, stepped as run: the renderer draws them before the frame.
@@ -514,7 +461,7 @@ impl Atlas {
             }
             self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
         }
-        self.evict_pending_fills(evicted);
+        self.evict_pending_fills(&evicted);
         for (page, key) in deferred {
             self.queue(page, key);
         }
@@ -553,11 +500,18 @@ impl Atlas {
             }
         }
         if !evicted.is_empty() {
+            let mut evicted_mask = 0u32;
             for key in evicted {
                 if let Some(Residency::GpuMask(g)) = self.map.remove(&key) {
-                    self.dec_gpu_only(usize::from(g.page));
+                    let p = usize::from(g.page);
+                    self.shelf_mut(p).forget(g);
+                    self.dec_gpu_only(p);
+                    if p < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << p;
+                    }
                 }
             }
+            self.note_evicted_slots_on_pages(evicted_mask);
             self.clock += 1;
         }
         let requeued = !queued.is_empty();
@@ -586,13 +540,33 @@ impl Atlas {
         }
     }
 
-    /// Drops every GPU-only outline mask (`Pending`, `Filled`, and `GpuMask`). Their texels stay
-    /// until their shelves are reused.
+    /// Drops every GPU-only outline mask (`Pending`, `Filled`, and `GpuMask`), reclaiming their
+    /// shelf texel counts and advancing per-page eviction generations and `resets`.
     pub(crate) fn forget_outline_masks(&mut self) {
-        self.map.retain(|_, e| !e.outline_filled());
+        let mut evicted_mask = 0u32;
+        let (map, shelf, pages) = (&mut self.map, &mut self.shelf, &mut self.pages);
+        map.retain(|_, e| {
+            if e.outline_filled() {
+                if let Some(g) = e.mask() {
+                    let p = usize::from(g.page);
+                    if p == 0 {
+                        shelf.forget(g);
+                    } else if let Some(page) = pages.get_mut(p - 1) {
+                        page.shelf.forget(g);
+                    }
+                    if p < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << p;
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
-        self.outline_fills = false;
+        self.set_outline_fills(false);
         self.fills.clear();
+        self.note_evicted_slots_on_pages(evicted_mask);
         self.clock += 1;
         self.step_outline_epoch(OutlineEpochEvent::Cleared);
     }
@@ -603,22 +577,37 @@ impl Atlas {
     pub(crate) fn forget_outline_records(&mut self) {
         let mut counts = [0u32; MAX_OVERFLOW_PAGES];
         let mut any_gpu_only = false;
-        self.map.retain(|_, e| {
+        let mut evicted_mask = 0u32;
+        let (map, shelf, pages) = (&mut self.map, &mut self.shelf, &mut self.pages);
+        map.retain(|_, e| {
             let keep = !e.uses_outline_record();
-            if keep && e.outline_filled() {
-                any_gpu_only = true;
-                if let Some(g) = e.mask() {
-                    let p = usize::from(g.page);
-                    if p < MAX_OVERFLOW_PAGES {
-                        counts[p] = counts[p].saturating_add(1);
+            if keep {
+                if e.outline_filled() {
+                    any_gpu_only = true;
+                    if let Some(g) = e.mask() {
+                        let p = usize::from(g.page);
+                        if p < MAX_OVERFLOW_PAGES {
+                            counts[p] = counts[p].saturating_add(1);
+                        }
                     }
+                }
+            } else if let Some(g) = e.mask() {
+                let p = usize::from(g.page);
+                if p == 0 {
+                    shelf.forget(g);
+                } else if let Some(page) = pages.get_mut(p - 1) {
+                    page.shelf.forget(g);
+                }
+                if p < MAX_OVERFLOW_PAGES {
+                    evicted_mask |= 1u32 << p;
                 }
             }
             keep
         });
         self.gpu_only_counts = counts;
-        self.outline_fills = any_gpu_only;
+        self.set_outline_fills(any_gpu_only);
         self.fills.clear();
+        self.note_evicted_slots_on_pages(evicted_mask);
         self.clock += 1;
         self.step_outline_epoch(OutlineEpochEvent::Cleared);
     }
@@ -652,137 +641,5 @@ impl Atlas {
     #[inline]
     pub fn clock(&self) -> u64 {
         self.clock
-    }
-}
-
-impl GlyphKey {
-    pub(crate) const MAX_GLYPH: u32 = (1 << 24) - 1;
-    pub(crate) const MAX_SUBPX: u8 = (1 << 6) - 1;
-    pub(crate) const MAX_SUBPY: u8 = (1 << 2) - 1;
-    pub(crate) const MAX_SKEW: u8 = (1 << 6) - 1;
-    const COLOR_BIT: u64 = 1u64 << 63;
-    const COLOR_META_MASK: u64 = (1u64 << 40) - 1;
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub(super) const fn from_raw(
-        font: u64,
-        index: u32,
-        glyph: u32,
-        size: u32,
-        coords: u64,
-        subpx: u8,
-        subpy: u8,
-        dilation: u32,
-        apple: u8,
-        skew: u8,
-        bold: bool,
-        color: bool,
-    ) -> Self {
-        let mut meta = (glyph & Self::MAX_GLYPH) as u64;
-        meta |= ((index & 0xFFFF) as u64) << 24;
-        meta |= ((subpx & Self::MAX_SUBPX) as u64) << 40;
-        meta |= ((subpy & Self::MAX_SUBPY) as u64) << 46;
-        meta |= (apple as u64) << 48;
-        meta |= ((skew & Self::MAX_SKEW) as u64) << 56;
-        if bold {
-            meta |= 1u64 << 62;
-        }
-        if color {
-            meta |= Self::COLOR_BIT;
-        }
-        Self {
-            font,
-            coords,
-            size,
-            dilation,
-            meta,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub(crate) fn new(
-        font: u64,
-        index: u32,
-        glyph: u32,
-        size: u32,
-        coords: u64,
-        subpx: u8,
-        subpy: u8,
-        dilation: u32,
-        apple: u8,
-        skew: u8,
-        bold: bool,
-    ) -> Self {
-        debug_assert!(glyph <= Self::MAX_GLYPH && index <= u32::from(u16::MAX));
-        debug_assert!(
-            subpx <= Self::MAX_SUBPX && subpy <= Self::MAX_SUBPY && skew <= Self::MAX_SKEW
-        );
-        Self::from_raw(
-            font, index, glyph, size, coords, subpx, subpy, dilation, apple, skew, bold, false,
-        )
-    }
-
-    #[inline]
-    pub(crate) const fn for_color(self) -> Self {
-        Self {
-            dilation: 0,
-            meta: self.meta & Self::COLOR_META_MASK,
-            ..self
-        }
-    }
-
-    #[inline]
-    pub(super) const fn with_font(self, font: u64, color: bool) -> Self {
-        let meta = if color {
-            self.meta | Self::COLOR_BIT
-        } else {
-            self.meta & !Self::COLOR_BIT
-        };
-        Self { font, meta, ..self }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn with_glyph(self, glyph: u32) -> Self {
-        debug_assert!(glyph <= Self::MAX_GLYPH);
-        Self {
-            meta: (self.meta & !u64::from(Self::MAX_GLYPH)) | u64::from(glyph & Self::MAX_GLYPH),
-            ..self
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn glyph(self) -> u32 {
-        (self.meta & 0x00FF_FFFF) as u32
-    }
-    #[inline]
-    pub(crate) const fn index(self) -> u32 {
-        ((self.meta >> 24) & 0xFFFF) as u32
-    }
-    #[inline]
-    pub(crate) const fn subpx(self) -> u8 {
-        ((self.meta >> 40) & 0x3F) as u8
-    }
-    #[inline]
-    pub(crate) const fn subpy(self) -> u8 {
-        ((self.meta >> 46) & 0x03) as u8
-    }
-    #[inline]
-    pub(crate) const fn apple(self) -> u8 {
-        ((self.meta >> 48) & 0xFF) as u8
-    }
-    #[inline]
-    pub(crate) const fn skew(self) -> u8 {
-        ((self.meta >> 56) & 0x3F) as u8
-    }
-    #[inline]
-    pub(crate) const fn bold(self) -> bool {
-        (self.meta & (1u64 << 62)) != 0
-    }
-    #[inline]
-    pub(super) const fn color(self) -> bool {
-        (self.meta & Self::COLOR_BIT) != 0
     }
 }

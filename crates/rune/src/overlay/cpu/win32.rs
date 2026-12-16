@@ -138,9 +138,21 @@ impl OverlayCore {
                 return false;
             }
         };
+        if self.options.keys.takes_keys() {
+            let paste_wake = wake.clone();
+            crate::platform::win32::wm_paste::install(&window, move || {
+                if let Some(w) = &paste_wake {
+                    w();
+                }
+            });
+        }
         // A new surface must build its first view without the previous adapter's tree.
         app.rt_mut().a11y_deactivate();
-        let a11y = wake.and_then(|w| crate::a11y::Adapter::new(&window, w));
+        let a11y = if crate::a11y::env_a11y_disabled() {
+            None
+        } else {
+            wake.and_then(|w| crate::a11y::Adapter::new(&window, w))
+        };
         let scale = crate::window::backing_scale(&window);
         let size = layered::bounded_layered_size(self.at.size, scale);
         let mut engine = CpuPaintEngine::new(RealLayeredSeam, cpu_overlay_threads());

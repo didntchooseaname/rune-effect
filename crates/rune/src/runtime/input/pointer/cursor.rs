@@ -317,6 +317,7 @@ impl RuntimeCore {
                         screen: self.screen_at(x, y),
                         velocity,
                         time,
+                        frame_id: self.frame.active_frame_id(),
                         telemetry,
                         ..d
                     };
@@ -330,7 +331,7 @@ impl RuntimeCore {
         let (id, r, has_drag) = (
             self.tree.nodes[i].id,
             self.tree.nodes[i].target,
-            is_drag && self.drags_with(i, button),
+            is_drag && !self.node_disabled(i) && self.drags_with(i, button),
         );
         // A hit rect is where the element was drawn (after scrolling); `target` is its
         // unscrolled layout rect, kept only for elements that were never drawn. Only the
@@ -368,6 +369,7 @@ impl RuntimeCore {
                 screen: self.screen_at(x, y),
                 velocity,
                 time,
+                frame_id: self.frame.active_frame_id(),
                 telemetry,
                 ..d
             };
@@ -480,7 +482,6 @@ impl RuntimeCore {
 
     /// Whether an active pointer capture, drag, pointer lock, autoscroll, or gesture is currently
     /// in progress (distinct from a stationary resting pointer hover).
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn has_active_pointer_interaction(&self) -> bool {
         self.pointer_captured()
@@ -498,7 +499,6 @@ impl RuntimeCore {
     }
 
     /// Whether any mouse button is currently held down anywhere in this window.
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn any_button_down(&self) -> bool {
         self.pointer.any_button_down()
@@ -586,6 +586,7 @@ impl RuntimeCore {
         }
         self.refresh_hover_within();
         self.refresh_link_hover(false);
+        self.refresh_text_hover(false);
     }
 
     /// A press on an element is held (the hand drives whatever follows it).
@@ -646,7 +647,7 @@ impl RuntimeCore {
                 let Some(h) = self.paint.inh_scratch.get(i) else {
                     continue;
                 };
-                if h.anchor_hidden() || (h.opacity <= 0.001 && h.hit_opacity <= 0.001) {
+                if h.anchor_hidden() || (h.opacity <= 0.001 && self.paint.inh_mod_of(h).hit_opacity <= 0.001) {
                     continue;
                 }
                 if let Some((rect, _)) = self.node_conservative_screen_rect(i) {

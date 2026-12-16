@@ -78,27 +78,20 @@ pub(in crate::runtime) struct SelectionHooks {
     pub(in crate::runtime) selection_ranges: fn(&RuntimeCore) -> Vec<(usize, usize, usize)>,
     #[cfg(any(target_os = "linux", test))]
     pub(in crate::runtime) note_primary_selection: fn(&mut RuntimeCore, &mut dyn AppDriver),
-    #[cfg(any(
-        test,
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
-    ))]
+    #[cfg(any(target_os = "linux", test))]
     pub(in crate::runtime) serve_primary: fn(&mut RuntimeCore, &mut dyn AppDriver),
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(in crate::runtime) can_perform_selection_edit_action:
         fn(&RuntimeCore, crate::runtime::field_menu::EditAction) -> bool,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     pub(in crate::runtime) perform_selection_edit_action:
         fn(&mut RuntimeCore, &mut dyn AppDriver, crate::runtime::field_menu::EditAction) -> bool,
 }
 
 static SELECTION_HOOK: HookSlot<SelectionHooks> = HookSlot::new();
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 fn can_perform_selection_edit_action_impl(
     rt: &RuntimeCore,
     action: crate::runtime::field_menu::EditAction,
@@ -110,7 +103,7 @@ fn can_perform_selection_edit_action_impl(
     }
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "windows", test))]
 fn perform_selection_edit_action_impl(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -141,6 +134,10 @@ fn perform_selection_edit_action_impl(
 /// Registers the text-selection and image/link context-menu subsystem hooks on first use.
 #[inline]
 pub(crate) fn register_selection() {
+    // Mirror direct registrations into the latch so `el::set_selectable_if_hooked` sees them
+    // without depending on `runtime::hooks`. Kept outside `register_selection_cold` so Thin LTO
+    // sees no store cycle when selection is unused.
+    crate::el::used::USED_SELECTION.store(true, std::sync::atomic::Ordering::Relaxed);
     if SELECTION_HOOK.get().is_some() {
         return;
     }
@@ -150,6 +147,9 @@ pub(crate) fn register_selection() {
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
+    rune_render::layers::register_layer_effects();
+    crate::clipboard::register_clipboard();
+    crate::popup_menu::register_popup_menu();
     SELECTION_HOOK.register(SelectionHooks {
         open_image_menu_at: RuntimeCore::open_image_menu_at_impl,
         selection_menu: RuntimeCore::selection_menu_impl,
@@ -174,19 +174,11 @@ fn register_selection_cold() {
         selection_ranges: RuntimeCore::selection_ranges_impl,
         #[cfg(any(target_os = "linux", test))]
         note_primary_selection: RuntimeCore::note_primary_selection_impl,
-        #[cfg(any(
-            test,
-            all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            )
-        ))]
+        #[cfg(any(target_os = "linux", test))]
         serve_primary: RuntimeCore::serve_primary_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         can_perform_selection_edit_action: can_perform_selection_edit_action_impl,
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "windows", test))]
         perform_selection_edit_action: perform_selection_edit_action_impl,
     });
 }
@@ -194,14 +186,21 @@ fn register_selection_cold() {
 /// Returns `true` if the selection subsystem hook has already been registered in this process.
 #[inline(always)]
 pub(crate) fn selection_registered() -> bool {
-    SELECTION_HOOK.get().is_some()
+    SELECTION_HOOK.get().is_some() || crate::el::used::selection_used()
 }
 
 /// Returns the registered selection subsystem hooks, or `None` if no selectable text, input, link,
 /// or image-menu API has been used in this process.
 #[inline(always)]
 pub(in crate::runtime) fn selection() -> Option<&'static SelectionHooks> {
-    SELECTION_HOOK.get()
+    if let Some(h) = SELECTION_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::selection_used() {
+        register_selection_cold();
+        return SELECTION_HOOK.get();
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -505,15 +504,7 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(
-        test,
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
-    ))]
+    #[cfg(any(target_os = "linux", test))]
     #[inline]
     pub(crate) fn serve_primary(&mut self, app: &mut dyn AppDriver) {
         if let Some(h) = selection() {
@@ -521,7 +512,8 @@ impl RuntimeCore {
         }
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     #[inline]
     pub(super) fn can_perform_selection_edit_action(
         &self,
@@ -533,7 +525,7 @@ impl RuntimeCore {
         (h.can_perform_selection_edit_action)(self, action)
     }
 
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(any(target_os = "ios", target_os = "windows", test))]
     #[inline]
     pub(super) fn perform_selection_edit_action(
         &mut self,
@@ -544,5 +536,30 @@ impl RuntimeCore {
             return false;
         };
         (h.perform_selection_edit_action)(self, app, action)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cx, El, Env, Runtime, el};
+
+    #[test]
+    fn primary_selection_hooks_are_noop_without_active_request() {
+        register_selection();
+        assert!(selection().is_some());
+
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            el()
+        }
+
+        let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(false, 1.0));
+        let (core, mut app) = rt.split_mut();
+        core.note_primary_selection(&mut app);
+        core.serve_primary(&mut app);
+
+        assert!(!core.edit.primary.claim);
+        assert!(!core.edit.primary.wanted);
+        assert!(core.edit.primary.served.is_none());
     }
 }

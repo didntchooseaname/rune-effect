@@ -140,7 +140,7 @@ impl RuntimeCore {
                             enclosing_growth::TreeGrowthMode::Applied,
                         );
                         if proj.unsettled {
-                            let top = f64::from(v_ref.top);
+                            let top = v_ref.top;
                             let eff_top = (top + proj.dy).max(0.0);
                             (s.offset - (eff_top - top), false)
                         } else if s.pinned() {
@@ -217,6 +217,8 @@ impl RuntimeCore {
         (reports, uncovered_eager)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn report_visible_rows_impl(&mut self) -> bool {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
         let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);
@@ -237,7 +239,7 @@ impl RuntimeCore {
                     // Use the keyed ancestor path so identical row keys in other lists do not
                     // intercept the reveal, including when this row is still virtual.
                     let scope = element_path::keyed_scope(path);
-                    let key = if scope.is_empty() { key } else { format!("{scope}/{key}") };
+                    let key = if scope.is_empty() { key.into_string() } else { format!("{scope}/{key}") };
                     tx.cold_mut().scroll_to.push(ScrollReveal::into_view(None, key));
                 }
             }
@@ -257,9 +259,12 @@ impl RuntimeCore {
         pointer_hover: bool,
     ) {
         if self.commit.virtuals.is_empty() { return; }
+        let remaining =
+            layout_read::PASSES.saturating_sub(usize::from(self.frame.visible_rows_followups));
+        if remaining == 0 { return; }
         if self.scrolling() { self.commit.step_feedback(layout_read::FeedbackEvent::Reopened); }
         let mut scratch_tx = Tx::default();
-        for _ in 0..layout_read::PASSES {
+        for _ in 0..remaining {
             let (reports, _) = self.take_visible_row_reports(false);
             if reports.is_empty() { break; }
             let mut changed = false;
@@ -279,6 +284,7 @@ impl RuntimeCore {
                 || (commit == Commit::Instant && commits0 > 0 && !tx.commit.lands() && tx.commit != Commit::Instant);
             let mut follow_tx = Tx { commit, preserve_scroll_slack, unprompted: tx.unprompted, ..Tx::default() };
             self.commit.set_state_unchanged(false);
+            self.frame.visible_rows_followups = self.frame.visible_rows_followups.saturating_add(1);
             self.commit_for(app, &follow_tx, CommitWhy::LAYOUT);
             self.apply_keeps(app);
             self.queue_reveal_selected(&mut follow_tx, pointer_hover);
@@ -302,10 +308,63 @@ impl RuntimeCore {
         v.needs_window(offset, pinned)
     }
 
+    /// Whether any live virtual list still holds an unhydrated Frame-0 prefix key subset.
+    #[inline]
+    pub(in crate::runtime) fn has_unhydrated_virtual_prefix(&self) -> bool {
+        self.commit
+            .virtuals
+            .values()
+            .any(crate::el::virtual_list::VirtualList::has_unhydrated_prefix)
+    }
+
+    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
+    /// keyed scroll requests (`scroll_key_to`, `scroll_key_center_at`) that may target rows beyond
+    /// the initial prefix.
+    pub(in crate::runtime) fn hydrate_virtual_prefixes_for_offsets(
+        &mut self,
+        app: &mut dyn AppDriver,
+        requests: &[crate::runtime::scroll::offset::ScrollRequest],
+    ) {
+        if self.has_unhydrated_virtual_prefix()
+            && requests
+                .iter()
+                .any(|r| r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None)
+        {
+            let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            hydrate_tx.cold_mut().scroll_offsets.extend_from_slice(requests);
+            self.commit_virtual_scroll(app, &hydrate_tx);
+        }
+    }
+
+    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
+    /// a `scroll_into_view` / `scroll_center` reveal whose target is not yet mounted or present in
+    /// the initial prefix key subset.
+    pub(in crate::runtime) fn hydrate_virtual_prefixes_for_reveal(
+        &mut self,
+        app: &mut dyn AppDriver,
+        r: &ScrollReveal,
+    ) {
+        if !self.has_unhydrated_virtual_prefix() || r.key.is_empty() {
+            return;
+        }
+        let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
+        if self.resolve_reveal_target(scope, key, highlight).is_some()
+            || self.resolve_virtual_row(scope, key).is_some()
+        {
+            return;
+        }
+        let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+        hydrate_tx.cold_mut().scroll_to.push(r.clone());
+        self.commit_virtual_scroll(app, &hydrate_tx);
+    }
+
     /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:
-    /// `VirtualFill::Lazy` only wakes the runtime when its viewport is uncovered (never for
-    /// offscreen overscan), while `Budgeted` and `Eager` follow `wants_window`.
+    /// an unhydrated Frame-0 prefix always wakes Frame 1 to finish key hydration (even on
+    /// `VirtualFill::Lazy`); once hydrated, `Lazy` only wakes when its viewport is uncovered.
     fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+        if v.has_unhydrated_prefix() {
+            return self.wants_window(path, v);
+        }
         if v.fill_mode() == crate::el::VirtualFill::Lazy {
             self.viewport_uncovered(path, v)
         } else {
@@ -332,7 +391,7 @@ impl RuntimeCore {
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
-            unfilled += v.unfilled(offset, pinned);
+            unfilled += v.unfilled(offset, pinned).max(usize::from(v.has_unhydrated_prefix()));
         }
         unfilled
     }

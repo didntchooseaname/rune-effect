@@ -91,6 +91,7 @@ pub(crate) type OverlayBuilder =
 pub(crate) fn make_pending_overlay<T: 'static>(
     build: impl FnOnce() -> (OverlaySpec<T>, T) + Send + 'static,
 ) -> (OverlayBuilder, OverlayHandle<T>) {
+    crate::runtime::hooks::register_overlay();
     let (shared, handle) = OverlayHandle::<T>::pending();
     let builder: OverlayBuilder = Box::new(move |defaults| {
         if shared.core.is_closed() {
@@ -193,6 +194,7 @@ pub(super) fn build_parts<T: 'static>(
         animate_reveal,
         suspend_during_file_dialog,
         release_after,
+        rest_after,
         renderer,
         pointer_edge,
         sizing,
@@ -230,8 +232,9 @@ pub(super) fn build_parts<T: 'static>(
         in_window_popup_menus.unwrap_or(defaults.app.in_window_popup_menus);
 
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
-    let mut rt = Runtime::with_text(state, view, size, Env::default(), text);
+    let mut rt = Runtime::with_text_hosted(state, view, size, Env::default(), text);
     rt.configure(runtime);
+    rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
     rt.track_marks = compositor.is_some();
     rt.on_key = on_key;
     // App and overlay may use different state types. Downcast the function pointer
@@ -270,6 +273,7 @@ pub(super) fn build_parts<T: 'static>(
         suspend_during_file_dialog,
         release_after,
     );
+    core.rest_after = rest_after;
     core.frame_latency = frame_latency;
     core.wide_color = wide_color;
     core.wide_color_blend = wide_color_blend;
@@ -323,6 +327,7 @@ impl OverlayHost {
         app: &AppSpec<S>,
         app_defaults: AppOverlayDefaults,
     ) -> (Self, OverlayHandle<T>) {
+        crate::runtime::hooks::register_overlay();
         let defaults = OverlayDefaults::bare_from_spec(app, app_defaults);
         let (shared, handle) = OverlayHandle::<T>::pending();
         let host = Self::from_shared(spec, state, &defaults, shared);
@@ -335,6 +340,7 @@ impl OverlayHost {
         defaults: &OverlayDefaults,
         shared: Arc<Shared<T>>,
     ) -> Self {
+        crate::runtime::hooks::register_overlay();
         let (core, typed, inherited) = build_parts(spec, state, defaults, shared);
         OverlayHost {
             core,

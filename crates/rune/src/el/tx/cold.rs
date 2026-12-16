@@ -8,17 +8,20 @@ use crate::el::{CopyImageCallback, PendingClipboardRead, PickRead};
 
 use super::{FocusAsk, FullScreenRequest, GpuResourcesRead, KeyedWake, KeyedWakeOp, MenuReturnFocusOp, SelectRequest, Shell, SubtreeCaptureRequest, WakeKey};
 
-/// Type-erased `SharedWindowSpec<S>` + `WindowHandle` queued by `Tx::open_shared_window`.
+/// Opaque single-take payload queued by `Tx::open_shared_window`.
+///
+/// Encodes `(Box<dyn Any>, WindowHandle)` in `window::spec::shared` so `el` does not reference
+/// `WindowHandle` or `SharedWindowSpec`.
 #[derive(Clone)]
 pub(crate) struct SharedWindowRequest(Rc<Cell<Option<Box<dyn std::any::Any>>>>);
 
 impl SharedWindowRequest {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new<S: 'static>(spec: crate::SharedWindowSpec<S>, handle: crate::WindowHandle) -> Self {
-        Self(Rc::new(Cell::new(Some(Box::new((spec, handle))))))
+    pub(crate) fn from_any(payload: Box<dyn std::any::Any>) -> Self {
+        Self(Rc::new(Cell::new(Some(payload))))
     }
 
-    pub(crate) fn take(&self) -> Option<Box<dyn std::any::Any>> {
+    pub(crate) fn take_any(&self) -> Option<Box<dyn std::any::Any>> {
         self.0.take()
     }
 }
@@ -201,10 +204,11 @@ tx_cold_fields! {
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
+            open_with_paths: Vec<crate::open_path::OpenWithRequest>,
             /// `Tx::look_up`, in call order.
             look_ups: Vec<crate::look_up::PendingLookUp>,
-            /// `AppHandle::register_url_scheme`: schemes to claim with the system.
-            url_schemes: Vec<crate::open_url::scheme::Claim>,
+            /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
+            url_schemes: Vec<crate::open_url::scheme::Request>,
             drop_finishes: Vec<(crate::FileDragId, Option<crate::DragOperation>)>,
             /// Secondary windows sharing this runtime's `S` queued by [`Tx::open_shared_window`].
             shared_windows: Vec<SharedWindowRequest>,
@@ -216,6 +220,8 @@ tx_cold_fields! {
             /// Unkeyed wall-clock wake deadlines (nanoseconds since `UNIX_EPOCH`) queued via
             /// `Tx::wake_at_wall_time` or `Tx::wake_at_unix`.
             wall_wakes: Vec<i128>,
+            /// In-tree touch selection handle grab/drag/release operations, in call order.
+            touch_handle_ops: Vec<crate::runtime::selection::touch_ui::TouchHandleOp>,
         }
 
         or {
@@ -285,6 +291,8 @@ tx_cold_fields! {
             window_aspect_ratio: Option<Option<(f32, f32)>>,
             /// `Tx::set_keep_awake`: requests keeping the display awake while this window is shown.
             keep_awake: Option<bool>,
+            /// `Tx::set_inhibit_shortcuts`: requests routing system shortcuts to this focused window.
+            inhibit_shortcuts: Option<bool>,
             /// `Tx::set_system_chrome`: updates mobile system chrome (orientations, status bar, home indicator).
             system_chrome: Option<crate::SystemChrome>,
             /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
@@ -385,6 +393,8 @@ tx_cold_fields! {
             keymap_snapshot: Option<Rc<super::KeymapSnapshot>>,
             /// `Tx::retained_only`: this handler only mutated state read by queued retained regions.
             retained_only: bool,
+            /// Number of clipboard writes queued on this `Tx` via `Tx::set_copy`.
+            copy_writes: u32,
         }
     }
 
@@ -506,5 +516,32 @@ impl TxCold {
     /// Whether a stop, a stick-bottom release, a reveal or a destination waits for `finish_scroll_requests`.
     pub(crate) fn scrolls(&self) -> bool {
         self.scroll_requested() || !self.scroll_stops.is_empty() || !self.scroll_releases.is_empty()
+    }
+
+    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
+    /// can stay zero-commit while still committing any other queued frame work.
+    pub(crate) fn non_reveal_frame_work(&self) -> bool {
+        !self.scroll_bottom.is_empty()
+            || !self.scroll_pages.is_empty()
+            || !self.scroll_offsets.is_empty()
+            || !self.scroll_flings.is_empty()
+            || !self.scroll_stops.is_empty()
+            || !self.scroll_releases.is_empty()
+            || !self.keep_on_screen.is_empty()
+            || !self.text_flights.is_empty()
+            || !self.launches.is_empty()
+            || !self.pick_reads.is_empty()
+            || !self.highlight_reads.is_empty()
+            || !self.subtree_captures.is_empty()
+            || !self.haptics.is_empty()
+            || !self.frame_captures.is_empty()
+            || !self.after_presented.is_empty()
+            || self.select.is_some()
+            || !self.touch_handle_ops.is_empty()
+            || self.field_menu_resolution.is_some()
+            || self.popup_menu_resolution.is_some()
+            || !self.drop_finishes.is_empty()
+            || self.recover_panic
+            || !self.retained_invalidations.is_empty()
     }
 }

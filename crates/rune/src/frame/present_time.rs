@@ -8,28 +8,38 @@
 //! `present_ms`, with `present_dt_ms` from the previous presented frame. Other platforms
 //! have no reliable source and write neither.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::collections::VecDeque;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::fmt::Write as _;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use crate::machine::Effects;
 use crate::time::Instant;
 
 /// A drawable's sequence number and when it reached the screen, or `None` when the system
 /// skipped it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) type Presented = (u64, Option<Instant>);
 
 /// Where present times come from. Implementations are filled from another thread.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) trait Source: Send + Sync {
     fn take(&self, out: &mut Vec<Presented>);
 }
 
 /// A frame whose present time hasn't arrived after this many later frames is written
 /// without one. Presentation runs two or three frames behind submission.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 const WAIT_FRAMES: u32 = 32;
 
 /// Trace lines held until their frame's present time is known, so each frame's line carries
 /// it. Lines stay in submission order.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) struct Presents {
     source: Arc<dyn Source>,
     start: Instant,
@@ -38,6 +48,7 @@ pub(crate) struct Presents {
     scratch: Vec<Presented>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 struct Pending {
     /// The line without its closing brace.
     line: String,
@@ -49,6 +60,7 @@ struct Pending {
 }
 
 /// Where a queued frame stands with its present time.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Present {
     /// The frame presented no drawable the source tracks.
@@ -61,6 +73,7 @@ enum Present {
     Skipped { seq: u64 },
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Present {
     fn new(seq: Option<u64>) -> Present {
         seq.map_or(Present::NoDrawable, |seq| Present::Waiting { seq })
@@ -75,6 +88,7 @@ impl Present {
 }
 
 /// Whether the next written line's present starts an interval.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Cadence {
     /// The last written frame didn't reach the screen, or none was written.
@@ -85,6 +99,7 @@ enum Cadence {
 
 /// A line leaves the queue: its frame's present, and whether it was drawn right after the frame
 /// before.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug)]
 struct Written {
     present: Present,
@@ -92,6 +107,7 @@ struct Written {
 }
 
 /// What a written line carries.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Field {
     /// `present_ms`, and `present_dt_ms` when the frame before was presented back to back.
@@ -101,6 +117,7 @@ enum Field {
 }
 
 /// An interval spans only frames drawn back to back that both reached the screen.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn step(cadence: &mut Cadence, event: Written) -> Effects<Field> {
     let last = match *cadence {
         Cadence::After(last) if event.continuous => Some(last),
@@ -123,6 +140,7 @@ fn step(cadence: &mut Cadence, event: Written) -> Effects<Field> {
 }
 
 /// Milliseconds from `start`, rounded like the trace's `t`, negative before it.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     let ms = match at.checked_duration_since(start) {
         Some(d) => d.as_secs_f64() * 1000.0,
@@ -131,10 +149,12 @@ pub(crate) fn ms_since(start: Instant, at: Instant) -> f64 {
     r3(ms)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Presents {
     pub(crate) fn new(source: Arc<dyn Source>, start: Instant) -> Self {
         Self { source, start, pending: VecDeque::new(), cadence: Cadence::Broken, scratch: Vec::new() }
@@ -200,6 +220,7 @@ impl Presents {
 }
 
 /// Percentiles of a sample, nearest rank, selected in O(n) without a full sort.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spread {
     pub p50: f64,
@@ -207,6 +228,7 @@ pub(crate) struct Spread {
     pub max: f64,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Spread {
     fn of(mut values: Vec<f64>) -> Option<Spread> {
         let n = values.len();
@@ -219,6 +241,7 @@ impl Spread {
 }
 
 /// Present cadence over a trace.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Summary {
     pub hz: f64,
@@ -237,8 +260,10 @@ pub(crate) struct Summary {
     pub lag: Option<Spread>,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) const BUNCHED_MS: f64 = 2.0;
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Summary {
     /// Summarizes a trace's text. `None` for traces without present times, including every
     /// trace written before they existed.
@@ -272,6 +297,7 @@ impl Summary {
     }
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl std::fmt::Display for Summary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         struct OptSpread(Option<Spread>);
@@ -293,6 +319,10 @@ impl std::fmt::Display for Summary {
 }
 
 /// How long a finished trace waits for its last frames' present times.
+#[cfg_attr(
+    not(any(target_os = "windows", feature = "json", target_arch = "wasm32", test)),
+    allow(dead_code)
+)]
 pub(crate) const SETTLE: Duration = Duration::from_millis(150);
 
 /// The instant of host time `media` (`CACurrentMediaTime` seconds), given both clocks now.
@@ -360,23 +390,94 @@ pub(crate) mod metal {
     #[cfg(test)]
     pub(crate) use super::instant_at;
     pub(crate) use super::metal_log::Log;
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     use super::{Presented, Source};
     use objc2_metal::MTLDrawable;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, ProtocolObject, Sel};
     use objc2::{Message, msg_send, sel};
-    use std::ffi::CString;
+    use std::ffi::{CString, c_void};
     use std::ptr::NonNull;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Instant;
 
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" { fn CACurrentMediaTime() -> f64; }
 
+    #[repr(C)]
+    struct CfRunLoopSourceContext {
+        version: isize,
+        info: *mut c_void,
+        retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<unsafe extern "C" fn(*const c_void)>,
+        copy_description: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+        equal: Option<unsafe extern "C" fn(*const c_void, *const c_void) -> u8>,
+        hash: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+        schedule: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        cancel: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void)>,
+        perform: Option<unsafe extern "C" fn(*mut c_void)>,
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
-        fn CFRunLoopGetMain() -> *mut std::ffi::c_void;
-        fn CFRunLoopWakeUp(run_loop: *mut std::ffi::c_void);
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFRunLoopGetMain() -> *mut c_void;
+        fn CFRunLoopSourceCreate(
+            allocator: *const c_void,
+            order: isize,
+            context: *mut CfRunLoopSourceContext,
+        ) -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopSourceSignal(source: *mut c_void);
+        fn CFRunLoopWakeUp(run_loop: *mut c_void);
+    }
+
+    unsafe extern "C" fn wake_source_perform(_info: *mut c_void) {}
+
+    /// Process-wide `CFRunLoopSource0` registered on the main run loop in
+    /// `kCFRunLoopCommonModes`, so signaling it ahead of `CFRunLoopWakeUp` wakes
+    /// `-[NSApplication run]` deterministically without waiting for an unrelated OS event.
+    struct MainWakeSource(NonNull<c_void>);
+
+    // SAFETY: `CFRunLoopSourceSignal` is documented thread-safe by Apple and the source lives
+    // for the process lifetime.
+    unsafe impl Send for MainWakeSource {}
+    // SAFETY: Shared references only pass the process-lifetime `CFRunLoopSourceRef` to
+    // thread-safe `CFRunLoopSourceSignal`.
+    unsafe impl Sync for MainWakeSource {}
+
+    impl MainWakeSource {
+        fn global() -> Option<*mut c_void> {
+            static SOURCE: OnceLock<Option<MainWakeSource>> = OnceLock::new();
+            SOURCE
+                .get_or_init(|| {
+                    let mut ctx = CfRunLoopSourceContext {
+                        version: 0,
+                        info: std::ptr::null_mut(),
+                        retain: None,
+                        release: None,
+                        copy_description: None,
+                        equal: None,
+                        hash: None,
+                        schedule: None,
+                        cancel: None,
+                        perform: Some(wake_source_perform),
+                    };
+                    // SAFETY: `ctx` is a valid version-0 `CFRunLoopSourceContext` with a
+                    // no-op perform callback; `CFRunLoopSourceCreate` copies it and
+                    // `CFRunLoopAddSource` is thread-safe for the process-lifetime main run loop.
+                    let source = unsafe {
+                        let source = CFRunLoopSourceCreate(std::ptr::null(), 0, &raw mut ctx);
+                        if !source.is_null() {
+                            CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+                        }
+                        source
+                    };
+                    NonNull::new(source).map(MainWakeSource)
+                })
+                .as_ref()
+                .map(|s| s.0.as_ptr())
+        }
     }
 
     fn media_clock() -> (Instant, f64) {
@@ -384,10 +485,17 @@ pub(crate) mod metal {
         (crate::time::now(), unsafe { CACurrentMediaTime() })
     }
 
-    /// Wakes the main run loop for another turn. Callable from any thread.
+    /// Signals the main run loop's shared `CFRunLoopSource0` and wakes it immediately for
+    /// another turn. Callable from any thread (including Metal's `addPresentedHandler` queue).
     pub(crate) fn wake_main() {
-        // SAFETY: CFRunLoopWakeUp is thread-safe; the main run loop lives as long as the process.
-        unsafe { CFRunLoopWakeUp(CFRunLoopGetMain()) }
+        // SAFETY: `CFRunLoopSourceSignal` and `CFRunLoopWakeUp` are thread-safe; both the
+        // leaked process-wide source and the main run loop live for the process lifetime.
+        unsafe {
+            if let Some(source) = MainWakeSource::global() {
+                CFRunLoopSourceSignal(source);
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain());
+        }
     }
 
     impl Log {
@@ -397,9 +505,15 @@ pub(crate) mod metal {
             self.record_presented_with(seq, at, media_clock)
         }
 
-        /// Drains callback completions into `out` and updates `watch`.
-        pub(crate) fn poll_callbacks(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool) {
-            self.poll_and_watch_with(out, watch, media_clock);
+        /// Drains callback completions with `drawable_seq <= max_drawable_seq` into `out` and
+        /// updates `watch`, keeping newer completions buffered until their frame is registered.
+        pub(crate) fn poll_callbacks_up_to(
+            &self,
+            out: &mut Vec<(u64, Option<Instant>)>,
+            watch: bool,
+            max_drawable_seq: u64,
+        ) {
+            self.poll_and_watch_up_to_with(out, watch, max_drawable_seq, media_clock);
         }
 
         /// Drains recent `(drawable_seq, presented_at)` completions for display-link queue draining.
@@ -408,6 +522,7 @@ pub(crate) mod metal {
         }
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     impl Source for Log {
         fn take(&self, out: &mut Vec<Presented>) {
             self.take_with(out, media_clock);
@@ -417,6 +532,15 @@ pub(crate) mod metal {
     impl crate::frame::presented::PresentSource for Log {
         fn poll_and_watch(&self, out: &mut Vec<(u64, Option<Instant>)>, watch: bool) {
             self.poll_and_watch_with(out, watch, media_clock);
+        }
+
+        fn poll_and_watch_up_to(
+            &self,
+            out: &mut Vec<(u64, Option<Instant>)>,
+            watch: bool,
+            max_drawable_seq: u64,
+        ) {
+            self.poll_and_watch_up_to_with(out, watch, max_drawable_seq, media_clock);
         }
 
         fn set_watch(&self, watch: bool) {
@@ -498,11 +622,14 @@ pub(crate) mod metal {
 
     impl LayerHook {
         /// `None` when the surface isn't a plain CAMetalLayer on Metal.
-        pub(crate) fn attach(surface: &wgpu::Surface<'_>, log: Arc<Log>) -> Option<Self> {
+        pub(crate) fn attach(surface: &rune_gpu::Surface<'_>, log: Arc<Log>) -> Option<Self> {
+            // Install the shared main-thread CFRunLoopSource0 ahead of the first drawable so
+            // Metal's background presented handler only signals and wakes.
+            let _ = MainWakeSource::global();
             // SAFETY: the layer is only retained and has its class swapped for a subclass of its
             // class without state; wgpu keeps using it as a CAMetalLayer.
             // Under wgpu's lock until the class is swapped, so wgpu doesn't use the layer in between.
-            crate::gpu::with_layer(surface, |layer| Self::hook(layer.retain(), log))?
+            crate::platform::macos::with_objc_layer(surface, |layer| Self::hook(layer.retain(), log))?
         }
 
         fn hook(layer: Retained<AnyObject>, log: Arc<Log>) -> Option<Self> {

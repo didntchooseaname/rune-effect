@@ -104,6 +104,7 @@ impl RuntimeCore {
         let before = self.text.layout_keys();
         let (mut nodes, mut spare_nodes, mut layout) = (Vec::new(), Vec::new(), LayoutEngine::new());
         let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
+        let mut memo_reuse = memo_reuse::MemoReuseCache::default();
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
         let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
@@ -113,6 +114,7 @@ impl RuntimeCore {
         let mut touch_scroll = None;
         let (mut virtual_culled, mut virtual_inputs, mut stats, mut key_diagnostics) = (HashSet::default(), HashMap::default(), FrameStats::default(), crate::input::key_diagnostics::KeyDiagnostics::non_strict());
         let mut released_layouts = Vec::new();
+        let mut departing_glides = crate::runtime::motion::tracks::DepartingGlides::default();
         let mut panic = panic_recovery::PanicRecovery::default();
         panic.set_enabled(self.commit.panic.enabled());
         let mut m = measurement!(self, {
@@ -134,11 +136,13 @@ impl RuntimeCore {
             window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state,
             wm_state_read: false,
+            window_focused_read: false,
             primary_pointer: self.host.primary_pointer,
             primary_pointer_read: false,
             edr_headroom_read: false,
             shader_status_reads: Vec::new(),
             network_status_read: false,
+            shortcuts_inhibit_status_read: false,
             clock_generation_read: false,
             view_wall_wake: None,
             app_drag_pointer: None,
@@ -155,6 +159,7 @@ impl RuntimeCore {
             path_ids: &mut path_ids,
             tables: &mut tables,
             memo: &mut memo,
+            memo_reuse: &mut memo_reuse,
             next_id: &mut next_id,
             scrolls: &mut scrolls,
             scroll_requests: &scroll_requests,
@@ -176,6 +181,7 @@ impl RuntimeCore {
             windowed: HashMap::default(),
             kept_lists: Vec::new(),
             released_layouts: &mut released_layouts,
+            departing_glides: &mut departing_glides,
             panic: &mut panic,
             frozen_texts: None,
             reflow_widths: None,

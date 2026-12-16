@@ -13,9 +13,12 @@ mod wgsl;
 use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 
-use bytemuck::{Pod, Zeroable};
 use rune_core::BlendMode;
 
+pub use gpu::bind_entries;
+#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+pub use gpu::motion_blur_abi_hash;
+pub(crate) use gpu::compile_wgsl_now;
 pub use wgsl::{WGSL, source};
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying shutter motion blur
@@ -325,7 +328,7 @@ impl LayerMotionBlurDraw {
 
 /// GPU uniform block matching `MotionBlurUniforms` in [`WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct MotionBlurUniforms {
     /// `[pivot_x, pivot_y, offset_x, offset_y]` in device pixels.
     pub pivot_offset: [f32; 4],
@@ -341,16 +344,22 @@ const _: () = {
     assert!(offset_of!(MotionBlurUniforms, linear) == 16);
     assert!(offset_of!(MotionBlurUniforms, bounds_meta) == 32);
 };
+crate::pod::impl_pod_zeroable!(MotionBlurUniforms { pivot_offset: [f32; 4], linear: [f32; 4], bounds_meta: [f32; 4] });
 
 /// Lazily compiled per-`(format, blend)` composite pipelines and dynamic-offset uniform slab for
 /// shutter motion-blurred layers.
 pub struct MotionBlurPipelines {
-    layout: wgpu::PipelineLayout,
-    mb_layout: wgpu::BindGroupLayout,
-    shader: Option<crate::dxbc::TrackedShader>,
-    entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
+    uber_key: Option<crate::pipelines::cache::UberKey>,
+    layout: rune_gpu::PipelineLayout,
+    mb_layout: rune_gpu::BindGroupLayout,
+    shader: Option<crate::dxbc::Shaders>,
+    #[cfg(target_os = "windows")]
+    shaders_precompiled: bool,
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    last_built_precompiled: bool,
+    entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
     uniforms: rune_staging::OwnedBuffer,
-    pub bind_group: wgpu::BindGroup,
+    pub bind_group: rune_gpu::BindGroup,
 }

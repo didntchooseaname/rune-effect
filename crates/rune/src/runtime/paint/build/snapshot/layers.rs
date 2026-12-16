@@ -6,6 +6,8 @@ use super::super::*;
 use crate::runtime::paint::build::layers::{LayerScope, NodeLayers};
 
 impl paint_state::PaintState {
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::type_complexity)]
     pub(super) fn snapshot_open_turned_layer(
         &mut self,
@@ -44,9 +46,12 @@ impl paint_state::PaintState {
         (*clip, *fade, *fade_origin, *rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
     }
 
-    /// Pushes a children-only rectangular clip introduced in `finish_node_paint` (e.g.
-    /// `El::scroll`, `El::clip`, collapsing container, fold lift, or flight cover), plus a
-    /// `"soft_clip"` diagnostic when scroll/clip edge fades are non-zero.
+    /// Pushes a children-only clip introduced in `finish_node_paint` (e.g. padding-box inset
+    /// for a bordered `clip_rounded`/`clip_corners`, `El::scroll`, `El::clip`, collapsing
+    /// container, fold lift, or flight cover), plus a `"soft_clip"` diagnostic when scroll/clip
+    /// edge fades are non-zero.
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::build) fn snapshot_push_child_clip(
         &mut self,
@@ -54,6 +59,7 @@ impl paint_state::PaintState {
         key: Option<&str>,
         prev_clip: [f32; 4],
         next_clip: [f32; 4],
+        child_round: Option<([f32; 4], [f32; 4])>,
         own_fade: [f32; 4],
         skip_paint: bool,
         effective_opacity: f32,
@@ -64,25 +70,42 @@ impl paint_state::PaintState {
         if own_fade.iter().any(|&f| f != 0.0) && effective_opacity > 0.001 && !skip_paint {
             rec.warn("soft_clip", key);
         }
-        if skip_paint || effective_opacity <= 0.001 || next_clip == prev_clip || !is_finite_clip(next_clip) {
+        if skip_paint || effective_opacity <= 0.001 {
             return;
+        }
+        let mut pushed: u8 = 0;
+        let mut after_round = prev_clip;
+        if let Some((mr, cr)) = child_round {
+            let cmd = PaintCommand::PushClip(rounded_box_pt(
+                [mr[0], mr[1], (mr[2] - mr[0]).max(0.0), (mr[3] - mr[1]).max(0.0)],
+                cr,
+                inv_s,
+            ));
+            rec.record_ancestor_op(i, cmd.clone());
+            rec.push(cmd);
+            pushed = pushed.saturating_add(1);
+            after_round = intersect(prev_clip, mr);
         }
         // Skip pushing a duplicate rectangular clip identical to the node's own `clip_rounded`.
-        if rec.node_round_mask == Some((i, next_clip)) {
-            return;
+        if next_clip != after_round && is_finite_clip(next_clip) && rec.node_round_mask != Some((i, next_clip)) {
+            let cmd = PaintCommand::PushClip(RoundedBox {
+                rect: clip_edges_to_xywh_pt(next_clip, rec.node_open_bounds_px, inv_s),
+                radii: [0.0; 4],
+            });
+            rec.record_ancestor_op(i, cmd.clone());
+            rec.push(cmd);
+            pushed = pushed.saturating_add(1);
         }
-        let cmd = PaintCommand::PushClip(RoundedBox {
-            rect: clip_edges_to_xywh_pt(next_clip, rec.node_open_bounds_px, inv_s),
-            radii: [0.0; 4],
-        });
-        rec.record_ancestor_op(i, cmd.clone());
-        rec.push(cmd);
-        rec.push_scope(i, 1);
+        if pushed > 0 {
+            rec.push_scope(i, pushed);
+        }
     }
 }
 
 impl RuntimeCore {
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
@@ -92,7 +115,8 @@ impl RuntimeCore {
         pcold: &mut InhCold,
     ) {
         // Out of its ancestors' layers: their opacity applies directly instead.
-        pinh.paint_opacity = pinh.opacity;
+        let pinh_op = pinh.opacity;
+        self.paint.update_inh_mod(pinh, |m| m.paint_opacity = pinh_op);
         pinh_clips.1 = pinh_clips.0;
         pcold.paint_fade = pcold.fade;
         pcold.paint_fade_origin = pcold.fade_origin;
@@ -139,6 +163,8 @@ impl RuntimeCore {
         self.paint.order_above = chain;
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_close_layers(
         &mut self,
         to_parent: Option<Option<usize>>,
@@ -167,12 +193,14 @@ impl RuntimeCore {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_open_node_layers(
         &mut self,
         node: NodeLayers<'_>,
     ) -> LayerScope {
         let NodeLayers {
-            i, s, p, pinh, pinh_clips, pcold, r, radii, w, h, sc,
+            i, s, p, pinh, pinh_clips, pcold_buf, r, radii, w, h, sc,
             effective_opacity, paint_own, visible, dissolve, node_turn,
             clip, fade, fade_origin, rounded, isolate,
             ..
@@ -207,10 +235,11 @@ impl RuntimeCore {
         if let Some((rect, _)) = own_round {
             hit_clip = intersect(hit_clip, rect);
         }
-        let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
+        let (mut hit_fade, mut hit_origin) = { let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)); (pc.fade, pc.fade_origin) };
         inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
 
-        let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
+        let pinh_paint_opacity = self.paint.inh_mod_of(pinh).paint_opacity;
+        let paint_visible_alpha = (paint_own * pinh_paint_opacity) > 0.001;
         let shader_isolate =
             own_shader.is_some() && effective_opacity > 0.001 && w > 0.0 && h > 0.0;
         if let Some(shader) = own_shader.as_ref()
@@ -233,7 +262,7 @@ impl RuntimeCore {
             && !skip_paint
             && visible
             && effective_opacity > 0.001
-            && paint_own * pinh.paint_opacity * n.vis.paint_alpha > 0.001;
+            && paint_own * pinh_paint_opacity * n.vis.paint_alpha > 0.001;
         let backdrop_effect = n.vis.effect.is_some_and(|e| e.backdrop && e.applies_opacity)
             && !skip_paint
             && visible
@@ -323,7 +352,7 @@ impl RuntimeCore {
         if !paint_visible_alpha {
             *isolate = false;
         }
-        let group_alpha = (paint_own * pinh.paint_opacity).clamp(0.0, 1.0);
+        let group_alpha = (paint_own * pinh_paint_opacity).clamp(0.0, 1.0);
         let push_opacity = !skip_paint && *isolate && group_alpha < 0.9999;
         let o = if push_opacity { 1.0 } else { group_alpha };
 
@@ -352,6 +381,7 @@ impl RuntimeCore {
             hit_origin,
             primitive_start: 0,
             surface_start: 0,
+            own_round,
             layer_round: None,
         }
     }
@@ -359,6 +389,8 @@ impl RuntimeCore {
 
 
     /// Modulates colors of commands emitted by node `i` when `eff_brightness != 1.0`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_apply_brightness(
         &mut self,
         i: usize,
@@ -410,6 +442,8 @@ impl RuntimeCore {
     }
 
     /// Applies a 5×4 sRGB colour-matrix filter to commands emitted by node `i`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn snapshot_apply_color_matrix(
         &mut self,
         i: usize,

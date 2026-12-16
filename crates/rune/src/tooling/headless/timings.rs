@@ -3,12 +3,13 @@
 
 use std::io::Write as _;
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Value, json};
 
 use crate::FrameCacheCounts;
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 use crate::time::Instant;
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 use crate::{FrameStage, FrameStageEvent, StageBoundary};
 
 /// Per-pass CPU and optional GPU timing entry recorded for one render pass group within a frame.
@@ -46,6 +47,7 @@ impl RenderPassTiming {
     }
 
     /// Serializes this pass entry to a structured [`serde_json::Value`].
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn to_json_value(&self) -> Value {
         json!({
             "name": self.name,
@@ -123,6 +125,7 @@ impl PassTimings {
     }
 
     /// Serializes this timing record to a structured [`serde_json::Value`].
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn to_json_value(&self) -> Value {
         let passes: Vec<Value> = self.passes.iter().map(RenderPassTiming::to_json_value).collect();
         json!({
@@ -168,6 +171,7 @@ impl PassTimings {
     }
 
     /// Serializes a sequence of frame timings to a [`serde_json::Value`] JSON array.
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     pub fn export_series_json_value(frames: &[PassTimings]) -> Value {
         Value::Array(frames.iter().map(PassTimings::to_json_value).collect())
     }
@@ -284,26 +288,20 @@ impl JsonBuf {
 
     fn f64_field(&mut self, key: &str, v: f64) {
         self.field(key);
-        if v.is_finite() {
-            serde_json::to_writer(&mut self.buf, &v).ok();
-        } else {
-            self.buf.extend_from_slice(b"null");
-        }
+        write_json_f64(&mut self.buf, v);
     }
 
     fn opt_f64_field(&mut self, key: &str, v: Option<f64>) {
         self.field(key);
         match v {
-            Some(x) if x.is_finite() => {
-                serde_json::to_writer(&mut self.buf, &x).ok();
-            }
+            Some(x) if x.is_finite() => write_json_f64(&mut self.buf, x),
             _ => self.buf.extend_from_slice(b"null"),
         }
     }
 
     fn str_field(&mut self, key: &str, s: &str) {
         self.field(key);
-        serde_json::to_writer(&mut self.buf, s).ok();
+        write_json_str(&mut self.buf, s);
     }
 
     fn write_render_pass(&mut self, p: &RenderPassTiming) {
@@ -347,6 +345,61 @@ impl JsonBuf {
     }
 }
 
+fn write_json_f64(buf: &mut Vec<u8>, v: f64) {
+    if !v.is_finite() {
+        buf.extend_from_slice(b"null");
+        return;
+    }
+    let start = buf.len();
+    write!(buf, "{v}").ok();
+    if !buf[start..].iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+        buf.extend_from_slice(b".0");
+    }
+}
+
+fn write_json_str(buf: &mut Vec<u8>, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    buf.push(b'"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    buf.extend_from_slice(&bytes[start..i]);
+                }
+                buf.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ]);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            buf.extend_from_slice(&bytes[start..i]);
+        }
+        buf.extend_from_slice(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        buf.extend_from_slice(&bytes[start..]);
+    }
+    buf.push(b'"');
+}
+
 #[inline]
 pub(super) fn sanitize_ms(ms: f64) -> f64 {
     if ms.is_finite() && ms >= 0.0 { ms } else { 0.0 }
@@ -365,7 +418,7 @@ fn round_ms(ms: f64) -> f64 {
     (clean * 1000.0).round() / 1000.0
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[derive(Default)]
 struct StageSpan {
     depth: u32,
@@ -373,7 +426,7 @@ struct StageSpan {
     total_ms: f64,
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 impl StageSpan {
     fn reset(&mut self) {
         self.depth = 0;
@@ -404,14 +457,14 @@ impl StageSpan {
 
 /// Accumulates `FrameStage::Layout` and `FrameStage::Paint` wall-clock spans within one stepped
 /// frame without double-counting nested scopes.
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[derive(Default)]
 pub(super) struct StageAccumulator {
     layout: StageSpan,
     paint: StageSpan,
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
 impl StageAccumulator {
     pub(super) fn reset(&mut self) {
         self.layout.reset();
@@ -443,34 +496,34 @@ impl StageAccumulator {
 
 /// Single-frame GPU timestamp query helper backed by `wgpu::Features::TIMESTAMP_QUERY` (and
 /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS` when bracketing custom compositors).
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
 pub(super) struct GpuTimer {
-    queries: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    read: wgpu::Buffer,
+    queries: rune_gpu::QuerySet,
+    resolve: rune_gpu::Buffer,
+    read: rune_gpu::Buffer,
     period_ns: f32,
     inside_encoders: bool,
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
 impl GpuTimer {
     /// Allocates a 2-slot timestamp query set and staging buffer when `gpu` supports
     /// [`wgpu::Features::TIMESTAMP_QUERY`]; returns `None` otherwise.
     pub(super) fn new(gpu: &crate::render::Gpu) -> Option<Self> {
         let features = gpu.device.features();
-        if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
+        if !features.contains(rune_gpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
-        let inside_encoders = features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let queries = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+        let inside_encoders = features.contains(rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let queries = gpu.device.create_query_set(&rune_gpu::QuerySetDescriptor {
             label: Some("rune-headless-pass-timestamps"),
-            ty: wgpu::QueryType::Timestamp,
+            ty: rune_gpu::QueryType::Timestamp,
             count: 2,
         });
-        let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        let resolve = gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("rune-headless-pass-timestamps-resolve"),
             size: 16,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let read = create_timestamp_read_buffer(&gpu.device);
@@ -479,13 +532,13 @@ impl GpuTimer {
     }
 
     #[cfg(test)]
-    pub(super) fn read_buffer(&self) -> &wgpu::Buffer {
+    pub(super) fn read_buffer(&self) -> &rune_gpu::Buffer {
         &self.read
     }
 
     /// Returns render-pass timestamp writes targeting slots `0` (begin) and `1` (end).
-    pub(super) fn pass_writes(&self) -> wgpu::RenderPassTimestampWrites<'_> {
-        wgpu::RenderPassTimestampWrites {
+    pub(super) fn pass_writes(&self) -> rune_gpu::RenderPassTimestampWrites<'_> {
+        rune_gpu::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),
@@ -494,7 +547,7 @@ impl GpuTimer {
 
     /// Encodes the start timestamp (slot `0`) directly on `encoder` when the device supports
     /// `wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS`. Returns `true` if written.
-    pub(super) fn write_begin(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
+    pub(super) fn write_begin(&self, encoder: &mut rune_gpu::CommandEncoder) -> bool {
         if !self.inside_encoders {
             return false;
         }
@@ -504,13 +557,13 @@ impl GpuTimer {
 
     /// Encodes the end timestamp (slot `1`) directly on `encoder`. Must only be called after
     /// [`Self::write_begin`] returned `true`.
-    pub(super) fn write_end(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn write_end(&self, encoder: &mut rune_gpu::CommandEncoder) {
         debug_assert!(self.inside_encoders);
         encoder.write_timestamp(&self.queries, 1);
     }
 
     /// Resolves query slots `0..2` and copies the 16-byte result into the mappable staging buffer.
-    pub(super) fn resolve_into(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn resolve_into(&self, encoder: &mut rune_gpu::CommandEncoder) {
         encoder.resolve_query_set(&self.queries, 0..2, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
     }
@@ -520,14 +573,14 @@ impl GpuTimer {
     ///
     /// Only unmaps the staging buffer when the mapping callback reported `Ok(())`, and replaces
     /// the staging buffer after any poll or mapping failure so subsequent frames stay clean.
-    pub(super) fn read_ms(&mut self, device: &wgpu::Device) -> Option<f64> {
+    pub(super) fn read_ms(&mut self, device: &rune_gpu::Device) -> Option<f64> {
         let map_status = std::sync::Arc::new(std::sync::Mutex::new(None));
         let map_slot = std::sync::Arc::clone(&map_status);
         let slice = self.read.slice(..);
-        slice.map_async(wgpu::MapMode::Read, move |res| {
+        slice.map_async(rune_gpu::MapMode::Read, move |res| {
             *crate::sync::lock_unpoisoned(&map_slot) = Some(res);
         });
-        let poll_ok = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()).is_ok();
+        let poll_ok = rune_gpu::health::poll(device, rune_gpu::PollType::wait_indefinitely()).is_ok();
         let map_result = crate::sync::lock_unpoisoned(&map_status).take();
         let (should_read, is_mapped, needs_reset) = classify_timestamp_map(poll_ok, map_result);
         let ticks = if should_read {
@@ -549,22 +602,22 @@ impl GpuTimer {
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
-fn create_timestamp_read_buffer(device: &wgpu::Device) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
+fn create_timestamp_read_buffer(device: &rune_gpu::Device) -> rune_gpu::Buffer {
+    device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("rune-headless-pass-timestamps-read"),
         size: 16,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     })
 }
 
 /// Classifies a timestamp staging-buffer poll + `map_async` outcome into
 /// `(should_read, is_mapped, needs_reset)`.
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
 pub(super) fn classify_timestamp_map(
     poll_ok: bool,
-    map_result: Option<Result<(), wgpu::BufferAsyncError>>,
+    map_result: Option<Result<(), rune_gpu::BufferAsyncError>>,
 ) -> (bool, bool, bool) {
     let is_mapped = matches!(map_result, Some(Ok(())));
     let should_read = poll_ok && is_mapped;
@@ -574,7 +627,7 @@ pub(super) fn classify_timestamp_map(
 
 /// Converts a `[begin, end]` GPU timestamp tick pair into milliseconds, returning `None` when
 /// ticks are reversed, zeroed, sentinel (`u64::MAX`), or the timestamp period is invalid.
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", debug_assertions, test)))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "devtools", test)))]
 pub(super) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Option<f64> {
     if end >= begin
         && (begin != 0 || end != 0)

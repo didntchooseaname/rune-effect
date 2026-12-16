@@ -18,7 +18,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -33,7 +33,7 @@ impl RuntimeCore {
         for &c in growth_indices.iter().rev() {
             if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
             self.apply_growth_stack(
-                c, nodes, taffy, tx, scratch, held, unseen_ids,
+                c, nodes, taffy, tx, scratch, held, drew_nothing,
                 first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
@@ -48,7 +48,7 @@ impl RuntimeCore {
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
-        unseen_ids: &HashSet<NodeId>,
+        drew_nothing: &[bool],
         first: bool,
         concealing: bool,
         instant: bool,
@@ -103,7 +103,12 @@ impl RuntimeCore {
                     pinned,
                     virtual_list::enclosing_growth::TreeGrowthMode::Applied,
                 );
-                Some((!list_pinned, pinned))
+                let tail_pinned = pinned
+                    && !v.passed()
+                    && (v.viewport <= 0.0 || v.tail < f64::from(v.viewport))
+                    && v.mounted_row_range().end >= v.row_count();
+                let reader = !(list_pinned || tail_pinned);
+                Some((reader, pinned))
             })
             .unwrap_or_default();
         let reading = reader && !revealed_now;
@@ -142,10 +147,12 @@ impl RuntimeCore {
             stack.prev_gap = 0.0;
             stack.pinned_scale = scale;
         }
-        let pinned_budget = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
+        let sticky_viewport = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
             .filter(|&p| nodes[p].scroll.is_some_and(|sp| sp.stick_bottom))
-            .and_then(|p| self.scroll.scrolls.get(&nodes[p].id))
+            .map(|p| nodes[p].id);
+        let pinned_budget = sticky_viewport
+            .and_then(|id| self.scroll.scrolls.get(&id))
             .filter(|st| st.pinned())
             .and_then(|st| st.prev_layout_overflow);
         let track_pinned_causal = pinned_budget.is_some()
@@ -214,7 +221,18 @@ impl RuntimeCore {
             let old_g = self.motion.grows.get(&old).map(|g| {
                 ((f64::from(g.h) - prev_d).max(0.0) as f32, g.glide().is_some())
             });
-            if let Some((eff_h, has_glide)) = old_g.filter(|&(h, _)| h > 0.01) && existed && (!cut || live_rows.is_some()) && !replaced && !is_mounted_out_of_flow(old) && !(is_virtual && unseen_ids.contains(&old)) {
+            if let Some((eff_h, has_glide)) = old_g.filter(|&(h, _)| h > 0.01)
+                && existed
+                && (!cut || live_rows.is_some())
+                && !replaced
+                && !is_mounted_out_of_flow(old)
+                && !(is_virtual
+                    && !drew_nothing.is_empty()
+                    && scratch
+                        .old_finder
+                        .find(&self.tree.nodes, old)
+                        .is_some_and(|oi| drew_nothing.get(oi).copied().unwrap_or(false)))
+            {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
                 // An inked live tail keeps the faded row's visual on its parent so the hold has
@@ -350,7 +368,7 @@ impl RuntimeCore {
             }
             let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
             let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, j, h));
-            let glide = nodes[j].glide.map(|s| (s, self.fold_limit(id, j, hidden.is_some(), &mut scratch.old_finder)));
+            let glide = nodes[j].glide.map(|s| (s, self.fold_limit_for(nodes, c, j, h, hidden.is_some(), &mut scratch.old_finder)));
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
@@ -363,6 +381,7 @@ impl RuntimeCore {
             let (cur_d, nested_moving, nested_growing) = if !self.motion.stacks.is_empty() {
                 nested::compute_nested_growth_deficit(
                     nodes,
+                    nodes.len(),
                     taffy,
                     &self.commit.virtuals,
                     &self.motion,
@@ -427,7 +446,8 @@ impl RuntimeCore {
                     stack.pending_heights.insert(id, t);
                 } else {
                     stack.pending_heights.remove(&id);
-                    if (t - g.target).abs() > 1e-4 { g.duration = duration; g.linear_edge = live && !streaming; }
+                    let retarget = (t - g.target).abs() > 1e-4;
+                    if retarget { g.duration = duration; g.linear_edge = live && !streaming; }
                     let shutting = t < g.target - 1e-4;
                     // A fold opening again while its contents draw lifted, or opening from
                     // rest (not one mounting): `ride_from_end` grows it from its bottom where
@@ -435,7 +455,8 @@ impl RuntimeCore {
                     let lifted = g.lift() > 0.0;
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
-                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
+                    let prev_delegated = (-prev_d).max(0.0) as f32;
+                    let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 } + prev_delegated;
                     if (t - g.target).abs() > 1e-4
                         && !g.moving()
                         && g.paced()
@@ -445,7 +466,20 @@ impl RuntimeCore {
                         let idle_dt = ((self.clock - prev).max(0.0) * eff_k - post_commit).max(0.0) as f32;
                         g.advance_rest(idle_dt);
                     }
+                    if g.paced() {
+                        let clearance = nodes[j].vis.adaptive_stream.filter(|_| {
+                            !resized && !row_reading && nodes[c].growth.as_deref()
+                                .is_some_and(|s| s.edge.clip && !s.edge.overflow && s.edge.mask_max > 0.0)
+                        });
+                        let clock = if node_k != 1.0 { self.scene.store().node_time(id) } else { now };
+                        g.observe_text(clock, t, clearance);
+                    }
                     g.retarget(t);
+                    if retarget && !is_new && g.glide().is_some() && hidden.is_none()
+                        && let Some(st) = sticky_viewport.and_then(|vp| self.scroll.scrolls.get_mut(&vp))
+                    {
+                        st.retarget_fold_range(id, g);
+                    }
                     let shutting_fold = shutting && g.shutting_fold();
                     let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {
                         held_folds.push((id, before - g.h));
@@ -455,7 +489,9 @@ impl RuntimeCore {
                         None
                     };
                     g.was_moving |= g.moving();
-                    if g.shutting_fold() { self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene); }
+                    if g.shutting_fold() || (nodes[j].glide.is_some() && cur_d < -0.5) {
+                        self.scroll.capture_fold_sections(nodes, j, prev_remaining, &self.scene);
+                    }
                     if let Some(header) = fold_hdr {
                         self.motion.insert_fold_header(id, header);
                     }

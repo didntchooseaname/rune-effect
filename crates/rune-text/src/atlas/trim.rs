@@ -51,25 +51,12 @@ fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     floor: usize,
 ) {
     let cap = m.len().saturating_mul(2).max(floor);
-    if m.capacity() > cap {
+    if m.capacity() > crate::hash_usable_cap(cap) {
         m.shrink_to(cap);
     }
 }
 
-/// CPU heap residency snapshot for [`Atlas`] mask pages and its [`crate::outline::OutlineStore`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AtlasCpuResidency {
-    /// Total allocated CPU heap capacity across glyph mask pages and outline texels.
-    pub allocated_bytes: u64,
-    /// Bytes actively holding live shelf rows and outline texels (`used_bytes <= allocated_bytes`).
-    pub used_bytes: u64,
-    /// Bytes retained for live glyphs and device-loss recovery.
-    pub pinned_bytes: u64,
-    /// Excess post-eviction capacity immediately reclaimable by [`Atlas::trim_unused`].
-    pub evictable_bytes: u64,
-    /// Number of non-empty CPU backing buffers (mask pages + outline texel buffer).
-    pub allocations: u32,
-}
+pub use rune_paint::atlas::AtlasCpuResidency;
 
 fn page_cpu_residency(
     data: &[u8],
@@ -326,7 +313,7 @@ impl Atlas {
         self.page0_drained_rev = 0;
         self.map = GlyphMap::default();
         self.gpu_only_counts = [0; super::MAX_OVERFLOW_PAGES];
-        self.outline_fills = false;
+        self.set_outline_fills(false);
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
         self.icons = HashMap::new();

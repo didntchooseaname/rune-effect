@@ -17,7 +17,7 @@ pub(crate) struct FadeStyle {
     /// Optional interior `(position, alpha)` stops in `(0, 1)` for a piecewise-linear ramp
     /// anchored at `(0, 0)` and `(1, 1)` (matching CSS `mask-image: linear-gradient(...)`).
     pub(crate) stops: Option<[(f32, f32); 3]>,
-    /// The top fade starts under the header stuck there, for the rows of that header's section.
+    /// Start fades inset to stuck headers (`sticky_top`) and frozen side groups (`sticky_left` / `sticky_right`).
     pub(crate) below_sticky: bool,
     /// Only the bottom (or right) edge follows the scroll; the other keeps the viewport's clip.
     pub(crate) end_only: bool,
@@ -174,6 +174,10 @@ impl ScrollFade {
     /// [`crate::El::backdrop_blur`] inside scrolled rows ends at that strip's isolation boundary.
     /// Sticky elements stay exempt and paint sharp above the strip.
     pub fn blur(mut self, sigma: f32) -> Self {
+        if sigma.is_finite() && sigma > 0.0 {
+            rune_render::layers::register_layer_effects();
+            rune_render::effect_warm::register_effect_warm();
+        }
         self.style.blur = if sigma.is_finite() {
             sigma.clamp(0.0, crate::render::layer_blur::MAX_SIGMA)
         } else {
@@ -187,6 +191,11 @@ impl ScrollFade {
     /// rows clear, and the incoming one starts clear. With no header stuck, the viewport's own
     /// top fades. Desktop's palettes fade their sections so (`search-list.css`), drawing the
     /// fade over the rows in the list's surface colour.
+    ///
+    /// On horizontal scroll viewports, side fades and clips also inset to the inner edge of any
+    /// direct [`crate::El::sticky_left`] / [`crate::El::sticky_right`] children stuck at the
+    /// viewport's sides (mirroring under [`crate::Direction::Rtl`]) so scrolled siblings fade
+    /// beside frozen column groups while the stuck cells keep the viewport's clip and stay unfaded.
     pub fn below_sticky(mut self) -> Self {
         self.style.below_sticky = true;
         self

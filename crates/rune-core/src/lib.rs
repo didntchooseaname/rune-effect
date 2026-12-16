@@ -3,25 +3,62 @@
 //! background requests, launch marks, app directories, and preferences, with no GPU or windowing
 //! dependencies. Apps normally reach these modules and types through `rune`, which re-exports them.
 
+pub mod adapter_info;
+#[doc(hidden)]
+pub mod android_ffi;
+#[doc(hidden)]
+pub mod android_jni;
 pub mod back_gesture;
+pub mod blake3;
 pub mod blend_mode;
 #[doc(hidden)]
 pub mod cold;
 pub mod color;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod com;
 pub mod color_matrix;
 pub mod diagnostic;
 pub mod dirs;
 pub mod env;
+pub mod fs;
+pub mod fx;
 pub mod gradient;
 pub mod growth;
 pub mod handoff;
 pub mod headless;
 pub mod hour_cycle;
+pub mod keys;
 #[doc(hidden)]
 pub mod languages;
 pub mod latest;
 pub mod lazy;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "redox"
+    )),
+    feature = "wayland"
+))]
+#[doc(hidden)]
+pub mod linux_wayland;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "redox"
+    )),
+    feature = "x11"
+))]
+#[doc(hidden)]
+pub mod linux_x11;
 pub mod live;
+pub mod locale;
 pub mod machine;
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)]
@@ -33,12 +70,19 @@ pub mod selector;
 pub mod shape;
 pub mod sync;
 pub mod task;
+pub mod text;
 pub mod theme;
 pub mod time;
 pub mod tok;
 pub mod tracked;
 pub mod vector;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod win_reg;
+#[doc(hidden)]
+pub mod wipe;
 
+pub use adapter_info::{AdapterInfo, Backend, DeviceType, MAXIMUM_SUBGROUP_MAX_SIZE, MINIMUM_SUBGROUP_MIN_SIZE};
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
 pub use color::Color;
@@ -53,15 +97,29 @@ pub use color_matrix::ColorMatrix;
 #[doc(hidden)]
 pub use vector::lottie::deflate;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
+pub use fx::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 pub use gradient::Gradient;
 pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
 pub use hour_cycle::HourCycle;
+pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
+#[doc(hidden)]
+pub use keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
 pub use latest::Latest;
 pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+pub use locale::DateFieldFormat;
+pub use locale::DateLocaleData;
+pub use locale::DateLocaleSource;
+pub use locale::LocaleDayLabelFn;
+pub use locale::LocaleMonthTitleFn;
+pub use locale::DateOrder;
+pub use locale::DateSep;
+pub use locale::DecimalSymbols;
+pub use locale::NameWidth;
+pub use locale::Weekday;
 pub use network::{NetworkKind, NetworkStatus};
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
@@ -81,6 +139,7 @@ pub use shape::PathCommand;
 pub use shape::PathFallbackReason;
 pub use shape::RadialRadius;
 pub use shape::Shape;
+pub use text::Affinity;
 pub use theme::Theme;
 pub use time::LocalTime;
 pub use tok::Family;
@@ -93,15 +152,17 @@ pub use tracked::tracked_reads;
 pub use tracked::shrink_tracked_slab;
 pub use tracked::tracked_slab_bytes;
 pub use vector::{Affine2, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MorphPath, ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke, is_dotlottie_bytes};
+#[doc(hidden)]
+pub use wipe::{Wiped, wipe};
 
 /// Wakes the shell from another thread (new data arrived); a no-op headless.
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// Fast non-cryptographic hash map (`FxHashMap`) for runtime node ids and paths.
-pub type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
+pub type HashMap<K, V> = fx::FxHashMap<K, V>;
 
 /// Fast non-cryptographic hash set (`FxHashSet`) for runtime node ids and paths.
-pub type HashSet<T> = rustc_hash::FxHashSet<T>;
+pub type HashSet<T> = fx::FxHashSet<T>;
 
 /// How a scope combines its contents. The completed scope still uses source-over on its parent
 /// unless that parent also requests additive composition.

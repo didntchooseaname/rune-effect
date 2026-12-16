@@ -47,7 +47,7 @@ pub enum PanicPhase {
     /// Inside `AppSpec::poll`.
     Poll,
     /// Inside an element or window input/lifecycle handler (`on_press`, `on_key`, `on_drag`,
-    /// `on_mount`, `on_focus`, `on_visibility`, `on_modifiers`, `on_ime`, etc.).
+    /// `on_mount`, `on_unmount`, `on_focus`, `on_visibility`, `on_modifiers`, `on_ime`, etc.).
     Handler,
     /// Inside `Runtime::update` / `AppHandle::update` or a window lifecycle callback
     /// (`on_ready`, `on_close`, `on_rest`, `on_window_geometry`, etc.).
@@ -487,7 +487,7 @@ pub(in crate::runtime) fn default_fallback_view(report: &PanicReport, env: Env) 
                                 .radius(6.0)
                                 .fill(secondary_bg)
                                 .border(1.0, border)
-                                .on_press(TxHandler::any(move |tx| tx.copy(copy_details.clone())))
+                                .on_press(TxHandler::any(move |tx| tx.copy_if_registered(copy_details.clone())))
                                 .child(
                                     text("Copy details")
                                         .font(TextStyle::new(13.0, 500.0))

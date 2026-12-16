@@ -6,8 +6,8 @@ use super::*;
 mod place;
 mod pointer;
 mod spacing;
-
 pub use place::{AlignContent, GridAutoFlow, JustifyItems, JustifySelf};
+pub use spacing::{col_reverse, row_reverse};
 
 macro_rules! el_setter_pairs {
     (@fn [$(#[$meta:meta])*] [] $name:ident / $set_name:ident ($($arg:ident : $ty:ty),*) $e:ident $body:expr) => {
@@ -142,7 +142,7 @@ macro_rules! el_cold_setters {
                 }
                 return self;
             }
-            self.cold_mut().a11y.more().$field = Some(s);
+            self.cold_mut().a11y.more().$field = Some(s.into_boxed_str());
             self
         }
     };
@@ -167,6 +167,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [focus_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            rune_render::layers::register_layer_effects();
             self.cold_mut().focus.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
                 $cb($crate::states::downcast::<$S>(s), a, tx)
             }));
@@ -176,6 +177,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            rune_render::layers::register_layer_effects();
             self.handlers.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
                 $cb($crate::states::downcast::<$S>(s), a, tx)
             }));
@@ -185,6 +187,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [handlers_any1($slot:ident)] $f:ident ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f(mut self, $cb: $CbTy) -> Self {
+            rune_render::layers::register_layer_effects();
             self.handlers.$slot = Some(std::rc::Rc::new(move |_, a, tx| $cb(a, tx)));
             self
         }
@@ -201,6 +204,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb0($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            rune_render::layers::register_layer_effects();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
                 input.$slot = Some(std::rc::Rc::new(move |s, tx| {
                     $cb($crate::states::downcast::<$S>(s), tx)
@@ -212,6 +216,7 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [input_cb1($slot:ident)] $f:ident <$S:ident> ($cb:ident : $CbTy:ty)) => {
         $(#[$m])*
         pub fn $f<$S: 'static>(mut self, $cb: $CbTy) -> Self {
+            rune_render::layers::register_layer_effects();
             if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
                 input.$slot = Some(std::rc::Rc::new(move |s, a, tx| {
                     $cb($crate::states::downcast::<$S>(s), a, tx)
@@ -521,39 +526,27 @@ impl GridTrack {
     pub(crate) fn to_taffy(self) -> TrackSizingFunction {
         let non_neg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
         match self.sizing {
-            GridTrackSizing::MinShare => {
-                let min = non_neg(self.min);
-                if self.share.is_finite() && self.share > 0.0 {
-                    minmax(
-                        MinTrackSizingFunction::length(min),
-                        MaxTrackSizingFunction::fr(self.share),
-                    )
-                } else {
-                    TrackSizingFunction::from_length(min)
-                }
-            }
+            GridTrackSizing::MinShare => TrackSizingFunction::from_min_share(self.min, self.share),
             GridTrackSizing::Auto => TrackSizingFunction::AUTO,
             GridTrackSizing::MinContent => TrackSizingFunction::MIN_CONTENT,
             GridTrackSizing::MaxContent => TrackSizingFunction::MAX_CONTENT,
-            GridTrackSizing::FitContent(max) => {
-                TrackSizingFunction::fit_content(LengthPercentage::length(non_neg(max)))
-            }
-            GridTrackSizing::Fr => TrackSizingFunction::from_fr(non_neg(self.share)),
+            GridTrackSizing::FitContent(max) => TrackSizingFunction::fit_content_px(non_neg(max)),
+            GridTrackSizing::Fr => TrackSizingFunction::fr(non_neg(self.share)),
             GridTrackSizing::MinMax(min_b, max_b) => {
                 let min = match min_b {
-                    MinTrackBound::Length(v) => MinTrackSizingFunction::length(non_neg(v)),
-                    MinTrackBound::Auto => MinTrackSizingFunction::auto(),
-                    MinTrackBound::MinContent => MinTrackSizingFunction::min_content(),
-                    MinTrackBound::MaxContent => MinTrackSizingFunction::max_content(),
+                    MinTrackBound::Length(v) => TrackSizingFunction::fixed(non_neg(v)),
+                    MinTrackBound::Auto => TrackSizingFunction::AUTO,
+                    MinTrackBound::MinContent => TrackSizingFunction::MIN_CONTENT,
+                    MinTrackBound::MaxContent => TrackSizingFunction::MAX_CONTENT,
                 };
                 let max = match max_b {
-                    MaxTrackBound::Length(v) => MaxTrackSizingFunction::length(non_neg(v)),
-                    MaxTrackBound::Auto => MaxTrackSizingFunction::auto(),
-                    MaxTrackBound::MinContent => MaxTrackSizingFunction::min_content(),
-                    MaxTrackBound::MaxContent => MaxTrackSizingFunction::max_content(),
-                    MaxTrackBound::Fr(s) => MaxTrackSizingFunction::fr(non_neg(s)),
+                    MaxTrackBound::Length(v) => TrackSizingFunction::fixed(non_neg(v)),
+                    MaxTrackBound::Auto => TrackSizingFunction::AUTO,
+                    MaxTrackBound::MinContent => TrackSizingFunction::MIN_CONTENT,
+                    MaxTrackBound::MaxContent => TrackSizingFunction::MAX_CONTENT,
+                    MaxTrackBound::Fr(s) => TrackSizingFunction::fr(non_neg(s)),
                 };
-                minmax(min, max)
+                TrackSizingFunction::minmax(min, max)
             }
         }
     }
@@ -654,3 +647,6 @@ impl PathBind {
         self
     }
 }
+
+#[cfg(test)]
+mod reverse_tests;

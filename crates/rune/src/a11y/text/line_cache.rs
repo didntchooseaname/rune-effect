@@ -6,10 +6,12 @@
 //! non-text attribute rebuilds while keeping retained heap strictly bounded (`<= 256` entries
 //! and `<= 256 KiB`).
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rustc_hash::FxHasher;
+use rune_core::fx::FxHasher;
 
 use super::runs::Line;
 use crate::a11y::tree::{Walk, round};
@@ -122,6 +124,7 @@ impl LineCacheKey {
             && spec.cold.pills.is_empty()
             && spec.cold.uncopied.is_empty()
             && spec.cold.a11y_replacements.is_empty()
+            && !super::lang::has_span_lang(&spec.cold.span_styles)
         {
             0
         } else {
@@ -134,6 +137,7 @@ impl LineCacheKey {
             }
             spec.cold.uncopied.hash(&mut h);
             spec.cold.a11y_replacements.hash(&mut h);
+            for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } }
             h.finish()
         };
         Self {
@@ -306,6 +310,48 @@ pub(crate) fn grid_sub_print(
     if out == 0 { 1 } else { out }
 }
 
+pub(crate) fn hash_input_line_cache_impl(
+    view: SemanticView<'_>,
+    i: usize,
+    input: &crate::el::InputSpec,
+    h: &mut FxHasher,
+) {
+    let n = &view.nodes()[i];
+    let e = &input.edit;
+    let read_only = view.is_node_read_only(i);
+    let effective_secure = view.node_is_secure(i);
+    (
+        e.anchor,
+        e.focus,
+        e.preedit().map(|p| (p.0.len(), p.1)),
+        input.single_line,
+        view.input_scroll(&n.path).map(f32::to_bits),
+        input.geometry.as_deref().map(|g| (g.as_ptr().addr(), g.len())),
+        input.spellcheck,
+        read_only,
+        effective_secure,
+    )
+        .hash(h);
+    if e.has_concealed() {
+        e.concealed().hash(h);
+    }
+    if e.has_replacements() {
+        e.replacements().hash(h);
+    }
+    if input.spellcheck && !read_only && !effective_secure {
+        input.spellcheck_skip.hash(h);
+        crate::runtime::hooks::spell_revision().hash(h);
+        if e.focused {
+            view.spell_pause_caret(&n.path, e.range()).hash(h);
+        }
+        if !e.is_plain() {
+            for (r, _) in e.pills() {
+                (r.start, r.end).hash(h);
+            }
+        }
+    }
+}
+
 pub(in crate::a11y) fn text_sub_print(
     view: SemanticView<'_>,
     i: usize,
@@ -382,45 +428,14 @@ pub(in crate::a11y) fn text_sub_print(
     (&t.cold.a11y_replacements, &t.cold.source_a11y_replacements).hash(&mut h);
     t.cold.blocks.hash(&mut h);
     t.cold.soft_breaks.hash(&mut h);
+    if !t.redacted { for s in &t.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } } }
     for p in &t.cold.pills {
         if let Some(b) = p.bare.as_deref() {
             (p.start, p.end, b.replace.is_some(), &b.label, &b.help).hash(&mut h);
         }
     }
     if let Some(input) = n.input.as_deref() {
-        let e = &input.edit;
-        let read_only = view.is_node_read_only(i);
-        let effective_secure = view.node_is_secure(i);
-        (
-            e.anchor,
-            e.focus,
-            e.preedit().map(|p| (p.0.len(), p.1)),
-            input.single_line,
-            view.input_scroll(&n.path).map(f32::to_bits),
-            input.geometry.as_deref().map(|g| (g.as_ptr().addr(), g.len())),
-            input.spellcheck,
-            read_only,
-            effective_secure,
-        )
-            .hash(&mut h);
-        if e.has_concealed() {
-            e.concealed().hash(&mut h);
-        }
-        if e.has_replacements() {
-            e.replacements().hash(&mut h);
-        }
-        if input.spellcheck && !read_only && !effective_secure {
-            input.spellcheck_skip.hash(&mut h);
-            crate::runtime::hooks::spell_revision().hash(&mut h);
-            if e.focused {
-                view.spell_pause_caret(&n.path, e.range()).hash(&mut h);
-            }
-            if !e.is_plain() {
-                for (r, _) in e.pills() {
-                    (r.start, r.end).hash(&mut h);
-                }
-            }
-        }
+        crate::runtime::hooks::a11y_hash_input_line_cache(view, i, input, &mut h);
     }
     if has_links || has_icons {
         let db = view.drawn_box(i);

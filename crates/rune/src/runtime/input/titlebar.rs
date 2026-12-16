@@ -328,6 +328,7 @@ impl RuntimeCore {
     }
 
     /// Number of committed view/layout passes so far.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn commit_generation(&self) -> u64 {
         self.commit.commits
@@ -398,6 +399,9 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+#[path = "titlebar_caption_motion_tests.rs"]
+mod caption_motion_tests;
 #[cfg(test)]
 #[path = "titlebar_press_tests.rs"]
 mod press_tests;

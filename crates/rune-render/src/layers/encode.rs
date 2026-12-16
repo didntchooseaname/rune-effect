@@ -41,7 +41,15 @@ pub fn plan_indices_in_range(plan: &[Layer], range: Range<u32>) -> Vec<usize> {
 impl Layers {
     /// Summarizes how the `Kind::Layer` starting at instance index `begin` writes into its
     /// enclosing pass, for `backdrop_blur` batch dependency planning.
+    #[inline]
     pub fn layer_step_at(&self, begin: u32) -> Option<backdrop_blur::LayerStep> {
+        if self.plan.is_empty() {
+            return None;
+        }
+        super::hooks::get().and_then(|h| (h.layer_step_at)(self, begin))
+    }
+
+    pub(crate) fn layer_step_at_impl(&self, begin: u32) -> Option<backdrop_blur::LayerStep> {
         let index = self.plan.binary_search_by_key(&begin, |l| l.begin).ok()?;
         let l = self.plan[index];
         if l.end < begin { return None; }
@@ -97,7 +105,10 @@ impl Renderer {
     /// Encode isolated scopes before opening a compositor render pass that calls `draw_range`.
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
     /// latched native surfaces stay live; textures, not content, are pooled.
-    pub fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn encode_layers(&self, encoder: &mut rune_gpu::CommandEncoder) {
+        if !self.layers.plan.is_empty() {
+            super::hooks::register_layer_effects();
+        }
         self.encode_layers_timed(encoder, None, &mut |_, _| {});
     }
 
@@ -105,7 +116,7 @@ impl Renderer {
     /// order within that layer's pass. The layer's opacity, blur, dissolve and clip then apply to
     /// whatever the hook drew when the layer composites. Slots outside any layer are reached by
     /// `draw_range_with` or `draw_with`.
-    pub fn encode_layers_with(&self, encoder: &mut wgpu::CommandEncoder, hook: &mut EffectHook<'_>) {
+    pub fn encode_layers_with(&self, encoder: &mut rune_gpu::CommandEncoder, hook: &mut EffectHook<'_>) {
         self.encode_layers_timed(encoder, None, &mut |phase, site| {
             if let EffectPhase::Draw(pass) = phase { hook(pass, site); }
         });
@@ -115,7 +126,7 @@ impl Renderer {
     /// the render pass at each backdrop slot (`El::effect_backdrop(true)`) inside an isolated
     /// layer, right after copying the layer's target up to that slot into `EffectSite::backdrop`
     /// and before re-opening the layer's pass for `EffectPhase::Draw(pass)`.
-    pub fn encode_layers_with_backdrop(&self, encoder: &mut wgpu::CommandEncoder, hook: &mut EffectBackdropHook<'_>) {
+    pub fn encode_layers_with_backdrop(&self, encoder: &mut rune_gpu::CommandEncoder, hook: &mut EffectBackdropHook<'_>) {
         self.encode_layers_timed(encoder, None, hook);
     }
 
@@ -176,15 +187,32 @@ impl Renderer {
         }
     }
 
-    pub fn encode_layers_timed(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
+    pub fn encode_layers_timed(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
         let _ = self.encode_layers_timed_inner(encoder, timestamps, hook);
+        if !self.layers.tiled.active.is_empty() {
+            self.record_tiled_layer_reads(encoder);
+        }
     }
 
-    pub(crate) fn encode_layers_timed_inner(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) -> bool {
+    pub(crate) fn encode_layers_timed_inner(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) -> bool {
         self.encode_layers_timed_for_rects(encoder, timestamps, hook, None)
     }
 
-    pub(crate) fn encode_layers_timed_for_rects(&self, encoder: &mut wgpu::CommandEncoder, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>, damage_rects: Option<&[[u32; 4]]>) -> bool {
+    #[inline]
+    pub(crate) fn encode_layers_timed_for_rects(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>, damage_rects: Option<&[[u32; 4]]>) -> bool {
+        if let Some(h) = super::hooks::get() {
+            (h.encode_layers_timed_for_rects)(self, encoder, timestamps, hook, damage_rects)
+        } else {
+            debug_assert!(
+                self.layers.plan.is_empty(),
+                "non-empty layer plan encoded without LAYER_EFFECTS_HOOK registered"
+            );
+            self.flush_uploads(encoder);
+            false
+        }
+    }
+
+    pub(crate) fn encode_layers_timed_for_rects_impl(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>, damage_rects: Option<&[[u32; 4]]>) -> bool {
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -194,6 +222,7 @@ impl Renderer {
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
+        let mut read_tiled = false;
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.blur_atlas.reset_encode_counters();
 
@@ -269,13 +298,13 @@ impl Renderer {
                     if !tile.needs_render { continue; }
                     self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.frame_draw_counters.add_pass();
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                         label: Some("tiled cache"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                             view: &tile.target.view, depth_slice: None, resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                            ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                         })], depth_stencil_attachment: None,
-                        timestamp_writes: if first { begin_ts.map(|t| wgpu::RenderPassTimestampWrites {
+                        timestamp_writes: if first { begin_ts.map(|t| rune_gpu::RenderPassTimestampWrites {
                             query_set: t.query_set, beginning_of_pass_write_index: t.beginning_of_pass_write_index,
                             end_of_pass_write_index: None,
                         }) } else { None },
@@ -302,13 +331,13 @@ impl Renderer {
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
             self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.frame_draw_counters.add_pass();
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("isolated group"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: draw_view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT), store: rune_gpu::StoreOp::Store },
                 })], depth_stencil_attachment: None,
-                timestamp_writes: if first { begin_ts.map(|t| wgpu::RenderPassTimestampWrites {
+                timestamp_writes: if first { begin_ts.map(|t| rune_gpu::RenderPassTimestampWrites {
                     query_set: t.query_set, beginning_of_pass_write_index: t.beginning_of_pass_write_index,
                     end_of_pass_write_index: None,
                 }) } else { None },
@@ -327,9 +356,17 @@ impl Renderer {
                 && (rect[3] as u32) <= layer_tex.height();
             let mut active = ActivePass::owned(pass, encoder, draw_view).with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
+            read_tiled |= active.read_tiled();
             drop(active);
-            if let Some(shader) = target.shader.as_ref().filter(|s| s.active()) {
-                self.layers.element_shaders.as_ref().unwrap().encode(encoder, shader, &target.view);
+            if let Some(shader) = target.shader.as_ref().filter(|s| s.active())
+                && let Some(sh) = element_shader::hooks::get()
+            {
+                (sh.encode_layer_shader)(
+                    self.layers.element_shaders.as_ref().unwrap(),
+                    encoder,
+                    shader,
+                    &target.view,
+                );
             }
             if let Some(blur) = &target.blur {
                 for _ in 0..blur.passes() {
@@ -350,10 +387,13 @@ impl Renderer {
         if !recorded_targets.is_empty() {
             self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
         }
+        if read_tiled {
+            self.record_tiled_layer_reads(encoder);
+        }
         !first && begin_ts.is_some()
     }
 
-    pub fn layer_composite_pipeline(&self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+    pub fn layer_composite_pipeline(&self, format: rune_gpu::TextureFormat) -> &rune_gpu::RenderPipeline {
         #[cfg(feature = "frame-profile")]
         let allowed = super::super::pinned_forced() != Some(false);
         #[cfg(not(feature = "frame-profile"))]
@@ -366,7 +406,26 @@ impl Renderer {
         &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1
     }
 
-    pub fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
+    #[inline]
+    pub fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
+        if self.layers.plan.is_empty() {
+            let include_end = range.end == self.count;
+            self.draw_plain(pass, format, range, target, include_end, hook);
+            return;
+        }
+        if let Some(h) = super::hooks::get() {
+            (h.draw_layer_range)(self, pass, format, range, target, hook);
+        } else {
+            debug_assert!(
+                false,
+                "non-empty layer plan drawn without LAYER_EFFECTS_HOOK registered"
+            );
+            let include_end = range.end == self.count;
+            self.draw_plain(pass, format, range, target, include_end, hook);
+        }
+    }
+
+    pub(crate) fn draw_layer_range_impl(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
         let plan = &self.layers.plan;
         let mut cursor = range.start;
         let mut index = plan.partition_point(|l| l.begin < cursor);
@@ -490,13 +549,18 @@ impl Renderer {
                     &self.layers.additive.as_ref().expect("prepared dissolve").1
                 } else { self.layer_composite_pipeline(format) };
                 pass.set_pipeline(pipeline);
+                let mut drew_tile = false;
                 for tile in &al.tiles {
                     if let Some(quad) = self.layers.slabs.quad_slice(tile.target.slab_slot.index()) {
                         pass.set_bind_group(0, &tile.target.composite, &[]);
                         pass.set_vertex_buffer(0, quad);
                         self.frame_draw_counters.add_draws(1);
                         pass.draw(0..4, 0..1);
+                        drew_tile = true;
                     }
+                }
+                if drew_tile {
+                    pass.mark_read_tiled();
                 }
             } else if let Disposition::InlineCutout(slot) = disposition {
                 self.draw_inline_cutout(pass, format, slot, target);
@@ -531,7 +595,7 @@ impl Renderer {
 
     /// Ensures lazy fixed-function composite pipelines exist for every non-`Normal` [`BlendMode`]
     /// used by visible standard layers this frame, across all active target formats.
-    pub fn ensure_blend_mode_pipelines(&mut self, device: &wgpu::Device) {
+    pub fn ensure_blend_mode_pipelines(&mut self, device: &rune_gpu::Device) {
         const _: () = assert!(BlendMode::COUNT <= 16);
         let mut mode_bits = 0u16;
         for l in &self.layers.plan {
@@ -546,7 +610,7 @@ impl Renderer {
         if mode_bits == 0 {
             return;
         }
-        let mut formats: Vec<wgpu::TextureFormat> =
+        let mut formats: Vec<rune_gpu::TextureFormat> =
             Vec::with_capacity(2 + self.layers.explicit_formats.len() + self.extra.len());
         for fmt in [self.format, self.layer_format()]
             .into_iter()
@@ -568,7 +632,7 @@ impl Renderer {
     }
 
     /// Ensures any already-compiled [`BlendMode`] composite pipelines also exist for `format`.
-    pub fn ensure_blend_modes_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_blend_modes_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         let mut mode_bits = 0u16;
         for &(_, mode, _) in &self.layers.blend_pipelines {
             mode_bits |= 1u16 << mode.as_u8();
@@ -583,7 +647,7 @@ impl Renderer {
         }
     }
 
-    fn ensure_blend_mode_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, mode: BlendMode) {
+    fn ensure_blend_mode_pipeline(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, mode: BlendMode) {
         if self.layers.blend_pipelines.iter().any(|(f, m, _)| *f == format && *m == mode) {
             return;
         }
@@ -593,7 +657,7 @@ impl Renderer {
         let pipeline = if let Some(s) = self.shader.as_ref() {
             make(s)
         } else {
-            let device_cache = (format != wgpu::TextureFormat::Rgba8Snorm)
+            let device_cache = (format != rune_gpu::TextureFormat::Rgba8Snorm)
                 .then(|| super::super::pipelines::cache::for_device(device))
                 .flatten();
             if let Some(s) = device_cache.as_ref().and_then(|c| c.get_uber(self.uber_key)).and_then(|u| u.shader) {
@@ -619,40 +683,31 @@ impl Renderer {
         }
     }
 
-    fn draw_plain(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, range: Range<u32>, target: Option<usize>, include_end: bool, hook: &mut EffectBackdropHook<'_>) {
-        #[cfg(feature = "media")]
-        {
-            let mut cursor = range.start;
-            if let Some(s) = &self.surfaces {
-                for index in 0..s.len() {
-                    let before = s.before_instance(index);
-                    if before < range.start || before > range.end || (before == range.end && !include_end) { continue; }
-                    self.draw_with_effects(pass, format, cursor..before, target, hook);
-                    // Only the window's own pass can punch a video's place out for its layer.
-                    match target {
-                        None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                        Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
-                    }
-                    cursor = before;
-                }
+    /// Draws ascending culled instance runs for one partial-damage rectangle, restoring enclosing
+    /// `Disposition::Inline` clips around interior runs and skipping runs clipped empty.
+    #[inline]
+    pub(crate) fn draw_culled_layer_runs(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
+        if self.layers.plan.is_empty() {
+            for run in runs {
+                self.draw_plain(pass, format, run.clone(), None, run.end == self.count, hook);
             }
-            self.draw_with_effects(pass, format, cursor..range.end, target, hook);
+            return;
         }
-        #[cfg(not(feature = "media"))]
-        {
-            let _ = include_end;
-            self.draw_with_effects(pass, format, range, target, hook);
+        if let Some(h) = super::hooks::get() {
+            (h.draw_culled_layer_runs)(self, pass, format, runs, hook, open);
+        } else {
+            debug_assert!(
+                false,
+                "non-empty layer plan culled-drawn without LAYER_EFFECTS_HOOK registered"
+            );
+            for run in runs {
+                self.draw_plain(pass, format, run.clone(), None, run.end == self.count, hook);
+            }
         }
     }
 
-    /// Draws ascending culled instance runs for one partial-damage rectangle, restoring enclosing
-    /// `Disposition::Inline` clips around interior runs and skipping runs clipped empty.
-    pub(crate) fn draw_culled_layer_runs(&self, pass: &mut ActivePass<'_, '_>, format: wgpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
+    pub(crate) fn draw_culled_layer_runs_impl(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
         let plan = &self.layers.plan;
-        if plan.is_empty() {
-            for run in runs { self.draw_layer_range(pass, format, run.clone(), None, hook); }
-            return;
-        }
         let ((origin, size), bound) = (self.target_frame(None), pass.bound());
         open.clear();
         let (mut plan_idx, mut skip_until) = (0usize, 0u32);

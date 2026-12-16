@@ -261,20 +261,20 @@ fn headless_gpu_inspect_socket_captures_custom_compositor_output() {
     struct SolidGreenCompositor;
     impl Compositor<()> for SolidGreenCompositor {
         fn render(&mut self, f: &mut Frame<'_, ()>) {
-            let _pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _pass = f.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("solid-green-inspect-test"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: f.target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color {
                             r: 0.0,
                             g: 1.0,
                             b: 0.0,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -311,7 +311,7 @@ fn headless_gpu_inspect_socket_captures_custom_compositor_output() {
     assert_eq!(snap["result"]["width"], 64);
     assert_eq!(snap["result"]["height"], 64);
 
-    let img = ::image::open(&png_path).expect("decode snap png").to_rgba8();
+    let img = crate::tooling::test_png::open(&png_path).expect("decode snap png");
     let px = img.get_pixel(32, 32).0;
     assert!(
         px[0] <= 2 && px[1] >= 250 && px[2] <= 2 && px[3] == 255,

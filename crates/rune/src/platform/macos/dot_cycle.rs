@@ -366,7 +366,7 @@ impl DotCycleLayers {
         scale: f32,
         color: DotCycleColorConfig,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         if self.matches(draws, scale, color) {
             if let Some(on) = self.update_flag(|f| f.dot_cycles(false)) {
@@ -385,7 +385,7 @@ impl DotCycleLayers {
             self.root_layer = Some(root);
         }
         if self.metal.is_none() {
-            self.metal = crate::gpu::with_layer(surface, objc2::Message::retain);
+            self.metal = crate::platform::macos::with_objc_layer(surface, objc2::Message::retain);
         }
         if let Some(on) = self.update_flag(|f| f.dot_cycles(true)) {
             crate::platform::macos::present_with_transaction(surface, on);

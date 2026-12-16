@@ -10,6 +10,7 @@ mod decorations;
 mod flags;
 mod path;
 mod ranges;
+mod rich_copy;
 mod shared_spans;
 mod storage;
 mod style_ref;
@@ -22,6 +23,7 @@ pub(crate) use flags::{TextDir, TextDirEvent, TextFlags, step_text_dir};
 pub(crate) use ranges::{Extract, LinkIds, sort_dedup_a11y_replacements, wipe_links, wipe_string};
 pub use shared_spans::{SealedSpanProof, SharedSpans};
 pub(crate) use shared_spans::spans_already_flat;
+pub(crate) use rich_copy::{RichCopySpec, wipe_rich_copy_spec};
 pub(crate) use storage::{InlineAnchor, TextCold, TextRare, TrailingLastLine};
 pub use style_ref::StyleBox;
 pub(crate) use style_ref::StyleRef;
@@ -168,6 +170,15 @@ impl TextSpec {
         self.shape_key = 0;
     }
 
+    /// Marks shape hashing as deferred for an offscreen row while retaining `scale_bits` so
+    /// subsequent unchanged rebuilds at the same display scale still prove `plain_reuse` parity.
+    #[inline(always)]
+    pub(crate) fn defer_shape_at_scale(&mut self, scale_bits: u32) {
+        self.flags.set(TextFlags::SHAPE_KEYED, false);
+        self.shape_scale = scale_bits;
+        self.shape_key = 0;
+    }
+
     #[inline(always)]
     pub(crate) const fn inked(&self) -> bool { self.flags.has(TextFlags::INKED) }
     #[inline(always)]
@@ -212,8 +223,8 @@ impl TextSpec {
     /// A glyph-less positioned text layer backed by `positioned` (selectable by default,
     /// leaving `content` empty so view builds copy zero bytes).
     pub(crate) fn new_positioned(positioned: crate::text::PositionedText) -> TextSpec {
-        crate::clipboard::register_clipboard();
-        crate::runtime::hooks::register_selection();
+        crate::el::used::mark_clipboard();
+        crate::el::used::mark_selection();
         let mut spec = TextSpec::new(TextStr::EMPTY);
         spec.selectable = true;
         spec.flags.set(TextFlags::SELECTABLE_CURSOR, true);
@@ -253,9 +264,10 @@ impl TextSpec {
     }
 
     /// Syncs a text field's display storage from `edit`: drops `self.content` and borrows
-    /// `edit.text` directly when `edit.is_direct_display()`, else stores owned `edit.display().0`
-    /// (always used for secure/revealed, transformed, and IME-composing fields).
-    pub(crate) fn sync_input_content(&mut self, edit: &crate::edit::TextEdit) {
+    /// `edit.text` directly when `edit.is_direct_display()`, registers a certified preedit hint
+    /// for non-secure untransformed IME composition, and otherwise stores owned `edit.display().0`
+    /// (always used for secure/revealed and display-transformed fields).
+    pub(crate) fn sync_input_content(&mut self, edit: &mut crate::edit::TextEdit) {
         if edit.is_direct_display() {
             if !self.content.is_empty() || self.content.capacity() > 0 {
                 if self.redacted { self.content.wipe(); }
@@ -263,6 +275,34 @@ impl TextSpec {
             }
             self.set_input_plain_content(true);
             self.clear_shape();
+            if !self.redacted && !edit.text.is_empty() {
+                let text_hash = edit.certify_text_hash();
+                let last = edit_last_tuple(edit);
+                crate::text::ParagraphLayout::note_edit_hint(
+                    edit.text.as_ptr().addr(),
+                    edit.text.len(),
+                    edit.model_id(),
+                    edit.content_revision(),
+                    text_hash,
+                    last,
+                );
+            }
+        } else if !self.redacted && let Some(pre) = edit.certified_preedit_display() {
+            let last = edit_last_tuple(edit);
+            let model_id = edit.model_id();
+            let rev = edit.content_revision();
+            self.replace_content(TextStr::from(pre.text));
+            if !self.content.is_empty() {
+                crate::text::ParagraphLayout::note_preedit_hint(
+                    self.content.as_ptr().addr(),
+                    self.content.len(),
+                    model_id,
+                    rev,
+                    pre.base_hash,
+                    (pre.display_hash, pre.at, pre.removed, pre.inserted),
+                    last,
+                );
+            }
         } else {
             self.replace_content(edit.display().0.into());
         }
@@ -346,6 +386,7 @@ impl TextSpec {
             by_line: self.by_line,
             by_paragraph: self.by_paragraph_for(content, input),
             dir: self.dir(),
+            language: self.cold.lang,
         }
     }
 
@@ -367,36 +408,36 @@ impl TextSpec {
             return;
         }
         let content = self.display_str(input);
-        let key = if self.is_input_plain_content()
-            && let Some(inp) = input
+        let certified_hash = if self.is_input_plain_content() {
+            input.and_then(|inp| inp.edit.certified_text_hash())
+        } else if let Some(inp) = input
+            && !inp.edit.is_secure()
+            && !inp.edit.has_display_transforms()
+            && inp.edit.preedit().is_some()
+            && inp.edit.certified_text_hash().is_some()
+        {
+            crate::text::ParagraphLayout::hint_content_hash(content)
+        } else {
+            None
+        };
+        let key = if let Some(inp) = input
             && !inp.single_line
-            && let Some(text_hash) = inp.edit.certified_text_hash()
+            && let Some(content_hash) = certified_hash
             && self.by_paragraph_for(content, true)
             && content.contains('\n')
         {
-            let key = self.para_input_shape_key(content, text_hash, scale);
+            self.para_input_shape_key(content, content_hash, scale)
+        } else {
+            self.fresh_shape_key_for(content, scale)
+        };
+        if let Some(content_hash) = certified_hash {
             crate::text::ParagraphLayout::certify_edit_hint_shape(
-                inp.edit.text.as_ptr().addr(),
-                inp.edit.text.len(),
-                text_hash,
+                content.as_ptr().addr(),
+                content.len(),
+                content_hash,
                 key,
             );
-            key
-        } else {
-            let key = self.fresh_shape_key_for(content, scale);
-            if self.is_input_plain_content()
-                && let Some(inp) = input
-                && let Some(text_hash) = inp.edit.certified_text_hash()
-            {
-                crate::text::ParagraphLayout::certify_edit_hint_shape(
-                    inp.edit.text.as_ptr().addr(),
-                    inp.edit.text.len(),
-                    text_hash,
-                    key,
-                );
-            }
-            key
-        };
+        }
         self.set_shape(Some((scale.to_bits(), key)));
     }
 
@@ -468,20 +509,21 @@ impl TextSpec {
         let key = crate::text::mix_element_features(key, &self.cold.font_features);
         let key = crate::text::mix_mono_tab_columns(key, self.cold.mono_tab_columns);
         let key = crate::text::mix_line_height_mode(key, self.cold.line_height_mode);
+        let key = crate::text::mix_language(key, self.cold.lang);
         let key = if self.total_fit() { key ^ 0x7475_7466_6974_0001 } else { key };
         crate::text::byte_ordered(crate::text::directed(key, self.base_for(content)), self.dir() == TextDir::ByteOrder)
     }
 
     /// The paragraph direction `content` lays out in as one layout.
-    pub(crate) fn base_for(&self, content: &str) -> parley::BaseDirection {
+    pub(crate) fn base_for(&self, content: &str) -> crate::text::BaseDirection {
         match self.dir() {
             TextDir::Fixed(flow) => flow.base(),
-            TextDir::ByteOrder => parley::BaseDirection::Ltr,
-            TextDir::Auto => parley::BaseDirection::Auto,
+            TextDir::ByteOrder => crate::text::BaseDirection::Ltr,
+            TextDir::Auto => crate::text::BaseDirection::Auto,
             // A paragraph with no strong character reads the way the element does.
             TextDir::Plaintext(flow) => match crate::Direction::of(content) {
-                Some(crate::Direction::Rtl) => parley::BaseDirection::Rtl,
-                Some(_) => parley::BaseDirection::Ltr,
+                Some(crate::Direction::Rtl) => crate::text::BaseDirection::Rtl,
+                Some(_) => crate::text::BaseDirection::Ltr,
                 None => flow.unwrap_or_default().base(),
             },
         }
@@ -570,6 +612,12 @@ impl std::fmt::Debug for TextSpec {
             .field("selectable", &self.selectable)
             .finish_non_exhaustive()
     }
+}
+
+#[inline]
+fn edit_last_tuple(edit: &crate::edit::TextEdit) -> Option<(u64, u64, u64, u64, u32, u32, u32)> {
+    edit.last_edit()
+        .map(|le| (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted))
 }
 
 #[cfg(test)]

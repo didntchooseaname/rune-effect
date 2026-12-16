@@ -17,7 +17,7 @@ use crate::frame::stage::{FrameStage, HostObservability, StageGuard};
 use crate::frame::surface_stats::{Pacing, SurfaceMeter};
 use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
-#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 use crate::tooling::Trace;
 use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
@@ -40,21 +40,22 @@ pub(super) struct DragFrameConsumers<'a> {
     pub frame_reports: &'a mut FrameReports,
     pub observability: Option<&'a HostObservability>,
     pub rest: &'a mut Rest,
+    pub rest_after: std::time::Duration,
     pub damage: &'a mut Damage,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace: &'a mut Option<Trace>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_start: Option<Instant>,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_frames: &'a mut usize,
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_limit: Option<usize>,
     pub frame_moving: bool,
     pub idle: &'a mut bool,
     pub refresh_hz: Option<f64>,
     pub paced_for_stats: bool,
     pub next_tick: Option<Instant>,
-    pub base_format: wgpu::TextureFormat,
+    pub base_format: rune_gpu::TextureFormat,
     pub damage_snapshot: Option<&'a mut crate::DamageFastPathSnapshot>,
 }
 
@@ -213,7 +214,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     }
     let mut encoder = gpu
         .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        .create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("rune drag resize frame"),
         });
     // Disarm any stray pending partial-damage rects before encoding so drag frames always render
@@ -273,7 +274,7 @@ fn run_drag_frame_inner<S: DragSeam>(
     };
     // Reclaim finished wgpu command allocators and staging buffers continuously during drags
     // without blocking the UI thread; any device loss surfaces via `gpu.is_lost()`.
-    rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
 
     let submitted = crate::time::now();
     crate::window::frame_presented();
@@ -349,7 +350,7 @@ fn run_drag_frame_inner<S: DragSeam>(
         .record_presented_damage_whole("drag resize sync");
     consumers.app.inspect_frame();
 
-    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     let trace_finished = if let Some(trace) = consumers.trace.as_mut() {
         let start = consumers.trace_start.unwrap_or(now);
         let continuous = !*consumers.idle || consumers.trace_limit.is_some();
@@ -378,16 +379,17 @@ fn run_drag_frame_inner<S: DragSeam>(
     } else {
         false
     };
-    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     let trace_finished = false;
 
     consumers.damage.reset();
-    let _ = rest::step(
+    let _ = rest::step_with_delay(
         consumers.rest,
         RestEvent::Drew {
             now,
             low: rest::low_memory(),
         },
+        consumers.rest_after,
     );
     *consumers.idle = !animating && !consumers.frame_moving;
     consumers.meter.set_pacing(if *consumers.idle {
@@ -432,9 +434,9 @@ impl Host {
         let next_tick = l.next_tick(now);
         let base_format = l.config.format;
         let frame_moving = FrameMove::moving(&self.frame_move);
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let trace_limit = self.args.frames;
-        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let trace_start = self.trace_start;
 
         l.timer_frame.drawn();
@@ -460,14 +462,15 @@ impl Host {
                 frame_reports: &mut self.frame_reports,
                 observability: Some(&self.observability),
                 rest: &mut self.rest,
+                rest_after: self.rest_after,
                 damage: &mut damage,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace: &mut self.trace,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_start,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_frames: &mut self.trace_frames,
-                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+                #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace_limit,
                 frame_moving,
                 idle: &mut self.idle,
@@ -512,7 +515,7 @@ impl Host {
 
         let outcome = result?;
         if outcome.trace_finished {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.finish_host();
             return Ok(outcome);
         }

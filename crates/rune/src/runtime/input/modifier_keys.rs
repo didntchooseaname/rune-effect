@@ -459,6 +459,7 @@ impl RuntimeCore {
         };
         self.with_focused(
             app,
+            crate::InputCause::Other,
             |e| {
                 e.force_dir(flow);
                 crate::edit::EditOutcome::default()
@@ -499,6 +500,7 @@ impl RuntimeCore {
             let took = self.route_modifier(app, &ev, &mut one);
             fold_live(live, took, &one);
             fold_local(local, took, &one);
+            if took && one.live_only { one.strip_live_only_motion(); }
             ran |= took;
             merge(tx, one);
         }

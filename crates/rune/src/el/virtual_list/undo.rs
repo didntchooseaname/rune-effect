@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, RowKey, RowKeySet, VirtualFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use crate::runtime::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -116,25 +116,28 @@ pub(crate) struct VirtualListDelta {
     row_labels: Option<RowLabels>,
     eager_set_items: Option<EagerSetItems>,
     shown: HashSet<RowKey>,
-    focused_row: Option<String>,
+    focused_row: Option<RowKey>,
     selection: PinnedSelection,
-    selected_row: Option<String>,
-    reveal_selected: Option<String>,
+    selected_row: Option<RowKey>,
+    reveal_selected: Option<RowKey>,
     scroll_path: String,
     viewport: f32,
-    top: f32,
+    viewport_end_inset: f32,
+    top: f64,
     nested: bool,
-    tail: f32,
+    tail: f64,
     passed: bool,
     pad_top: f32,
     pad_bottom: f32,
     pad_left: f32,
     pad_right: f32,
-    sticky_headers: Option<Rc<[usize]>>,
-    pinned_header: Option<usize>,
+    sticky_headers: Option<Rc<[(usize, u8)]>>,
+    sticky_index: Option<Rc<StickyIndex>>,
+    pinned_headers: PinnedHeaders,
     gap: f32,
     no_anchor: bool,
-    anchor: Option<(String, f64)>,
+    anchor_off_top: bool,
+    anchor: Option<(RowKey, f64)>,
     anchor_offset: Option<f64>,
     keys_version: Option<u64>,
     keys_prefix_version: Option<u64>,
@@ -146,7 +149,7 @@ pub(crate) struct VirtualListDelta {
     overscan_fill: OverscanFill,
     keys_gen: u64,
     layout_gen: u64,
-    last_committed_geom: Option<(u32, u32, u32, u32)>,
+    last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
     row_reads: crate::memo::Reads,
     #[cfg(debug_assertions)]
     append_only_fast: bool,
@@ -198,6 +201,7 @@ impl VirtualListDelta {
             reveal_selected: v.reveal_selected.clone(),
             scroll_path: v.scroll_path.clone(),
             viewport: v.viewport,
+            viewport_end_inset: v.viewport_end_inset,
             top: v.top,
             nested: v.nested,
             tail: v.tail,
@@ -207,9 +211,11 @@ impl VirtualListDelta {
             pad_left: v.pad_left,
             pad_right: v.pad_right,
             sticky_headers: v.sticky_headers.clone(),
-            pinned_header: v.pinned_header,
+            sticky_index: v.sticky_index.clone(),
+            pinned_headers: v.pinned_headers.clone(),
             gap: v.gap,
             no_anchor: v.no_anchor,
+            anchor_off_top: v.anchor_off_top,
             anchor: v.anchor.clone(),
             anchor_offset: v.anchor_offset,
             keys_version: v.keys_version,
@@ -342,6 +348,7 @@ impl VirtualListDelta {
         v.reveal_selected = self.reveal_selected;
         v.scroll_path = self.scroll_path;
         v.viewport = self.viewport;
+        v.viewport_end_inset = self.viewport_end_inset;
         v.top = self.top;
         v.nested = self.nested;
         v.tail = self.tail;
@@ -351,9 +358,11 @@ impl VirtualListDelta {
         v.pad_left = self.pad_left;
         v.pad_right = self.pad_right;
         v.sticky_headers = self.sticky_headers;
-        v.pinned_header = self.pinned_header;
+        v.sticky_index = self.sticky_index;
+        v.pinned_headers = self.pinned_headers;
         v.gap = self.gap;
         v.no_anchor = self.no_anchor;
+        v.anchor_off_top = self.anchor_off_top;
         v.anchor = self.anchor;
         v.anchor_offset = self.anchor_offset;
         v.keys_version = self.keys_version;

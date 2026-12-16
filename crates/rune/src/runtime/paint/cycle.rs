@@ -48,20 +48,20 @@ pub(in crate::runtime) struct CyclePaint {
     pub(in crate::runtime::paint) caret_pulse: Option<CaretPulseSlot>,
     /// Precomputed at slot record time: true if any recorded `El::cycle` slot (or its descendants)
     /// carries a `key` or `trace_name`, so `loop_step` avoids per-step tree scans with `Rewind`.
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) has_keyed_cycle: bool,
     /// True if any keyed `El::cycle` slot (or keyed descendant) has a non-unit opacity factor
     /// (`opacity_scale != 1.0`), so active `Rewind` falls back to avoid 1-ULP quantization drift.
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     pub(super) has_inexact_rewind_cycle: bool,
     /// True if a step spliced a passive `El::shape_with_rev` revision in place: the instances keep
     /// the last paint's indices, but a retained texture still holds the old revision's pixels.
     pub(super) shape_spliced: bool,
     pub(super) quiet_patched: Vec<u32>,
     pub(in crate::runtime) ambient_period: Option<f64>,
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) rewind_changed: Vec<usize>,
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     pub(super) rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
     pub(super) retained_conflict: bool,
@@ -143,7 +143,7 @@ pub(super) struct OpenCycle {
     icon_start: usize,
     surface_start: usize,
     material_start: usize,
-    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize,
+    shader_start: usize, mask_start: usize, motion_blur_start: usize, scroll_fade_blur_start: usize, drop_shadow_start: usize, backdrop_filter_start: usize, effect_backdrop_start: usize,
     rect: [f32; 4],
     disqualified: Option<&'static str>,
 }
@@ -240,7 +240,7 @@ fn node_takes_input(m: &Node) -> bool {
     m.handlers.get().is_some() || m.focus.get().is_some() || m.vis_flags.hit()
         || m.input.is_some() || m.help.is_some() || m.sticky.is_some() || m.scroll.is_some()
         || m.vis.tracks_hover_paint() || m.vis.tracks_hover_scale() || m.vis.tracks_press()
-        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty())
+        || m.text_spec().is_some_and(|t| t.selectable || !t.cold.links.is_empty() || !t.cold.helps.is_empty() || t.cold.on_hover_offset.is_some())
 }
 
 #[inline]
@@ -345,7 +345,7 @@ impl Slot {
         }
     }
 
-    #[cfg_attr(not(any(feature = "devtools", debug_assertions, test)), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
@@ -458,7 +458,7 @@ impl CyclePaint {
         shrink_vec(&mut self.scrolls, 8);
         if let Some(cp) = self.caret_pulse.as_mut() { shrink_vec(&mut cp.rects, 2); }
         shrink_vec(&mut self.quiet_patched, 16);
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         { shrink_vec(&mut self.rewind_changed, 16); shrink_vec(&mut self.rewind_deltas, 16); }
         shrink_vec(&mut self.anchors, 16);
         shrink_vec(&mut self.next_anchors, 16);
@@ -502,7 +502,7 @@ impl CyclePaint {
         self.has_inexact_rewind_cycle = false;
         self.shape_spliced = false;
         self.quiet_patched.clear();
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         { self.rewind_changed.clear(); self.rewind_deltas.clear(); }
         self.mixed = false;
         self.retained_conflict = false;

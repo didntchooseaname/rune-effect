@@ -49,6 +49,8 @@ pub(in crate::window) struct Native {
     /// immediate uncover redraw if a pre-order-in drawable was skipped or has not displayed yet.
     pub(in crate::window) launch_display: super::LaunchDisplay,
     pub(in crate::window) launch_drawables: super::LaunchDrawables,
+    /// Time-bounded 1-shot window suppressing CoreAnimation's self-triggered post-demote expose.
+    pub(in crate::window) demote_expose: super::launch_drawables::DemoteExpose,
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Lazy `COPY_SRC` upgrade state preserving `CAMetalLayer.framebufferOnly` (AFBC) at rest.
@@ -162,7 +164,7 @@ pub(in crate::window) struct Native {
     /// X11: latest validated resize extent waiting to configure the swap chain inside
     /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
     #[cfg(x11)]
-    pub(in crate::window) x11_pending_resize: crate::platform::x11::resize_sync::PendingSurfaceResize,
+    pub(in crate::window) x11_pending_resize: super::configure::PendingSurfaceResize,
 }
 
 /// Deferred X11 map state applied once a recreated window's first frame presents.
@@ -170,6 +172,7 @@ pub(in crate::window) struct Native {
 #[derive(Clone, Copy)]
 pub(in crate::window) struct X11PendingShow {
     pub(in crate::window) open_as: crate::windows::OpenAs,
+    pub(in crate::window) window_level: winit::window::WindowLevel,
     pub(in crate::window) focus: bool,
     pub(in crate::window) deadline: crate::time::Instant,
 }
@@ -209,6 +212,9 @@ pub(in crate::window) struct Native {
     /// Hosted `El::native_view` child `HWND` containers and DirectComposition under-visuals.
     /// Declared before `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
+    /// `Handover::generation()` that still owes a deferred DirectComposition `native_view_under`
+    /// commit when an earlier GPU submission wait suppressed `handover.commit()`.
+    pub(in crate::window) under_dcomp_pending_commit: Option<u64>,
     /// Dynamic `CompositeAlphaMode::PreMultiplied` state for `El::native_view_under` on opaque
     /// DirectComposition windows.
     pub(in crate::window) under_alpha: crate::window::win32::alpha::WinUnderAlpha,
@@ -236,6 +242,9 @@ pub(in crate::window) struct Native {
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM
     /// backdrop without touching plain drag-resizes.
     pub(in crate::window) last_maximized: bool,
+    /// Windows: latest validated resize extent waiting to configure the swap chain inside
+    /// `WindowFrame::acquire` instead of synchronously inside every `WindowEvent::Resized`.
+    pub(in crate::window) win32_pending_resize: super::configure::PendingSurfaceResize,
 }
 
 /// When a window's accessibility adapter is made: with the window (Windows / macOS when an

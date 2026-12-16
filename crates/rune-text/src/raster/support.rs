@@ -5,6 +5,10 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use rune_paint::atlas::dual_source_state;
+#[doc(hidden)]
+pub use rune_paint::atlas::{note_dual_source, with_dual_source_for_test};
+
 use super::coretext_match::FontSmoothing;
 use crate::outline::Support as Outlines;
 
@@ -22,20 +26,11 @@ pub enum SmoothingSupport {
 /// What the last renderer said about outline glyphs: 0 nothing yet, 1 drawn, 2 unavailable.
 static OUTLINES: AtomicU8 = AtomicU8::new(0);
 
-/// Whether the GPU blends by a second fragment output: 0 nothing yet, 1 yes, 2 no.
-static DUAL: AtomicU8 = AtomicU8::new(0);
-
-/// Records whether a renderer's device can blend subpixel text (`DUAL_SOURCE_BLENDING`, and its
-/// pipeline built).
-#[doc(hidden)]
-pub fn note_dual_source(yes: bool) {
-    DUAL.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
-}
-
 /// Whether subpixel text can draw: outline mask fills are backed (`Drawn` or CPU `MasksOnly`)
 /// and dual-source blending is supported.
 pub(crate) fn lcd_ok(outlines: Outlines) -> bool {
-    outlines.queues_fills() && DUAL.load(Ordering::Relaxed) == 1
+    let dual = dual_source_state() == Some(true);
+    outlines.queues_fills() && dual
 }
 
 /// Records what a GPU renderer can do with outlines, for [`FontSmoothing::support`].
@@ -68,7 +63,7 @@ impl FontSmoothing {
     /// Whether this machine draws `self` as named, and if not, why in a line.
     pub fn support(self) -> SmoothingSupport {
         let outlines_out = OUTLINES.load(Ordering::Relaxed) == 2;
-        let no_dual = DUAL.load(Ordering::Relaxed) == 2;
+        let no_dual = dual_source_state() == Some(false);
         match self {
             FontSmoothing::DirectWrite if !cfg!(target_os = "windows") => SmoothingSupport::No("DirectWrite is Windows only"),
             FontSmoothing::ClearType if !cfg!(target_os = "windows") => SmoothingSupport::No("ClearType is Windows only"),

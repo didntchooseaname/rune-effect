@@ -8,10 +8,17 @@
 //! slot's empty container obtained through [`winit::raw_window_handle::HasWindowHandle`].
 //!
 //! - **Ownership:** Rune owns only the empty host container. Every direct subview added to it is
-//!   automatically sized to the container's bounds. Unmounting the [`El`](crate::El) only hides
-//!   the container (preserving web view / GPU state and [`NativeView::in_window`]); dropping the
-//!   last clone detaches the container from its window and releases it. Closing a window detaches
-//!   containers from that window without destroying live [`NativeView`] slots.
+//!   automatically sized to the container's bounds. On Windows, same-process child `HWND`s resize
+//!   synchronously while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so resizes
+//!   post asynchronously when the foreign thread runs on a separate unattached input queue
+//!   (preventing synchronous cross-process `SendMessage` stalls during `WM_SIZE` /
+//!   `WM_PARENTNOTIFY`, though Win32 input-queue attachment—explicit `AttachThreadInput` or
+//!   implicit cross-process parent/child input attachment—can still synchronize the two threads;
+//!   reparent or close cross-process children before dropping the host slot). Unmounting the
+//!   [`El`](crate::El) only hides the container (preserving web view / GPU state and
+//!   [`NativeView::in_window`]); dropping the last clone detaches the container from its window
+//!   and releases it. Closing a window detaches containers from that window without destroying
+//!   live [`NativeView`] slots.
 //! - **Synchronization:** On macOS, frame, rectangular scroll/ancestor clip, corner radius,
 //!   opacity, hit-test gating, paint order, and hide transitions commit inside the same
 //!   `CATransaction` as the Metal drawable (sharing `presentsWithTransaction` with
@@ -44,28 +51,44 @@
 //!   while layout, clipping, and [`Runtime::native_views`] remain identical so apps compile
 //!   without `#[cfg]` clutter.
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(feature = "desktop-shell", any(target_os = "macos", target_os = "ios")))]
 pub(crate) mod apple_mask;
 pub(crate) mod cutout;
 mod draw;
 pub(crate) mod focus;
-#[cfg(target_os = "ios")]
+#[cfg(all(feature = "desktop-shell", target_os = "ios"))]
 pub(crate) mod ios;
-#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))] pub(crate) mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+pub(crate) mod linux;
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+#[cfg(any(not(feature = "desktop-shell"), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))))]
 mod stub;
-#[cfg(any(test, target_arch = "wasm32"))] pub(crate) mod web;
-#[cfg(any(test, target_os = "windows"))] pub(crate) mod windows;
+#[cfg(not(feature = "desktop-shell"))]
+#[path = "../desktop_shell_stubs/native_view.rs"]
+mod stubs;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "ios"))]
+pub(crate) use stubs::ios;
+#[cfg(all(not(feature = "desktop-shell"), unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use stubs::linux;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+pub(crate) use stubs::macos;
+#[cfg(all(not(feature = "desktop-shell"), target_arch = "wasm32"))]
+pub(crate) use stubs::web;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
+pub(crate) use stubs::windows;
+#[cfg(all(feature = "desktop-shell", any(test, target_arch = "wasm32")))]
+pub(crate) mod web;
+#[cfg(all(feature = "desktop-shell", any(test, target_os = "windows")))]
+pub(crate) mod windows;
 
 #[cfg(test)]
 mod focus_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 mod macos_occlusion_tests;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 mod macos_tests;
-#[cfg(test)]
+#[cfg(all(feature = "desktop-shell", test))]
 mod occlusion_tests;
 #[cfg(test)]
 mod tests;
@@ -84,19 +107,19 @@ pub(crate) use self::draw::{
 };
 use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 
-use winit::raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
 
-#[cfg(target_os = "ios")]
+#[cfg(all(feature = "desktop-shell", target_os = "ios"))]
 use self::ios::Backend;
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(feature = "desktop-shell", unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 use self::linux::Backend;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use self::macos::Backend;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "desktop-shell", target_arch = "wasm32"))]
 use self::web::Backend;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 use self::windows::Backend;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
+#[cfg(any(not(feature = "desktop-shell"), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))))]
 use self::stub::Backend;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -231,12 +254,15 @@ impl NativeView {
     /// backing is always available.
     #[inline]
     pub const fn is_supported() -> bool {
-        cfg!(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows",
-            target_arch = "wasm32",
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+        cfg!(all(
+            feature = "desktop-shell",
+            any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "windows",
+                target_arch = "wasm32",
+                all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
+            )
         ))
     }
 
@@ -244,7 +270,7 @@ impl NativeView {
     /// [`El::native_view_under`](crate::El::native_view_under) (`true` on macOS and Windows).
     #[inline]
     pub const fn under_supported() -> bool {
-        cfg!(any(target_os = "macos", target_os = "windows"))
+        cfg!(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))
     }
 
     #[inline]
@@ -493,13 +519,20 @@ impl HasDisplayHandle for NativeView {
 }
 
 impl crate::El {
-    /// Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS) at this element's
-    /// laid-out box using a cloneable [`NativeView`] slot.
+    /// Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS, `HWND` on Windows,
+    /// X11/Wayland child on Linux, DOM `<div>` on web) at this element's laid-out box using a
+    /// cloneable [`NativeView`] slot.
     ///
     /// The slot's container is positioned, clipped to enclosing rectangular clips and the window,
     /// rounded to this element's corner radius, faded to its effective opacity, stacked above
     /// Rune's GPU content in paint order, hidden while unmounted or behind an active
     /// [`El::modal`](Self::modal), and made non-hit-testable inside [`El::inert`](Self::inert).
+    ///
+    /// On Windows, direct child `HWND`s auto-resize to fill the container: same-process children
+    /// resize synchronously, while cross-process `SetParent` children pass `SWP_ASYNCWINDOWPOS` so
+    /// resizes post asynchronously when the foreign thread runs on an unattached input queue
+    /// (Win32 input-queue attachment—explicit `AttachThreadInput` or implicit cross-process
+    /// parent/child input attachment—can still synchronize the two threads).
     ///
     /// Occupied hosts participate in Rune's Tab order: entering via `Tab`, `Shift+Tab`, or
     /// programmatic focus hands platform first responder to the hosted subview tree after the
@@ -507,9 +540,9 @@ impl crate::El {
     /// on iOS), leaving restores first responder to Rune's view, and tabbing past the hosted
     /// view's first/last key view advances back into Rune's Tab order.
     ///
-    /// On targets without native view hosting yet (Linux, Android, web) and in headless
-    /// runs, the element lays out normally, draws its own fill and border, and reports its
-    /// placement through [`Runtime::native_views`](crate::Runtime::native_views).
+    /// On unsupported targets (such as Android) and in headless runs, the element lays out
+    /// normally, draws its own fill and border, and reports its placement through
+    /// [`Runtime::native_views`](crate::Runtime::native_views).
     ///
     /// ```
     /// use rune::{NativeView, el};
@@ -519,6 +552,7 @@ impl crate::El {
     /// ```
     pub fn native_view(mut self, view: &NativeView) -> Self {
         register_native_view();
+        rune_render::layers::register_layer_effects();
         self.cold_mut().native_view = Some(view.with_placement(NativeViewPlacement::Above));
         self
     }
@@ -544,6 +578,7 @@ impl crate::El {
     /// [`NativeViewPlacement::Above`] gracefully.
     pub fn native_view_under(mut self, view: &NativeView) -> Self {
         register_native_view();
+        rune_render::layers::register_layer_effects();
         let placement = if NativeView::under_supported() {
             NativeViewPlacement::Under
         } else {

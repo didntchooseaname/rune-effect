@@ -44,6 +44,11 @@ impl<S: 'static> Runtime<S> {
         /// and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url`.
         /// Returns `None` on native unless set via [`Self::set_current_url`].
         pub fn current_url() -> Option<&str>;
+        /// The opt-in leftmost app-menu title reported by [`Cx::app_menu_title`], or `None` by
+        /// default unless set via [`App::app_menu_title`](crate::App::app_menu_title),
+        /// [`AppHandle::set_app_menu_title`](crate::AppHandle::set_app_menu_title), or
+        /// [`Self::set_app_menu_title`].
+        pub fn app_menu_title() -> Option<&str>;
         pub(crate) fn system_accent() -> crate::SystemAccent;
         /// Whether menu access-key underline cues are currently visible on this window.
         pub fn keyboard_cues() -> bool;
@@ -181,6 +186,10 @@ impl<S: 'static> Runtime<S> {
         /// Active per-screen mobile system chrome preferences, matching
         /// [`Cx::system_chrome`](crate::Cx::system_chrome).
         pub fn system_chrome() -> crate::SystemChrome;
+        /// Whether this window currently requests system shortcut inhibition (default `false`).
+        pub fn inhibits_shortcuts() -> bool;
+        /// Live platform status of system shortcut inhibition, matching [`Cx::shortcuts_inhibit_status`](crate::Cx::shortcuts_inhibit_status).
+        pub fn shortcuts_inhibit_status() -> crate::ShortcutsInhibitStatus;
     }
 
     /// Sets what [`Cx::system_chrome`](crate::Cx::system_chrome) reports and queues the update
@@ -189,6 +198,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_system_chrome(&mut self, chrome: crate::SystemChrome) -> bool {
         self.core_mut().set_system_chrome(chrome)
+    }
+    /// Sets [`Cx::shortcuts_inhibit_status`](crate::Cx::shortcuts_inhibit_status) in headless tests, dirtying views only when read.
+    #[inline(always)]
+    pub fn set_shortcuts_inhibit_status(&mut self, status: crate::ShortcutsInhibitStatus) -> bool {
+        self.core_mut().sync_shortcuts_inhibit_status(status)
     }
 
     runtime_core_forwarders! { @host
@@ -287,6 +301,9 @@ impl<S: 'static> Runtime<S> {
         /// assert!(rt.find("native").is_some());
         /// ```
         pub fn set_has_native_menubar(has_native_menubar: bool);
+        /// Sets what [`Cx::app_menu_title`] reports for headless tests, marking the view and its
+        /// memos dirty when it changes. Empty or whitespace-only strings normalize to `None`.
+        pub fn set_app_menu_title(title: Option<&str>);
         /// Sets what [`Cx::window_backdrop`] reports for headless tests, marking the view and its
         /// memos dirty when it changes.
         ///
@@ -642,9 +659,7 @@ impl<S: 'static> Runtime<S> {
     /// transitions. Returns whether the stored status changed.
     #[inline(always)]
     pub fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
-        let changed = self.with_scoped_driver(|core, app| core.set_network_status(app, status));
-        self.drain_headless_shared_windows();
-        changed
+        self.set_network_status_all(status)
     }
 
     /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build
@@ -681,8 +696,7 @@ impl<S: 'static> Runtime<S> {
     /// memos, invokes `on_clock_change` if registered, and immediately re-evaluates all armed
     /// wall-clock deadlines.
     pub fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
-        let (core, mut app) = self.split_mut();
-        core.notify_clock_change_with_driver(&mut app, kind);
+        self.notify_clock_change_all(kind);
     }
 
     /// Pins this runtime's virtual wall clock to `at` at its current logical clock, advancing
@@ -690,14 +704,14 @@ impl<S: 'static> Runtime<S> {
     /// wall-clock deadlines and clock jumps.
     #[inline(always)]
     pub fn set_wall_time(&mut self, at: crate::time::SystemTime) {
-        self.core_mut().set_wall_time_core(at);
+        self.set_wall_time_all(at);
     }
 
     /// Advances this runtime's virtual wall clock by `by` without advancing the logical clock
     /// (simulating sleep/wake or a forward NTP step).
     #[inline(always)]
     pub fn advance_wall_time(&mut self, by: std::time::Duration) {
-        self.core_mut().advance_wall_time_core(by);
+        self.advance_wall_time_all(by);
     }
 
     /// Returns the runtime's current wall-clock time (virtual when set via

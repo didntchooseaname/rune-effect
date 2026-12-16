@@ -1,8 +1,10 @@
 use super::*;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod notch;
 #[cfg(test)]
 use notch::BROWSER_ZOOMS;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
 pub(crate) use notch::{WebNotch, WebWheelMeta, decode_web_wheel_meta, web_pixel_delta_notch};
 
@@ -18,7 +20,7 @@ fn is_pinch_wheel_mods(mods: crate::Mods) -> bool {
 /// magnification before scrolling. On macOS, trackpad pinches arrive as native `PinchGesture`
 /// events, while `Control+scroll` / `Control+Option+scroll` belong to Accessibility Zoom,
 /// global hotkeys, or ordinary scrolling.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 #[inline]
 pub(crate) const fn delta_pinch_enabled(is_macos: bool) -> bool {
     !is_macos
@@ -30,7 +32,7 @@ pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcom
     match rt.pointer() {
         // Off macOS a trackpad pinch is a Ctrl + wheel; exclude Alt/Option so Ctrl+Option+wheel
         // stays an ordinary scroll/pan.
-        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks) => WheelOutcome::Pinched,
+        Some((x, y)) if input.pinch && is_pinch_wheel_mods(input.mods) && rt.pinch_wheel(x, y, input.dy, input.ticks.get()) => WheelOutcome::Pinched,
         Some((x, y)) => {
             let zoom = rt.zoom();
             rt.wheel_event(
@@ -41,7 +43,8 @@ pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcom
                     .cancelled(input.cancelled)
                     .precise(input.precise)
                     .notch(input.notch)
-                    .ticks(input.ticks)
+                    .ticks(input.ticks.get())
+                    .ticks_x(input.ticks_x.get())
                     .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
                     .page(input.page),
             );
@@ -59,9 +62,11 @@ pub(crate) fn wheel_core(rt: &mut RuntimeCore, input: WheelInput) -> WheelOutcom
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[inline]
 fn clean_zero(v: f32) -> f32 { if v == 0.0 { 0.0 } else { v } }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Clone, Copy)]
 struct DeltaConfig {
     scale: f32,
@@ -75,6 +80,7 @@ struct DeltaConfig {
     pinch: bool,
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, cancelled: bool, cfg: DeltaConfig) -> WheelInput {
     let precise = matches!(delta, MouseScrollDelta::PixelDelta(_));
     let (dx, dy, shifted_dy) = crate::runtime::wheel_delta_routed(delta, cfg.scale, cfg.shift, cfg.points);
@@ -85,15 +91,16 @@ fn wheel_input_from_delta(delta: MouseScrollDelta, phase: crate::GesturePhase, c
         };
         (v != 0.0).then_some(v)
     });
-    let ticks = match delta {
-        MouseScrollDelta::LineDelta(_, y) => Some(clean_zero(y)),
-        MouseScrollDelta::PixelDelta(_) => None,
+    let (ticks_x, ticks) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (CompactOptF32::some(clean_zero(x)), CompactOptF32::some(clean_zero(y))),
+        MouseScrollDelta::PixelDelta(_) => (CompactOptF32::NONE, CompactOptF32::NONE),
     };
     let notch = line_delta_is_notch(delta, cfg.is_macos, cfg.is_win_or_linux);
     WheelInput {
         dx: clean_zero(dx),
         dy: clean_zero(dy),
         ticks,
+        ticks_x,
         unrouted_dy,
         page: cfg.page,
         mods: cfg.mods,
@@ -119,9 +126,10 @@ pub(crate) fn wheel_page_delta(rt: &RuntimeCore, dx_pages: f32, dy_pages: f32, s
 }
 
 /// Builds a page-granularity [`WheelInput`] from browser `WheelEvent.DOM_DELTA_PAGE` counts,
-/// keeping raw vertical page counts in `ticks`, marking `page = true`, and recording the
+/// keeping raw vertical/horizontal page counts in `ticks`/`ticks_x`, marking `page = true`, and recording the
 /// pre-shift vertical page delta (computed from viewport height) in `unrouted_dy` when Shift
 /// turns the scroll horizontal.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn wheel_page_input(
     rt: &RuntimeCore,
@@ -141,7 +149,8 @@ pub(crate) fn wheel_page_input(
     WheelInput {
         dx: clean_zero(dx),
         dy: clean_zero(dy),
-        ticks: Some(clean_zero(dy_pages)),
+        ticks: CompactOptF32::some(clean_zero(dy_pages)),
+        ticks_x: CompactOptF32::some(clean_zero(dx_pages)),
         unrouted_dy,
         page: true,
         mods,
@@ -157,6 +166,7 @@ pub(crate) fn wheel_page_input(
 /// `DOM_DELTA_PIXEL`). On macOS AppKit swaps Shift+mouse-wheel before the browser sees it while
 /// leaving Shift+trackpad vertical; elsewhere browsers that keep `deltaX == 0` rely on
 /// `wheel_delta_routed` to swap vertical into horizontal without double-swapping when `dx != 0`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn web_mouse_wheel_input(
     delta: MouseScrollDelta,
@@ -169,6 +179,7 @@ pub(crate) fn web_mouse_wheel_input(
     web_mouse_wheel_input_with_cancel(delta, phase, false, scale, mods, is_mac, points)
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn web_mouse_wheel_input_with_cancel(
     delta: MouseScrollDelta,
@@ -182,6 +193,7 @@ pub(crate) fn web_mouse_wheel_input_with_cancel(
     web_mouse_wheel_input_with_meta(delta, phase, cancelled, scale, mods, is_mac, points, None)
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn web_mouse_wheel_input_with_meta(
@@ -214,7 +226,8 @@ pub(crate) fn web_mouse_wheel_input_with_meta(
     if let Some(notch) = web_pixel_delta_notch(delta, scale, is_mac, mods, meta) {
         input.precise = false;
         input.notch = true;
-        input.ticks = notch.ticks;
+        input.ticks = CompactOptF32::from_option(notch.ticks);
+        input.ticks_x = CompactOptF32::from_option(notch.ticks_x);
     }
     input
 }
@@ -271,7 +284,7 @@ pub(crate) fn web_wheel(
     // A page's pinch is the browser's zoom; elsewhere unclaimed Ctrl+wheel (without Alt/Option)
     // stays with browser zoom instead of falling through to scroll.
     if is_pinch_wheel_mods(input.mods) {
-        let used = !document && rt.pinch_wheel(x, y, input.dy, input.ticks);
+        let used = !document && rt.pinch_wheel(x, y, input.dy, input.ticks.get());
         return (used, Some(used));
     }
     // On a content-sized embedded canvas, vertical wheel belongs to the page unless a
@@ -292,7 +305,8 @@ pub(crate) fn web_wheel(
             .cancelled(input.cancelled)
             .precise(input.precise)
             .notch(input.notch)
-            .ticks(input.ticks)
+            .ticks(input.ticks.get())
+            .ticks_x(input.ticks_x.get())
             .unrouted_dy(input.unrouted_dy.map(|dy| dy / zoom))
             .page(input.page),
     );
@@ -309,6 +323,7 @@ pub(crate) fn web_wheel(
 /// and `cc/input/input_handler.cc::ShouldAnimateScroll`), every macOS `LineDelta` is a notch.
 /// On Windows and Linux, whole lines are a notched wheel while a free-spinning wheel or a
 /// precision touchpad sends fractions (the run decides, `WheelLock::notched`).
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn line_delta_is_notch(delta: MouseScrollDelta, is_macos: bool, is_win_or_linux: bool) -> bool {
     match delta {
         MouseScrollDelta::LineDelta(_, _) if is_macos => true,
@@ -319,6 +334,7 @@ pub(crate) fn line_delta_is_notch(delta: MouseScrollDelta, is_macos: bool, is_wi
 
 /// Translates a `MouseScrollDelta` with host-neutral `Mods` into runtime pinch-wheel,
 /// `WheelEvent`, or pointer-less phase begin/end notifications, scaled into view points.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn wheel_from_delta(
     rt: &mut RuntimeCore,
@@ -330,6 +346,7 @@ pub(crate) fn wheel_from_delta(
     wheel_from_delta_with_cancel(rt, delta, phase, false, scale, mods)
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn wheel_from_delta_with_cancel(
     rt: &mut RuntimeCore,
@@ -418,6 +435,7 @@ pub(crate) fn windows_wheel_from_delta_with_count(
 
 /// Translates a winit `MouseWheel` event into runtime pinch-wheel, `WheelEvent`, or
 /// pointer-less phase begin/end notifications, scaled into view points.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wheel(
     rt: &mut RuntimeCore,
@@ -430,6 +448,7 @@ pub(crate) fn wheel(
 }
 
 /// Translates a winit `MouseWheel` event preserving `cancelled` from `TouchPhase::Cancelled`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn wheel_step(
     rt: &mut RuntimeCore,
@@ -445,6 +464,7 @@ pub(crate) fn wheel_step(
 /// Translates a phased, pixel-precise OS touchpad scroll delta (physical pixels) with an
 /// explicit `momentum` flag (Windows `IDirectManipulation` inertia) into runtime pinch-wheel,
 /// `WheelEvent`, or pointer-less phase begin/end notifications, scaled by `scale` and `rt.zoom()`.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wheel_precise_step(
@@ -502,7 +522,7 @@ pub(crate) fn wheel_precise_step(
 }
 
 /// Translates a winit `PinchGesture` at the current pointer; returns true when delivered.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn magnify(rt: &mut RuntimeCore, delta: f64, phase: crate::GesturePhase, cancelled: bool) -> bool {
     let Some((x, y)) = rt.pointer() else { return false };
     rt.magnify_event(crate::MagnifyEvent::new(delta as f32).at(x, y).phase(phase).cancelled(cancelled));
@@ -510,7 +530,7 @@ pub(crate) fn magnify(rt: &mut RuntimeCore, delta: f64, phase: crate::GesturePha
 }
 
 /// Translates a winit `RotationGesture` at the current pointer; returns true when delivered.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn rotate(rt: &mut RuntimeCore, delta: f32, phase: crate::GesturePhase, cancelled: bool) -> bool {
     let Some((x, y)) = rt.pointer() else { return false };
     rt.rotate_event(crate::RotateEvent::new(delta).at(x, y).phase(phase).cancelled(cancelled));
@@ -518,7 +538,7 @@ pub(crate) fn rotate(rt: &mut RuntimeCore, delta: f32, phase: crate::GesturePhas
 }
 
 /// Translates a winit `DoubleTapGesture` at the current pointer; returns true when delivered.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn smart_magnify(rt: &mut RuntimeCore) -> bool {
     let Some((x, y)) = rt.pointer() else { return false };
     rt.smart_magnify(x, y);

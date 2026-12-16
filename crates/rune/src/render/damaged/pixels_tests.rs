@@ -11,17 +11,17 @@ fn solid_rgba(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
     c.repeat((w * h) as usize)
 }
 
-fn render_target(gpu: &Gpu, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+fn render_target(gpu: &Gpu, size: (u32, u32)) -> (rune_gpu::Texture, rune_gpu::TextureView) {
+    let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("pixels-damage-test-target"),
-        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_DST
+            | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -36,6 +36,7 @@ fn pixel_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 #[test]
 fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let size = (96u32, 64u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
@@ -100,6 +101,7 @@ fn upload_images_invalidates_cached_layer_sampling_updated_pixels_page() {
 #[test]
 fn in_place_pixels_update_respects_backdrop_blur_halo_and_takes_partial_when_disjoint() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let size = (240u32, 120u32);
     let clear = [0.05, 0.05, 0.05, 1.0];
     let near_px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));

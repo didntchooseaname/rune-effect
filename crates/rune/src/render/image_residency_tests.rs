@@ -36,16 +36,7 @@ impl Drop for GpuBudgetGuard {
 }
 
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header().expect("png header");
-    writer
-        .write_image_data(&rgba.repeat((w * h) as usize))
-        .expect("png body");
-    drop(writer);
-    out
+    crate::tooling::test_png::encode_solid_rgba(w, h, rgba)
 }
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -589,7 +580,7 @@ fn tail_pool_reuses_freed_slots_by_submission_serial_during_active_scroll() {
     renderer.draw(&mut enc2, &target.view, [0.0, 0.0, 0.0, 1.0]);
 
     // Wait for serial 1 to finish while enc2 still keeps tail page 0 non-idle!
-    gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).ok();
 
     // Load 8 brand-new images while enc2 holds page 0 non-idle: the 8 slots freed after serial 1
     // must reclaim by submission serial and reuse page 0 with 0 overflow tail pages!

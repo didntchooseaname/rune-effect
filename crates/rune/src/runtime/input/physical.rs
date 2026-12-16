@@ -129,6 +129,11 @@ impl RuntimeCore {
         if self.cancel_drag_key(&event) { self.kbd.note_key_consumed(true); return; }
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) && self.pointer.autoscroll_key() { self.kbd.note_key_consumed(true); return; }
         self.frame.queue.push(Action::Physical(event, None, None));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
     }
 
     #[inline]
@@ -149,6 +154,11 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn key_modifier_state(&self) -> crate::KeyModifierState {
         self.kbd.key_modifier_state
+    }
+
+    #[inline]
+    pub(crate) fn held_mods(&self) -> crate::Mods {
+        self.kbd.held_mods
     }
 
     fn cancel_drag_key(&mut self, event: &PhysicalInput) -> bool {
@@ -220,6 +230,21 @@ impl RuntimeCore {
         };
         self.physical_then(app, event, Some(key), base, Some(unhandled));
     }
+    /// Queue a physical keyboard event with an optional logical [`KeyEvent`], unmodified layout
+    /// character (`Tx::key_base`), and layout-level logical modifier override (such as
+    /// [`Modifier::AltGraph`](crate::Modifier::AltGraph) when physical `AltRight` is mapped to
+    /// `ISO_Level3_Shift`). Returns whether the host needs to request a frame for this event.
+    pub(crate) fn physical_key_input_with_modifier(
+        &mut self,
+        app: &mut dyn AppDriver,
+        event: PhysicalInput,
+        key: Option<KeyEvent>,
+        base: Option<char>,
+        logical_modifier: Option<crate::Modifier>,
+    ) -> bool {
+        self.observe_mods(&event);
+        self.physical_then_with_modifier(app, event, key, base, None, logical_modifier)
+    }
     /// Return whether the native host needs to request a frame for this event.
     #[cfg_attr(any(target_os = "windows", target_os = "ios", target_os = "android", target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn physical_with_fallback(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, key: Option<KeyEvent>) -> bool {
@@ -250,6 +275,11 @@ impl RuntimeCore {
         self.observe_mods(&event);
         let fallback = (key.is_some() || !commands.is_empty()).then(|| Fallback { key, base, unhandled, commands });
         self.frame.queue.push(Action::Physical(event, fallback, logical_modifier));
+        if self.has_active_pointer_or_touch_contact()
+            && let Some(q) = self.frame.queue.last_queued_mut()
+        {
+            q.space_suppressed = true;
+        }
         true
     }
     /// Modifier/release events have no logical action. When input is already queued,
@@ -286,6 +316,9 @@ impl RuntimeCore {
         };
         let live_only = std::mem::take(&mut tx.live_only);
         let local_only = std::mem::take(&mut tx.local_only);
+        if consumed && live_only {
+            tx.strip_live_only_motion();
+        }
         self.latch_requests(app, &mut tx);
         merge(&mut self.frame.pending, tx);
         if consumed && live_only {
@@ -353,6 +386,22 @@ impl RuntimeCore {
         let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local);
         let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local);
         let earlier = consumed || observed || chord;
+        let space_disarm = (matches!(event, PhysicalInput::FocusLost)
+            || (matches!(event, PhysicalInput::Key { key: Code::Space, pressed: false, .. })
+                && (earlier || fallback.as_ref().and_then(|f| f.key.as_ref()).is_none())))
+            && self.kbd.armed_space.is_held();
+        let space_disarmed = if space_disarm {
+            let mut one = Tx { by_keys: true, ..self.transaction(app) };
+            let (ran, node_local) = self.disarm_space_in_tx(app, &mut one);
+            if !ran || node_local { one.local_only = true; }
+            fold_live(&mut live, true, &one);
+            fold_local(&mut local, true, &one);
+            if ran && one.live_only { one.strip_live_only_motion(); }
+            merge(tx, one);
+            true
+        } else {
+            false
+        };
         let (fallback_consumed, fallback_commits) = if earlier {
             if let PhysicalInput::Key { key, pressed: false, .. } = event
                 && let Some(logical_key) = fallback.as_ref().and_then(|fb| fb.key.as_ref()).map(|k| &k.key)
@@ -370,6 +419,7 @@ impl RuntimeCore {
                     let ran = self.route_key_up(app, &key, &mut one);
                     fold_live(&mut live, ran, &one);
                     fold_local(&mut local, ran, &one);
+                    if ran && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (ran, ran)
                 }
@@ -394,6 +444,7 @@ impl RuntimeCore {
                     let commits = outcome.commits() || fell;
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (took || fell, commits)
                 }
@@ -410,6 +461,7 @@ impl RuntimeCore {
                     let commits = outcome.commits();
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (outcome.consumed(), commits)
                 }
@@ -417,7 +469,7 @@ impl RuntimeCore {
             }
         };
         let key_consumed = earlier || modifier || access_consumed || fallback_consumed;
-        let key_commits = earlier || modifier || access_consumed || access_cues || fallback_commits;
+        let key_commits = earlier || modifier || access_consumed || access_cues || space_disarmed || fallback_commits;
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) {
             self.kbd.note_key_consumed(key_consumed);
         }
@@ -434,6 +486,7 @@ impl RuntimeCore {
         if !app.on_mods(mods, &mut one) { return false; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }
@@ -451,6 +504,7 @@ impl RuntimeCore {
         if consumed && node_local { one.local_only = true; }
         fold_live(live, consumed, &one);
         fold_local(local, consumed, &one);
+        if consumed && one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         consumed
     }
@@ -464,6 +518,7 @@ impl RuntimeCore {
         if node_local { one.local_only = true; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }
@@ -512,3 +567,6 @@ mod tests;
 #[cfg(test)]
 #[path = "modifier_batch_tests.rs"]
 mod modifier_batch_tests;
+#[cfg(test)]
+#[path = "physical_activation_tests.rs"]
+mod physical_activation_tests;

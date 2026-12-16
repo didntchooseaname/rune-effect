@@ -6,7 +6,7 @@
 //! emission (`a11y::text::grid_rows`, `a11y::node::hash_grid_node`, `a11y::text::grid_sub_print`)
 //! automatically with zero feature-flag friction.
 
-use accesskit::{Node as AkNode, NodeId as AkId};
+use crate::a11y::{Node as AkNode, NodeId as AkId};
 
 use super::HookSlot;
 use crate::a11y::tree::Walk;
@@ -36,21 +36,12 @@ pub(crate) struct GridHooks {
     ),
     pub(crate) a11y_grid_rows:
         fn(SemanticView<'_>, usize, &crate::el::grid::Grid, &Walk, &mut Vec<(AkId, AkNode)>),
-    pub(crate) a11y_hash_grid_node: fn(&crate::el::grid::Grid, &mut rustc_hash::FxHasher),
+    pub(crate) a11y_hash_grid_node: fn(&crate::el::grid::Grid, &mut rune_core::fx::FxHasher),
     pub(crate) a11y_grid_sub_print:
         fn(SemanticView<'_>, usize, &crate::el::grid::Grid, &Walk) -> u64,
 }
 
 static GRID_HOOK: HookSlot<GridHooks> = HookSlot::new();
-
-/// Registers the terminal grid subsystem hooks on first `grid()` or `GridRow` construction.
-#[inline]
-pub(crate) fn register_grid() {
-    if GRID_HOOK.get().is_some() {
-        return;
-    }
-    register_grid_cold();
-}
 
 #[cold]
 #[inline(never)]
@@ -67,7 +58,14 @@ fn register_grid_cold() {
 /// this process.
 #[inline(always)]
 pub(crate) fn grid() -> Option<&'static GridHooks> {
-    GRID_HOOK.get()
+    if let Some(h) = GRID_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_GRID.load(std::sync::atomic::Ordering::Relaxed) {
+        register_grid_cold();
+        return GRID_HOOK.get();
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,7 +127,7 @@ pub(crate) fn a11y_grid_rows(
 }
 
 #[inline]
-pub(crate) fn a11y_hash_grid_node(g: &crate::el::grid::Grid, hasher: &mut rustc_hash::FxHasher) {
+pub(crate) fn a11y_hash_grid_node(g: &crate::el::grid::Grid, hasher: &mut rune_core::fx::FxHasher) {
     let Some(h) = grid() else {
         debug_assert!(
             false,

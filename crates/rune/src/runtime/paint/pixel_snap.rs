@@ -47,10 +47,10 @@ mod edges;
 mod layer;
 mod rigid;
 use layer::{IDENTITY, Layer, LayerPhase, LayerPose, LayerSnap, NO_LAYER, affine, far, reach, scale_map};
-use edges::{resting, snap_with_shift_cap, start};
+use edges::{snap_with_shift_cap, start};
 #[cfg(test)]
 use edges::snap_with;
-pub(in crate::runtime) use edges::{frames, hairline, line_width, offset_delta_px, offset_snap_rect, snap, snap_with_shift};
+pub(in crate::runtime) use edges::{frames, hairline, line_width, offset_delta_px, offset_snap_rect, resting, snap, snap_with_shift};
 pub(in crate::runtime) use rigid::{RIGID_EPS, rigid_shift_px};
 #[cfg(test)]
 pub(in crate::runtime) use rigid::RIGID_SETTLE;
@@ -176,7 +176,7 @@ impl Glide {
     /// Edge `k`'s correction with `m` px left to travel. Past the start (a retarget that carries
     /// it further away) it holds the starting correction.
     fn at(&self, k: usize, to: f32, m: f32, follow: f32) -> f32 {
-        to + (self.from[k] - to) * self.left(k, m, follow)
+        quantize_px(to + (self.from[k] - to) * self.left(k, m, follow))
     }
 
     /// How much of edge `k`'s glide is left, 1 to 0. An edge that doesn't move goes with its
@@ -260,6 +260,7 @@ pub(in crate::runtime) struct KeptXGlidePreview {
     pub(in crate::runtime) out_x: [f32; 2],
     pub(in crate::runtime) prev_out_x: [f32; 2],
     pub(in crate::runtime) shift_x: f32,
+    pub(in crate::runtime) exact_off_x: f32,
     pub(in crate::runtime) left: [f32; 4],
 }
 
@@ -269,6 +270,8 @@ pub(in crate::runtime) struct RigidSnap {
     pub(in crate::runtime) rigid: [f32; 2],
     /// Effective rigid translation (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
     pub(in crate::runtime) shift: [f32; 2],
+    /// Active ancestor `RigidGlide` per axis (including integer-aligned moving frames).
+    pub(in crate::runtime) rigid_gliding: [bool; 2],
     pub(in crate::runtime) self_origin: [f32; 2],
     pub(in crate::runtime) self_delta: [f32; 2],
     pub(in crate::runtime) off_d_rest: [f32; 2],
@@ -407,17 +410,21 @@ impl Glides {
         let q = |v: f32| (v * 64.0).round() / 64.0;
         let (ra, rb) = (q(r_x[0] - by_x[0] - rigid_x), q(r_x[1] - by_x[1] - rigid_x));
         if g.rest != m_rest || g.k != 1.0 || g.self_origin != [0.0; 2] || g.off_d != [0.0; 2] || g.parent != parent_rest
-            || g.from[0].to_bits() != g.to[0].to_bits() || g.from[2].to_bits() != g.to[2].to_bits()
+            || (g.span[0] - g.span[2]).abs() > 1.0 / 64.0 || (g.from[0] - g.to[0]).to_bits() != (g.from[2] - g.to[2]).to_bits()
             || [1usize, 3].into_iter().any(|k| g.span[k].abs() <= 1.0 / 64.0 && g.from[k].to_bits() != g.to[k].to_bits() && g.follow[k].to_bits() != follow[k].to_bits())
             || ra.to_bits() != q(prev_r_x[0] - prev_by_x[0] - rigid_x).to_bits() || rb.to_bits() != q(prev_r_x[1] - prev_by_x[1] - rigid_x).to_bits()
         { return None; }
-        let (out_x, prev_out_x) = if rb - ra < 0.5 { (r_x, prev_r_x) } else {
+        let (out_x, prev_out_x, exact_off_x) = if rb - ra < 0.5 { (r_x, prev_r_x, 0.0) } else {
             let (lo, hi) = parent.and_then(|p| resting(p.rest, 0, (ra, rb))).unwrap_or_else(|| {
                 let lo = round(ra);
                 (lo, if cap_thin && rb - ra <= 1.5 { lo + 1.0 } else { round(rb).max(lo + 1.0) })
             });
             if (lo - ra).to_bits() != g.to[0].to_bits() || (hi - rb).to_bits() != g.to[2].to_bits() { return None; }
-            ([lo + eff_shift_x + by_x[0], hi + eff_shift_x + by_x[1]], [lo + eff_shift_x + prev_by_x[0], hi + eff_shift_x + prev_by_x[1]])
+            let edge = |k: usize, rest: f32, at: f32, by: f32, fol: f32| {
+                let (c, eased) = (at - rest, g.at(k, at - rest, by, fol));
+                (if eased == c { at } else { rest + eased }) + eff_shift_x + by
+            };
+            ([edge(0, ra, lo, by_x[0], follow[0]), edge(2, rb, hi, by_x[1], follow[2])], [edge(0, ra, lo, prev_by_x[0], g.follow[0]), edge(2, rb, hi, prev_by_x[1], g.follow[2])], ra - lo)
         };
         let shift_x = out_x[0] - prev_out_x[0];
         if !shift_x.is_finite() || (prev_out_x[0] + shift_x).to_bits() != out_x[0].to_bits()
@@ -425,7 +432,7 @@ impl Glides {
             || (out_x[1] - out_x[0]).to_bits() != (prev_out_x[1] - prev_out_x[0]).to_bits()
         { return None; }
         let left = [g.left(0, by_x[0], follow[0]), g.left(1, 0.0, follow[1]), g.left(2, by_x[1], follow[2]), g.left(3, 0.0, follow[3])];
-        Some(KeptXGlidePreview { out_x, prev_out_x, shift_x, left })
+        Some(KeptXGlidePreview { out_x, prev_out_x, shift_x, exact_off_x, left })
     }
 
     /// Refreshes a kept gliding node's `Glide` (`seen`, `follow`, `parent`) from `copy_layout_shifted`.
@@ -628,7 +635,7 @@ impl Glides {
         let (lr, ls) = (l.rigid, l.shift);
         let scaled_rigid: [f32; 2] = core::array::from_fn(|a| lr[a] + (rigid[a] - lr[a]) * sc);
         let layer_shift: [f32; 2] = core::array::from_fn(|a| {
-            if (ls[a] - round(lr[a])).abs() > RIGID_EPS || (eff_shift[a] - round(rigid[a])).abs() > RIGID_EPS {
+            if snap_ctx.rigid_gliding[a] || (ls[a] - round(lr[a])).abs() > RIGID_EPS || (eff_shift[a] - round(rigid[a])).abs() > RIGID_EPS {
                 ls[a] + (eff_shift[a] - ls[a]) * sc
             } else {
                 round(scaled_rigid[a])
@@ -654,7 +661,7 @@ impl Glides {
             }
         }
         let at = match motion {
-            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, RigidSnap { cap_thin, ..RigidSnap::with_shift(scaled_rigid, layer_shift) }, None).0,
+            Some(m) if l.to > 0.0 => self.glide(id, Motion { by: m.by.map(|v| v * sc), k: sc, ..m }, r, RigidSnap { cap_thin, rigid_gliding: snap_ctx.rigid_gliding, ..RigidSnap::with_shift(scaled_rigid, layer_shift) }, None).0,
             _ if l.to > 0.0 => self.at_rest_shifted(id, r, scaled_rigid, layer_shift, None, cap_thin).0,
             // Moving: where holding still would take it, to know if it has anywhere to go.
             _ => snap_with_shift_cap(r, [0.0; 4], scaled_rigid, layer_shift, None, cap_thin, |_, c| c).0,
@@ -672,7 +679,7 @@ impl Glides {
     }
 
     fn glide(&mut self, id: NodeId, m: Motion, r: [f32; 4], snap_ctx: RigidSnap, parent: Option<Parent>) -> ([f32; 4], Parent) {
-        let RigidSnap { rigid, shift: eff_shift, self_origin, self_delta, off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin } = snap_ctx;
+        let RigidSnap { rigid, shift: eff_shift, rigid_gliding, self_origin, self_delta, off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel, cap_thin } = snap_ctx;
         let free: [f32; 4] = core::array::from_fn(|k| r[k] - rigid[k % 2]);
         let (follow, parent_rest) = parent.map_or(([0.0; 4], [0.0; 4]), |p| (p.left, p.rest.exact));
         let mut g = match self.glides.get(&id) {
@@ -739,15 +746,16 @@ impl Glides {
                 Glide { rest: m.rest, k: m.k, rest_px, from, to: from, span: m.by, seen: 0, self_origin, off_d: off_d_rest, follow, parent: parent_rest }
             }
         };
+        let rigid_sub = [rigid_gliding[0] || (eff_shift[0] - round(rigid[0])).abs() > RIGID_EPS, rigid_gliding[1] || (eff_shift[1] - round(rigid[1])).abs() > RIGID_EPS];
         let (out, rest) = snap_with_shift_cap(r, m.by, rigid, eff_shift, parent.map(|p| p.rest), cap_thin, |k, c| {
             g.to[k] = c;
-            g.at(k, c, m.by[k], follow[k])
+            if rigid_sub[k % 2] { g.from[k] = c; c } else { g.at(k, c, m.by[k], follow[k]) }
         });
         (g.seen, g.follow, g.parent) = (self.frame, follow, parent_rest);
         self.glides.insert(id, g);
         self.gliding |= glide_bit(id);
         let now = Rest { exact: free, at: core::array::from_fn(|k| out[k] - eff_shift[k % 2]) };
-        (out, Parent { rest, now, left: core::array::from_fn(|k| g.left(k, m.by[k], follow[k])) })
+        (out, Parent { rest, now, left: core::array::from_fn(|k| if rigid_sub[k % 2] { 0.0 } else { g.left(k, m.by[k], follow[k]) }) })
     }
 }
 

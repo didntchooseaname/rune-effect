@@ -55,6 +55,8 @@ pub(crate) struct FrameState {
     pub(in crate::runtime) live_size_scratch: commit::live_size::LiveSizeScratch,
     pub(in crate::runtime) live_size_springs: bool,
     pub(in crate::runtime) frame_seq: u64,
+    public_frame_id: u64,
+    active_frame_id: u64,
     pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
     pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
     last_dt: f64,
@@ -71,6 +73,8 @@ pub(crate) struct FrameState {
     timer_wake: TimerWake,
     /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
     poll_capped: bool,
+    /// `on_visible_rows*` follow-up commits run in the current `frame_step` (capped at `layout_read::PASSES`).
+    pub(in crate::runtime) visible_rows_followups: u8,
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
@@ -97,9 +101,12 @@ impl FrameState {
             keyed_wake_mutations: 0,
             timer_wake: Default::default(),
             poll_capped: false,
+            visible_rows_followups: 0,
             compositor_redraw: false,
             default_ui_prepared: DefaultUiPrepared::None,
             frame_seq: 0,
+            public_frame_id: 0,
+            active_frame_id: 0,
             cache_counts: crate::FrameCacheCounts::default(),
             last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
@@ -134,6 +141,41 @@ impl FrameState {
             #[cfg(feature = "hot")]
             hot: None,
         }
+    }
+
+    /// Begins an outer frame if one is not already active, returning `true` when this call owns
+    /// the outer frame scope and must call [`Self::end_outer_frame`] on exit (including panics).
+    #[inline]
+    pub(in crate::runtime) fn begin_outer_frame(&mut self) -> bool {
+        if self.active_frame_id != 0 {
+            return false;
+        }
+        self.public_frame_id = self.public_frame_id.wrapping_add(1);
+        if self.public_frame_id == 0 {
+            self.public_frame_id = 1;
+        }
+        self.active_frame_id = self.public_frame_id;
+        true
+    }
+
+    /// Ends the outer frame scope started by [`Self::begin_outer_frame`].
+    #[inline]
+    pub(in crate::runtime) fn end_outer_frame(&mut self) {
+        self.active_frame_id = 0;
+    }
+
+    /// Monotonic public frame ID while an outer frame is actively executing, or `0` outside a frame.
+    #[inline]
+    pub(in crate::runtime) fn active_frame_id(&self) -> u64 {
+        self.active_frame_id
+    }
+
+    /// Monotonic outer-frame ID of the current or most recently completed outer frame (`0` before
+    /// the first frame). Unlike [`Self::active_frame_id`], this stays set after `end_outer_frame`
+    /// so post-frame render planning (`prepare_gpu_frame`) can compare against per-frame stamps.
+    #[inline]
+    pub(in crate::runtime) fn last_outer_frame_id(&self) -> u64 {
+        self.public_frame_id
     }
 
     pub(crate) fn merge_scene_setup(&mut self, setup: crate::SceneSetup) {
@@ -183,9 +225,9 @@ impl FrameState {
         self.compositor_redraw
     }
 
-    /// Latches that default-UI `prepare_ui` ran inside `FrameStage::Upload` with
-    /// `Baseline::Shadow` intact for `(prepare_seq, viewport, clear, fade_stops, srgb_blend,
-    /// paint, len)`. Never armed for non-shadow (`Hashes`) frames.
+    /// Latches that default-UI `prepare_ui` ran inside `FrameStage::Upload` with a valid
+    /// baseline (`Baseline::Shadow` or compact `Baseline::Hashes`) for `(prepare_seq, viewport,
+    /// clear, fade_stops, srgb_blend, ui_paint, baseline_paint, len)`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[inline]
@@ -196,16 +238,18 @@ impl FrameState {
         clear: [f32; 4],
         fade_stops: [f32; 2],
         srgb_blend: bool,
-        paint: u64,
+        ui_paint: u64,
+        baseline_paint: u64,
         len: usize,
     ) {
-        self.default_ui_prepared = DefaultUiPrepared::Shadow {
+        self.default_ui_prepared = DefaultUiPrepared::Prepared {
             prepare_seq,
             viewport,
             clear_bits: clear.map(norm_f32_bits),
             fade_bits: fade_stops.map(norm_f32_bits),
             srgb_blend,
-            paint,
+            ui_paint,
+            baseline_paint,
             len,
         };
     }
@@ -216,7 +260,8 @@ impl FrameState {
     }
 
     /// Consumes the one-shot pre-encode `prepare_ui` latch, verifying target (`viewport`, `clear`)
-    /// and upload (`prepare_seq`, `fade_stops`, `srgb_blend`, `paint`, `len`, `shadow_matches`).
+    /// and upload (`prepare_seq`, `fade_stops`, `srgb_blend`, `ui_paint`, `len`, and
+    /// `baseline_matches(baseline_paint)`).
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn take_default_ui_prepared(
@@ -226,19 +271,20 @@ impl FrameState {
         clear: [f32; 4],
         fade_stops: [f32; 2],
         srgb_blend: bool,
-        paint: u64,
+        ui_paint: u64,
         len: usize,
-        shadow_matches: bool,
+        baseline_matches: impl FnOnce(u64) -> bool,
     ) -> PreparedUiConsume {
         match std::mem::take(&mut self.default_ui_prepared) {
             DefaultUiPrepared::None => PreparedUiConsume::NotPrepared,
-            DefaultUiPrepared::Shadow {
+            DefaultUiPrepared::Prepared {
                 prepare_seq: seq,
                 viewport: vp,
                 clear_bits,
                 fade_bits,
                 srgb_blend: srgb,
-                paint: p,
+                ui_paint: p,
+                baseline_paint,
                 len: l,
             } => {
                 if vp != viewport || clear_bits != clear.map(norm_f32_bits) {
@@ -246,9 +292,9 @@ impl FrameState {
                 } else if seq == prepare_seq
                     && fade_bits == fade_stops.map(norm_f32_bits)
                     && srgb == srgb_blend
-                    && p == paint
+                    && p == ui_paint
                     && l == len
-                    && shadow_matches
+                    && baseline_matches(baseline_paint)
                 {
                     PreparedUiConsume::Ready
                 } else {
@@ -290,6 +336,7 @@ impl FrameState {
         self.trace_channels.is_some()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trace_channels(&self) -> Option<&HashMap<&'static str, (&'static str, f32)>> {
         #[cfg(target_arch = "wasm32")]
@@ -298,6 +345,7 @@ impl FrameState {
         self.trace_channels.as_ref()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn enable_trace_channels(&mut self, enabled: bool) {
         #[cfg(target_arch = "wasm32")]
@@ -438,15 +486,16 @@ fn norm_f32_bits(v: f32) -> u32 {
 enum DefaultUiPrepared {
     #[default]
     None,
-    /// Pre-encoded with `Baseline::Shadow` held for this paint; every field is re-verified
-    /// before `draw_default_ui` skips `prepare_ui`.
-    Shadow {
+    /// Pre-encoded with `Baseline::Shadow` or compact `Baseline::Hashes` matching this upload;
+    /// every field is re-verified before `draw_default_ui` skips `prepare_ui`.
+    Prepared {
         prepare_seq: u64,
         viewport: (u32, u32),
         clear_bits: [u32; 4],
         fade_bits: [u32; 2],
         srgb_blend: bool,
-        paint: u64,
+        ui_paint: u64,
+        baseline_paint: u64,
         len: usize,
     },
 }

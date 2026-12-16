@@ -54,6 +54,17 @@ pub(in crate::window) fn window_key_fallback(
     )
 }
 
+/// Cancels any active unfocused pointer interaction when a repeat `WindowEvent::Focused(false)`
+/// bypasses `RuntimeCore::window_focus(false)`, returning `true` if a pointer interaction was active.
+pub(in crate::window) fn clear_unfocused_blur_pointer(rt: &mut crate::runtime::RuntimeCore) -> bool {
+    if rt.has_active_pointer_interaction() || rt.any_button_down() {
+        rt.cancel_pointer();
+        true
+    } else {
+        false
+    }
+}
+
 impl Host {
     /// Whether a native `WindowEvent::Focused` transition should be delivered to
     /// `App::on_focus` and `El::on_window_focus`: focus gains always deliver, while blurs
@@ -64,6 +75,18 @@ impl Host {
         next_focused: bool,
     ) -> bool {
         next_focused || currently_focused
+    }
+
+    /// Whether `Host::on_focus` should re-sample the OS light/dark preference on macOS/Windows:
+    /// skipped on blur or when `--theme` overrides the OS preference, and still sampled when
+    /// window chrome is pinned via `ColorScheme` so `Cx::system_dark()` stays accurate
+    /// (`RuntimeCore::set_system_dark` suppresses unchanged values with zero redraw).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub(in crate::window) const fn should_reread_dark_on_focus(
+        focused: bool,
+        has_theme_arg: bool,
+    ) -> bool {
+        focused && !has_theme_arg
     }
 
     /// The focus a window gains or loses before the rest of its event: false when the event
@@ -77,7 +100,7 @@ impl Host {
         let stale = false;
         // Before any return below: a window that goes to the background (deactivated,
         // hidden or another window made key) must not keep blocking other apps' keys.
-        if !stale { self.secure_input.window_focus(focused); }
+        if !stale { self.secure_input.window_focus(focused); self.on_shortcuts_inhibit_focus(focused); }
         if self.launcher() && self.win.as_ref().is_some_and(|w| !w.first_frame.notified()) { return false; }
         if stale { return false; }
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
@@ -111,10 +134,23 @@ impl Host {
             if focused { self.sync_windows_menu_theme(); }
             self.shell(event_loop);
         } else {
-            // Clear unfocused held keys/IME without firing `App::on_focus(false)` or
+            // Clear unfocused held pointers, keys, and IME without firing `App::on_focus(false)` or
             // `El::on_window_focus(false)`, while still returning `true` so `on_focus(false)`
             // runs internal host blur cleanup (modifiers, IME, pointer lock, cursor).
+            if clear_unfocused_blur_pointer(self.app.rt_mut()) {
+                self.control_click = false;
+            }
             self.app.keys_lost();
+            if let Some(l) = self.win.as_mut() {
+                l.apply_cursor_core(self.app.rt(), false);
+            }
+        }
+        if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
+            if focused && !self.is_minimized_now() {
+                self.note_window_restored();
+            } else if !focused && self.is_minimized_now() {
+                self.note_window_minimized(crate::time::now());
+            }
         }
         true
     }
@@ -150,7 +186,7 @@ impl Host {
         let rt = app.rt_mut();
         host_events::refresh_focus_preferences(rt, self.args.scroll_bars);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if focused && self.args.theme.is_none()
+        if Self::should_reread_dark_on_focus(focused, self.args.theme.is_some())
             && let Some(dark) = crate::platform::preferences::reread_dark()
         {
             rt.set_system_dark(dark);
@@ -195,7 +231,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
             || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
-            && rune_transfer::drag_out::macos::consume_escape(
+            && crate::drag_out::consume_macos_escape(
                 event.state == ElementState::Pressed,
                 event.repeat,
             )
@@ -254,14 +290,17 @@ impl Host {
         } else {
             crate::edit::KeyCommands::default()
         };
-        let logical = (pressed && !suppress).then(|| map_key_event(&event, self.mods)).flatten();
+        let mapped_mods = map_mods(self.mods);
+        let logical = (pressed && !suppress)
+            .then(|| crate::window::map_key_event_with_mods(&event, self.mods, mapped_mods))
+            .flatten();
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         let win_menu_accel = if pressed && !suppress && !event.repeat {
             let physical = match event.physical_key {
                 winit::keyboard::PhysicalKey::Code(code) => Some(code),
                 _ => None,
             };
-            match self.menus.match_accelerator(physical, logical.as_ref(), map_mods(self.mods)) {
+            match self.menus.match_accelerator(physical, logical.as_ref(), mapped_mods) {
                 Some((run, false)) => {
                     run();
                     return;
@@ -288,10 +327,11 @@ impl Host {
         #[cfg(not(target_os = "macos"))]
         let macos_lookup: Option<crate::runtime::Unhandled> = None;
         let unhandled = win_menu_accel
-            .or_else(|| crate::native_menu::take_unhandled(logical.as_ref()))
+            .or_else(|| crate::native_menu::hooks::take_unhandled(logical.as_ref()))
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .or(macos_lookup);
-        if app.keyboard_with_commands(&event, self.mods, unhandled, suppress, commands)
+        let pre_mapped_logical = (pressed && !suppress).then_some(logical);
+        if app.keyboard_with_pre_mapped(&event, self.mods, mapped_mods, pre_mapped_logical, unhandled, suppress, commands)
             && !self.dispatch_immediate_keyboard(event_loop)
         {
             self.reset_frame_hold();

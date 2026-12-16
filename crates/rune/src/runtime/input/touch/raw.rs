@@ -294,7 +294,7 @@ impl RuntimeCore {
 
     fn live_touch_handler(&self, path: &str) -> Option<(usize, TouchFn)> {
         let i = self.live_index(path)?;
-        if !self.allowed(i) { return None; }
+        if !self.allowed(i) || self.node_disabled(i) { return None; }
         Some((i, self.tree.nodes[i].handlers.gestures.as_deref()?.touch.clone()?))
     }
 
@@ -416,6 +416,17 @@ impl RuntimeCore {
                                     id, path: path.into_boxed_str(), start_local: local, last_local: local, last_size: size,
                                     last_window: (x, y), last_telemetry: ev_telemetry, handler: f,
                                 })));
+                                if self.kbd.armed_space.is_held() {
+                                    let prev = crate::el::take_chain_flags(one);
+                                    let (ran, node_local) = self.disarm_space_in_tx(app, one);
+                                    if ran {
+                                        if node_local { one.local_only = true; }
+                                        crate::el::merge_chain_flags(one, prev);
+                                    } else {
+                                        one.live_only = prev.0;
+                                        one.local_only = !prev.0 && prev.1;
+                                    }
+                                }
                                 return true;
                             }
                         }
@@ -543,6 +554,57 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn touch_gesture_active(&self) -> bool {
         self.pointer.touch.state.is_active_gesture() || self.pointer.drags_open > 0
+    }
+
+    /// Whether lifting finger `id` at logical view point `release_pos` ends a scroll gesture or a
+    /// drag/multi-touch gesture that actually moved beyond `TOUCH_SLOP`, so web DOM activation must
+    /// not re-open a dismissed soft keyboard on a previously focused field.
+    ///
+    /// Unlike [`Self::touch_gesture_active`], a `touch_drags_at_once` control that enters
+    /// `Mode::Drag` on touch-down returns `false` while the finger stays within `TOUCH_SLOP`, so a
+    /// deliberate tap on an already-focused custom IME control keeps keyboard activation.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn touch_release_is_moved_gesture(
+        &self,
+        id: u64,
+        release_pos: Option<(f32, f32)>,
+    ) -> bool {
+        if self.pointer.drags_open > 0 {
+            return true;
+        }
+        match &self.pointer.touch.state {
+            TouchState::Single(f) => match f.mode {
+                Mode::Pan { .. } | Mode::Edge { .. } | Mode::SelectDrag | Mode::WindowDragging => {
+                    true
+                }
+                Mode::Drag => {
+                    if !f.extra.is_empty() || self.edit.selectable.phase.drag_active() {
+                        return true;
+                    }
+                    let slop = super::super::touch_machine::TOUCH_SLOP;
+                    let held_moved = self.pointer.press.held().is_some_and(|h| {
+                        h.touch
+                            && (h.moved
+                                || (f.id == id && release_pos.is_some_and(|p| !h.within_slop(p))))
+                    });
+                    let pos_past = (f.pos.0 - f.origin.0).hypot(f.pos.1 - f.origin.1) > slop;
+                    let end_past = f.id == id
+                        && release_pos
+                            .is_some_and(|p| (p.0 - f.origin.0).hypot(p.1 - f.origin.1) > slop);
+                    held_moved || pos_past || end_past
+                }
+                Mode::Pending { .. }
+                | Mode::MultiPending { .. }
+                | Mode::Caught { .. }
+                | Mode::WindowDragPending
+                | Mode::Cancelled
+                | Mode::Absorbed
+                | Mode::Menu => false,
+            },
+            TouchState::TwoFinger(_) => true,
+            TouchState::Idle | TouchState::PostPinch(_) | TouchState::Draining(_) => false,
+        }
     }
 }
 

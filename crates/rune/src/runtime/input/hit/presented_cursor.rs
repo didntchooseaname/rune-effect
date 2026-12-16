@@ -5,14 +5,15 @@
 use std::ops::ControlFlow;
 
 use rune_motion::{NodeId, Vec2};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 use super::grid::{
     FwdCursor, GRID_THRESHOLD, GridKind, HitGrids, RevCursor, SpatialGrid, find_rev_query,
 };
 use crate::present::{
-    FrameId, HitEntry, HitQuery, LayerContentKey, PresentBridge, PresentRect, PresentedFrame,
-    RetainedLayerContent, RetainedLayerId, SceneGeneration, TargetRegistry,
+    FrameId, HitEntry, HitQuery, PresentBridge, PresentRect, PresentedFrame,
+    RetainedLayerContent, RetainedLayerId, RetainedTargetBinding, SceneGeneration, TargetId,
+    TargetRegistry,
 };
 use crate::runtime::RuntimeCore;
 
@@ -42,12 +43,24 @@ struct PresentedRunStamp {
     hit_order_ptr: usize,
 }
 
+type TargetSnap = (TargetId, u64, NodeId, [u32; 4]);
+
+#[inline]
+fn snap_target(t: &RetainedTargetBinding) -> TargetSnap {
+    let r = t.local_rect;
+    (
+        t.target,
+        u64::from(t.generation.0),
+        t.node_id,
+        [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()],
+    )
+}
+
 /// Cached local-space [`SpatialGrid`] over one [`RetainedLayerContent::targets`] slice, keyed by
-/// [`LayerContentKey`] so 120 Hz `PoseOnly` scroll ticks reuse the same grid without rebuilding.
+/// [`RetainedLayerId`] so 120 Hz `PoseOnly` scroll ticks and target-identical recaptures reuse the
+/// same grid without rebuilding.
 struct LayerTargetGrid {
-    key: LayerContentKey,
-    targets_len: usize,
-    targets_ptr: usize,
+    targets_snap: Vec<TargetSnap>,
     origin_x: f32,
     origin_y: f32,
     grid: SpatialGrid,
@@ -103,9 +116,7 @@ impl LayerTargetGrid {
             [x0, y0, x1, y1]
         });
         Some(Self {
-            key: content.key,
-            targets_len: len,
-            targets_ptr: content.targets.as_ptr().addr(),
+            targets_snap: content.targets.iter().map(snap_target).collect(),
             origin_x,
             origin_y,
             grid,
@@ -113,24 +124,29 @@ impl LayerTargetGrid {
     }
 
     #[inline]
-    fn matches(&self, content: &RetainedLayerContent) -> bool {
-        self.key == content.key
-            && self.targets_len == content.targets.len()
-            && self.targets_ptr == content.targets.as_ptr().addr()
+    fn matches_targets(&self, content: &RetainedLayerContent) -> bool {
+        self.targets_snap.len() == content.targets.len()
+            && self
+                .targets_snap
+                .iter()
+                .zip(&content.targets)
+                .all(|(snap, t)| *snap == snap_target(t))
     }
 
     #[inline]
     fn heap_bytes(&self) -> usize {
-        self.grid.retained_bytes()
+        self.grid
+            .retained_bytes()
+            .saturating_add(self.targets_snap.capacity().saturating_mul(size_of::<TargetSnap>()))
     }
 }
 
-/// Soft cap before sweeping retired [`LayerContentKey`] grid entries out of `layer_grids`.
+/// Soft cap before sweeping retired [`RetainedLayerId`] grid entries out of `layer_grids`.
 const LAYER_GRID_SWEEP_CAP: usize = 32;
 
 /// Reusable cache of `(runs, prefix_targets)` keyed by `(frame_id, scene_gen, bridge_scene_gen,
 /// base_len, grid_seq)` so repeated point queries against the same frame allocate zero bytes,
-/// plus lazy local-space target grids keyed by [`LayerContentKey`] across 120 Hz `PoseOnly` ticks.
+/// plus lazy local-space target grids keyed by [`RetainedLayerId`] across 120 Hz `PoseOnly` ticks.
 #[derive(Default)]
 pub(super) struct PresentedRunCache {
     stamp: Option<PresentedRunStamp>,
@@ -138,7 +154,7 @@ pub(super) struct PresentedRunCache {
     pub(super) prefix_targets: Vec<usize>,
     pub(super) total_targets: usize,
     index_map: FxHashMap<RetainedLayerId, usize>,
-    layer_grids: FxHashMap<LayerContentKey, Option<LayerTargetGrid>>,
+    layer_grids: FxHashMap<RetainedLayerId, Option<LayerTargetGrid>>,
     layer_grids_gen: u64,
     #[cfg(test)]
     pub(super) rebuilds: usize,
@@ -162,7 +178,7 @@ impl PresentedRunCache {
             .saturating_add(
                 self.layer_grids
                     .capacity()
-                    .saturating_mul(size_of::<(LayerContentKey, Option<LayerTargetGrid>)>() + 1),
+                    .saturating_mul(size_of::<(RetainedLayerId, Option<LayerTargetGrid>)>() + 1),
             )
             .saturating_add(layer_grid_heap)
     }
@@ -176,18 +192,18 @@ impl PresentedRunCache {
             live_eligible += 1;
             let fresh = self
                 .layer_grids
-                .get(&content.key)
-                .is_some_and(|slot| slot.as_ref().is_none_or(|g| g.matches(content)));
+                .get(&content.layer_id)
+                .is_some_and(|slot| slot.as_ref().is_some_and(|g| g.matches_targets(content)));
             if !fresh {
                 let built = LayerTargetGrid::build(content);
                 #[cfg(test)]
                 if built.is_some() {
                     self.layer_grid_rebuilds += 1;
                 }
-                self.layer_grids.insert(content.key, built);
+                self.layer_grids.insert(content.layer_id, built);
             }
         }
-        // Evict retired `LayerContentKey` entries in O(L) only when stale keys exist and either
+        // Evict retired `RetainedLayerId` entries in O(L) only when stale ids exist and either
         // `layer_grids` grew past `LAYER_GRID_SWEEP_CAP` or `bridge.scene_gen()` advanced.
         let scene_gen = bridge.scene_gen().0;
         let scene_advanced = self.layer_grids_gen != scene_gen;
@@ -199,11 +215,11 @@ impl PresentedRunCache {
                 self.layer_grids.clear();
             } else if bridge.contents.len() <= 16 {
                 self.layer_grids
-                    .retain(|&key, _| bridge.contents.iter().any(|c| c.key == key));
+                    .retain(|&id, _| bridge.contents.iter().any(|c| c.layer_id == id));
             } else {
-                let live_keys: rustc_hash::FxHashSet<LayerContentKey> =
-                    bridge.contents.iter().map(|c| c.key).collect();
-                self.layer_grids.retain(|key, _| live_keys.contains(key));
+                let live_ids: rune_core::fx::FxHashSet<RetainedLayerId> =
+                    bridge.contents.iter().map(|c| c.layer_id).collect();
+                self.layer_grids.retain(|id, _| live_ids.contains(id));
             }
         }
     }
@@ -211,9 +227,9 @@ impl PresentedRunCache {
     #[inline]
     fn layer_grid_for(&self, content: &RetainedLayerContent) -> Option<&LayerTargetGrid> {
         self.layer_grids
-            .get(&content.key)
+            .get(&content.layer_id)
             .and_then(|slot| slot.as_ref())
-            .filter(|g| g.matches(content))
+            .filter(|g| g.matches_targets(content))
     }
 
     #[inline]
@@ -356,7 +372,7 @@ impl RuntimeCore {
             };
         };
         let point = Vec2::new(x, y);
-        let selected = bridge.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok();
+        let selected = bridge.select_frame_for_query(&bridge.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()))).ok();
         let use_grid = allow_grid && self.should_use_grid(base_len, x, y);
         if use_grid { self.ensure_grid(GridKind::Hits, slice, |&e| e); }
         if let Some((ref frame, _, _)) = selected { self.ensure_presented_runs(bridge, frame, base_len); }
@@ -499,7 +515,7 @@ impl RuntimeCore {
             return;
         };
         let point = Vec2::new(x, y);
-        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())) else {
+        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&bridge.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()))) else {
             self.for_each_base_hit_at(x, y, f);
             return;
         };

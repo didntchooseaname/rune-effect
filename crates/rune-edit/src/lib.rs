@@ -55,14 +55,16 @@ pub use caret_motion::{
 pub use commands::{EditCmd, KeyCommands};
 #[doc(hidden)]
 pub use direction_keys::{DirChord, step_dir_chord};
+#[doc(hidden)]
+pub use display::PreeditDisplay;
 pub use display_map::{DisplayMap, DisplaySpan};
 pub use drag::DraggedSlice;
 #[doc(hidden)]
 pub use history::History;
 pub use html::{HtmlImage, HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL};
-pub use ime::{Clause, Ime};
+pub use ime::{Clause, Ime, ImeText};
 #[doc(hidden)]
-pub use ime::{IME_WINDOW_BYTES, ImeText};
+pub use ime::IME_WINDOW_BYTES;
 pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
 #[doc(hidden)]
 pub use keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
@@ -70,11 +72,12 @@ pub use model::{
     Block, CodeBlockStyle, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark, MarkRange, ParagraphInfo,
     RichStyle,
 };
-pub use multi_caret::Caret;
+pub use multi_caret::{Caret, SavedCaret};
 #[doc(hidden)]
-pub use multi_caret::{CaretStamp, SavedCaret};
+pub use multi_caret::CaretStamp;
 #[doc(hidden)]
 pub use replace::{next_char, prev_backspace, prev_char};
+pub use rune_core::Affinity;
 pub use secret::{SecretInput, SecretString, SecretVisibility};
 #[doc(hidden)]
 pub use secure::{LastEdit, MULTILINE_SECURE_MASK, Masking};
@@ -142,7 +145,7 @@ pub struct TextEdit {
     /// a byte there has a place at the end of one run and at the start of the other. Arrows
     /// and presses set it; anything else puts it before the byte that follows.
     #[doc(hidden)]
-    pub affinity: parley::Affinity,
+    pub affinity: Affinity,
     /// The direction Ctrl+Left Shift or Ctrl+Right Shift set (`direction_keys`).
     dir: FieldDir,
     /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y.
@@ -240,58 +243,13 @@ impl std::hash::Hash for TextEdit {
 impl Drop for TextEdit {
     fn drop(&mut self) {
         wipe(&mut self.text);
-        self.cancel_composition();
+        self.composition.clear_for_drop();
     }
 }
 
-/// Overwrites every byte `s` holds, its spare capacity too, with zeros the compiler can't leave
-/// out (volatile writes and a fence, as `zeroize`), then empties it. Eight bytes a write, not
-/// one: a 1.7 MB draft's copy goes in a tenth of a millisecond, where a byte at a time was most
-/// of one on every frame a long draft's field was built.
-#[allow(unsafe_code)]
-pub(crate) fn wipe(s: &mut String) {
-    if s.capacity() == 0 {
-        return;
-    }
-    // SAFETY: only zeros are written, inside the allocation (`capacity` bytes from its start),
-    // each at an address aligned for what's written there; the length is reset to 0 after.
-    unsafe {
-        let v = s.as_mut_vec();
-        let (p, cap) = (v.as_mut_ptr(), v.capacity());
-        let head = p.align_offset(8).min(cap);
-        let mut i = 0;
-        while i < head { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        while i + 8 <= cap { std::ptr::write_volatile(p.add(i).cast::<u64>(), 0); i += 8; }
-        while i < cap { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        v.set_len(0);
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Document text kept aside (an undo step's, a snapshot's): wiped when it goes, as the field's
-/// own text is.
+pub(crate) use rune_core::wipe;
 #[doc(hidden)]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Wiped(pub String);
-
-impl std::ops::Deref for Wiped {
-    type Target = String;
-    fn deref(&self) -> &String {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Wiped {
-    fn deref_mut(&mut self) -> &mut String {
-        &mut self.0
-    }
-}
-
-impl Drop for Wiped {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
+pub use rune_core::Wiped;
 
 /// What an edit asks of the host.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -301,14 +259,44 @@ pub struct EditOutcome {
     pub blur: bool,
 }
 
+const LARGE_SNAPSHOT_SLACK_MIN_LEN: usize = 64 * 1024;
+const LARGE_SNAPSHOT_SLACK_MIN_BYTES: usize = 16 * 1024;
+const LARGE_SNAPSHOT_SLACK_MAX_BYTES: usize = 256 * 1024;
+const LARGE_SNAPSHOT_CAP_ALIGN: usize = 4096;
+
+/// Target `String` capacity for an edited non-secure view snapshot of `len` bytes.
+///
+/// Below `64 KiB`, returns exact-fit `len`. At or above `64 KiB`, adds `len / 16` clamped to
+/// `[16 KiB, 256 KiB]` and rounded up to a `4 KiB` page boundary so large drafts reserve bounded
+/// editing headroom (`+256 KiB` on a `10 MiB` note) instead of doubling to `20 MiB`.
+#[inline]
+pub(crate) fn non_secure_snapshot_capacity(len: usize) -> usize {
+    if len < LARGE_SNAPSHOT_SLACK_MIN_LEN {
+        return len;
+    }
+    let slack = (len >> 4).clamp(LARGE_SNAPSHOT_SLACK_MIN_BYTES, LARGE_SNAPSHOT_SLACK_MAX_BYTES);
+    let target = len.saturating_add(slack);
+    target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN).unwrap_or(target)
+}
+
 impl TextEdit {
     /// Builds a read-only view snapshot for `InputSpec` / kit builders, cloning display and
     /// selection state while detaching `history` so `Arc::strong_count(&self.history)` stays `1`
     /// and subsequent edits mutate undo history in place with zero allocations.
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit {
+        let text = if self.secure
+            || self.last_edit().is_none()
+            || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
+        {
+            self.text.clone()
+        } else {
+            let mut buf = String::with_capacity(non_secure_snapshot_capacity(self.text.len()));
+            buf.push_str(&self.text);
+            buf
+        };
         TextEdit {
-            text: self.text.clone(),
+            text,
             anchor: self.anchor,
             focus: self.focus,
             secondary: self.secondary.clone(),
@@ -393,11 +381,27 @@ impl TextEdit {
             text_replacements,
             quote_style,
         } = self;
-        dst.text.clear();
-        if dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4) {
-            dst.text.shrink_to(text.len().saturating_mul(2).max(4096));
+        let should_shrink =
+            dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
+        let should_grow = dst.text.capacity() < text.len();
+        if should_shrink || should_grow {
+            wipe(&mut dst.text);
+            let next_cap = if text.is_empty() {
+                0
+            } else if text.len() >= LARGE_SNAPSHOT_SLACK_MIN_LEN {
+                non_secure_snapshot_capacity(text.len())
+            } else if should_shrink {
+                text.len().saturating_mul(2).max(4096)
+            } else {
+                text.len().saturating_mul(2).max(64)
+            };
+            let mut next = String::with_capacity(next_cap);
+            next.push_str(text);
+            dst.text = next;
+        } else {
+            dst.text.clear();
+            dst.text.push_str(text);
         }
-        dst.text.push_str(text);
         dst.anchor = *anchor;
         dst.focus = *focus;
         dst.secondary.clone_from(secondary);
@@ -501,7 +505,7 @@ impl TextEdit {
         *edited_tag = EditedTag(false);
         content_rev.reset();
         *column = Column::Free;
-        *affinity = parley::Affinity::Downstream;
+        *affinity = Affinity::Downstream;
         *dir = FieldDir::default();
         *concealed = Vec::new();
         *replacements = Vec::new();
@@ -575,7 +579,7 @@ impl TextEdit {
         self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.column = Column::Free;
-        self.affinity = parley::Affinity::Downstream;
+        self.affinity = Affinity::Downstream;
     }
 
     pub fn selected(&self) -> &str {

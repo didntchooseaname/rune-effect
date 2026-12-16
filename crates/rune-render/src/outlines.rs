@@ -2,13 +2,138 @@
 //! changed rows go up with each frame's uploads, and when the store outgrows it a taller one
 //! replaces it and every bind group is made again.
 
+use std::sync::OnceLock;
+
+use rune_paint::atlas::{OUTLINE_MIN_ROWS, OUTLINE_WIDTH, OutlineBacking, OutlineSupport, is_fill_bench_recording};
 use rune_staging::Staging;
 
 use super::*;
 
+/// Lazy `OnceLock` dispatch table for Windfoil outline adoption, outline-store GPU upload,
+/// idle outline texture shrinking, and `FillPass` atlas-mask rasterization.
+#[allow(clippy::type_complexity)]
+pub(crate) struct WindfoilRenderHooks {
+    pub(crate) adopt_windfoil_for_atlas:
+        fn(&mut Renderer, &rune_gpu::Device, &mut dyn GlyphAtlas) -> (bool, bool, bool),
+    pub(crate) upload_outlines: fn(&mut Renderer, &rune_gpu::Device, &Staging, &mut dyn GlyphAtlas) -> bool,
+    pub(crate) shrink_idle_outlines: fn(&mut Renderer) -> bool,
+    pub(crate) fill_atlas:
+        fn(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue, &Staging, &mut dyn GlyphAtlas) -> bool,
+    pub(crate) rebind_windfoil_fill: fn(&mut Renderer, &rune_gpu::Device),
+    pub(crate) shrink_fill_if_oversized: fn(&mut Renderer, &rune_gpu::Device) -> bool,
+    pub(crate) clear_last_fill_instances: fn(&mut Renderer),
+}
 
-/// Rows the texture starts with (64 KiB), matching [`rune_text::outline::OutlineStore::MIN_ROWS`].
-pub const MIN_ROWS: u32 = rune_text::outline::OutlineStore::MIN_ROWS;
+static WINDFOIL_RENDER_HOOK: OnceLock<WindfoilRenderHooks> = OnceLock::new();
+
+/// Registers the Windfoil outline-rendering and `FillPass` hooks once on first Windfoil use.
+#[inline]
+pub fn register_windfoil_render() {
+    if WINDFOIL_RENDER_HOOK.get().is_some() {
+        return;
+    }
+    register_windfoil_render_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_windfoil_render_cold() {
+    WINDFOIL_RENDER_HOOK
+        .set(WindfoilRenderHooks {
+            adopt_windfoil_for_atlas: Renderer::adopt_windfoil_for_atlas_impl,
+            upload_outlines: Renderer::upload_outlines_impl,
+            shrink_idle_outlines: Renderer::shrink_idle_outlines_impl,
+            fill_atlas: Renderer::fill_atlas,
+            rebind_windfoil_fill: rebind_windfoil_fill_impl,
+            shrink_fill_if_oversized: shrink_fill_if_oversized_impl,
+            clear_last_fill_instances: clear_last_fill_instances_impl,
+        })
+        .ok();
+}
+
+#[inline(always)]
+pub(crate) fn windfoil_hooks() -> Option<&'static WindfoilRenderHooks> {
+    WINDFOIL_RENDER_HOOK.get()
+}
+
+/// Test-only inspection of whether `WINDFOIL_RENDER_HOOK` has been registered.
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline]
+pub fn windfoil_render_registered() -> bool {
+    WINDFOIL_RENDER_HOOK.get().is_some()
+}
+
+#[inline]
+pub(crate) fn fill_atlas_hooked(
+    renderer: &mut Renderer,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    staging: &Staging,
+    atlas: &mut dyn GlyphAtlas,
+) -> bool {
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return false;
+    }
+    match windfoil_hooks() {
+        Some(h) => (h.fill_atlas)(renderer, device, queue, staging, atlas),
+        None => false,
+    }
+}
+
+#[inline]
+pub(crate) fn shrink_fill_if_oversized(renderer: &mut Renderer, device: &rune_gpu::Device) -> bool {
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return false;
+    }
+    match windfoil_hooks() {
+        Some(h) => (h.shrink_fill_if_oversized)(renderer, device),
+        None => false,
+    }
+}
+
+#[inline]
+pub(crate) fn clear_last_fill_instances(renderer: &mut Renderer) {
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return;
+    }
+    if let Some(h) = windfoil_hooks() {
+        (h.clear_last_fill_instances)(renderer);
+    }
+}
+
+fn rebind_windfoil_fill_impl(renderer: &mut Renderer, device: &rune_gpu::Device) {
+    if let variant::Uber::Windfoil { outlines, fill, .. } = &mut renderer.uber {
+        fill.rebind(
+            device,
+            fill::FillBindings {
+                layout: &renderer.bind_layout,
+                globals: &renderer.globals,
+                outlines,
+                stand_in: &renderer.stand_in,
+                image_sampler: &renderer.image_sampler,
+            },
+        );
+    }
+}
+
+fn shrink_fill_if_oversized_impl(renderer: &mut Renderer, device: &rune_gpu::Device) -> bool {
+    renderer.submit_fills();
+    if let variant::Uber::Windfoil { fill, .. } = &mut renderer.uber {
+        fill.shrink_if_oversized(device)
+    } else {
+        false
+    }
+}
+
+fn clear_last_fill_instances_impl(renderer: &mut Renderer) {
+    if let variant::Uber::Windfoil { fill, .. } = &mut renderer.uber {
+        fill.clear_last_fill_instances();
+    }
+}
+
+
+/// Rows the texture starts with (64 KiB), matching [`OUTLINE_MIN_ROWS`].
+pub const MIN_ROWS: u32 = OUTLINE_MIN_ROWS;
 
 /// On non-Apple targets (`DX12`, `Vulkan`, `WebGPU`, `GL`), outline textures already live in
 /// GPU-private memory, so enabling `COPY_SRC` lets growth copy existing rows GPU-to-GPU and drop
@@ -43,7 +168,7 @@ pub(crate) fn outline_resize_needed(
 /// resize/shrink against `(cur_rows, max_rows, gpu_outline_backing)`.
 #[inline]
 pub(crate) fn outline_store_needs_upload(
-    store: &rune_text::outline::OutlineStore,
+    store: &dyn OutlineSurface,
     cur_rows: u32,
     max_rows: u32,
     gpu_outline_backing: bool,
@@ -59,7 +184,7 @@ pub(crate) fn outline_store_needs_upload(
     ) {
         return true;
     }
-    if store.backing() == rune_text::OutlineBacking::Gpu {
+    if store.backing() == OutlineBacking::Gpu {
         store.has_dirty_texels()
             || store.used_len() > store.gpu_uploaded_texels()
             || store.cpu_texel_bytes() > 0
@@ -75,12 +200,12 @@ impl Renderer {
     #[inline]
     pub(crate) fn outlines_need_upload(
         &self,
-        store: &rune_text::outline::OutlineStore,
+        store: &dyn OutlineSurface,
         staging_lost: bool,
     ) -> bool {
-        let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else {
+        let Some(cur_rows) = self.uber.outlines().map(rune_gpu::Texture::height) else {
             return store.has_records()
-                && self.uber.support() != rune_text::outline::Support::Unavailable;
+                && self.uber.support() != OutlineSupport::Unavailable;
         };
         outline_store_needs_upload(
             store,
@@ -91,19 +216,19 @@ impl Renderer {
         )
     }
 
-    pub fn outline_texture(device: &wgpu::Device, rows: u32) -> wgpu::Texture {
+    pub fn outline_texture(device: &rune_gpu::Device, rows: u32) -> rune_gpu::Texture {
         let usage = if GPU_OUTLINE_BACKING {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC
+            rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC
         } else {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+            rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST
         };
-        device.create_texture(&wgpu::TextureDescriptor {
+        device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("glyph outlines"),
-            size: wgpu::Extent3d { width: rune_text::outline::WIDTH, height: rows, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width: OUTLINE_WIDTH, height: rows, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Uint,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba32Uint,
             usage,
             view_formats: &[],
         })
@@ -112,10 +237,20 @@ impl Renderer {
     /// Hands text's new outline records to the GPU, growing the texture if they don't fit or
     /// shrinking it when emptied / below `height / 4` (4× hysteresis). Returns `true` when the
     /// outline texture resized or received dirty texels.
-    pub fn upload_outlines(&mut self, device: &wgpu::Device, staging: &Staging, atlas: &mut Atlas) -> bool {
-        let store = &mut atlas.outlines;
+    pub fn upload_outlines(&mut self, device: &rune_gpu::Device, staging: &Staging, atlas: &mut dyn GlyphAtlas) -> bool {
+        if self.uber.outlines().is_none() {
+            return false;
+        }
+        match windfoil_hooks() {
+            Some(h) => (h.upload_outlines)(self, device, staging, atlas),
+            None => false,
+        }
+    }
+
+    fn upload_outlines_impl(&mut self, device: &rune_gpu::Device, staging: &Staging, atlas: &mut dyn GlyphAtlas) -> bool {
+        let store = atlas.outlines_mut();
         let max_rows = self.max_texture_dim;
-        let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else { return false };
+        let Some(cur_rows) = self.uber.outlines().map(rune_gpu::Texture::height) else { return false };
         store.limit_rows(max_rows);
         // Rows past the device's limit start again next frame (`limit_rows`); none go up.
         let rows = store.rows();
@@ -131,7 +266,7 @@ impl Renderer {
         );
         if !needs_resize
             && !store.has_dirty_texels()
-            && (store.backing() == rune_text::OutlineBacking::Cpu
+            && (store.backing() == OutlineBacking::Cpu
                 || (store.used_len() == store.gpu_uploaded_texels()
                     && store.cpu_texel_bytes() == 0))
         {
@@ -177,7 +312,7 @@ impl Renderer {
         }
         self.uploads.outline_used_rows = rows;
         let variant::Uber::Windfoil { outlines, .. } = &self.uber else { return mutated };
-        store.drain_dirty_rects(|x, y, w, h, bytes| {
+        store.drain_dirty_rects(&mut |x, y, w, h, bytes| {
             mutated = true;
             staging.write_texture_rect(outlines, x, y, w, h, bytes);
         });
@@ -189,7 +324,17 @@ impl Renderer {
     /// `COPY_SRC`) or below `height / 4` (non-Apple `GPU_OUTLINE_BACKING`, copying live rows
     /// `0..used_rows` GPU-to-GPU before rebinding).
     pub(crate) fn shrink_idle_outlines(&mut self) -> bool {
-        let Some(cur_rows) = self.uber.outlines().map(wgpu::Texture::height) else {
+        if self.uber.outlines().is_none() {
+            return false;
+        }
+        match windfoil_hooks() {
+            Some(h) => (h.shrink_idle_outlines)(self),
+            None => false,
+        }
+    }
+
+    fn shrink_idle_outlines_impl(&mut self) -> bool {
+        let Some(cur_rows) = self.uber.outlines().map(rune_gpu::Texture::height) else {
             return false;
         };
         let max_rows = self.max_texture_dim;
@@ -238,7 +383,7 @@ impl Renderer {
         false
     }
 
-    /// Syncs the last-seen [`rune_text::outline::OutlineStore::rows`] count before idle trim
+    /// Syncs the last-seen outline-store row count before idle trim
     /// (`trim_unused` / `give_back`) so [`Self::shrink_idle_outlines`] immediately reclaims a
     /// settled outline store released during `TextSystem::trim_unused` or `TextSystem::rest`.
     pub fn sync_outline_used_rows(&mut self, rows: u32) {
@@ -255,20 +400,22 @@ impl Renderer {
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has
-    /// finished consuming CPU texels (e.g. `RUNE_FILL_RECORD`), dropping the CPU shadow to `0 B`.
-    pub fn release_cpu_outlines(atlas: &mut Atlas, retain_cpu: bool) {
+    /// finished consuming CPU texels (skipped when `retain_cpu` is set for handover or CPU atlas
+    /// fills, or under `RUNE_FILL_RECORD` / `RUNE_FILL_DRIFT`), dropping the CPU shadow to `0 B`.
+    pub fn release_cpu_outlines(atlas: &mut dyn GlyphAtlas, retain_cpu: bool) {
         if GPU_OUTLINE_BACKING
             && !retain_cpu
-            && !rune_text::fill_bench::is_recording()
-            && atlas.outlines.backing() == rune_text::OutlineBacking::Cpu
-            && atlas.outlines.has_records()
+            && !fill::fill_drift_enabled()
+            && !is_fill_bench_recording()
+            && atlas.outlines().backing() == OutlineBacking::Cpu
+            && atlas.outlines().has_records()
         {
-            atlas.outlines.set_backing(rune_text::OutlineBacking::Gpu);
+            atlas.outlines_mut().set_backing(OutlineBacking::Gpu);
         }
     }
 
     /// Every bind group again, for a new shader or outline texture.
-    pub fn rebind_all(&mut self, device: &wgpu::Device) {
+    pub fn rebind_all(&mut self, device: &rune_gpu::Device) {
         self.uploads.block_images.bind_gen = self.uploads.block_images.bind_gen.wrapping_add(1);
         let outlines = self.uber.outlines();
         self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, &self.stand_in, &self.image_sampler, None);
@@ -285,8 +432,10 @@ impl Renderer {
         }
         self.disarm_pose();
         self.rebind_layers(device);
-        if let variant::Uber::Windfoil { outlines, fill, .. } = &mut self.uber {
-            fill.rebind(device, fill::FillBindings { layout: &self.bind_layout, globals: &self.globals, outlines, stand_in: &self.stand_in, image_sampler: &self.image_sampler });
+        if self.uber.outlines().is_some()
+            && let Some(h) = windfoil_hooks()
+        {
+            (h.rebind_windfoil_fill)(self, device);
         }
     }
 }

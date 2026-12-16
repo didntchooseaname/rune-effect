@@ -225,7 +225,7 @@ impl HeadlessLoop<'_> {
         &self,
         shot: FrameShot,
         raw: Vec<u8>,
-        format: wgpu::TextureFormat,
+        format: rune_gpu::TextureFormat,
         premultiplied: bool,
     ) -> DecodedFrame {
         let (need_rgba8, need_rgba16) = self.frame_pixel_needs(shot.shot);
@@ -402,7 +402,7 @@ pub(super) fn rebind_capture_target(
     timeline: &Timeline,
     scale: f32,
     fps: f64,
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     gate_out: Option<&std::path::PathBuf>,
 ) -> Result<(), String> {
     let new_gpu_sink = if state.gpu.as_ref().is_none_or(|g| g.gpu_sink.is_none()) {
@@ -538,7 +538,7 @@ pub(super) fn rebind_capture_target(
         win.app.rt_mut().scene.store_mut().audit_retargets(true);
         state.trace = Some(Box::new(tr));
     }
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     if state.gate.is_none() && gate_out.is_some() {
         state.gate = Some(Box::new(win.app.new_gate(fps)));
     }
@@ -612,6 +612,14 @@ pub(super) fn report_run_summary(
         }
         for req in w.app.rt_mut().host.take_path_requests() {
             eprintln!("rune: {} {} (headless: not opened)", req.action.verb(), req.path.display());
+        }
+        for req in w.app.rt_mut().host.take_open_with_requests() {
+            let paths: Vec<_> = req.paths.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "rune: open_paths_with {} [{}] (headless: not opened)",
+                req.application.display(),
+                paths.join(", "),
+            );
         }
     }
     loop_checked

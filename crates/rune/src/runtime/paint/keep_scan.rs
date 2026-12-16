@@ -9,7 +9,7 @@ mod invalidation;
 mod records;
 
 pub(super) use invalidation::{mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
-pub(super) use records::unmark_after;
+pub(super) use records::{classify_unfit_node, unmark_after};
 
 /// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
 #[derive(Clone, Copy, Default)]
@@ -36,10 +36,11 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
-    let (inh, inh_base) = inh_keys(p, c, is_default_cold, clips);
+pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
+    let (inh, inh_base) = inh_keys(p, m, c, is_default_cold, clips);
     if !has_sticky && c.snap_layer == 0 { return (inh, inh_base); }
-    let mut base = fold_layer_snap(inh_base, pixel_snap, c.snap_layer);
+    let gb_mix = shift::contain::mix_growth_bottom(c.growth_bottom);
+    let mut base = fold_layer_snap(inh_base ^ gb_mix, pixel_snap, c.snap_layer);
     if has_sticky {
         let band = nodes[i].parent().map_or([f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY], |pr| {
             let sf = sticky_frame[pr];
@@ -50,8 +51,9 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
         bits(&mut h, &band);
         base = h.finish();
     }
+    base ^= gb_mix;
     let lx = pixel_snap.layer_snap_x(c.snap_layer);
-    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold`, sticky band,
@@ -59,13 +61,8 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {
     cold: u32,
+    mod_id: u32,
     opacity: u32,
-    paint_opacity: u32,
-    hit_opacity: u32,
-    scale: u32,
-    group: u32,
-    mark: u32,
-    turn: u32,
     sticky_id: u16,
     scale_motion: u8,
     flags: u8,
@@ -76,13 +73,8 @@ impl InhBaseKey {
     fn of(p: &Inh, cold: u32, sticky_id: u16) -> Self {
         Self {
             cold,
+            mod_id: p.mod_id,
             opacity: p.opacity.to_bits(),
-            paint_opacity: p.paint_opacity.to_bits(),
-            hit_opacity: p.hit_opacity.to_bits(),
-            scale: p.scale.to_bits(),
-            group: p.group.to_bits(),
-            mark: p.mark,
-            turn: p.turn,
             sticky_id,
             scale_motion: p.scale_motion as u8,
             flags: p.flags,
@@ -94,6 +86,7 @@ impl InhBaseKey {
 #[inline]
 pub(super) fn cached_inh_keys(
     cache: &mut Option<(InhBaseKey, u64)>,
+    inh_mods: &[inh::InhMod],
     inh_cold: &[InhCold],
     pixel_snap: &pixel_snap::Glides,
     nodes: &[Node],
@@ -104,6 +97,7 @@ pub(super) fn cached_inh_keys(
     clips: ([f32; 4], [f32; 4]),
     pcold_buf: Option<&InhCold>,
 ) -> (u64, u64) {
+    let pmod = inh::resolve_inh_mod(p, inh_mods);
     let (pcold, from_table, is_default) = match pcold_buf {
         Some(c) => (c, false, c.is_default_sans_clip_spill()),
         None => match p.cold.checked_sub(1).and_then(|k| inh_cold.get(k as usize)) {
@@ -134,21 +128,23 @@ pub(super) fn cached_inh_keys(
         match *cache {
             Some((k, base)) if k == key => base,
             _ => {
-                let (_, base) = inh_keys(p, pcold, is_default, clips);
-                let raw_base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
-                let base = if has_sticky { fold_sticky(raw_base) } else { raw_base };
+                let (_, base) = inh_keys(p, pmod, pcold, is_default, clips);
+                let gb_mix = if has_sticky || pcold.snap_layer != 0 { shift::contain::mix_growth_bottom(pcold.growth_bottom) } else { 0 };
+                let raw_base = fold_layer_snap(base ^ gb_mix, pixel_snap, pcold.snap_layer);
+                let base = (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ gb_mix;
                 *cache = Some((key, base));
                 base
             }
         }
     } else {
-        let raw_base = fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
-        if has_sticky { fold_sticky(raw_base) } else { raw_base }
+        let gb_mix = if has_sticky || pcold.snap_layer != 0 { shift::contain::mix_growth_bottom(pcold.growth_bottom) } else { 0 };
+        let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1 ^ gb_mix, pixel_snap, pcold.snap_layer);
+        (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ gb_mix
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.snap_shift_int, [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
-    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, clips, pcold, is_default));
+    debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, pmod, clips, pcold, is_default));
     (full, inh_base)
 }
 
@@ -167,8 +163,8 @@ pub(super) struct ScanCtx {
     has_unresolved_hold: bool,
     has_unresolved_fold_header: bool,
     has_exits: bool,
-    any_per_node_dynamic: bool,
-    plain_own: Option<u64>,
+    pub(super) any_per_node_dynamic: bool,
+    pub(super) plain_own: Option<u64>,
 }
 
 /// Pre-marks sparse per-node dynamic exclusions (`SCAN_DYNAMIC_EXCL`) once in `O(K)` before
@@ -297,6 +293,159 @@ pub(super) fn prepare_scan_ctx(rt: &mut RuntimeCore) -> ScanCtx {
     }
 }
 
+/// Computes `ScanCtx::plain_own` on first-paint frames (`!k.on`) so the next `same_id_topo`
+/// commit knows whether Paint N used uniform `default_own`.
+pub(super) fn compute_plain_own(rt: &RuntimeCore) -> Option<u64> {
+    (!rt.tree.has_dissolve && rt.active_modal().is_none() && !rt.tree.has_cache
+        && !rt.tree.has_versioned_shapes() && rt.paint.row_dy.is_empty()
+        && rt.paint.row_h.is_empty() && rt.paint.row_phase_pt.is_empty()
+        && rt.paint.row_mask.is_empty())
+        .then(|| {
+            let mut h = rune_motion::Fx::default();
+            bits(&mut h, &[0.0, -1.0, -1.0]);
+            h.write_u64(0);
+            h.write_u8(1 << 1);
+            h.finish()
+        })
+}
+
+/// Same-topology commit metadata proven in `finalize_apply` so `keep_begin` reuses `k.old`,
+/// `k.end`, `SCAN_FITS`, and skips `own_and_dynamic` across unchanged-epoch clean spans.
+#[derive(Default)]
+pub(super) struct SameTopoState {
+    base_gen: u64,
+    to_gen: u64,
+    len: usize,
+    valid: bool,
+    clean_from_gen: u64,
+    epoch_after_apply: u32,
+    text_fill_gen_after_apply: u64,
+    pub(super) text_fill_gen_at_paint: u64,
+    pub(super) clean_spans: Vec<(u32, u32)>,
+}
+
+impl SameTopoState {
+    #[inline(always)]
+    pub(super) fn matches(&self, prev_gen: u64, cur_gen: u64, len: usize) -> bool {
+        self.valid
+            && self.len == len
+            && self.to_gen == cur_gen
+            && prev_gen >= self.base_gen
+            && prev_gen <= self.to_gen
+    }
+
+    #[inline(always)]
+    pub(super) fn clean_spans_valid(&self, prev_gen: u64, cur_gen: u64, len: usize, cur_epoch: u32, text_fill_gen: u64) -> bool {
+        self.valid && !self.clean_spans.is_empty() && self.clean_from_gen == prev_gen
+            && self.to_gen == cur_gen && self.len == len
+            && self.epoch_after_apply == cur_epoch && self.text_fill_gen_after_apply == text_fill_gen
+    }
+}
+
+impl PaintKeep {
+    #[inline(always)]
+    pub(in crate::runtime) fn matches_cur_nodes_gen(&self, nodes_gen: u64) -> bool { self.cur_nodes_gen == Some(nodes_gen) }
+    #[inline]
+    pub(in crate::runtime) fn subtree_end_for_gen(&self, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> {
+        (self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len)
+            .then(|| self.recs.get(o).map(|r| r.end as usize))
+            .flatten()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); }
+
+    #[inline]
+    pub(in crate::runtime) fn on_identity_nodes_gen(&mut self, before_gen: u64, after_gen: u64) {
+        if before_gen == after_gen { return; }
+        if self.cur_nodes_gen == Some(before_gen) { self.cur_nodes_gen = Some(after_gen); }
+        if self.end_nodes_gen == Some(before_gen) { self.end_nodes_gen = Some(after_gen); }
+        if let Some((g, _, _)) = &mut self.fits_stamp && *g == before_gen { *g = after_gen; }
+        if self.same_topo.valid {
+            if self.same_topo.base_gen == before_gen { self.same_topo.base_gen = after_gen; }
+            if self.same_topo.to_gen == before_gen { self.same_topo.to_gen = after_gen; }
+            if self.same_topo.clean_from_gen == before_gen { self.same_topo.clean_from_gen = after_gen; }
+        }
+    }
+
+    /// Returns `Some(has_unboxed)` when `PaintKeep` has recorded shift flags for `idx` at
+    /// `nodes_gen`, or `None` on a cold generation before those flags have been recorded.
+    #[inline]
+    pub(in crate::runtime::paint) fn recorded_unboxed_shape(&self, idx: usize, nodes_gen: u64) -> Option<bool> {
+        let rec = if self.cur_nodes_gen == Some(nodes_gen) {
+            self.shift.get(idx)
+        } else if self.prev_nodes_gen == Some(nodes_gen) {
+            self.prev_shift.get(idx)
+        } else {
+            None
+        };
+        rec.map(|sr| (sr.flags & shift::HAS_UNBOXED_SHAPE) != 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn note_same_id_topo(
+        &mut self, prev_gen: u64, cur_gen: u64, len: usize, clean_epochs_proven: bool,
+        skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
+        reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], text_fill_gen: u64,
+    ) {
+        let prev_painted = self.cur_nodes_gen == Some(prev_gen);
+        let st = &mut self.same_topo;
+        if !prev_painted && st.valid && st.to_gen == prev_gen && st.len == len { st.to_gen = cur_gen; }
+        else { (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, len, true); }
+        st.clean_spans.clear();
+        if !clean_epochs_proven || skip_spans.is_empty() || text_fill_gen != st.text_fill_gen_at_paint { return; }
+        let mut ri = 0usize;
+        for cs in skip_spans {
+            let (cs_start, cs_end) = (cs.new_start, cs.new_start + cs.len);
+            if cs.len == 0 || cs.new_start != cs.old_start || cs_end > len { continue; }
+            while ri < reused.len() && reused[ri].new_start + reused[ri].len <= cs_start { ri += 1; }
+            let Some(rs) = reused.get(ri) else { continue };
+            if !rs.same_path || !rs.moved || rs.new_start != rs.old_start || cs_start < rs.new_start || cs_end > rs.new_start + rs.len { continue; }
+            if !virtual_lists.is_empty() {
+                let lo = virtual_lists.partition_point(|&vi| vi < cs_start);
+                if lo < virtual_lists.len() && virtual_lists[lo] < cs_end { continue; }
+            }
+            if let Some(last) = st.clean_spans.last_mut() && last.1 as usize == cs_start { last.1 = cs_end as u32; }
+            else { st.clean_spans.push((cs_start as u32, cs_end as u32)); }
+        }
+        if !st.clean_spans.is_empty() {
+            (st.clean_from_gen, st.epoch_after_apply, st.text_fill_gen_after_apply) = (prev_gen, current_epoch(), text_fill_gen);
+        }
+    }
+}
+
+/// Bulk-fills `own_at` and updates `scan_flags` across a proven unchanged-epoch clean span
+/// `[s..e)` without reading `Node` or `PaintRec` memory.
+pub(super) fn finish_clean_span_fast(rt: &mut RuntimeCore, ctx: &ScanCtx, s: usize, e: usize, default_own: u64) {
+    #[cfg(debug_assertions)]
+    for idx in s..e {
+        let (dbg_own, dbg_fit) = own_and_dynamic(rt, ctx, idx);
+        let r = &rt.paint.keep.prev[idx];
+        let up = rt.tree.nodes[idx].parent().map_or(0, |p| (idx - p) as u32);
+        debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
+        debug_assert_eq!(r.epoch, rt.tree.nodes[idx].epoch, "clean span epoch mismatch at node {idx}");
+        debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
+        debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
+        debug_assert_eq!(dbg_fit, (rt.paint.keep.scan_flags[idx] & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS, "clean span fit mismatch at node {idx}");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = ctx;
+    let k = &mut rt.paint.keep;
+    k.own_at.resize(e, default_own);
+    for f in &mut k.scan_flags[s..e] {
+        let flags = *f;
+        let mut next = flags & !SCAN_LAYOUT_CAND;
+        if (flags & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS {
+            next |= SCAN_KEEP;
+            if (flags & SCAN_LAYOUT_CAND) == 0 {
+                next |= SCAN_LAYOUT_CAND;
+                if (flags & SCAN_MOVED) == 0 { next |= SCAN_CLEAN; }
+            }
+        }
+        *f = next;
+    }
+}
+
 /// Matches current nodes to previous paint indices via cursor advance, 1-step lookahead, and
 /// suffix-only `by_id`, returning `(cur_max_id, same_topo)` where `same_topo` is true iff
 /// `prev.len() == nodes.len()` and every node `i` matched `o == i` with identical `up`.
@@ -330,23 +479,39 @@ pub(super) fn match_prev_ids(nodes: &[Node], prev: &[PaintRec], prev_max_id: u64
 }
 
 /// Fills `SCAN_FITS` (`static_ok` per node) in `k.scan_flags`, reusing cached bits across
-/// non-committing frames when neither `nodes_gen` nor `EPOCH` moved.
-pub(super) fn fill_fits(rt: &mut RuntimeCore) {
+/// non-committing frames and across proven unchanged-epoch `same_topo.clean_spans`.
+pub(super) fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
     let n = rt.tree.nodes.len();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = &mut rt.paint.keep;
-    if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n {
-        return;
-    }
-    for i in 0..n {
+    if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }
+    let nodes = &rt.tree.nodes;
+    let update_node = |k: &mut PaintKeep, i: usize| {
         let o = k.old[i];
-        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == rt.tree.nodes[i].epoch) {
+        let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == nodes[i].epoch) {
             Some(r) => r.fits(),
-            None => static_ok(&rt.tree.nodes[i]),
+            None => static_ok(&nodes[i]),
         };
-        if fits {
-            k.scan_flags[i] |= SCAN_FITS;
+        if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
+        if nodes[i].vis.screen_box() { k.prev_any_screen_box = true; }
+    };
+    if reuse_clean_fits {
+        let (mut cur, mut si) = (0usize, 0usize);
+        while si < k.same_topo.clean_spans.len() {
+            let (cs, ce) = (k.same_topo.clean_spans[si].0 as usize, k.same_topo.clean_spans[si].1 as usize);
+            si += 1;
+            for i in cur..cs { update_node(k, i); }
+            #[cfg(debug_assertions)]
+            for i in cs..ce {
+                debug_assert_eq!((k.scan_flags[i] & SCAN_FITS) != 0, static_ok(&nodes[i]), "preserved SCAN_FITS mismatch at node {i}");
+                debug_assert!(!nodes[i].vis.screen_box() || k.prev_any_screen_box, "clean span missed screen_box at node {i}");
+            }
+            cur = ce;
         }
+        for i in cur..n { update_node(k, i); }
+    } else {
+        k.prev_any_screen_box = false;
+        for i in 0..n { update_node(k, i); }
     }
     k.fits_stamp = Some(stamp);
 }
@@ -464,7 +629,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
             && c.native_view.is_none()
             && c.sticky.is_none()
             && c.above.is_none()
-            && c.matched.is_none()
             && c.retained_layer.is_none()
             && !c.help_open
     });
@@ -472,7 +636,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
         vc.backdrop_blur <= 0.0
             && !vc.clip_in_scroll
             && !vc.clip_fade_while_moving
-            && vc.effect.is_none()
+            && vc.effect.is_none_or(|e| !e.backdrop_bounded)
             && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.alpha_cast == 0
             && vc.web_image.is_none()
     }) && !n.scroll_edges.fade_style.has_blur();
@@ -488,7 +652,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
         && !n.vis_flags.raise()
         && n.static_scale == 1.0
         && !n.scale_track()
-        && n.vis.mark == 0
         && node_cold_ok
         && vis_cold_ok
         && text_cold_ok
@@ -525,7 +688,7 @@ impl state::PaintState {
 
     #[inline]
     pub(in crate::runtime) fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
-        !self.keep.off_once
+        (!self.keep.off_once || (self.fast.headless_step && self.fast.headless_geom_only))
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
             && self

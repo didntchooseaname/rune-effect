@@ -129,6 +129,8 @@ pub(crate) struct Mirror {
     pub input_mode: crate::InputMode,
     pub enter_key_hint: Option<crate::EnterKeyHint>,
     pub autofill: Option<crate::Autofill>,
+    pub autocapitalize: Option<crate::Autocapitalize>,
+    pub autocorrect: Option<bool>,
     pub peer: Option<CredentialPeer>,
     pub test_id: String,
     /// True after the browser mutates the hidden input outside a Rust sync (a DOM edit or a
@@ -193,7 +195,7 @@ impl Mirror {
 
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, "", false)
+        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, None, None, "", false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -205,6 +207,8 @@ impl Mirror {
         input_mode: crate::InputMode,
         enter_key_hint: Option<crate::EnterKeyHint>,
         autofill: Option<crate::Autofill>,
+        autocapitalize: Option<crate::Autocapitalize>,
+        autocorrect: Option<bool>,
         peer: Option<CredentialPeer>,
         test_id: &str,
         app_ime: bool,
@@ -223,6 +227,8 @@ impl Mirror {
             && self.input_mode == input_mode
             && self.enter_key_hint == enter_key_hint
             && self.autofill == autofill
+            && self.autocapitalize == autocapitalize
+            && self.autocorrect == autocorrect
             && self.peer == peer
             && self.test_id == test_id
         {
@@ -235,6 +241,7 @@ impl Mirror {
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
         self.single_line = single_line; self.input_mode = input_mode;
         self.enter_key_hint = enter_key_hint; self.autofill = autofill;
+        self.autocapitalize = autocapitalize; self.autocorrect = autocorrect;
         self.peer = peer;
         self.test_id.clear(); self.test_id.push_str(test_id);
         true
@@ -296,21 +303,27 @@ impl RuntimeCore {
     pub(crate) fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
         let tx = &self.frame.pending;
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
-            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
+            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
                 || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || cold.cold_trim || !cold.highlight_reads.is_empty()
-                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
+                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.open_with_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         let input = self.focused_input()?;
         let access = input.access.clone()?;
-        let (single_line, input_mode, enter_key_hint, autofill) =
-            (input.single_line, input.input_mode, input.enter_key_hint, input.autofill);
+        let (single_line, input_mode, enter_key_hint, autofill, autocapitalize, autocorrect) = (
+            input.single_line,
+            input.input_mode,
+            input.enter_key_hint,
+            input.autofill,
+            input.autocapitalize,
+            input.autocorrect,
+        );
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
         let edit = access(app.states())?;
-        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, peer, test_id, false))
+        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, autocapitalize, autocorrect, peer, test_id, false))
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -436,12 +449,14 @@ impl RuntimeCore {
                     input.input_mode,
                     input.enter_key_hint,
                     input.autofill,
+                    input.autocapitalize,
+                    input.autocorrect,
                     peer,
                     self.focused_input_test_id(),
                     false,
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, "", self.web_has_app_ime()),
+            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, None, None, "", self.web_has_app_ime()),
         }
     }
 
@@ -550,7 +565,7 @@ impl RuntimeCore {
         let text = zeroize::Zeroizing::new(text);
         if self.kbd.focus.path() != Some(key) || !self.has_secure_focus() || self.focused_input_read_only() { return; }
         let mut tx = self.transaction(app);
-        let changed = self.with_focused(app, |edit| {
+        let changed = self.with_focused(app, crate::InputCause::Replace, |edit| {
             let len = edit.text.len();
             edit.set_selection(0, len);
             edit.paste(&text)
@@ -607,7 +622,7 @@ impl RuntimeCore {
         }) else { return };
         let mut tx = self.transaction(app);
         if changed {
-            if let Some(cb) = change { cb(app.states(), &mut tx); }
+            if let Some(cb) = change { tx.with_input_cause(crate::InputCause::Replace, |tx| cb(app.states(), tx)); }
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             self.commit.dirty = true;
         }
@@ -629,7 +644,7 @@ impl RuntimeCore {
         let Some(expected) = event["expected"].as_str() else { return };
         let mut tx = self.transaction(app);
         let composing_before = self.composing(app);
-        let changed = self.with_focused(app, |edit| {
+        let changed = self.with_focused(app, crate::InputCause::Other, |edit| {
             // Browser edits belong to the snapshot from which its context was mirrored.
             if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected)) { return EditOutcome::default(); }
             if event["kind"] == "edit" || event["kind"] == "preedit" {

@@ -439,8 +439,7 @@ fn rav1d_enforces_frame_size_limit_and_conversion_budget_directly() {
 
     // Extract the raw AV1 primary bitstream and invoke rav1d directly (bypassing ISO-BMFF/AV1
     // preflight) to prove `Dav1dSettings::frame_size_limit` rejects oversized frames inside rav1d.
-    let mut reader = bytes.as_slice();
-    let parsed = avif_parse::read_avif(&mut reader).unwrap();
+    let parsed = rune_avif_parse::read_avif(&bytes).unwrap();
     let av1 = &parsed.primary_item;
 
     // Exact pixel budget succeeds through rav1d.
@@ -667,7 +666,7 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
     let untagged = std::fs::read(&path).unwrap();
     let (w, h, base_pixels) = super::rgba(&untagged).unwrap();
 
-    let p3_icc = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+    let p3_icc = crate::test_fixtures::icc_display_p3();
     let mut expected = base_pixels.clone();
     crate::icc::convert_rgba_to_srgb(Some(&p3_icc), &mut expected);
     assert_ne!(expected, base_pixels, "hello-320.avif must have non-grey pixels that shift under Display P3");
@@ -681,7 +680,7 @@ fn avif_rgba_converts_display_p3_colr_prof_and_ricc_and_falls_back_on_srgb_or_co
     }
 
     // sRGB-tagged AVIF stays byte-identical to untagged.
-    let srgb_icc = moxcms::ColorProfile::new_srgb().encode().unwrap();
+    let srgb_icc = crate::test_fixtures::icc_srgb();
     let srgb_avif = inject_colr_into_hello_avif(&untagged, b"rICC", &srgb_icc);
     assert_eq!(super::rgba(&srgb_avif).unwrap().2, base_pixels);
 
@@ -698,8 +697,7 @@ fn avif_rgba_decodes_real_alpha_plane_and_enforces_budget_on_alpha_too() {
     let (w, h, base_pixels) = super::rgba(&orig).unwrap();
 
     // Reuse hello-320.avif's real AV1 bitstream as both primary and auxiliary alpha items.
-    let mut reader = orig.as_slice();
-    let parsed = avif_parse::read_avif(&mut reader).unwrap();
+    let parsed = rune_avif_parse::read_avif(&orig).unwrap();
     let av1 = &parsed.primary_item;
     let with_alpha = build_avif(Some((w, h)), av1, Some((Some((w, h)), av1)));
 

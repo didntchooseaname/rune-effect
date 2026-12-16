@@ -1,13 +1,13 @@
 //! Accessibility tree walk, changed-node building, and virtual set/row numbering.
 
-use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
+use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 
 use super::super::key_index::Relations;
 use super::cache::SpokenCache;
 use super::super::node::{self, A11yModalMask};
 use super::super::{roles, text};
 use super::{
-    ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkView, element_id, hash_str, lines_box_id,
+    ANNOUNCER, Found, ROOT, Slot, TOOLTIP, Walk, WalkFlags, WalkView, element_id, hash_str, lines_box_id,
     link_id, live_muted, mix, rect, round, scroll, split_id,
 };
 use crate::runtime::Node;
@@ -53,6 +53,7 @@ pub(super) struct WalkCtx<'a> {
 /// One node built by [`build`] / [`build_with_reuse`] ready to commit into `A11yTree::sent`.
 pub(super) struct BuiltNode {
     pub(super) id: AkId,
+    pub(super) element: Option<usize>,
     pub(super) node: AkNode,
     pub(super) print: u64,
     pub(super) live_sig: Option<u64>,
@@ -174,27 +175,36 @@ pub(super) fn visit_node(
 ) -> VisitResult {
     let nodes = view.nodes();
     let n = &nodes[i];
-    w.in_sticky = w.in_sticky || view.has_anchor(i) || (ctx.has_sticky && view.has_sticky_at(i));
-    w.secure = w.secure || n.is_secure();
-    if !w.gone {
-        w.gone = n.is_moved_stub()
+    if view.has_anchor(i) || (ctx.has_sticky && view.has_sticky_at(i)) {
+        w.flags.set(WalkFlags::IN_STICKY);
+    }
+    if n.is_secure() {
+        w.flags.set(WalkFlags::SECURE);
+    }
+    if !w.flags.has(WalkFlags::GONE)
+        && (n.is_moved_stub()
             || n.a11y.hidden
             || n.hidden()
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
-            || crate::runtime::is_elided_inline_child(nodes, i);
+            || crate::runtime::is_elided_inline_child(nodes, i))
+    {
+        w.flags.set(WalkFlags::GONE);
     }
-    if !w.gone && !w.modal_gone {
-        w.modal_gone = ctx.modal_mask.is_some_and(|m| !m.visible(i));
+    if !w.flags.has(WalkFlags::GONE)
+        && !w.flags.has(WalkFlags::MODAL_GONE)
+        && ctx.modal_mask.is_some_and(|m| !m.visible(i))
+    {
+        w.flags.set(WalkFlags::MODAL_GONE);
     }
-    if w.modal_gone
-        && !w.gone
+    if w.flags.has(WalkFlags::MODAL_GONE)
+        && !w.flags.has(WalkFlags::GONE)
         && let Some(sig) = node::live_sig(view, i, content_print, ctx.rels)
     {
         out.modal_hidden_live.push((element_id(n.id).0, sig));
     }
-    let resolved_role = if w.gone || w.modal_gone {
+    let resolved_role = if w.flags.has(WalkFlags::GONE) || w.flags.has(WalkFlags::MODAL_GONE) {
         None
     } else {
         node::role(view, i)
@@ -254,7 +264,7 @@ pub(super) fn visit_node(
     }
     if n.scroll.is_some() && view.has_scroll(n.id) {
         out.scrollers.push((i, *w));
-    } else if w.in_sticky {
+    } else if w.flags.has(WalkFlags::IN_STICKY) {
         let d = view.drawn()[i];
         out.sticky_nodes.push((
             i,
@@ -306,7 +316,7 @@ pub(super) fn visit_node(
     });
     w.slot = out.slots.len() - 1;
     if roles::leaf_control(resolved_role) {
-        w.in_leaf_control = true;
+        w.flags.set(WalkFlags::IN_LEAF_CONTROL);
     }
     VisitResult {
         emitted: true,
@@ -395,7 +405,10 @@ pub(super) fn walk(
         let n = &nodes[i];
         let up = n.parent().map_or(root_walk, |p| walk_buf[p]);
         let mut w = Walk {
-            gone: up.gone || up.secure,
+            flags: up.flags.with(
+                WalkFlags::GONE,
+                up.flags.has(WalkFlags::GONE) || up.flags.has(WalkFlags::SECURE),
+            ),
             ..up
         };
         if let Some(p) = n.parent() {
@@ -440,7 +453,7 @@ pub(super) fn build(
     hold_words: bool,
     rels: &Relations<'_>,
 ) -> Vec<BuiltNode> {
-    build_with_reuse(view, found, changed, fallback_name, hold_words, rels, false)
+    build_with_reuse(view, found, changed, fallback_name, hold_words, rels, None)
 }
 
 /// Like [`build`], but when `reuse_sub_nodes` is true (`!full`), reuses previously sent
@@ -454,7 +467,7 @@ pub(super) fn build_with_reuse(
     fallback_name: &str,
     hold_words: bool,
     rels: &Relations<'_>,
-    reuse_sub_nodes: bool,
+    prev_tree: Option<&rune_a11y::A11yTree>,
 ) -> Vec<BuiltNode> {
     let nodes = view.nodes();
     let vp = view.viewport();
@@ -505,6 +518,7 @@ pub(super) fn build_with_reuse(
                 kids.push(TOOLTIP);
                 out.push(BuiltNode {
                     id: TOOLTIP,
+                    element: None,
                     node: tip_node,
                     print: s.print,
                     live_sig: None,
@@ -520,9 +534,9 @@ pub(super) fn build_with_reuse(
                 ann_node.set_label(words);
             }
             ann_node.set_live(if how == crate::LiveRegion::Assertive {
-                accesskit::Live::Assertive
+                rune_a11y::Live::Assertive
             } else {
-                accesskit::Live::Polite
+                rune_a11y::Live::Polite
             });
             ann_node.set_bounds(AkRect {
                 x0: 0.0,
@@ -533,6 +547,7 @@ pub(super) fn build_with_reuse(
             kids.push(ANNOUNCER);
             out.push(BuiltNode {
                 id: ANNOUNCER,
+                element: None,
                 node: ann_node,
                 print: s.print,
                 live_sig: None,
@@ -545,6 +560,7 @@ pub(super) fn build_with_reuse(
             root.set_children(kids);
             out.push(BuiltNode {
                 id: ROOT,
+                element: None,
                 node: root,
                 print: s.print,
                 live_sig: None,
@@ -568,14 +584,14 @@ pub(super) fn build_with_reuse(
                     .is_some_and(|m| m.list_start.is_some())
             })
         {
-            built.set_list_style(accesskit::ListStyle::Numeric);
+            built.set_list_style(rune_a11y::ListStyle::Numeric);
         }
         if let Some(list) = view.virtual_list(&n.path) {
             if let Some(size) = virtual_container_set_size(list, s.role) {
                 built.set_size_of_set(size);
             }
             if roles::table_container(s.role) && built.row_count().is_none() {
-                built.set_row_count(list.keys.len());
+                built.set_row_count(list.logical_item_count());
             }
         }
         // An app's own place in the set or table wins over the virtual list's index.
@@ -610,26 +626,28 @@ pub(super) fn build_with_reuse(
             built.set_size_of_set(size);
         }
         let lbox = lines_box_id(n.id);
-        let reused_old = if reuse_sub_nodes && s.text_sub_print != 0 {
-            view.a11y().and_then(|tree| {
-                (tree.sub_prints.get(&s.id.0) == Some(&s.text_sub_print))
-                    .then(|| tree.sent.get(&s.id.0))
-                    .flatten()
-            })
+        let reused_old = if let Some(prev) = prev_tree
+            && s.text_sub_print != 0
+            && view
+                .a11y()
+                .is_some_and(|tree| tree.sub_prints.get(&s.id.0) == Some(&s.text_sub_print))
+        {
+            prev.entry(s.id)
         } else {
             None
         };
-        if let Some(old_sent) = reused_old {
+        if let Some(old_entry) = reused_old {
             // `text::text_nodes` only populates `text_selection` for editable inputs and terminal
             // grids; caret-browsing selection belongs exclusively to `node::build_node`, so a
-            // blurred caret-browsing node must never inherit its previous `old_sent` selection.
+            // blurred caret-browsing node must never inherit its previous `old_entry` selection.
             if (n.input.is_some() || n.vis.grid.is_some())
                 && built.text_selection().is_none()
-                && let Some(&sel) = old_sent.text_selection()
+                && let Some(&sel) = old_entry.node.text_selection()
             {
                 built.set_text_selection(sel);
             }
-            let mut kids: Vec<AkId> = old_sent
+            let mut kids: Vec<AkId> = old_entry
+                .node
                 .children()
                 .iter()
                 .copied()
@@ -639,6 +657,7 @@ pub(super) fn build_with_reuse(
             built.set_children(kids);
             out.push(BuiltNode {
                 id: s.id,
+                element: Some(i),
                 node: built,
                 print: slot_print,
                 live_sig: s.live_sig,
@@ -656,6 +675,7 @@ pub(super) fn build_with_reuse(
             built.set_children(kids);
             out.push(BuiltNode {
                 id,
+                element: Some(i),
                 node: built,
                 print: slot_print,
                 live_sig: s.live_sig,
@@ -664,6 +684,7 @@ pub(super) fn build_with_reuse(
             });
             out.extend(text_iter.map(|(id, n)| BuiltNode {
                 id,
+                element: None,
                 node: n,
                 print: slot_print,
                 live_sig: None,
@@ -695,7 +716,7 @@ fn virtual_container_set_size(
     Some(
         list.eager_set_items
             .as_ref()
-            .map_or(list.keys.len(), |e| e.total(true)),
+            .map_or(list.logical_item_count(), |e| e.total(true)),
     )
 }
 
@@ -719,7 +740,7 @@ pub(crate) fn virtual_set_pos(
         let (ord, total) = eager.pos_of(index, roles::ordered_set(parent_role))?;
         return Some((ord + 1, Some(total), false));
     }
-    Some((index + 1, Some(list.keys.len()), false))
+    Some((index + 1, Some(list.logical_item_count()), false))
 }
 
 /// Per-item `size_of_set` for an ordered-set item: levelled items carry their level's explicit

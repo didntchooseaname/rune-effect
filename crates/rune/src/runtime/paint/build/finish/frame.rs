@@ -3,7 +3,7 @@
 use super::*;
 
 impl RuntimeCore {
-    #[inline(always)]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn begin_paint_frame(&mut self, s: f32, retry: bool) -> PaintFrameInit {
         let masked_pass = self.paint.is_masked_snapshot_pass();
         if !masked_pass {
@@ -24,12 +24,8 @@ impl RuntimeCore {
                 crate::runtime::hooks::begin_stroke_frame();
                 let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
                 let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
-                for f in self.motion.flights() {
-                    for q in &f.glyphs {
-                        if q.params[1] == KIND_GLYPH {
-                            pinned_pages |= 1u32 << (q.params[2] as u32).min(31);
-                        }
-                    }
+                if !self.motion.flights().is_empty() {
+                    pinned_pages |= self.paint_flight_glyph_pages_cold();
                 }
                 if !self.paint.is_snapshot()
                     && let Some(after) = self.text.begin_frame_with_pins(pinned_pages, pin_outlines)
@@ -39,7 +35,7 @@ impl RuntimeCore {
             }
             self.marks.clear();
             self.paint.icon_aprons.clear();
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             if !self.paint.pixel_probes.is_empty() { self.paint.pixel_probes.clear(); }
             self.surfaces.clear();
             self.paint.clear_materials();
@@ -54,7 +50,7 @@ impl RuntimeCore {
             self.paint.scale_frame = None;
             self.paint.videos_active = false;
             self.paint.shader_clocks_active = false;
-            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.backdrop_filters.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear();
+            self.paint.element_shaders.clear(); self.paint.layer_masks.clear(); self.paint.layer_motion_blurs.clear(); self.paint.layer_scroll_fade_blurs.clear(); self.paint.layer_drop_shadows.clear(); self.paint.backdrop_filters.clear(); self.paint.effect_backdrops.clear(); self.paint.presence_blur_cohort.clear(); self.paint.open_sfb_exempt.clear();
             self.paint.has_compositor_markers = false;
             self.paint.animated_icons = false;
             self.paint.animated_icons_shown = false;
@@ -84,6 +80,9 @@ impl RuntimeCore {
         self.paint.inh_scratch.clear();
         self.paint.inh_clips.clear();
         self.paint.inh_cold.clear();
+        self.paint.cleared_snap_parent_cold = None;
+        self.paint.inh_mods.clear();
+        self.paint.inh_mods_anim_base = None;
         self.paint.turn_scratch.clear();
         self.paint.unturned_drawn.clear();
         self.paint.self_origin_delta.clear();
@@ -99,52 +98,10 @@ impl RuntimeCore {
         self.paint.drawn_scale.clear();
         self.paint.seen.clear_and_resize(n_nodes);
         self.scroll.stuck.clear();
+        self.scroll.sticky_nodes.clear_painted();
         self.scroll.sticky_bands.clear();
         if self.tree.has_sticky {
-            self.scroll.stuck.resize(n_nodes, [0.0; 2]);
-            let mut holds_sig = 0u64;
-            if self.scroll.requests.has_keeps() {
-                use std::hash::{Hash, Hasher};
-                let mut h = rune_motion::Fx::default();
-                let mut hold_count = 0u64;
-                for keep in self.scroll.requests.keeps() {
-                    if let Some(hold) = &keep.hold {
-                        hold_count += 1;
-                        hold.path.hash(&mut h);
-                    }
-                }
-                if hold_count > 0 {
-                    hold_count.hash(&mut h);
-                    holds_sig = h.finish().max(1);
-                }
-            }
-            let sticky_key = Some((self.tree.nodes_gen(), holds_sig));
-            if self.scroll.sticky_frame.prepare_reusing_ancestors_keyed(n_nodes, sticky_key) {
-                for idx in (0..n_nodes).rev() {
-                    if (self.tree.nodes[idx].sticky.is_some()
-                        || self.scroll.sticky_frame.is_ancestor(idx))
-                        && let Some(pr) = self.tree.nodes[idx].parent()
-                    {
-                        self.scroll.sticky_frame.mark_ancestor(pr);
-                    }
-                }
-                if holds_sig != 0 {
-                    for keep in self.scroll.requests.keeps() {
-                        if let Some(hold) = &keep.hold
-                            && let Some(idx) = self.tree.index_of_path(&hold.path)
-                        {
-                            let mut cur = self.tree.nodes[idx].parent();
-                            while let Some(pr) = cur {
-                                if self.scroll.sticky_frame.is_ancestor(pr) {
-                                    break;
-                                }
-                                self.scroll.sticky_frame.mark_ancestor(pr);
-                                cur = self.tree.nodes[pr].parent();
-                            }
-                        }
-                    }
-                }
-            }
+            self.begin_sticky_paint_cold(n_nodes);
         } else {
             self.scroll.sticky_frame.clear();
         }
@@ -210,7 +167,7 @@ impl RuntimeCore {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(in crate::runtime::paint::build) fn finish_paint_frame(
         &mut self,
         mut layers: Vec<(usize, usize, usize)>,
@@ -220,36 +177,17 @@ impl RuntimeCore {
         mut ambient: Option<f64>,
     ) -> bool {
         if self.paint.is_masked_snapshot_pass() {
-            self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
-            self.paint.layer_scratch = layers;
-            self.snapshot_drag_preview();
-            return false;
+            return self.finish_masked_snapshot_paint_cold(layers, active_cache, glyph_count);
         }
         crate::runtime::hooks::end_stroke_frame();
         if !self.paint.caret_blink_seen {
             self.edit.caret_blink.deactivate();
         }
         if !self.paint.icon_anim_clocks.is_empty() {
-            let tree = &self.tree;
-            self.paint.icon_anim_clocks.retain(|&(id, scope_id, icon_key), _| {
-                let Some(&idx) = tree.node_index.get(&id) else { return false };
-                let n = &tree.nodes[idx];
-                if scope_id == id.0 {
-                    return n.vis.icon.as_ref().is_some_and(|(ic, _)| ic.cache_key() == icon_key);
-                }
-                // Paragraph-split (`ISOLATE`) and middle-elided chip pills paint with shifted byte
-                // offsets in `scope_id`, so retain live pill clocks by `(id, icon_key)`.
-                n.text().is_some_and(|t| {
-                    t.cold.pills.iter().any(|p| {
-                        p.icon.is_some_and(|ic| {
-                            crate::text::IconCacheKey::Static(ic as *const crate::text::Icon as usize) == icon_key
-                        })
-                    })
-                })
-            });
+            self.prune_icon_anim_clocks_cold();
         }
         if !self.paint.last_anchor_targets.is_empty() {
-            self.paint.last_anchor_targets.retain(|id, _| self.tree.node_index.contains_key(id));
+            self.prune_last_anchor_targets_cold();
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
@@ -261,10 +199,7 @@ impl RuntimeCore {
             && !self.paint.material_fallbacks.is_empty()
             && !self.paint.material_fallback_warned
         {
-            self.paint.material_fallback_warned = true;
-            let fallen = self.paint.material_fallbacks.len();
-            let total = self.paint.materials.len() + fallen;
-            eprintln!("{}", crate::system_material::fallback_notice(fallen, total, self.paint.max_native_materials));
+            self.warn_material_fallback_cold();
         }
         self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.paint.layer_scratch = layers;
@@ -287,7 +222,13 @@ impl RuntimeCore {
             self.frame.queue.observe_since(queued);
         }
         self.update_help();
-        if self.paint.is_snapshot() { self.snapshot_drag_preview(); } else { self.paint_app_drag_preview(); }
+        if self.paint.is_snapshot() {
+            self.snapshot_drag_preview();
+        } else if crate::app_drag::peek_global().is_some() {
+            self.paint_app_drag_preview();
+        } else {
+            self.pointer.app_drag.preview.clear_drawn();
+        }
         self.resolve_native_view_occluders();
         self.resolve_ca_dot_cycles(&mut ambient);
         self.tree.built = true;
@@ -310,7 +251,7 @@ impl RuntimeCore {
         // commit that moved the indices left keyboard focus hover (`El::hover_group`) to
         // this pass too.
         let interaction = !skip_interaction
-            && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || !self.pointer.active_tracks_empty() || self.pointer.captured())
+            && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || self.kbd.armed_space.is_held() || !self.pointer.active_tracks_empty() || self.pointer.captured())
             && self.update_interaction(held);
         let build_changed = self.frame.queue.len() > queued || interaction;
         self.paint.fast.last_build_interaction = build_changed;
@@ -343,7 +284,9 @@ pub(in crate::runtime) struct StickyFrameTable {
     idx: Vec<u16>,
     overflow: Vec<(u32, u32)>,
     ancestors: paint_state::BitVec,
+    sticky_x_ancestors: paint_state::BitVec,
     ancestors_gen: Option<(u64, u64)>,
+    has_below_sticky_x: bool,
 }
 
 /// Iterator yielding `&[f32; 8]` per node in a [`StickyFrameTable`].
@@ -435,7 +378,19 @@ impl StickyFrameTable {
         self.idx.clear();
         self.overflow.clear();
         self.ancestors.clear();
+        self.sticky_x_ancestors.clear();
         self.ancestors_gen = None;
+        self.has_below_sticky_x = false;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn mark_below_sticky_x(&mut self) {
+        self.has_below_sticky_x = true;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn has_below_sticky_x(&self) -> bool {
+        self.has_below_sticky_x
     }
 
     #[inline(always)]
@@ -451,6 +406,40 @@ impl StickyFrameTable {
     #[inline(always)]
     pub(in crate::runtime) fn is_ancestor(&self, i: usize) -> bool {
         self.ancestors.get(i).copied().unwrap_or(false)
+    }
+
+    /// Marks node `i` as a strict ancestor (strictly beneath its enclosing horizontal scroll
+    /// viewport) of a horizontal sticky node pinned to `side` (`0` = physical Left, `1` = physical
+    /// Right). Lazily allocates `2 * n_nodes` bits only when a horizontal sticky node exists, and
+    /// returns `true` when that `(i, side)` bit was already set.
+    #[inline]
+    pub(in crate::runtime) fn mark_sticky_x_ancestor(
+        &mut self,
+        i: usize,
+        side: usize,
+        n_nodes: usize,
+    ) -> bool {
+        let bits = n_nodes * 2;
+        if self.sticky_x_ancestors.len() != bits {
+            self.sticky_x_ancestors.clear_and_resize(bits);
+        }
+        let bit = i * 2 + side;
+        if self.sticky_x_ancestors[bit] {
+            return true;
+        }
+        self.sticky_x_ancestors.set(bit, true);
+        false
+    }
+
+    /// Two-bit physical-side mask (`1` = Left, `2` = Right) of horizontal sticky descendants
+    /// strictly beneath node `i` owned by `i`'s nearest enclosing horizontal scroll viewport.
+    #[inline(always)]
+    pub(in crate::runtime) fn sticky_x_ancestor_mask(&self, i: usize) -> u8 {
+        let bit = i * 2;
+        if bit + 1 >= self.sticky_x_ancestors.len() {
+            return 0;
+        }
+        u8::from(self.sticky_x_ancestors[bit]) | (u8::from(self.sticky_x_ancestors[bit + 1]) << 1)
     }
 
     #[inline(always)]
@@ -513,6 +502,7 @@ impl StickyFrameTable {
         self.frames.clear();
         self.overflow.clear();
         self.idx.clear();
+        self.has_below_sticky_x = false;
         paint_keep::reserve_twin_headroom(&mut self.idx, n, 64);
         self.idx.resize(n, 0);
         if let Some(expected_key) = key
@@ -522,6 +512,7 @@ impl StickyFrameTable {
             return false;
         }
         self.ancestors.clear_and_resize(n);
+        self.sticky_x_ancestors.clear();
         self.ancestors_gen = key;
         true
     }
@@ -732,6 +723,8 @@ impl StickyFrameTable {
         paint_keep::shrink_live_vec(&mut self.idx, floor, idle_rest);
         paint_keep::shrink_live_vec(&mut self.overflow, 0, idle_rest);
         self.ancestors.shrink_tight(floor);
+        let sticky_x_floor = if self.sticky_x_ancestors.len() == 0 { 0 } else { floor * 2 };
+        self.sticky_x_ancestors.shrink_tight(sticky_x_floor);
     }
 
     /// Clears all entries and shrinks capacities down to `node_floor` / `frames_floor`.
@@ -740,6 +733,7 @@ impl StickyFrameTable {
         paint_keep::shrink_tight_clear(&mut self.idx, node_floor);
         paint_keep::shrink_tight_clear(&mut self.overflow, 0);
         self.ancestors.shrink_tight_clear(node_floor);
+        self.sticky_x_ancestors.shrink_tight_clear(0);
         self.ancestors_gen = None;
     }
 
@@ -750,5 +744,6 @@ impl StickyFrameTable {
             + self.idx.capacity().saturating_mul(std::mem::size_of::<u16>())
             + self.overflow.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>())
             + self.ancestors.heap_bytes()
+            + self.sticky_x_ancestors.heap_bytes()
     }
 }

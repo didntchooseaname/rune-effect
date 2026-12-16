@@ -21,10 +21,15 @@ use std::sync::atomic::Ordering;
 mod binds;
 mod chrome;
 mod encode;
+#[cfg(not(target_arch = "wasm32"))]
+mod lease;
 mod types;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use lease::PoseLeaseEncoder;
+
 use rune_present::{LayerContentKey, PosePlan, PoseSubmit, RetainedLayerId};
-use rune_text::Atlas;
+use rune_paint::atlas::GlyphAtlas;
 
 pub use types::{ArmedGpuLayout, ArmedPoseDraw, PoseArmInput, PoseGpuState, StagedPoseOp};
 
@@ -111,7 +116,7 @@ impl Renderer {
 
     /// Stages a one-shot [`StagedPoseOp`] for the immediately following `draw_ui` / `Frame::draw_ui`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn stage_pose_op(&mut self, device: &wgpu::Device, op: StagedPoseOp) {
+    pub fn stage_pose_op(&mut self, device: &rune_gpu::Device, op: StagedPoseOp) {
         let pose = self.ensure_pose_state(device);
         pose.last_submit = None;
         pose.staged = Some(op);
@@ -232,9 +237,9 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn arm_pose_ui(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        atlas: &mut Atlas,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        atlas: &mut dyn GlyphAtlas,
         prefix: &[Instance],
         retained: &[Instance],
         suffix: &[Instance],
@@ -273,7 +278,7 @@ impl Renderer {
         let byte_source = self.srgb_blend
             && matches!(
                 self.format,
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         self.uploads.next = None;
         self.forget_instances();
@@ -406,3 +411,7 @@ impl Renderer {
 #[cfg(test)]
 #[path = "pose_tests.rs"]
 mod pose_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "pose/lease_tests.rs"]
+mod lease_tests;

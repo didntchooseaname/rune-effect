@@ -609,20 +609,20 @@ mod integration {
         fn render(&mut self, f: &mut Frame<'_, GalleryState>) {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let clear = Color { r: 0.0, g: 0.8, b: 0.4, a: 1.0 };
-            let _pass = f.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let _pass = f.encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("tint-compositor-test"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: f.target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color {
                             r: f64::from(clear.r),
                             g: f64::from(clear.g),
                             b: f64::from(clear.b),
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: rune_gpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
@@ -657,8 +657,8 @@ mod integration {
             .unwrap();
 
         assert_eq!(calls.load(Ordering::Relaxed), 2, "single compositor rendered both shots");
-        let img_a = image::open(&out_a).unwrap().to_rgba8();
-        let img_b = image::open(&out_b).unwrap().to_rgba8();
+        let img_a = crate::tooling::test_png::open(&out_a).unwrap();
+        let img_b = crate::tooling::test_png::open(&out_b).unwrap();
         assert_eq!(img_a.dimensions(), (120, 80));
         assert_eq!(img_b.dimensions(), (160, 90));
         let px = img_a.get_pixel(10, 10).0;

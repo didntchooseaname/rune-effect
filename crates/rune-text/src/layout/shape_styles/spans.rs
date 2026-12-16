@@ -3,10 +3,11 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use parley::{FontFamilyName, FontFeature};
+use crate::engine::Feature as FontFeature;
+use crate::fonts::css::FontFamilyName;
 use rune_core::tok::{Family, TextStyle};
 
-use crate::layout::span::merge_parley_features;
+use crate::layout::span::merge_features;
 use crate::layout::span_map::SpanMap;
 use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
 
@@ -24,6 +25,8 @@ pub(crate) struct ResolvedSpanStyles {
     pub(crate) baselines: Vec<(Range<usize>, f32, bool)>,
     /// Per-`SpanStyle` letter-spacing overrides `(clamped_range, spacing_pt)`.
     pub(crate) letter_spacings: Vec<(Range<usize>, f32)>,
+    /// Per-`SpanStyle` content language overrides `(clamped_range, language)`.
+    pub(crate) locales: Vec<(Range<usize>, crate::Language)>,
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
@@ -39,6 +42,7 @@ impl ResolvedSpanStyles {
         clear_vec(&mut self.features);
         clear_vec(&mut self.baselines);
         clear_vec(&mut self.letter_spacings);
+        clear_vec(&mut self.locales);
         clear_vec(&mut self.scripts);
         clear_vec(&mut self.math_script);
     }
@@ -49,6 +53,7 @@ impl ResolvedSpanStyles {
             + self.features.capacity()
             + self.baselines.capacity()
             + self.letter_spacings.capacity()
+            + self.locales.capacity()
             + self.scripts.capacity()
             + self.math_script.capacity()
     }
@@ -112,7 +117,7 @@ impl TextSystem {
     /// `PLATFORM_FAMILY`) for an element `Family` or a `SpanFamily`.
     fn own_family_names(&mut self, family: SpanFamilyRef<'_>) -> (Vec<FontFamilyName<'static>>, bool) {
         let system = self.system_mono.as_deref().unwrap_or_default();
-        let resolve = |collection: &mut parley::fontique::Collection, list: Vec<FontFamilyName<'_>>| -> Vec<FontFamilyName<'static>> {
+        let resolve = |collection: &crate::fonts::collection::FontCollection, list: Vec<FontFamilyName<'_>>| -> Vec<FontFamilyName<'static>> {
             self.family_aliases
                 .resolve_family_names(collection, list)
                 .into_iter()
@@ -121,11 +126,11 @@ impl TextSystem {
         };
         match family {
             SpanFamilyRef::Sans => (
-                resolve(&mut self.font_cx.collection, family_list(self.sans.as_str(), system, self.sans.as_str())),
+                resolve(&self.fonts, family_list(self.sans.as_str(), system, self.sans.as_str())),
                 false,
             ),
             SpanFamilyRef::Mono => (
-                resolve(&mut self.font_cx.collection, family_list(self.mono.as_str(), system, self.sans.as_str())),
+                resolve(&self.fonts, family_list(self.mono.as_str(), system, self.sans.as_str())),
                 true,
             ),
             SpanFamilyRef::SystemMono => {
@@ -134,15 +139,15 @@ impl TextSystem {
                     .map(|name| FontFamilyName::Named(Cow::Owned(name.clone())))
                     .collect();
                 out.extend(resolve(
-                    &mut self.font_cx.collection,
+                    &self.fonts,
                     family_list(self.mono.as_str(), system, self.sans.as_str()),
                 ));
                 (out, true)
             }
             SpanFamilyRef::Named(list) => {
-                let mut out = resolve(&mut self.font_cx.collection, named_list(list, system));
+                let mut out = resolve(&self.fonts, named_list(list, system));
                 out.extend(resolve(
-                    &mut self.font_cx.collection,
+                    &self.fonts,
                     family_list(self.sans.as_str(), system, self.sans.as_str()),
                 ));
                 (out, false)
@@ -164,7 +169,7 @@ impl TextSystem {
             let parsed: Vec<FontFamilyName<'_>> = names.iter().map(|n| FontFamilyName::named(n.as_str())).collect();
             let resolved = self
                 .family_aliases
-                .resolve_family_names(&mut self.font_cx.collection, parsed)
+                .resolve_family_names(&self.fonts, parsed)
                 .into_iter()
                 .map(into_owned_family);
             own.extend(resolved);
@@ -237,17 +242,17 @@ impl TextSystem {
             if let Some(fam) = s.span_family() {
                 if !s.span_features().is_empty() || fam.is_mono() {
                     let base = if fam.is_mono() { unligated } else { prose_base };
-                    resolved.features.push((range.clone(), merge_parley_features(base, s.span_features())));
+                    resolved.features.push((range.clone(), merge_features(base, s.span_features())));
                 }
             } else if !s.span_features().is_empty() {
                 if mono_style || !mono_spans.overlaps(range.clone()) {
                     let base = if mono_style { unligated } else { prose_base };
-                    resolved.features.push((range.clone(), merge_parley_features(base, s.span_features())));
+                    resolved.features.push((range.clone(), merge_features(base, s.span_features())));
                 } else {
                     mono_spans.for_each_in(range.clone(), |sub, cov| {
                         if text.is_char_boundary(sub.start) && text.is_char_boundary(sub.end) {
                             let base = if cov.is_some() { unligated } else { prose_base };
-                            resolved.features.push((sub, merge_parley_features(base, s.span_features())));
+                            resolved.features.push((sub, merge_features(base, s.span_features())));
                         }
                     });
                 }
@@ -258,7 +263,10 @@ impl TextSystem {
                 resolved.baselines.push((range.clone(), offset, s.expands_line_height()));
             }
             if let Some(ls) = s.span_letter_spacing() {
-                resolved.letter_spacings.push((range, ls));
+                resolved.letter_spacings.push((range.clone(), ls));
+            }
+            if let Some(slang) = s.span_lang() {
+                resolved.locales.push((range, slang));
             }
         }
 
@@ -267,7 +275,7 @@ impl TextSystem {
             let parsed: Vec<FontFamilyName<'_>> = names.iter().map(|n| FontFamilyName::named(n.as_str())).collect();
             resolved.math_script.extend(
                 self.family_aliases
-                    .resolve_family_names(&mut self.font_cx.collection, parsed)
+                    .resolve_family_names(&self.fonts, parsed)
                     .into_iter()
                     .map(into_owned_family),
             );

@@ -3,11 +3,22 @@
 pub use rune_render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 
 impl super::Renderer {
+    /// Publishes newly confirmed tiled `El::cache` residency into `atlas` immediately after
+    /// submitting a frame that encoded dirty tiles, without advertising unsubmitted tiles during
+    /// `prepare`.
+    #[inline]
+    pub(crate) fn sync_confirmed_tiled_residency(&mut self, atlas: &mut crate::text::Atlas) {
+        if self.core.has_pending_tile_renders() {
+            self.core.sync_resident_caches(&mut atlas.resident_caches);
+            self.core.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+        }
+    }
+
     #[inline(always)]
     pub fn render_runtime_to_offscreen<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) {
@@ -19,8 +30,8 @@ impl super::Renderer {
     #[doc(hidden)]
     pub fn arm_retained_pose_to_offscreen<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
@@ -68,6 +79,7 @@ impl super::Renderer {
         );
         target.copy(&mut encoder);
         let _ = self.submit(queue, encoder);
+        self.sync_confirmed_tiled_residency(&mut core.text.atlas);
         if !self.is_pose_armed() {
             return Err(crate::present::PoseRejectReason::SubmitFailed);
         }
@@ -79,8 +91,8 @@ impl super::Renderer {
     #[doc(hidden)]
     pub fn step_retained_pose_to_offscreen<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
     ) -> Result<
@@ -122,23 +134,23 @@ impl super::Renderer {
     #[inline(always)]
     pub fn render_runtime_to_offscreen_with<S: 'static>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::Runtime<S>,
-        before_submit: impl FnOnce(&mut wgpu::CommandEncoder),
-    ) -> wgpu::SubmissionIndex {
+        before_submit: impl FnOnce(&mut rune_gpu::CommandEncoder),
+    ) -> rune_gpu::SubmissionIndex {
         self.render_runtime_core_to_offscreen(device, queue, target, rt.core_mut(), before_submit)
     }
 
     fn render_runtime_core_to_offscreen(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         target: &Offscreen,
         rt: &mut crate::runtime::RuntimeCore,
-        before_submit: impl FnOnce(&mut wgpu::CommandEncoder),
-    ) -> wgpu::SubmissionIndex {
+        before_submit: impl FnOnce(&mut rune_gpu::CommandEncoder),
+    ) -> rune_gpu::SubmissionIndex {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
         #[cfg(feature = "media")]
@@ -151,6 +163,7 @@ impl super::Renderer {
         self.set_layer_drop_shadows(rt.layer_drop_shadows());
         self.set_backdrop_filters(rt.backdrop_filters());
         self.set_presence_blur_cohort(rt.presence_blur_cohort());
+        self.set_effect_backdrops(rt.effect_backdrops());
         self.core.prepare_offscreen_instances(
             device,
             queue,
@@ -165,7 +178,7 @@ impl super::Renderer {
         let can_copy = target
             .texture()
             .usage()
-            .contains(wgpu::TextureUsages::COPY_SRC);
+            .contains(rune_gpu::TextureUsages::COPY_SRC);
         let capture_batch = crate::frame::capture::encode_gpu_captures(
             device,
             &mut encoder,
@@ -180,6 +193,7 @@ impl super::Renderer {
         );
         before_submit(&mut encoder);
         let submission = self.submit(queue, encoder);
+        self.sync_confirmed_tiled_residency(&mut rt.text.atlas);
         if let Some(batch) = capture_batch {
             for (id, res) in batch.finish_blocking(device) {
                 rt.answer_frame_capture(id, res);
@@ -203,14 +217,13 @@ pub fn write_png(
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let mut enc = png::Encoder::new(file, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        let mut w = enc.write_header().map_err(std::io::Error::other)?;
-        w.write_image_data(rgba).map_err(std::io::Error::other)?;
-        Ok(())
+        let opts = rune_codecs::png::EncodeOptions {
+            srgb: Some(rune_codecs::png::SrgbIntent::Perceptual),
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgba8_with_options(width, height, rgba, &opts)
+            .map_err(std::io::Error::other)?;
+        std::fs::write(path, bytes)
     }
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "png")))]
     {

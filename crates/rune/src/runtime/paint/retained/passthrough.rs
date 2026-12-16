@@ -104,7 +104,7 @@ impl RuntimeCore {
     /// live scroll offset (passing `None` for `require_unpinned` so sticky bounds evaluate at
     /// `st.offset` rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
     /// eligibility is already checked in `detect_subtree_traits`).
-    fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
+    pub(super) fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
         let node = &self.tree.nodes[vp_idx];
         let Some(sc) = node.scroll else {
             return false;
@@ -128,7 +128,7 @@ impl RuntimeCore {
     /// and `baked_offset` remains within the memoized viewport span (automatically expiring once
     /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
     #[inline]
-    fn close_ineligible_memo(
+    pub(super) fn close_ineligible_memo(
         &mut self,
         id: RetainedLayerId,
         baked_offset: Vec2,
@@ -403,7 +403,7 @@ impl RuntimeCore {
                 }
             }
             if let Some(root_rec) = self.paint.keep.recs.get_mut(node_index) {
-                root_rec.keep = false;
+                root_rec.set_keep(false);
             }
             let start_node = node_index.saturating_add(1);
             if start_node < hi {
@@ -413,15 +413,16 @@ impl RuntimeCore {
                 // O(subtree) without reading `PaintRec::end` (which `keep_end` populates later).
                 for j in (start_node..hi).rev() {
                     let rec = self.paint.keep.recs[j];
-                    if rec.capture_slot != ACTIVE_CAPTURE_SLOT {
+                    if rec.capture_slot() != ACTIVE_CAPTURE_SLOT {
                         continue;
                     }
+                    let rec_inst = rec.inst(&self.paint.keep.rec_extras);
                     let mut keep_ok = intact
-                        && rec.keep
+                        && rec.keep()
                         && (rec.range_mask & dropped_mask) == 0
                         && self.paint.seen.get(j).copied().unwrap_or(false)
-                        && rec.inst[0] <= rec.inst[1]
-                        && (rec.inst[1] as usize) <= self.instances.len();
+                        && rec_inst[0] <= rec_inst[1]
+                        && (rec_inst[1] as usize) <= self.instances.len();
                     if keep_ok {
                         let n = &self.tree.nodes[j];
                         let has_dot = n
@@ -455,7 +456,7 @@ impl RuntimeCore {
                         }
                     }
                     if keep_ok {
-                        for q in &self.instances[rec.inst[0] as usize..rec.inst[1] as usize] {
+                        for q in &self.instances[rec_inst[0] as usize..rec_inst[1] as usize] {
                             if matches!(
                                 q.kind(),
                                 Some(
@@ -480,13 +481,13 @@ impl RuntimeCore {
                         }
                     }
                     let slot_rec = &mut self.paint.keep.recs[j];
-                    slot_rec.capture_slot = BASE_CAPTURE_SLOT;
-                    slot_rec.keep = keep_ok;
+                    slot_rec.set_capture_slot(BASE_CAPTURE_SLOT);
+                    slot_rec.set_keep(keep_ok);
                     if !keep_ok
                         && let Some(p) = self.tree.nodes[j].parent()
                         && p >= start_node
                     {
-                        self.paint.keep.recs[p].keep = false;
+                        self.paint.keep.recs[p].set_keep(false);
                     }
                 }
             }
@@ -735,7 +736,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
+    pub(super) fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
         self.retained_hints()
             .chrome_memo_keys
             .into_iter()

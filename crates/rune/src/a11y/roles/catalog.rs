@@ -1,4 +1,4 @@
-use accesskit::Role;
+use crate::a11y::Role;
 
 use crate::LiveRegion;
 

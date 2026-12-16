@@ -39,6 +39,8 @@ pub enum PhotoFilter {
     ImagesAndVideos,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl PhotoFilter {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -66,6 +68,8 @@ pub enum PhotoRepresentation {
     Current,
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl PhotoRepresentation {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -107,7 +111,7 @@ pub struct PhotoPickerOptions {
 
 impl Default for PhotoPickerOptions {
     fn default() -> Self {
-        Self {
+        super::register_file_dialog(); Self {
             filter: PhotoFilter::Images,
             selection_limit: Some(NonZeroUsize::MIN),
             representation: PhotoRepresentation::Compatible,
@@ -155,6 +159,8 @@ impl PhotoPickerOptions {
         self.selection_limit.is_none_or(|n| n.get() > 1)
     }
 
+    #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn to_json(&self) -> serde_json::Value {
         let mut v = serde_json::json!({
             "kind": "photos",
@@ -233,6 +239,7 @@ impl Tx {
         options: PhotoPickerOptions,
         on_answer: impl FnOnce(&mut S, PhotoPickerResult, &mut Tx) + 'static,
     ) {
+        super::register_file_dialog();
         let multiple = options.is_multiple();
         let on_answer: AnswerFn = Box::new(move |s, result, tx| {
             // None once the playground has dropped the stage that asked.

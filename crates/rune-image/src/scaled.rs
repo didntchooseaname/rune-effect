@@ -1,13 +1,10 @@
 //! Memory-bounded scaled decoding for large rasters:
 //! - Row-streamed linear-light area resampling for non-interlaced PNGs (avoids allocating a
 //!   full-size source RGBA buffer, so 50–200 MP PNGs decode within the default 256 MiB cap).
-//! - Direct RGB8 JPEG decoding via `zune-jpeg` when downscaling, avoiding a full-size RGBA8
+//! - Direct RGB8 JPEG decoding via `rune-jpeg` when downscaling, avoiding a full-size RGBA8
 //!   intermediate buffer while applying APP2 ICC and EXIF orientation on the small output.
 //! - Web preflight resize-target computation so `createImageBitmap` can decode directly to the
 //!   target box on `wasm32`.
-
-#[cfg(feature = "png")]
-use std::io::Cursor;
 
 #[cfg(feature = "png")]
 use crate::icc;
@@ -160,8 +157,8 @@ impl RowDownsampler {
             src_h,
             dst_w,
             dst_h,
-            x_weights: AxisWeights::new(src_w, dst_w),
-            y_weights: AxisWeights::new(src_h, dst_h),
+            x_weights: AxisWeights::try_new(src_w, dst_w)?,
+            y_weights: AxisWeights::try_new(src_h, dst_h)?,
             accum,
             out,
             rows_fed: 0,
@@ -254,6 +251,49 @@ impl RowDownsampler {
     }
 }
 
+/// Scans a PNG datastream's chunks (pre- or post-`IDAT`) for an `eXIf` chunk until `IEND`.
+///
+/// Each chunk advances `pos` by at least 12 bytes, so the loop is strictly bounded by
+/// `bytes.len()` and never misses late `eXIf` chunks in still PNG or APNG files. Returns
+/// `Some(orientation)` when `eXIf` is found or `IEND` is reached cleanly, or `None` on
+/// malformed or truncated chunk framing.
+#[cfg(any(
+    feature = "png",
+    all(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        any(feature = "jpeg", feature = "gif", feature = "webp", feature = "bmp", feature = "ico", feature = "exr")
+    )
+))]
+pub(crate) fn png_exif_orientation_checked(
+    bytes: &[u8],
+) -> Option<crate::decode::orient::Orientation> {
+    use crate::decode::orient::Orientation;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let mut pos = 8usize;
+    while let Some(header) = bytes.get(pos..pos + 12) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        let data_end = (pos + 8).checked_add(len)?;
+        let next = data_end.checked_add(4)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if kind == b"eXIf" {
+            return Some(
+                Orientation::from_exif_chunk(&bytes[pos + 8..data_end])
+                    .unwrap_or(Orientation::NoTransforms),
+            );
+        }
+        if kind == b"IEND" {
+            return Some(Orientation::NoTransforms);
+        }
+        pos = next;
+    }
+    None
+}
+
 /// Scans a PNG datastream's chunks (pre- or post-`IDAT`, bounded to 4096 chunks) for an `eXIf`
 /// chunk and returns its EXIF orientation, or `NoTransforms` when absent or malformed.
 #[cfg(any(
@@ -264,35 +304,12 @@ impl RowDownsampler {
     )
 ))]
 pub(crate) fn png_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orientation {
-    use crate::decode::orient::Orientation;
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Orientation::NoTransforms;
-    }
-    let mut pos = 8usize;
-    for _ in 0..4_096 {
-        let Some(header) = bytes.get(pos..pos + 12) else { break };
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let kind = &header[4..8];
-        let Some(data_end) = (pos + 8).checked_add(len) else { break };
-        let Some(next) = data_end.checked_add(4) else { break };
-        if next > bytes.len() {
-            break;
-        }
-        if kind == b"eXIf" {
-            return Orientation::from_exif_chunk(&bytes[pos + 8..data_end])
-                .unwrap_or(Orientation::NoTransforms);
-        }
-        if kind == b"IEND" {
-            break;
-        }
-        pos = next;
-    }
-    Orientation::NoTransforms
+    png_exif_orientation_checked(bytes).unwrap_or(crate::decode::orient::Orientation::NoTransforms)
 }
 
 /// Scans a RIFF WebP container (bounded to 4096 chunks) for an `EXIF` chunk and returns its EXIF
 /// orientation, or `NoTransforms` when absent or malformed.
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
 pub(crate) fn webp_exif_orientation(bytes: &[u8]) -> crate::decode::orient::Orientation {
     use crate::decode::orient::Orientation;
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -332,6 +349,9 @@ pub(crate) fn apply_orientation_rgba(
 
 /// Row-streamed non-interlaced PNG decode directly into [`RowDownsampler`], deferring ICC
 /// conversion onto the smaller downscaled target buffer.
+///
+/// 16-bit PNG samples are rounded to 8 bits via `(v + 128) / 257` (nearest-integer PNG spec
+/// scaling, matching still PNG decode) rather than truncated to the high byte.
 #[cfg(feature = "png")]
 pub(crate) fn decode_png_scaled(
     bytes: &[u8],
@@ -339,56 +359,68 @@ pub(crate) fn decode_png_scaled(
     resize: ResizeTarget,
     alive: &dyn Fn() -> bool,
 ) -> ResizedDecodeOutcome {
+    use rune_codecs::png::{InterlaceMethod, PngStreamReader, read_header};
+    use rune_codecs::{AlphaMode, CodecError, DecodeLimits};
+
     if !alive() {
         return ResizedDecodeOutcome::Cancelled;
     }
-    let png_limit = usize::try_from(budget.max_source_alloc()).unwrap_or(usize::MAX);
-    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: png_limit });
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-
-    let (dw, dh, interlaced) = match decoder.read_header_info() {
-        Ok(info) => (info.width, info.height, info.interlaced),
+    let header = match read_header(bytes) {
+        Ok(h) => h,
         Err(e) => return ResizedDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
     };
+    let (dw, dh) = (header.width, header.height);
     if !budget.source_fits_dimensions(dw, dh) {
         return ResizedDecodeOutcome::Decoded(Err(over_budget()));
     }
-    let pre_orientation = png_exif_orientation(bytes);
+    let Some(pre_orientation) = png_exif_orientation_checked(bytes) else {
+        return ResizedDecodeOutcome::Fallback;
+    };
     let sensor_target = resize.for_sensor_orientation(crate::decode::swaps_axes(pre_orientation));
     let (target_w, target_h) = sensor_target.dimensions(dw, dh);
     if !budget.fits(target_w, target_h, 4) {
         return ResizedDecodeOutcome::Decoded(Err(over_budget()));
     }
-    if interlaced || (target_w, target_h) == (dw, dh) {
+    if header.interlace == InterlaceMethod::Adam7 || (target_w, target_h) == (dw, dh) {
         return ResizedDecodeOutcome::Fallback;
     }
 
-    let mut reader = match decoder.read_info() {
+    let max_alloc = budget.max_source_alloc();
+    let map_err = |e: CodecError| match e {
+        CodecError::DimensionsExceeded { .. }
+        | CodecError::PixelsExceeded { .. }
+        | CodecError::MemoryLimitExceeded { .. }
+        | CodecError::OutOfMemory => over_budget(),
+        other => ImageError(other.to_string()),
+    };
+    let png_limits = DecodeLimits::new(
+        budget.max_source_side(),
+        budget.max_source_side(),
+        budget.max_source_pixels(),
+        usize::try_from(max_alloc.saturating_add(1)).unwrap_or(usize::MAX),
+    );
+    let mut reader = match PngStreamReader::new(bytes, png_limits) {
         Ok(r) => r,
-        Err(e) => return ResizedDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
+        Err(e) => return ResizedDecodeOutcome::Decoded(Err(map_err(e))),
     };
-    let (color_type, bit_depth) = reader.output_color_type();
-    if bit_depth != png::BitDepth::Eight {
-        return ResizedDecodeOutcome::Fallback;
-    }
-    let Some(row_bytes) = reader.output_line_size(dw) else {
+    let opaque = reader.info().is_opaque();
+    let bpp = if opaque { 3usize } else { 4usize };
+    let Some(row_bytes) = (dw as usize).checked_mul(bpp) else {
         return ResizedDecodeOutcome::Decoded(Err(over_budget()));
     };
-    if (row_bytes as u64) > budget.max_source_alloc() {
+    if (row_bytes as u64) > max_alloc {
         return ResizedDecodeOutcome::Decoded(Err(over_budget()));
     }
 
-    let opaque = matches!(color_type, png::ColorType::Rgb | png::ColorType::Grayscale);
     let cicp = reader
         .info()
-        .coding_independent_code_points
+        .cicp
         .and_then(|c| {
             icc::cicp_gamut(
                 c.color_primaries,
-                c.transfer_function,
+                c.transfer_characteristics,
                 c.matrix_coefficients,
-                c.is_video_full_range_image,
+                c.video_full_range,
             )
         })
         .or_else(|| icc::png_cicp_gamut(bytes));
@@ -397,15 +429,25 @@ pub(crate) fn decode_png_scaled(
     // to sRGB before linear-light downsampling so the resampler never applies sRGB decoding to a
     // non-sRGB transfer curve.
     let (gamut, rgb_icc, rgba_icc) = if opaque {
-        match icc::classify_rgb(reader.info().icc_profile.as_deref(), cicp) {
+        match icc::classify_rgb(reader.info().icc_profile(), cicp) {
             icc::RgbColorAction::Keep(gamut) => (gamut, None, None),
             icc::RgbColorAction::Convert(t) => (ColorGamut::Srgb, Some(t), None),
         }
     } else {
-        match icc::classify_rgba(reader.info().icc_profile.as_deref(), cicp) {
+        match icc::classify_rgba(reader.info().icc_profile(), cicp) {
             icc::RgbaColorAction::Keep(gamut) => (gamut, None, None),
             icc::RgbaColorAction::Convert(t) => (ColorGamut::Srgb, None, Some(t)),
         }
+    };
+    let orientation = if pre_orientation != crate::decode::orient::Orientation::NoTransforms {
+        pre_orientation
+    } else {
+        reader
+            .info()
+            .exif
+            .as_deref()
+            .and_then(crate::decode::orient::Orientation::from_exif_chunk)
+            .unwrap_or(crate::decode::orient::Orientation::NoTransforms)
     };
 
     let mut downsampler = match RowDownsampler::new(dw, dh, target_w, target_h, opaque) {
@@ -418,71 +460,34 @@ pub(crate) fn decode_png_scaled(
     }
     row_buf.resize(row_bytes, 0);
 
-    let scratch_len = match color_type {
-        png::ColorType::Grayscale => (dw as usize).checked_mul(3),
-        png::ColorType::GrayscaleAlpha => (dw as usize).checked_mul(4),
-        png::ColorType::Rgb | png::ColorType::Rgba => Some(0),
-        png::ColorType::Indexed => return ResizedDecodeOutcome::Fallback,
-    };
-    let Some(scratch_len) = scratch_len else {
-        return ResizedDecodeOutcome::Decoded(Err(over_budget()));
-    };
-    if (scratch_len as u64) > budget.max_source_alloc() {
-        return ResizedDecodeOutcome::Decoded(Err(over_budget()));
-    }
-    let mut scratch = Vec::new();
-    if scratch_len > 0 {
-        if scratch.try_reserve_exact(scratch_len).is_err() {
-            return ResizedDecodeOutcome::Decoded(Err(over_budget()));
-        }
-        scratch.resize(scratch_len, 0);
-    }
-
     for row_idx in 0..dh {
         if row_idx % 64 == 0 && !alive() {
             return ResizedDecodeOutcome::Cancelled;
         }
-        match reader.read_row(&mut row_buf) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+        let read_res = if opaque {
+            reader.next_row_rgb8(&mut row_buf)
+        } else {
+            reader.next_row_rgba8(AlphaMode::Straight, &mut row_buf)
+        };
+        match read_res {
+            Ok(true) => {}
+            Ok(false) => {
                 return ResizedDecodeOutcome::Decoded(Err(ImageError(
                     "PNG ended before all rows were decoded".into(),
                 )));
             }
-            Err(e) => return ResizedDecodeOutcome::Decoded(Err(ImageError(e.to_string()))),
+            Err(e) => return ResizedDecodeOutcome::Decoded(Err(map_err(e))),
         }
-        let push_res = match color_type {
-            png::ColorType::Rgb => {
-                if let Some(t) = &rgb_icc {
-                    t.apply_rgb(&mut row_buf);
-                }
-                downsampler.push_rgb_row(&row_buf)
+        let push_res = if opaque {
+            if let Some(t) = &rgb_icc {
+                t.apply_rgb(&mut row_buf);
             }
-            png::ColorType::Rgba => {
-                if let Some(t) = &rgba_icc {
-                    t.apply_rgba(&mut row_buf);
-                }
-                downsampler.push_rgba_row(&row_buf)
+            downsampler.push_rgb_row(&row_buf)
+        } else {
+            if let Some(t) = &rgba_icc {
+                t.apply_rgba(&mut row_buf);
             }
-            png::ColorType::Grayscale => {
-                for (&g, dst) in row_buf.iter().zip(scratch.as_chunks_mut::<3>().0) {
-                    *dst = [g, g, g];
-                }
-                if let Some(t) = &rgb_icc {
-                    t.apply_rgb(&mut scratch);
-                }
-                downsampler.push_rgb_row(&scratch)
-            }
-            png::ColorType::GrayscaleAlpha => {
-                for (&[g, a], dst) in row_buf.as_chunks::<2>().0.iter().zip(scratch.as_chunks_mut::<4>().0) {
-                    *dst = [g, g, g, a];
-                }
-                if let Some(t) = &rgba_icc {
-                    t.apply_rgba(&mut scratch);
-                }
-                downsampler.push_rgba_row(&scratch)
-            }
-            png::ColorType::Indexed => unreachable!(),
+            downsampler.push_rgba_row(&row_buf)
         };
         if let Err(e) = push_res {
             return ResizedDecodeOutcome::Decoded(Err(e));
@@ -492,18 +497,6 @@ pub(crate) fn decode_png_scaled(
     if !alive() {
         return ResizedDecodeOutcome::Cancelled;
     }
-    // Drain trailing chunks (e.g. post-IDAT `eXIf`), ignoring harmless EOF after IEND.
-    reader.finish().ok();
-    let orientation = if pre_orientation != crate::decode::orient::Orientation::NoTransforms {
-        pre_orientation
-    } else {
-        reader
-            .info()
-            .exif_metadata
-            .as_deref()
-            .and_then(crate::decode::orient::Orientation::from_exif_chunk)
-            .unwrap_or(crate::decode::orient::Orientation::NoTransforms)
-    };
 
     let (w, h, rgba) = match downsampler.finish() {
         Ok(v) => v,
@@ -526,7 +519,7 @@ pub(crate) fn decode_png_scaled(
     }))
 }
 
-/// Direct RGB8 scaled JPEG decode via `zune-jpeg`, resampling directly to RGBA8 at `(target_w,
+/// Direct RGB8 scaled JPEG decode via `rune-jpeg`, resampling directly to RGBA8 at `(target_w,
 /// target_h)`, applying APP2 ICC and EXIF orientation on the small output buffer, and polling
 /// `alive` mid-decode.
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
@@ -626,10 +619,10 @@ pub(crate) fn decode_svg_resized_alive(
             rgba = stretched;
         }
     }
-    crate::mips::mip_chain_with_options_alive(
+    crate::mips::mip_chain_from_owned_alive(
         w,
         h,
-        &rgba,
+        rgba,
         Some(intrinsic),
         crate::ColorGamut::Srgb,
         limits.mips(),

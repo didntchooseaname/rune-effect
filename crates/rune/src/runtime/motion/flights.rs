@@ -15,7 +15,7 @@ fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: u
     };
     let rect = *paint.drawn.get(built(i)?)?;
     let parent = tree.nodes[i].parent().and_then(built);
-    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
+    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
     Some((rect, clip.map(|v| v / scale)))
 }
 
@@ -59,7 +59,14 @@ impl tracks::MotionState {
     /// Releases `Tx::launch_gated` live gates once their flights are visually settled (within
     /// 1.5 pt of rest), without snapping the flight's own sub-pixel spring tail. Returns whether
     /// any live gate flipped to `1.0` so `step_motion` can re-latch live bindings immediately.
+    #[inline]
     pub(in crate::runtime) fn release_settled_gates(&mut self, scene: &Scene) -> bool {
+        if self.launches.launches.is_empty() { return false; }
+        self.release_settled_gates_cold(scene)
+    }
+    #[cold]
+    #[inline(never)]
+    fn release_settled_gates_cold(&mut self, scene: &Scene) -> bool {
         let mut released = Vec::new();
         for launch in &mut self.launches.launches {
             if let LaunchPhase::Airborne(Airborne::Launched(f)) = &mut launch.phase
@@ -122,7 +129,25 @@ impl tracks::MotionState {
         let old = std::mem::replace(&mut self.matched, current);
         // Under Reduce Motion the old one exits and the new one enters, each by its own
         // transition (a crossfade in place) and with the parents it leaves or enters with.
-        if instant || tx.commit.lands() || reduced_motion { return; }
+        if instant || tx.commit.lands() { return; }
+        if reduced_motion {
+            for (key, from) in old.into_iter().rev() {
+                if let Some(i) = matched_arrival_index(&by_id, &key, from, nodes, tree, scene) {
+                    if nodes[i]
+                        .transition
+                        .as_deref()
+                        .is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE)
+                    {
+                        scene.enter_now(nodes[i].id);
+                    }
+                    let token = matched_flight_anim(&nodes[i], tx).token;
+                    if token != 0 {
+                        scene.bind_reduced_match_completion(nodes[i].id, token);
+                    }
+                }
+            }
+            return;
+        }
         // While both trees are available, a pending input launch whose source left with a paired
         // element moves its placeholder receiver to the arriving input (committing at takeoff), and
         // an already-airborne launch whose bubble stays live carries its guard across card re-matches.
@@ -179,13 +204,7 @@ impl tracks::MotionState {
                 None
             };
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
-            let flight_anim: Anim = nodes[i]
-                .matched_motion
-                .as_deref()
-                .copied()
-                .or_else(|| tx.motion.map(MotionSource::anim))
-                .or_else(|| nodes[i].matched.as_ref().and_then(|m| m.1).map(Anim::from))
-                .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW));
+            let flight_anim = matched_flight_anim(&nodes[i], tx);
             let rest_fill = tree.nodes[from_i].vis.fill;
             let fill = if scene.store().is_animating(from, P_FILL) { scene.get(from, P_FILL).unwrap_or(rest_fill) } else { rest_fill };
             let opacity = scene.get(from, prop::OPACITY);
@@ -219,7 +238,7 @@ impl tracks::MotionState {
                         .and_then(|&k| paint.inh_scratch.get(k))
                         .map_or((1.0, [0.0; 2], [0.0; 2]), |h| {
                             let c = paint.inh_cold_of(h);
-                            (h.scale, c.anchor, c.anchor_to)
+                            (paint.inh_mod_of(h).scale, c.anchor, c.anchor_to)
                         })
                 };
                 let source = from_parent_inh.map_or([0.0; 2], |h| {
@@ -255,11 +274,11 @@ impl tracks::MotionState {
             let live = |p: crate::live::Property| nodes[i].live.iter().any(|b| b.property == p);
             if fill != nodes[i].vis.fill && !live(crate::live::Property::Fill) {
                 scene.set(to, P_FILL, fill);
-                scene.animate(to, P_FILL, nodes[i].vis.fill, flight_anim);
+                scene.animate(to, P_FILL, nodes[i].vis.fill, Anim { token: 0, ..flight_anim });
             }
             if let Some(o) = opacity.filter(|&o| o != nodes[i].vis.opacity) && !live(crate::live::Property::Opacity) {
                 scene.set(to, prop::OPACITY, o);
-                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, flight_anim);
+                scene.animate(to, prop::OPACITY, nodes[i].vis.opacity, Anim { token: 0, ..flight_anim });
             }
             // Its content mounted with it and flies as part of what was seen, so none of it fades
             // in on its own (each fresh level under a present parent otherwise would).
@@ -617,10 +636,14 @@ impl RuntimeCore {
         self.tree.node_index.get(&id).is_some_and(|&i| !self.subtree_exiting(i))
     }
 
+    #[inline]
     pub(in crate::runtime) fn step_placeholder_clearance(&mut self) {
-        if !self.motion.launches().has_recent_sources() {
-            return;
-        }
+        if !self.motion.launches().has_recent_sources() { return; }
+        self.step_placeholder_clearance_cold();
+    }
+    #[cold]
+    #[inline(never)]
+    fn step_placeholder_clearance_cold(&mut self) {
         if self.reduced_motion {
             self.motion.launches_mut().clear_recent_sources();
             return;
@@ -757,6 +780,15 @@ fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>>
     }
     keys.reverse();
     keys
+}
+
+fn matched_flight_anim(node: &Node, tx: &Tx) -> Anim {
+    node.matched_motion
+        .as_deref()
+        .copied()
+        .or_else(|| tx.motion.map(MotionSource::anim))
+        .or_else(|| node.matched.as_ref().and_then(|m| m.1).map(Anim::from))
+        .unwrap_or_else(|| Anim::from(crate::tok::motion::REFLOW))
 }
 
 #[cfg(test)]

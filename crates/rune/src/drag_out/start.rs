@@ -22,11 +22,18 @@ struct DragOutHooks {
         Option<SnapshotSource<'_>>,
         std::sync::Arc<dyn Fn() + Send + Sync>,
     ),
+    #[cfg(target_os = "macos")]
+    consume_macos_escape: fn(bool, bool) -> bool,
+    #[cfg(x11)]
+    x11_pump: fn(),
+    #[cfg(x11)]
+    x11_shutdown: fn(),
 }
 
 static DRAG_OUT_HOOK: crate::runtime::hooks::HookSlot<DragOutHooks> =
     crate::runtime::hooks::HookSlot::new();
 
+#[cfg_attr(not(any(feature = "text-edit", test)), allow(dead_code))]
 #[inline]
 pub(super) fn register_drag_out() {
     if DRAG_OUT_HOOK.get().is_some() {
@@ -41,12 +48,69 @@ fn register_drag_out_cold() {
     DRAG_OUT_HOOK.register(DragOutHooks {
         capture_and_notify: capture_and_notify_impl,
         begin_from: begin_from_impl,
+        #[cfg(target_os = "macos")]
+        consume_macos_escape: rune_transfer::drag_out::macos::consume_escape,
+        #[cfg(x11)]
+        x11_pump: crate::platform::x11::drag_source::pump,
+        #[cfg(x11)]
+        x11_shutdown: crate::platform::x11::drag_source::shutdown,
     });
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    crate::platform::wayland::drag_source::file_transfer::schedule_initial_check();
+}
+
+/// Schedules the delayed Wayland Documents portal probe once drag-out has been latched on Linux
+/// builds with `dbus` (including builds without `x11`, where `pump_x11` is not called before the
+/// first drag).
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[inline(always)]
+pub(crate) fn ensure_portal_probe() {
+    if DRAG_OUT_HOOK.get().is_none() && crate::el::used::drag_out_used() {
+        register_drag_out_cold();
+    }
+}
+
+#[inline(always)]
+fn drag_out_hooks() -> Option<&'static DragOutHooks> {
+    if let Some(h) = DRAG_OUT_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::drag_out_used() {
+        register_drag_out_cold();
+        return DRAG_OUT_HOOK.get();
+    }
+    None
 }
 
 #[cfg(test)]
 pub(super) fn drag_out_hook_registered() -> bool {
-    DRAG_OUT_HOOK.get().is_some()
+    DRAG_OUT_HOOK.get().is_some() || crate::el::used::drag_out_used()
+}
+
+/// Consumes a macOS Escape press/release belonging to an active OS drag-out session.
+/// No-op returning `false` when no drag-out entrypoint was registered.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn consume_macos_escape(pressed: bool, repeat: bool) -> bool {
+    drag_out_hooks().is_some_and(|h| (h.consume_macos_escape)(pressed, repeat))
+}
+
+/// Pumps any active X11 XDND drag-out source session; no-op when drag-out is unregistered.
+#[cfg(x11)]
+#[inline]
+pub(crate) fn pump_x11() {
+    if let Some(h) = drag_out_hooks() {
+        (h.x11_pump)();
+    }
+}
+
+/// Tears down any X11 XDND drag-out source helper on event-loop exit; no-op when unregistered.
+#[cfg(x11)]
+#[inline]
+pub(crate) fn shutdown_x11() {
+    if let Some(h) = drag_out_hooks() {
+        (h.x11_shutdown)();
+    }
 }
 
 /// Captures an element snapshot from `source` when `item` carries no custom image, then notifies
@@ -57,7 +121,7 @@ pub(crate) fn capture_and_notify(
     rect: [f32; 4],
     source: Option<SnapshotSource<'_>>,
 ) -> Option<DragImage> {
-    let Some(h) = DRAG_OUT_HOOK.get() else {
+    let Some(h) = drag_out_hooks() else {
         debug_assert!(false, "drag_out::capture_and_notify dispatched without drag-out hook registered");
         return None;
     };
@@ -87,7 +151,7 @@ pub(crate) fn begin_from(
     source: Option<SnapshotSource<'_>>,
     wake: impl Fn() + Send + Sync + 'static,
 ) {
-    let Some(h) = DRAG_OUT_HOOK.get() else {
+    let Some(h) = drag_out_hooks() else {
         debug_assert!(false, "drag_out::begin_from dispatched without drag-out hook registered");
         let sink = rt.drag_end_sink();
         sink.borrow_mut().push((start.path, super::DragOutcome::Cancelled));
