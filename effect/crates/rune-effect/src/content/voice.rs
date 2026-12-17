@@ -1,10 +1,10 @@
-//! Echo-cancelled two-way audio (rune-media's `Voice`, on macOS and iOS) behind an audio stream
+//! Echo-cancelled two-way audio (Rune's `media::Voice`, on macOS and iOS) behind an audio stream
 //! handle: `audioPush` feeds its speaker, `audioRead` takes what the microphone heard without the
 //! speaker's sound, `audioControl` starts, stops and mutes it. A `silent` session runs anywhere
 //! on stand-in devices that hear and play nothing.
 
+use rune::media::{FakeVoice, Voice, VoiceEvent, VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState};
 use rune_effect_js::Data;
-use rune_media::{FakeVoice, Voice, VoiceEvent, VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState};
 
 use super::pcm::{MAX_READ, buffer, num};
 

@@ -78,9 +78,9 @@ pub(super) fn run_headless_pool(
     #[cfg(not(target_arch = "wasm32"))]
     super::enter_process_headless_handoff();
     if args.headless_inspect_socket() {
-        #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))]
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
         return inspect::run(args, scale, build_initial);
-        #[cfg(all(not(target_arch = "wasm32"), not(any(feature = "devtools", debug_assertions, test))))]
+        #[cfg(all(not(target_arch = "wasm32"), not(any(feature = "devtools", all(debug_assertions, feature = "json"), test))))]
         {
             let _ = (scale, fallback_size, build_initial);
             return Err(StartError::Headless(
@@ -135,9 +135,9 @@ pub(super) fn run_headless_pool(
     } = init_headless_renderers(&mut pool, &args, size, scale, has_sink)?;
     let writer = crate::tooling::record::Writer::new((wp, hp));
 
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     let mut gate = None;
     let (mut reports, trace, limits, has_comp) = if let Some(cap) = pool.capture {
         let w = &mut pool.windows[cap];
@@ -155,7 +155,7 @@ pub(super) fn run_headless_pool(
         }).transpose().map_err(StartError::Headless)?;
         w.app.rt_mut().frame.enable_trace_channels(trace.is_some());
         w.app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         {
             gate = gate_out.as_ref().map(|_| Box::new(w.app.new_gate(fps)));
         }
@@ -225,7 +225,7 @@ pub(super) fn run_headless_pool(
         gpu_only_frames: 0,
         reports,
         trace,
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         gate,
         frame_anim: None,
         // As on macOS, a frame change asked for while nothing moves waits a frame to start.
@@ -285,7 +285,7 @@ pub(super) fn run_headless_pool(
             if is_input {
                 script_had_input = true;
             }
-            #[cfg(any(feature = "devtools", debug_assertions, test))]
+            #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
             if let Some(g) = state.gate.as_deref_mut() && is_input {
                 g.input("script");
             }
@@ -318,6 +318,11 @@ pub(super) fn run_headless_pool(
                 Kind::Reopen => {}
                 Kind::Power(event) => for w in &mut pool.windows { if !w.finished() { w.app.run_power(*event); } },
                 Kind::ClipboardChange => for w in &mut pool.windows { if !w.finished() { w.app.run_clipboard_change(); } },
+                Kind::Clipboard(content) => crate::tooling::seed_script_clipboard(
+                    pool.windows[target_idx].app.rt_mut(),
+                    Some(&pool.clipboard),
+                    content,
+                ),
                 Kind::CloseRequest if !pool.quitting() => { pool.close_requested_at(target_idx, real_t); }
                 Kind::CloseRequest => {}
                 Kind::QuitRequest(reason) => {
@@ -347,6 +352,11 @@ pub(super) fn run_headless_pool(
                 Kind::FileDialogFiles(paths) => {
                     let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
                     pool.windows[i].app.rt_mut().resolve_file_dialog_files(Some(paths.clone()))
+                        .map_err(|e| script_failed("file dialog", e))?;
+                }
+                Kind::FileDialogChoice(choice) => {
+                    let i = pool.probe_order().into_iter().find(|&i| pool.windows[i].app.rt().file_dialog().is_some()).unwrap_or(target_idx);
+                    pool.windows[i].app.rt_mut().resolve_file_dialog_choice(Some(choice.clone()))
                         .map_err(|e| script_failed("file dialog", e))?;
                 }
                 Kind::UserPresence(res) => {
@@ -420,7 +430,7 @@ pub(super) fn run_headless_pool(
                     &timeline,
                     scale,
                     fps,
-                    #[cfg(any(feature = "devtools", debug_assertions, test))]
+                    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
                     gate_out.as_ref(),
                 )
                     .map_err(StartError::Headless)?;
@@ -539,7 +549,7 @@ pub(super) fn run_headless_pool(
         return Err(StartError::Headless("--video captured no frames; check --start, --frames and the capture window's lifetime".into()));
     }
     if let Some(g) = state.gpu.as_deref() {
-        rune_gpu::health::poll(&g.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+        rune_gpu::health::poll(&g.gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
     }
 
     let pixel_size = clip_crop.get().map(|r| (r[2], r[3])).or(sink.video_size).or(sink.strip_size).unwrap_or((state.wp, state.hp));
@@ -547,7 +557,7 @@ pub(super) fn run_headless_pool(
         write_strip(p, &sink.strip, sink.strip_size.unwrap_or(pixel_size), &sink.crops_px, gap, args.cols).map_err(StartError::Headless)?;
     }
     clip::write(&args, &state, &script[..next_ev], pixel_size, written, stop.idle_at()).map_err(StartError::Headless)?;
-    #[cfg(any(feature = "devtools", debug_assertions, test))]
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     if let (Some(mut g), Some(p)) = (state.gate.take(), &gate_out) {
         record_gate_timing(&mut g.rec, &state.cpu_ms)?;
         crate::motion_gate::evidence("", &g.rec, Some(p.display().to_string()));
@@ -564,7 +574,7 @@ pub(super) fn run_headless_pool(
 
 /// Use the same elapsed UI samples as the headless report, before trace and
 /// motion analysis. Profile and shuttered captures both contribute one per tick.
-#[cfg(any(feature = "devtools", debug_assertions, test))]
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
 fn record_gate_timing(rec: &mut crate::motion_gate::Recording, elapsed: &[f64]) -> Result<(), StartError> {
     if elapsed.len() != rec.frames {
         return Err(StartError::Headless(format!(
@@ -613,6 +623,10 @@ fn init_headless_renderers(
         .transpose().map_err(StartError::Headless)?;
     let initial_gpu = pool.take_initial_gpu();
     let has_any_comp = pool.windows.iter().any(|w| w.app.has_compositor());
+    let has_gpu_only_comp = pool
+        .windows
+        .iter()
+        .any(|w| w.app.has_compositor() && !w.app.compositor_supports_cpu());
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
     let rt_srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
@@ -625,7 +639,7 @@ fn init_headless_renderers(
     });
     let cpu_eligible = cfg!(feature = "cpu-boot")
         && frame::headless_cpu_eligible(
-            has_any_comp,
+            has_gpu_only_comp,
             gpu_sink.is_some(),
             initial_gpu.is_some(),
             args.cpu_boot.is_some(),

@@ -48,13 +48,22 @@ def report(old, new):
     return "\n".join([*head, *shown, *rest, "```", ""]), bool(breaking)
 
 
+PATCHES = "# Rune's [patch.crates-io] list (a dependency's patches don't apply to other workspaces).\n[patch.crates-io]\n"
+# The block this script owns: its comment, header and entries, up to the next table or the end.
+PATCH_BLOCK = re.compile(r"\n*(?:# Rune's \[patch\.crates-io\][^\n]*\n)?\[patch\.crates-io\]\n[^\[]*", re.S)
+
+
 def follow_patches():
+    """Mirror Rune's `[patch.crates-io]` into effect/Cargo.toml; drop the block when Rune has none."""
     rune = tomllib.loads((REPO / "Cargo.toml").read_text())
     entries = rune.get("patch", {}).get("crates-io", {})
-    lines = "".join(f'{k} = {{ path = "../{v["path"]}" }}\n' for k, v in entries.items())
+    if any(set(v) != {"path"} for v in entries.values()):
+        sys.exit(f"Rune patches a crate other than by path; extend follow_patches: {entries}")
     path = EFFECT / "Cargo.toml"
     text = path.read_text()
-    updated = re.sub(r"(\[patch\.crates-io\]\n)(?:[^\[]*)", lambda m: m.group(1) + lines, text, count=1, flags=re.S)
+    updated = PATCH_BLOCK.sub(lambda m: "\n\n" if m.end() < len(text) else "\n", text, count=1).rstrip("\n") + "\n"
+    if entries:
+        updated += "\n" + PATCHES + "".join(f'{k} = {{ path = "../{v["path"]}" }}\n' for k, v in entries.items())
     if updated != text:
         path.write_text(updated)
     subprocess.run(["cargo", "metadata", "--format-version", "1"], cwd=EFFECT, stdout=subprocess.DEVNULL, check=True)

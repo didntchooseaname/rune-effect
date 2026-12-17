@@ -1,15 +1,15 @@
 //! Latest-wins property values. Sources outlive views and may be shared by windows.
 use crate::Color;
 use crate::sync::lock_unpoisoned;
-use portable_atomic::AtomicU128;
 use rune_motion::{Anim, AnimExt, Spring};
 use std::marker::PhantomData;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 mod handles;
+mod seqlock;
 mod source;
-pub use handles::{LiveRev, LiveShape};
+pub use handles::LiveRev;
+use seqlock::{KIND_MOVING, KIND_SET, KIND_SNAP, Snapshot};
 pub use source::{Source, Subscription, Wake};
 
 /// A linear, render-time track. Keep it in app state and bind it like a `Live` value.
@@ -55,30 +55,35 @@ struct Linear {
     starts: Mutex<Vec<(Weak<()>, f64)>>,
 }
 impl Linear {
-    fn start(&self, clock: &Arc<()>, now: f64) -> f64 {
+    fn start(&self, clock: &Arc<()>, now: f64) -> Option<f64> {
         let mut starts = lock_unpoisoned(&self.starts);
         starts.retain(|(clock, _)| clock.strong_count() > 0);
         let clock = Arc::downgrade(clock);
         if let Some((_, start)) = starts.iter().find(|(c, _)| c.ptr_eq(&clock)) {
-            return *start;
+            return Some(*start);
+        }
+        if !now.is_finite() {
+            return None;
         }
         starts.push((clock, now));
-        now
+        Some(now)
     }
-    fn peek_start(&self, clock: &Arc<()>, now: f64) -> f64 {
+    fn peek_start(&self, clock: &Arc<()>, now: f64) -> Option<f64> {
         let starts = lock_unpoisoned(&self.starts);
         let clock = Arc::downgrade(clock);
-        starts
-            .iter()
-            .find(|(c, _)| c.ptr_eq(&clock))
-            .map_or(now, |&(_, s)| s)
+        if let Some(&(_, start)) = starts.iter().find(|(c, _)| c.ptr_eq(&clock)) {
+            return Some(start);
+        }
+        now.is_finite().then_some(now)
     }
-    fn sample(&self, to: u128, elapsed: f64) -> (u128, bool) {
-        let t = if self.duration == 0.0 {
-            1.0
-        } else {
-            (elapsed / self.duration).clamp(0.0, 1.0)
+    fn sample(&self, to: u128, elapsed: Option<f64>) -> (u128, bool) {
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return (to, false);
+        }
+        let Some(elapsed) = elapsed.filter(|e| e.is_finite()) else {
+            return (self.from, false);
         };
+        let t = (elapsed / self.duration).clamp(0.0, 1.0);
         if t >= 1.0 {
             return (to, false);
         }
@@ -115,11 +120,9 @@ impl std::fmt::Debug for LiveText {
 }
 impl LiveText {
     pub fn new(text: impl Into<Arc<str>>) -> Self {
-        let source = Source::new(0);
-        source.seq.store(KIND_SNAP, Ordering::Relaxed);
         Self {
             text: Arc::new(Mutex::new(text.into())),
-            source,
+            source: Source::new_with_kind(0, KIND_SNAP),
         }
     }
     pub fn get(&self) -> Arc<str> {
@@ -139,13 +142,12 @@ impl LiveText {
         let kind = if instant { KIND_SNAP } else { KIND_SET };
         {
             let mut current = lock_unpoisoned(&self.text);
-            let same_kind = (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == kind;
+            let same_kind = self.source.load_kind() == kind;
             if *current == text && (!instant || same_kind) {
                 return false;
             }
             *current = text;
-            self.source.bump_seq(kind);
-            self.source.value.fetch_add(1, Ordering::Release);
+            self.source.bump_text_rev(kind);
         }
         self.source.notify();
         true
@@ -153,7 +155,7 @@ impl LiveText {
     #[doc(hidden)]
     #[inline]
     pub fn is_dirty(&self, seen: Option<u128>) -> bool {
-        seen != Some(self.source.value.load(Ordering::Acquire))
+        seen != Some(self.source.load_value())
     }
     #[doc(hidden)]
     pub fn read(&self, seen: &mut Option<u128>) -> Option<Arc<str>> {
@@ -163,14 +165,14 @@ impl LiveText {
     /// immediately (`true` on initial attach or after [`Self::set_instant`]).
     #[doc(hidden)]
     pub fn read_mode(&self, seen: &mut Option<u128>) -> Option<(Arc<str>, bool)> {
-        if *seen == Some(self.source.value.load(Ordering::Acquire)) {
+        if *seen == Some(self.source.load_value()) {
             return None;
         }
         let initial = seen.is_none();
         let text = lock_unpoisoned(&self.text);
-        let rev = self.source.value.load(Ordering::Acquire);
-        let instant = initial || (self.source.seq.load(Ordering::Acquire) & KIND_MASK) == KIND_SNAP;
-        *seen = Some(rev);
+        let snap = self.source.snapshot();
+        let instant = initial || snap.kind() == KIND_SNAP;
+        *seen = Some(snap.value);
         Some((text.clone(), instant))
     }
 }
@@ -240,24 +242,11 @@ impl LiveValue for Color {
     }
 }
 
-/// Whether `Live` 128-bit atomic storage is supported on a target.
-///
-/// WebAssembly has no 128-bit atomic instructions, so `AtomicU128::is_lock_free()` is always
-/// `false` there — both single-threaded and under `target_feature = "atomics"`. Allowing wasm
-/// unconditionally is safe because `portable-atomic`'s `fallback` implementation uses a striped,
-/// tear-free, spin-only seqlock (`spin_loop_hint`, plus `yield_now` when its `std` feature is
-/// enabled) with no `memory.atomic.wait` / `Atomics.wait`, so it cannot tear across worker
-/// threads or trap on the browser main thread. Real-time/wait-free native desktop and mobile
-/// threads (such as audio callbacks) still require `AtomicU128::is_lock_free()`.
-#[inline]
-const fn supports_live_atomics(is_wasm: bool, is_lock_free: bool) -> bool {
-    is_wasm || is_lock_free
-}
-
 /// Cloneable, thread-safe, coherent latest value. Equal bit patterns do not wake a window.
 /// NaN is ignored (`set` returns false; `new` starts at zero), ±inf clamps to ±`f32::MAX`. Opacity is clamped by presentation; scale must be nonnegative.
-/// Publication is lock-free on supported desktop CPUs (on WebAssembly, `portable-atomic`'s
-/// spin-only seqlock fallback keeps 128-bit reads and writes tear-free without blocking waits).
+/// Multi-word storage uses a non-blocking, lock-free-reader seqlock (zero OS futex or WebAssembly
+/// `memory.atomic.wait`) so multi-lane updates stay tear-free and coherent across native and
+/// WebAssembly targets without requiring `portable-atomic`.
 /// Window notification is coalesced; its platform callback is not a hard-real-time API.
 pub struct Live<T: LiveValue> {
     #[doc(hidden)]
@@ -279,10 +268,6 @@ impl<T: LiveValue> std::fmt::Debug for Live<T> {
 }
 impl<T: LiveValue> Live<T> {
     pub fn new(value: T) -> Self {
-        assert!(
-            supports_live_atomics(cfg!(target_family = "wasm"), AtomicU128::is_lock_free()),
-            "Rune Live requires lock-free 128-bit atomics on this CPU"
-        );
         Self {
             source: Source::new(value.encode().unwrap_or(0)),
             _t: PhantomData,
@@ -294,19 +279,9 @@ impl<T: LiveValue> Live<T> {
         let Some(bits) = value.encode() else {
             return false;
         };
-        let s = self.source.seq.load(Ordering::Acquire);
-        if s & KIND_MASK == KIND_SET {
-            if self.source.value.swap(bits, Ordering::AcqRel) == bits {
-                return false;
-            }
-            self.source.notify();
-            return true;
-        }
-        let prev = self.source.value.swap(bits, Ordering::AcqRel);
-        if s & KIND_MASK == KIND_SNAP && prev == bits {
+        if !self.source.publish_set(bits) {
             return false;
         }
-        self.source.bump_seq(KIND_SET);
         self.source.notify();
         true
     }
@@ -319,9 +294,7 @@ impl<T: LiveValue> Live<T> {
         let (Some(bits), Some(vel)) = (value.encode(), velocity.encode()) else {
             return false;
         };
-        self.source.value.store(bits, Ordering::Release);
-        self.source.active.store(vel, Ordering::Release);
-        self.source.bump_seq(KIND_MOVING);
+        self.source.publish_moving(bits, vel);
         self.source.notify();
         true
     }
@@ -331,12 +304,9 @@ impl<T: LiveValue> Live<T> {
         let Some(bits) = value.encode() else {
             return false;
         };
-        let s = self.source.seq.load(Ordering::Acquire);
-        let prev = self.source.value.swap(bits, Ordering::AcqRel);
-        if s & KIND_MASK == KIND_SNAP && prev == bits {
+        if !self.source.publish_snap(bits) {
             return false;
         }
-        self.source.bump_seq(KIND_SNAP);
         self.source.notify();
         true
     }
@@ -346,24 +316,21 @@ impl<T: LiveValue> Live<T> {
         let (Some(active_bits), Some(rest_bits)) = (active.encode(), rest.encode()) else {
             return false;
         };
-        self.source.value.store(rest_bits, Ordering::Release);
-        self.source.active.store(active_bits, Ordering::Release);
         let nanos = hold.as_nanos().min(u64::MAX as u128) as u64;
-        self.source.hold_ns.store(nanos, Ordering::Release);
-        self.source.bump_seq(KIND_PULSE);
+        self.source.publish_pulse(active_bits, rest_bits, nanos);
         self.source.notify();
         true
     }
-    /// Stores `value` into the latest value slot without bumping `seq` or waking windows.
+    /// Stores `value` into the latest value slot without bumping `op_seq` or waking windows.
     /// Used when declarative scroll-chrome synchronization already landed the frame in `Scene`.
     #[doc(hidden)]
     pub fn store_quiet(&self, value: T) {
         if let Some(bits) = value.encode() {
-            self.source.value.store(bits, Ordering::Release);
+            self.source.store_quiet(bits);
         }
     }
     pub fn get(&self) -> T {
-        T::decode(self.source.value.load(Ordering::Acquire))
+        T::decode(self.source.load_value())
     }
     /// Smooth this binding with an interruptible rune-motion spring; the source stays 1:1.
     pub fn smooth(&self, spring: Spring) -> Binding<T> {
@@ -426,12 +393,6 @@ impl<T: LiveValue> From<&Live<T>> for Binding<T> {
         }
     }
 }
-
-const KIND_MASK: u64 = 0b11;
-const KIND_SET: u64 = 0;
-const KIND_SNAP: u64 = 1;
-const KIND_PULSE: u64 = 2;
-const KIND_MOVING: u64 = 3;
 
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -522,7 +483,7 @@ impl Bound {
     }
     pub fn attach(&self, clock: &Arc<()>, now: f64) {
         if let Some(linear) = &self.source.linear {
-            linear.start(clock, now);
+            let _start = linear.start(clock, now);
         }
     }
     /// Current resting scalar value for a non-tween `f32` binding, without advancing `seen`.
@@ -530,14 +491,15 @@ impl Bound {
         self.source
             .linear
             .is_none()
-            .then(|| f32::decode(self.source.value.load(Ordering::Acquire)))
+            .then(|| f32::decode(self.source.load_value()))
     }
     /// Current scalar value for an `f32` binding, sampling linear tweens at `now` without
     /// mutating start times or advancing `seen`.
     pub fn peek_f32_at(&self, clock: &Arc<()>, now: f64) -> f32 {
-        let bits = self.source.value.load(Ordering::Acquire);
+        let bits = self.source.load_value();
         if let Some(linear) = &self.source.linear {
-            let (sampled, _) = linear.sample(bits, now - linear.peek_start(clock, now));
+            let elapsed = linear.peek_start(clock, now).map(|start| now - start);
+            let (sampled, _) = linear.sample(bits, elapsed);
             return f32::decode(sampled);
         }
         f32::decode(bits)
@@ -550,69 +512,61 @@ impl Bound {
     /// Read-only twin of [`Self::read`]: checks whether a new op is waiting or a linear tween is
     /// still active at `now` without starting the tween clock or advancing `self.seen`.
     pub fn peek_read(&self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
-        let (seq, bits) = self.load_seq_bits();
+        let snap = self.source.snapshot();
         if let Some(linear) = &self.source.linear {
-            let (bits, active) = linear.sample(bits, now - linear.peek_start(clock, now));
+            let elapsed = linear.peek_start(clock, now).map(|start| now - start);
+            let (bits, active) = linear.sample(snap.value, elapsed);
             return (
-                (self.seen != Some((bits, seq))).then_some(LatchOp::Snap(bits)),
+                (self.seen != Some((bits, snap.op_seq))).then_some(LatchOp::Snap(bits)),
                 active,
             );
         }
-        if self.seen == Some((bits, seq)) {
+        if self.seen == Some((snap.value, snap.op_seq)) {
             return (None, false);
         }
         let op = if self.seen.is_none() {
-            LatchOp::Snap(bits)
+            LatchOp::Snap(snap.value)
         } else {
-            self.decode_op(seq, bits)
+            Self::decode_op(snap)
         };
         (Some(op), false)
     }
-    fn load_seq_bits(&self) -> (u64, u128) {
-        let mut seq = self.source.seq.load(Ordering::Acquire);
-        let mut bits = self.source.value.load(Ordering::Acquire);
-        let seq2 = self.source.seq.load(Ordering::Acquire);
-        if seq2 != seq {
-            seq = seq2;
-            bits = self.source.value.load(Ordering::Acquire);
-        }
-        (seq, bits)
-    }
-    fn decode_op(&self, seq: u64, bits: u128) -> LatchOp {
-        match seq & KIND_MASK {
-            KIND_SNAP => LatchOp::Snap(bits),
-            KIND_SET => LatchOp::Set(bits),
+    fn decode_op(snap: Snapshot) -> LatchOp {
+        match snap.kind() {
+            KIND_SNAP => LatchOp::Snap(snap.value),
+            KIND_SET => LatchOp::Set(snap.value),
             KIND_MOVING => LatchOp::Moving {
-                to: bits,
-                velocity: self.source.active.load(Ordering::Acquire),
+                to: snap.value,
+                velocity: snap.active,
             },
             _ => LatchOp::Pulse {
-                active: self.source.active.load(Ordering::Acquire),
-                rest: bits,
-                hold: self.source.hold_ns.load(Ordering::Acquire) as f64 * 1e-9,
+                active: snap.active,
+                rest: snap.value,
+                hold: snap.hold_ns as f64 * 1e-9,
             },
         }
     }
     pub fn read(&mut self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
-        let (seq, bits) = self.load_seq_bits();
+        let snap = self.source.snapshot();
         if let Some(linear) = &self.source.linear {
-            let (bits, active) = linear.sample(bits, now - linear.start(clock, now));
-            if self.seen == Some((bits, seq)) {
+            let elapsed = linear.start(clock, now).map(|start| now - start);
+            let (bits, active) = linear.sample(snap.value, elapsed);
+            if self.seen == Some((bits, snap.op_seq)) {
                 return (None, active);
             }
-            self.seen = Some((bits, seq));
+            self.seen = Some((bits, snap.op_seq));
             return (Some(LatchOp::Snap(bits)), active);
         }
-        if self.seen == Some((bits, seq)) {
+        if self.seen == Some((snap.value, snap.op_seq)) {
             return (None, false);
         }
         let initial = self.seen.is_none();
-        self.seen = Some((bits, seq));
+        self.seen = Some((snap.value, snap.op_seq));
         (
             Some(if initial {
-                LatchOp::Snap(bits)
+                LatchOp::Snap(snap.value)
             } else {
-                self.decode_op(seq, bits)
+                Self::decode_op(snap)
             }),
             false,
         )

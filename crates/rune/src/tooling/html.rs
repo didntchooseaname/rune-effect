@@ -29,7 +29,7 @@ fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, Stri
     let out = args.html.clone().expect("--html");
     let base_size = args.stage.or(args.size).unwrap_or(spec_size);
     let mut widths = if args.html_widths.is_empty() { vec![base_size.0] } else { args.html_widths.clone() };
-    widths.sort_unstable_by(f32::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut widths, |a, b| a.total_cmp(b).is_lt());
     widths.dedup();
     let height = base_size.1;
     let scale = args.scale.unwrap_or(2.0);
@@ -47,11 +47,11 @@ pub(crate) fn export<S: 'static>(mut app: crate::app::App<S>, window_key: &str, 
     let (fit_height, document) = (app.fit_content_height, app.web_document);
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
     if args.playground.is_some()
-        && !(playground.as_ref().is_some_and(crate::Playground::is_enabled) && attach_playground.is_some())
+        && !(playground.as_ref().is_some_and(crate::app::tooling_hooks::ErasedPlayground::is_enabled) && attach_playground.is_some())
     {
         return Err(StartError::Headless("--playground requires an enabled App::playground".into()));
     }
-    crate::credentials::note_headless_runtime();
+    rune_host::app::headless_run::note_headless_runtime();
     let (spec, state, _shared, mut runtime) = app.try_into_parts(args.scene.as_deref()).map_err(StartError::Headless)?;
     runtime.respect_user_font_smoothing = false;
     let mut rt = runtime_for_configured(&spec, state, (plan.widths[0], plan.height), Env::new(plan.dark, plan.scale), std::sync::Arc::new(|| {}), Some(runtime));

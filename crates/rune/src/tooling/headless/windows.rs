@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
@@ -10,12 +10,14 @@ use crate::el::Shell;
 use crate::runtime::Env;
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
-use crate::{WindowHandle, WindowSpec};
+use crate::WindowHandle;
 
 // This module is itself loaded by `#[path]`, so a child's implicit directory is `headless/`
 // rather than `headless/windows/`; name the file so it is found beside this one.
 #[path = "windows/pool.rs"] mod pool;
 #[path = "windows/quit.rs"] mod quit;
+#[path = "windows/spec.rs"] mod spec;
+pub(crate) use spec::AnyWindowSpecHeadlessExt;
 #[path = "windows/target.rs"] mod target;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/focus_tests.rs"] mod focus_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/quit_tests.rs"] mod quit_tests;
@@ -60,16 +62,16 @@ pub(crate) struct HostedWindow {
     pub(super) app: Box<dyn HeadlessApp>,
     pub(super) handle: Option<WindowHandle>,
     pub(super) shared_core: Arc<SharedCore>,
-    pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
-    pub(super) shortcuts: crate::shortcuts::Guard,
-    pub(super) menus: crate::native_menu::MenuGuard,
+    pub(super) shortcuts_core: Arc<rune_host::app::shell_hooks::ShortcutsCore>,
+    pub(super) shortcuts: rune_host::app::shell_hooks::ShortcutsGuard,
+    pub(super) menus: rune_host::app::shell_hooks::MenuGuard,
     pub(super) transparent: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) app_options: crate::WindowOptions,
     pub(super) keep_running: bool,
     pub(super) on_top: bool,
-    #[cfg(not(target_arch = "wasm32"))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
     pub(super) initial_gpu: Option<Arc<crate::render::Gpu>>,
     pub(super) frame_sink: Option<Box<dyn crate::tooling::FrameSink>>,
     pub(super) gpu_frame_sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
@@ -88,7 +90,7 @@ pub(crate) struct HostedWindow {
     pub(super) last_down: (f32, f32),
     pub(super) drag_target: Option<(f32, f32)>,
     pub(super) quit_hook_ran: bool,
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))] pub(super) inspect: super::inspect::WindowInspectState,
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test)))] pub(super) inspect: super::inspect::WindowInspectState,
 }
 
 fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Args {
@@ -101,34 +103,6 @@ fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Ar
 }
 
 impl HostedWindow {
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
-    pub(crate) fn from_spec<S: 'static>(
-        spec: WindowSpec<S>,
-        handle: Option<WindowHandle>,
-        secondary: bool,
-        args: &Args,
-        selected: bool,
-        apply_scene: bool,
-        scale: f32,
-        dark: bool,
-        wake: HeadlessWake,
-    ) -> Result<Self, crate::tooling::StartError> {
-        Self::from_app(
-            spec.key,
-            spec.app,
-            spec.options,
-            handle,
-            secondary,
-            args,
-            selected,
-            apply_scene,
-            scale,
-            dark,
-            wake,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_app<S: 'static>(
         key: String,
@@ -167,10 +141,10 @@ impl HostedWindow {
         let on_services = std::mem::take(&mut app.on_services);
         let settle_ready = app.settle_ready.take();
         let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
-        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&app);
-        #[cfg(not(target_arch = "wasm32"))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
+        let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&app);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let (spec, mut rt, shared, shortcuts, menus) = {
             let _startup = observability.scope_stages(None);
             let (spec, state, shared, mut runtime) = app
@@ -179,9 +153,10 @@ impl HostedWindow {
             runtime.respect_user_font_smoothing = false;
             if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
             shared.core.connect(wake.waker());
-            let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
-            let menus = crate::native_menu::MenuGuard::attach(&shared, true);
-            let rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            let shortcuts = rune_host::app::shell_hooks::ShortcutsGuard::attach(&shared, wake.waker(), true, false);
+            let mut menus = rune_host::app::shell_hooks::MenuGuard::attach(&shared, true);
+            let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
+            menus.sync_app_menu_title(rt.core_mut());
             (spec, rt, shared, shortcuts, menus)
         };
         rt.core_mut().set_window_key(Some(&key));
@@ -195,16 +170,16 @@ impl HostedWindow {
             rt.set_viewport(size, scale);
         }
         let shared_core = shared.core.clone();
-        let shortcuts_core = shared.shortcuts.core.clone();
+        let shortcuts_core = shared.shortcuts.core_arc();
         let min_size = spec.min_size;
         let rt = match shared_state {
-            Some(ss) => crate::runtime::HostRuntime::from_owned_with_shared(
+            Some(ss) => crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
                 rt,
                 ss,
                 wake.waker(),
                 shared_defaults.clone(),
             ),
-            None => crate::runtime::HostRuntime::Owned(rt),
+            None => crate::app::shared_runtime::HostRuntime::Owned(rt),
         };
         let mut typed: Box<dyn HeadlessApp> = Box::new(TypedHeadlessApp {
             rt, shared, shared_waker: wake.waker(), shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit,
@@ -247,7 +222,7 @@ impl HostedWindow {
             app_options: options,
             keep_running,
             on_top,
-            #[cfg(not(target_arch = "wasm32"))] overlay_defaults,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults,
             initial_gpu,
             frame_sink,
             gpu_frame_sink,
@@ -266,12 +241,12 @@ impl HostedWindow {
             last_down: (0.0, 0.0),
             drag_target: None,
             quit_hook_ran: false,
-            #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))] inspect: Default::default(),
+            #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test)))] inspect: Default::default(),
         })
     }
 
     pub(super) fn start_on_desktop(&mut self, desktop: &VirtualDesktop) {
-        #[cfg(not(target_arch = "wasm32"))] if self.start_overlay_on_desktop(desktop) { return; }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] if self.start_overlay_on_desktop(desktop) { return; }
         let opened = desktop.open_at(self.app_options.position, self.size);
         self.app.rt_mut().set_window_origin((opened[0], opened[1]));
     }
@@ -354,14 +329,14 @@ impl HostedWindow {
     }
 
     pub(super) fn drain_requests(&mut self, desktop: &VirtualDesktop, t: f64, is_capture: bool, quitting: bool) -> WindowChanges {
-        #[cfg(not(target_arch = "wasm32"))] if let Some(ov) = self.drain_overlay_requests(desktop, t) { return ov; }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] if let Some(ov) = self.drain_overlay_requests(desktop, t) { return ov; }
         let mut changes = WindowChanges::default();
         self.shortcuts.drain();
         let requests = self.shared_core.take_window();
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         self.app.drain_updates(&mut self.menus);
-        #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", debug_assertions, test)))]
+        #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
         if self.app.rt_mut().take_urgent_frame() || requests.woken || requests.urgent { self.inspect.woken = true; }
         if let Some(p) = requests.position {
             self.app.rt_mut().set_window_origin(desktop.to_points(p));
@@ -501,7 +476,7 @@ impl HostedWindow {
             || self.shared_core.has_quit_or_consent()
             || self.app.has_updates()
             || self.app.has_pending_shared_windows()
-            || { #[cfg(not(target_arch = "wasm32"))] { self.has_pending_overlays() } #[cfg(target_arch = "wasm32")] { false } }
+            || { #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] { self.has_pending_overlays() } #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))] { false } }
             || self.app.rt().shell_request.is_some()
             || self.app.rt().has_quit_consent()
             || self.handle.as_ref().is_some_and(WindowHandle::headless_pending)
@@ -554,6 +529,7 @@ pub(super) struct WindowPool {
     pub(super) scale: f32,
     pub(super) dark: bool,
     pub(super) wake: HeadlessWake,
+    pub(super) clipboard: rune_transfer::clipboard::MemoryClipboard,
     pub(super) script_prefs: crate::tooling::LivePrefs,
     quit: quit::PoolQuit,
     consent: quit::PoolConsent,

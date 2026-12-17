@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;
@@ -33,7 +33,7 @@ impl DesktopOverlay {
         selected: bool,
         scale: f32,
     ) -> Result<Self, StartError> {
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let dark = args.theme.as_deref() != Some("light");
         let start_shown = selected && args.window.is_some() && args.scene.is_some();
         let overlay = HeadlessOverlay::prepare(
@@ -50,7 +50,7 @@ impl DesktopOverlay {
         Ok(Self { overlay, renderer: None, virtual_t: 0.0 })
     }
 
-    fn target_format(&self) -> wgpu::TextureFormat {
+    fn target_format(&self) -> rune_gpu::TextureFormat {
         if self.overlay.rt().srgb_blend() {
             OFFSCREEN_FORMAT
         } else {
@@ -81,6 +81,12 @@ impl Member for DesktopOverlay {
     fn visible(&self) -> bool { self.overlay.drawing() }
     fn finished(&self) -> bool { self.overlay.finished() }
     fn enable_key_warnings(&mut self) { self.overlay.rt_mut().commit.enable_key_warnings(); }
+    fn use_clipboard(&mut self, clipboard: &rune_transfer::clipboard::MemoryClipboard) {
+        let rt = self.overlay.rt_mut();
+        if !rt.has_memory_clipboard() {
+            rt.use_clipboard(clipboard);
+        }
+    }
     fn click_through(&self) -> bool { self.overlay.click_through() }
     fn hit_local(&self, local: (f32, f32)) -> bool { self.overlay.hit_local(local) }
     fn can_key(&self) -> bool { self.overlay.can_key() }
@@ -89,7 +95,7 @@ impl Member for DesktopOverlay {
     fn radius(&self) -> f32 { 0.0 }
     fn shadow(&self) -> bool { false }
     fn srgb_blend(&self) -> bool { self.overlay.rt().srgb_blend() }
-    fn features(&self) -> wgpu::Features { self.overlay.compositor_features() }
+    fn features(&self) -> rune_gpu::Features { self.overlay.compositor_features() }
 
     fn start(&mut self, desktop: &VirtualDesktop) {
         let scale = self.overlay.rt().window_scale();
@@ -163,8 +169,8 @@ impl Member for DesktopOverlay {
         rt.pointer().map(|(x, y)| (x * zoom, y * zoom))
     }
 
-    fn shortcut(&self, _shortcut: &crate::Shortcut) -> Result<(), crate::ShortcutError> {
-        Err(crate::ShortcutError::UnknownId)
+    fn shortcut(&self, _shortcut: &rune_el::shortcuts::Shortcut) -> Result<(), rune_el::shortcuts::ShortcutError> {
+        Err(rune_el::shortcuts::ShortcutError::UnknownId)
     }
 
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate {
@@ -187,13 +193,13 @@ impl Member for DesktopOverlay {
 
     fn reopen(&mut self) -> Changes { Changes::default() }
 
-    fn menu(&self, item: &str) -> Result<(), crate::MenuError> {
-        Err(crate::MenuError::UnknownItem(item.to_owned()))
+    fn menu(&self, item: &str) -> Result<(), rune_host::app::shell_hooks::MenuError> {
+        Err(rune_host::app::shell_hooks::MenuError::UnknownItem(item.to_owned()))
     }
 
     fn popup_open(&self) -> bool { self.overlay.rt().popup_menu().is_some() }
 
-    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
+    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError> {
         let mut out = None;
         self.overlay.with_driver(&mut |rt, app| {
             out = Some(rt.resolve_popup(app, picked));
@@ -203,12 +209,15 @@ impl Member for DesktopOverlay {
 
     fn file_dialog_open(&self) -> bool { self.overlay.rt().file_dialog().is_some() }
 
-    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> {
+    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), rune_el::file_dialog::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog(path)
     }
 
-    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> {
+    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), rune_el::file_dialog::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog_files(paths)
+    }
+    fn resolve_file_dialog_choice(&mut self, choice: Option<rune_el::file_dialog::FileDialogChoice>) -> Result<(), rune_el::file_dialog::FileDialogError> {
+        self.overlay.rt_mut().resolve_file_dialog_choice(choice)
     }
 
     fn user_presence_open(&self) -> bool { self.overlay.rt().user_presence().is_some() }
@@ -299,7 +308,7 @@ impl Member for DesktopOverlay {
         trace.frame_timed_core(self.overlay.rt_mut(), t_ms, cpu_ms, FrameTiming::default());
     }
 
-    fn summary(&mut self, device: &wgpu::Device) -> Option<String> {
+    fn summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
         self.overlay.compositor_summary(device)
     }
 }

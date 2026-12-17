@@ -1,6 +1,6 @@
 //! Per-slot browser (`wasm32`) DOM host owning an outer clip `<div>` and an inner app-facing
 //! container `<div>` exposed via [`NativeView::html_element`](super::super::NativeView::html_element)
-//! and [`HasWindowHandle`](winit::raw_window_handle::HasWindowHandle) (`WebWindowHandle`).
+//! and [`HasWindowHandle`](rune_window::raw_window_handle::HasWindowHandle) (`WebWindowHandle`).
 
 #![allow(unsafe_code)]
 
@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use wasm_bindgen::JsCast;
-use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle, WindowHandle};
+use rune_window::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle, WindowHandle};
 
 use super::super::NativeViewId;
 
@@ -28,7 +28,7 @@ fn create_dom_pair(id: NativeViewId, raw_handle_id: u32) -> Option<(web_sys::Htm
     let clip_el: web_sys::HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;
     clip_el.set_attribute("data-rune-native-view-id", &id.get().to_string()).ok()?;
     clip_el.style().set_css_text(
-        "position:absolute;display:none;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none;",
+        "position:absolute;left:0;top:0;display:none;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none;",
     );
 
     let container_el: web_sys::HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;

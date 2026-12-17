@@ -55,7 +55,8 @@ impl Mailbox {
     }
 
     /// Queues `item` without blocking, dropping it when the queue is full. Returns false once
-    /// the consumer is gone.
+    /// the consumer is gone. Only the SIGWINCH watcher offers, so it exists on Unix only.
+    #[cfg(unix)]
     pub(crate) fn offer(&self, item: Item) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed {

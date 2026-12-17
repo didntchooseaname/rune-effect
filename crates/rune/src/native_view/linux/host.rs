@@ -5,43 +5,42 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use wayland_client::protocol::wl_surface::WlSurface;
+use rune_wayland::protocol::wl_surface::WlSurface;
 use winit::event_loop::OwnedDisplayHandle;
-use winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
-    WaylandWindowHandle,
-};
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use winit::raw_window_handle::{WaylandDisplayHandle, WaylandWindowHandle};
 
 use crate::platform::layer_shell::SharedGlobals;
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
-use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices};
+use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices, upgrade_inner};
 use super::backend::BackendState;
 use super::plan::{
     WaylandAppliedState, WaylandSlotPlan, plan_wayland_slot, shown_matches_wayland_draws,
 };
 use super::wayland::{borrow_parent_surface, ensure_wayland_slot};
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use super::plan::{
     X11AppliedState, X11SlotDiff, X11SlotPlan, clip_and_inner_physical, plan_x11_slot,
     shown_matches_x11_draws, x11_z_order_matches, x11_z_order_steps,
 };
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use super::events::X11RoutedEvent;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 use super::x11::{
     SharedX11Conn, apply_z_order_steps, current_input_focus, ensure_x11_slot, flush_connection,
     query_parent_child_order, reclaim_focus_to_parent,
 };
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 struct X11Tracked {
     id: NativeViewId,
     weak: Weak<NativeViewInner>,
     applied: Option<X11AppliedState>,
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 struct X11Host {
     conn: Rc<SharedX11Conn>,
     owned_display: OwnedDisplayHandle,
@@ -73,7 +72,7 @@ struct WaylandHost {
 enum ActiveHost {
     #[default]
     None,
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     X11(X11Host),
     Wayland(WaylandHost),
 }
@@ -137,7 +136,7 @@ impl NativeViewsInner {
     /// Always `false` on Wayland (where core `wl_subsurface` does not take separate keyboard
     /// focus from the host window).
     pub(crate) fn has_hosted_first_responder(&self) -> bool {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let ActiveHost::X11(x11) = &self.host {
             if x11.shown.is_empty() {
                 return false;
@@ -162,7 +161,7 @@ impl NativeViewsInner {
     /// Called when the host top-level window gains or loses focus; detects direct X11 click-ins
     /// into hosted child windows when the host receives `FocusOut`.
     pub(crate) fn on_host_focus_change(&mut self, focused: bool) {
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let ActiveHost::X11(x11) = &mut self.host {
             if x11.shown.is_empty() {
                 x11.last_hosted_focus = None;
@@ -177,7 +176,7 @@ impl NativeViewsInner {
                 self.inbox.push(PlatformFocusEvent::ClickedIn { view });
             }
         }
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let _ = focused;
     }
 
@@ -189,7 +188,7 @@ impl NativeViewsInner {
         if let Some(cmd) = cmd {
             self.execute_focus_command(cmd);
         }
-        #[cfg(x11)]
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         if let ActiveHost::X11(x11) = &mut self.host {
             if !x11.tracked.is_empty() {
                 x11.poll_events();
@@ -199,7 +198,7 @@ impl NativeViewsInner {
 
     fn execute_focus_command(&mut self, cmd: ResponderCommand) {
         match &mut self.host {
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             ActiveHost::X11(x11) => match cmd {
                 ResponderCommand::Enter { view, dir, seq } => {
                     let entered = x11.enter_slot(view, dir);
@@ -242,36 +241,32 @@ impl NativeViewsInner {
         if draws.is_empty() && matches!(self.host, ActiveHost::None) {
             return;
         }
-        let (Ok(display), Ok(handle)) = (
-            window.display_handle().map(|h| h.as_raw()),
-            window.window_handle().map(|h| h.as_raw()),
-        ) else {
-            self.detach_all();
+        use winit::platform::wayland::WindowExtWayland;
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        use winit::platform::x11::WindowExtX11;
+
+        if let (Some(wl_disp), Some(wl_surf)) =
+            (window.wayland_display_ptr(), window.wayland_surface_ptr())
+        {
+            self.sync_wayland(
+                WaylandDisplayHandle::new(wl_disp),
+                WaylandWindowHandle::new(wl_surf),
+                draws,
+                scale,
+            );
             return;
-        };
-        match (display, handle) {
-            #[cfg(x11)]
-            (RawDisplayHandle::Xlib(d), RawWindowHandle::Xlib(w)) => {
-                if let Ok(xwin) = u32::try_from(w.window) {
-                    self.sync_x11(display, xwin, usize::try_from(d.screen).ok(), draws);
-                } else {
-                    self.detach_all();
-                }
-            }
-            #[cfg(x11)]
-            (RawDisplayHandle::Xcb(d), RawWindowHandle::Xcb(w)) => {
-                self.sync_x11(display, w.window.get(), usize::try_from(d.screen).ok(), draws);
-            }
-            (RawDisplayHandle::Wayland(wl_disp), RawWindowHandle::Wayland(wl_win)) => {
-                self.sync_wayland(wl_disp, wl_win, draws, scale);
-            }
-            _ => {
-                self.detach_all();
+        }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        if let Some(xwin) = window.x11_window_id() {
+            if let Ok(display) = window.display_handle().map(|h| h.as_raw()) {
+                self.sync_x11(display, xwin, window.x11_screen_id(), draws);
+                return;
             }
         }
+        self.detach_all();
     }
 
-    #[cfg(x11)]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     fn sync_x11(
         &mut self,
         host_display: RawDisplayHandle,
@@ -316,7 +311,7 @@ impl NativeViewsInner {
         }
         let caps = x11.conn.caps;
         let needs_attach = draws.iter().any(|d| {
-            d.upgrade_inner().is_some_and(|inner| {
+            upgrade_inner(d).is_some_and(|inner| {
                 inner.backend.with_state(|st| {
                     !matches!(st, BackendState::X11(slot) if slot.is_in_parent(parent_win))
                 })
@@ -354,7 +349,7 @@ impl NativeViewsInner {
 
         for idx in winners {
             let draw = &draws[idx];
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             let (init_clip, init_inner) = clip_and_inner_physical(draw.rect, draw.clip);
@@ -380,7 +375,7 @@ impl NativeViewsInner {
                     } else {
                         x11.tracked.push(X11Tracked {
                             id: draw.view_id,
-                            weak: draw.weak.clone(),
+                            weak: Rc::downgrade(&inner),
                             applied: None,
                         });
                     }
@@ -392,7 +387,7 @@ impl NativeViewsInner {
                         } else {
                             x11.tracked.push(X11Tracked {
                                 id: draw.view_id,
-                                weak: draw.weak.clone(),
+                                weak: Rc::downgrade(&inner),
                                 applied: Some(state.clone()),
                             });
                             None
@@ -494,7 +489,7 @@ impl NativeViewsInner {
             return;
         }
         let needs_attach = draws.iter().any(|d| {
-            d.upgrade_inner().is_some_and(|inner| {
+            upgrade_inner(d).is_some_and(|inner| {
                 inner.backend.with_state(|st| {
                     !matches!(st, BackendState::Wayland(slot) if slot.is_in_parent(parent_ptr))
                 })
@@ -531,7 +526,7 @@ impl NativeViewsInner {
 
         for idx in winners {
             let draw = &draws[idx];
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             if !ensure_wayland_slot(&inner, &wl.globals, &wl.owned_display, wl.display, wl.parent_ptr) {
@@ -553,7 +548,7 @@ impl NativeViewsInner {
                     } else {
                         wl.tracked.push(WaylandTracked {
                             id: draw.view_id,
-                            weak: draw.weak.clone(),
+                            weak: Rc::downgrade(&inner),
                             applied: None,
                         });
                     }
@@ -575,7 +570,7 @@ impl NativeViewsInner {
                         } else {
                             wl.tracked.push(WaylandTracked {
                                 id: draw.view_id,
-                                weak: draw.weak.clone(),
+                                weak: Rc::downgrade(&inner),
                                 applied: Some(state),
                             });
                         }
@@ -631,12 +626,12 @@ impl NativeViewsInner {
     pub(crate) fn detach_destroyed(&mut self) { self.detach_inner(true); }
 
     fn detach_inner(&mut self, host_destroyed: bool) {
-        #[cfg(not(x11))]
+        #[cfg(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")))]
         let _ = host_destroyed;
         *self.pending_focus.borrow_mut() = None;
         match std::mem::take(&mut self.host) {
             ActiveHost::None => {}
-            #[cfg(x11)]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             ActiveHost::X11(mut x11) => {
                 for entry in x11.tracked.drain(..) {
                     if let Some(inner) = entry.weak.upgrade() {
@@ -668,7 +663,7 @@ impl Drop for NativeViewsInner {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 impl X11Host {
     fn poll_events(&mut self) {
         let batch = self.conn.pump_and_take_events(u64::from(self.parent_win));

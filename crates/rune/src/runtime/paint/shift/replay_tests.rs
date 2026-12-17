@@ -2,6 +2,10 @@
 //! clipped/truncated, hover-grouped, layered, rounded-masked, sticky, and `snap_layer != 0`
 //! subtrees.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, el, row, text};
 
@@ -19,7 +23,7 @@ fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 fn subtree_range<S: 'static>(rt: &Runtime<S>, key: &str) -> (usize, usize) {
     let idx = node_idx_by_key(rt, key);
-    let end = rt.paint.keep.recs[idx].end as usize;
+    let end = rt.paint.keep.or_init().recs[idx].end as usize;
     assert!(end > idx + 1, "expected {key:?} to have descendants (idx={idx}, end={end})");
     (idx, end)
 }
@@ -31,18 +35,18 @@ fn assert_subtree_keys_match_fresh<S: 'static>(
     label: &str,
 ) {
     let (start, end) = range;
-    assert_eq!(copy.paint.keep.recs.len(), fresh.paint.keep.recs.len(), "{label}: recs len");
-    assert_eq!(copy.paint.keep.shift.len(), fresh.paint.keep.shift.len(), "{label}: shift len");
+    assert_eq!(copy.paint.keep.or_init().recs.len(), fresh.paint.keep.or_init().recs.len(), "{label}: recs len");
+    assert_eq!(copy.paint.keep.or_init().shift.len(), fresh.paint.keep.or_init().shift.len(), "{label}: shift len");
     for idx in start..end {
         assert_eq!(
-            copy.paint.keep.shift[idx].inh_base,
-            fresh.paint.keep.shift[idx].inh_base,
+            copy.paint.keep.or_init().shift[idx].inh_base,
+            fresh.paint.keep.or_init().shift[idx].inh_base,
             "{label}: node {idx} ({}) inh_base differs from fresh paint",
             copy.tree.nodes[idx].path,
         );
         assert_eq!(
-            copy.paint.keep.recs[idx].inh,
-            fresh.paint.keep.recs[idx].inh,
+            copy.paint.keep.or_init().recs[idx].inh,
+            fresh.paint.keep.or_init().recs[idx].inh,
             "{label}: node {idx} ({}) inh key differs from fresh paint",
             copy.tree.nodes[idx].path,
         );
@@ -52,18 +56,18 @@ fn assert_subtree_keys_match_fresh<S: 'static>(
 #[test]
 fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
     use crate::render::NO_CLIP;
-    use crate::runtime::paint::inh::{DEFAULT_GROUP_RECT, Inh, InhCold, inh_keys};
+    use crate::runtime::paint::inh::{DEFAULT_GROUP_RECT, Inh, InhCold, InhMod, inh_keys};
 
     let inh = Inh { dy: -48.0, rigid: [0.0, -48.0], ..Inh::default() };
     let clips = (NO_CLIP, NO_CLIP);
 
     for in_scroll in [false, true] {
         let base_cold = InhCold { in_scroll, ..InhCold::DEFAULT };
-        let (full0, base0) = inh_keys(&inh, &base_cold, !in_scroll, clips);
+        let (full0, base0) = inh_keys(&inh, &InhMod::DEFAULT, &base_cold, !in_scroll, clips);
 
         // `group_rect` transitions (including `DEFAULT_GROUP_RECT` <-> finite) keep `inh_base`.
         let hover_cold = InhCold { group_rect: [10.0, 20.0, 140.0, 60.0], ..base_cold };
-        let (hover_full, hover_base) = inh_keys(&inh, &hover_cold, false, clips);
+        let (hover_full, hover_base) = inh_keys(&inh, &InhMod::DEFAULT, &hover_cold, false, clips);
         assert_eq!(hover_base, base0, "in_scroll={in_scroll}: group_rect must not change inh_base");
         assert_ne!(hover_full, full0, "in_scroll={in_scroll}: group_rect must change inh_full");
 
@@ -73,7 +77,7 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
             paint_fade_origin: [0.0, 12.0, 300.0, 400.0],
             ..base_cold
         };
-        let (fade_full, fade_base) = inh_keys(&inh, &fade_cold, false, clips);
+        let (fade_full, fade_base) = inh_keys(&inh, &InhMod::DEFAULT, &fade_cold, false, clips);
         assert_eq!(fade_base, base0, "in_scroll={in_scroll}: fade_origin must not change inh_base");
         assert_ne!(fade_full, full0, "in_scroll={in_scroll}: fade_origin must change inh_full");
 
@@ -83,17 +87,17 @@ fn inh_keys_base_ignores_group_rect_fade_origin_and_contain_x_transitions() {
             snap_contain: [16.0, 0.0],
             ..base_cold
         };
-        let (contain_full, contain_base) = inh_keys(&inh, &contain_cold, false, clips);
+        let (contain_full, contain_base) = inh_keys(&inh, &InhMod::DEFAULT, &contain_cold, false, clips);
         assert_eq!(contain_base, base0, "in_scroll={in_scroll}: contain_x must not change inh_base");
         assert_ne!(contain_full, full0, "in_scroll={in_scroll}: contain_x must change inh_full");
 
         // Moving a rounded clip mask DOES change `inh_base`.
         let r1 = InhCold { rounded: Some(([10.0, 20.0, 110.0, 120.0], [8.0; 4])), ..base_cold };
         let r2 = InhCold { rounded: Some(([10.0, 50.0, 110.0, 150.0], [8.0; 4])), ..base_cold };
-        assert_ne!(inh_keys(&inh, &r1, false, clips).1, base0);
-        assert_ne!(inh_keys(&inh, &r1, false, clips).1, inh_keys(&inh, &r2, false, clips).1);
+        assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &r1, false, clips).1, base0);
+        assert_ne!(inh_keys(&inh, &InhMod::DEFAULT, &r1, false, clips).1, inh_keys(&inh, &InhMod::DEFAULT, &r2, false, clips).1);
         assert_eq!(
-            inh_keys(&inh, &InhCold { group_rect: DEFAULT_GROUP_RECT, ..base_cold }, false, clips).1,
+            inh_keys(&inh, &InhMod::DEFAULT, &InhCold { group_rect: DEFAULT_GROUP_RECT, ..base_cold }, false, clips).1,
             base0,
         );
     }
@@ -194,11 +198,11 @@ fn copy_shifted_reuses_inh_base_for_clipped_truncated_hover_and_layered_subtrees
                 r.frame(1.0 / 60.0);
             }
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         let (card_start, card_end) = subtree_range(&copy, "row-12");
         let pre_bases: Vec<u64> = (card_start..card_end)
-            .map(|idx| copy.paint.keep.shift[idx].inh_base)
+            .map(|idx| copy.paint.keep.or_init().shift[idx].inh_base)
             .collect();
 
         for (step, dy) in [16.0f32, 32.0, 48.0, 32.0, 16.0].into_iter().enumerate() {
@@ -211,7 +215,7 @@ fn copy_shifted_reuses_inh_base_for_clipped_truncated_hover_and_layered_subtrees
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
 
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict mismatch");
@@ -219,18 +223,18 @@ fn copy_shifted_reuses_inh_base_for_clipped_truncated_hover_and_layered_subtrees
             #[cfg(debug_assertions)]
             {
                 let ci = node_idx_by_key(&strict, "row-12");
-                let plan = strict.paint.keep.verify_shift[ci]
+                let plan = strict.paint.keep.or_init().verify_shift[ci]
                     .expect("interior clipped/hover/layered card should shift-reuse");
                 assert_ne!(plan.flags & INNER_CLIP, 0, "expected INNER_CLIP");
                 assert_ne!(plan.flags & INNER_HOVER, 0, "expected INNER_HOVER");
                 assert_ne!(plan.flags & HAS_LAYER, 0, "expected HAS_LAYER");
             }
-            assert!(copy.paint.keep.last_kept >= range.1 - range.0, "scale={scale} step={step}: expected kept nodes");
+            assert!(copy.paint.keep.or_init().last_kept >= range.1 - range.0, "scale={scale} step={step}: expected kept nodes");
             super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("clipped_hover_layer scale={scale} step={step}"));
             assert_subtree_keys_match_fresh(&copy, &fresh, range, &format!("clipped_hover_layer scale={scale} step={step}"));
             for (off, idx) in (range.0..range.1).enumerate() {
                 assert_eq!(
-                    copy.paint.keep.shift[idx].inh_base, pre_bases[off],
+                    copy.paint.keep.or_init().shift[idx].inh_base, pre_bases[off],
                     "scale={scale} step={step} node={idx}: inh_base must stay unchanged across shift",
                 );
             }
@@ -295,12 +299,12 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
             r.frame(1.0 / 60.0);
         }
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     let title_idx = node_idx_by_key(&copy, "title-7");
     let inner_idx = node_idx_by_key(&copy, "photo-inner-7");
-    let pre_title_base = copy.paint.keep.shift[title_idx].inh_base;
-    let pre_inner_base = copy.paint.keep.shift[inner_idx].inh_base;
+    let pre_title_base = copy.paint.keep.or_init().shift[title_idx].inh_base;
+    let pre_inner_base = copy.paint.keep.or_init().shift[inner_idx].inh_base;
 
     for (step, y) in [520.0f32, 540.0, 520.0].into_iter().enumerate() {
         for r in [&mut strict, &mut copy, &mut fresh] {
@@ -311,7 +315,7 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "inner_round step={step}: strict mismatch");
@@ -319,19 +323,19 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
         #[cfg(debug_assertions)]
         {
             let ci = node_idx_by_key(&strict, "card-7");
-            let plan = strict.paint.keep.verify_shift[ci]
+            let plan = strict.paint.keep.or_init().verify_shift[ci]
                 .expect("interior card with inner clip_rounded should shift-reuse");
             assert_ne!(plan.flags & INNER_ROUND, 0, "expected INNER_ROUND");
         }
-        assert!(copy.paint.keep.last_kept >= range.1 - range.0);
+        assert!(copy.paint.keep.or_init().last_kept >= range.1 - range.0);
         super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("inner_round step={step}"));
         assert_subtree_keys_match_fresh(&copy, &fresh, range, &format!("inner_round step={step}"));
         assert_eq!(
-            copy.paint.keep.shift[title_idx].inh_base, pre_title_base,
+            copy.paint.keep.or_init().shift[title_idx].inh_base, pre_title_base,
             "inner_round step={step}: sibling outside clip_rounded keeps inh_base",
         );
         assert_ne!(
-            copy.paint.keep.shift[inner_idx].inh_base, pre_inner_base,
+            copy.paint.keep.or_init().shift[inner_idx].inh_base, pre_inner_base,
             "inner_round step={step}: child inside moved clip_rounded must recompute inh_base",
         );
     }
@@ -387,7 +391,7 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
             r.frame(1.0 / 60.0);
         }
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     let (row_start, row_end) = subtree_range(&copy, "row-6");
     assert!(
@@ -395,7 +399,7 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
         "expected stationary enclosing clip_rounded on shifted row",
     );
     let pre_row_bases: Vec<u64> = (row_start..row_end)
-        .map(|idx| copy.paint.keep.shift[idx].inh_base)
+        .map(|idx| copy.paint.keep.or_init().shift[idx].inh_base)
         .collect();
 
     for (step, y) in [224.0f32, 248.0, 224.0].into_iter().enumerate() {
@@ -407,25 +411,25 @@ fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "enclosing_round step={step}: strict mismatch");
         #[cfg(debug_assertions)]
         {
             let ri = node_idx_by_key(&strict, "row-6");
-            let plan = strict.paint.keep.verify_shift[ri]
+            let plan = strict.paint.keep.or_init().verify_shift[ri]
                 .expect("interior row under stationary clip_rounded should shift-reuse");
             assert_eq!(plan.flags & INNER_ROUND, 0);
             assert_ne!(plan.flags & HAS_LAYER, 0);
             assert_ne!(plan.flags & INNER_HOVER, 0);
         }
-        assert!(copy.paint.keep.last_kept >= row_end - row_start);
+        assert!(copy.paint.keep.or_init().last_kept >= row_end - row_start);
         super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("enclosing_round step={step}"));
         assert_subtree_keys_match_fresh(&copy, &fresh, (row_start, row_end), &format!("enclosing_round step={step}"));
         for (off, idx) in (row_start..row_end).enumerate() {
             assert_eq!(
-                copy.paint.keep.shift[idx].inh_base, pre_row_bases[off],
+                copy.paint.keep.or_init().shift[idx].inh_base, pre_row_bases[off],
                 "enclosing_round step={step} node={idx}: stationary enclosing rounded mask keeps inh_base",
             );
         }
@@ -493,7 +497,7 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
             r.frame(1.0 / 60.0);
         }
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
     assert!(copy.tree.has_sticky, "expected tree.has_sticky");
 
     let srow_range = subtree_range(&copy, "srow-6");
@@ -506,19 +510,19 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "sticky step={step}: strict mismatch");
         #[cfg(debug_assertions)]
         {
             let ri = node_idx_by_key(&strict, "srow-6");
-            let plan = strict.paint.keep.verify_shift[ri]
+            let plan = strict.paint.keep.or_init().verify_shift[ri]
                 .expect("interior row below sticky header should shift-reuse");
             assert_ne!(plan.flags & INNER_CLIP, 0);
             assert_ne!(plan.flags & HAS_LAYER, 0);
         }
-        assert!(copy.paint.keep.last_kept >= srow_range.1 - srow_range.0);
+        assert!(copy.paint.keep.or_init().last_kept >= srow_range.1 - srow_range.0);
         super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("sticky step={step}"));
         assert_subtree_keys_match_fresh(&copy, &fresh, srow_range, &format!("sticky step={step}"));
     }
@@ -589,7 +593,7 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
             r.frame(1.0 / 60.0);
         }
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     let card_range = subtree_range(&copy, "replay-layer-card");
     let layer_id = strict.paint.inh_cold_of(&strict.paint.inh_scratch[card_range.0]).snap_layer;
@@ -604,20 +608,20 @@ fn copy_shifted_sticky_bands_and_scaled_snap_layer_recompute_inh_base_identicall
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "snap_layer step={step}: strict mismatch");
         #[cfg(debug_assertions)]
         {
             let ci = node_idx_by_key(&strict, "replay-layer-card");
-            let plan = strict.paint.keep.verify_shift[ci]
+            let plan = strict.paint.keep.or_init().verify_shift[ci]
                 .expect("clipped/layered card in settled snap_layer should shift-reuse horizontally");
             assert_eq!(plan.snap_layer, layer_id);
             assert_ne!(plan.flags & INNER_CLIP, 0);
             assert_ne!(plan.flags & HAS_LAYER, 0);
         }
-        assert!(copy.paint.keep.last_kept >= card_range.1 - card_range.0);
+        assert!(copy.paint.keep.or_init().last_kept >= card_range.1 - card_range.0);
         super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("snap_layer step={step}"));
         assert_subtree_keys_match_fresh(&copy, &fresh, card_range, &format!("snap_layer step={step}"));
     }
@@ -705,7 +709,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
                 r.frame(1.0 / 60.0);
             }
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         let range = subtree_range(&copy, "card-2");
         let start_err = copy.paint.inh_cold_of(&copy.paint.inh_scratch[range.0]).scroll_dy_err;
@@ -714,7 +718,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
             "scale={scale}: expected non-zero scroll_dy_err at non-dyadic offset {start_y}",
         );
         let pre_bases: Vec<u64> = (range.0..range.1)
-            .map(|idx| copy.paint.keep.shift[idx].inh_base)
+            .map(|idx| copy.paint.keep.or_init().shift[idx].inh_base)
             .collect();
 
         for (step, target_y) in steps.into_iter().enumerate() {
@@ -726,7 +730,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
 
             assert_eq!(
@@ -741,7 +745,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
             #[cfg(debug_assertions)]
             {
                 let ci = node_idx_by_key(&strict, "card-2");
-                let plan = strict.paint.keep.verify_shift[ci]
+                let plan = strict.paint.keep.or_init().verify_shift[ci]
                     .expect("interior card at fractional scale should shift-reuse");
                 assert!(
                     plan.has_scroll_err,
@@ -750,7 +754,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
                 assert_ne!(plan.flags & INNER_CLIP, 0, "expected INNER_CLIP");
                 assert_ne!(plan.flags & HAS_LAYER, 0, "expected HAS_LAYER");
             }
-            assert!(copy.paint.keep.last_kept >= range.1 - range.0);
+            assert!(copy.paint.keep.or_init().last_kept >= range.1 - range.0);
             super::tests::assert_matches_fresh(
                 &mut copy,
                 &mut fresh,
@@ -764,7 +768,7 @@ fn copy_shifted_compensated_scroll_err_at_fractional_scales_reuses_inh_base_bit_
             );
             for (off, idx) in (range.0..range.1).enumerate() {
                 assert_eq!(
-                    copy.paint.keep.shift[idx].inh_base, pre_bases[off],
+                    copy.paint.keep.or_init().shift[idx].inh_base, pre_bases[off],
                     "has_scroll_err scale={scale} step={step} node={idx}: inh_base must stay unchanged",
                 );
             }
@@ -850,7 +854,7 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
         );
     }
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
 
     // Scroll both `vp-b` (unrelated sibling) and `vp-a` (which holds `held-hdr`) in verify mode
@@ -886,14 +890,14 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
         rt.scroll.scrolls.get_mut(&vpb_id).unwrap().offset = 16.0;
     }
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
     assert!(
-        copy.paint.keep.verify_shift[b_range.0].is_some(),
+        copy.paint.keep.or_init().verify_shift[b_range.0].is_some(),
         "unrelated vp-b row b-2 must plan copy_shifted even while vp-a holds held-hdr"
     );
     assert!(
-        copy.paint.keep.verify_shift[held_badge].is_none(),
+        copy.paint.keep.or_init().verify_shift[held_badge].is_none(),
         "descendant held-badge inside held-hdr must fail closed in shift::plan"
     );
 
@@ -905,9 +909,9 @@ fn scoped_sticky_hold_allows_unrelated_subtree_shift_and_rejects_held_subtree() 
         rt.scroll.scrolls.get_mut(&vpb_id).unwrap().offset = 32.0;
     }
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
-    assert!(copy.paint.keep.last_kept >= b_range.1 - b_range.0);
+    assert!(copy.paint.keep.or_init().last_kept >= b_range.1 - b_range.0);
     assert_eq!(copy.paint_keep_mismatches(), 0);
     super::tests::assert_matches_fresh(&mut copy, &mut fresh, "scoped sticky hold shift");
 }

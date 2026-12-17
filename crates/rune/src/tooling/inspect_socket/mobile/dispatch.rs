@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::rewind::capture::{CaptureOptions, PrivacyPolicy, prepare_runecap_core};
@@ -319,12 +319,17 @@ impl MobileInspectBridge {
                 host.request_redraw();
                 let final_frame = host.presented_frame(&out.final_key);
                 if await_frame && host.is_shown(&out.final_key) {
+                    let touched_keys = out
+                        .touched
+                        .iter()
+                        .filter_map(|&idx| keys.get(idx).cloned())
+                        .collect();
                     self.push_wait(
                         out.final_key,
                         WaitCondition { frame: Some(final_frame.saturating_add(1)), ..Default::default() },
                         now,
                         timeout,
-                        PendingKind::InputAck { dispatched: out.dispatched },
+                        PendingKind::InputAck { dispatched: out.dispatched, touched_keys },
                         reply,
                     );
                 } else {
@@ -596,7 +601,7 @@ impl<H: MobileInspectHost> InspectWindowSet for MobileWindowSet<'_, H> {
                 last_down,
                 drag_target,
                 active_drag_out,
-                |_selector| Err(crate::MenuError::Unsupported),
+                |_selector| Err(rune_host::app::shell_hooks::MenuError::Unsupported),
                 |_dismiss| {},
             );
         });

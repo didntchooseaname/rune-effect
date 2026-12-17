@@ -3,6 +3,8 @@
 //! multi-frame budgeted fill settlement, `on_visible_rows` boundary preservation, and fail-closed
 //! rejection of unsupported virtualized configurations.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -179,6 +181,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
         .present_layer_content(RetainedLayerId(1))
         .expect("captured")
         .virtual_window
+        .clone()
         .expect("virtual window certificate");
     assert_eq!(c0.total_rows, 300);
     assert_eq!(c0.mounted_start, 0);
@@ -275,6 +278,7 @@ fn certificate_matches_virtual_list_predicates_and_hands_off_across_refills_and_
         .present_layer_content(RetainedLayerId(1))
         .unwrap()
         .virtual_window
+        .clone()
         .expect("refilled virtual window certificate");
     assert!(
         c1.mounted_end > c0.mounted_end,
@@ -340,9 +344,14 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
         still_filling,
         "15-viewport jump must require multi-frame budgeted overscan fill"
     );
-    assert!(
-        rt.present_layer_content(RetainedLayerId(1)).is_none(),
-        "intermediate budgeted-fill frame must take zero-penalty pass-through instead of capturing Eligible"
+    // `OverscanFill::Deferred` certifies currently mounted rows with `edge_pt == 0.0`.
+    let partial = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("intermediate budgeted-fill frame must certify currently mounted rows");
+    assert_eq!(
+        partial.virtual_window.as_ref().expect("virtual_window certificate").edge_pt,
+        0.0,
+        "Deferred partial-overscan certificate must certify up to mounted bounds"
     );
     {
         let bridge = rt.core().paint.present.as_deref().unwrap();
@@ -350,10 +359,7 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
             bridge.wants_lazy_pose_arm(),
             "bounded same-gesture re-arm request must survive intermediate fill frames"
         );
-        assert_eq!(
-            bridge.plan_arm_single_layer(&bridge.latest_frame().unwrap(), [260, 220], 1, 1),
-            Err(PoseRejectReason::UnsupportedSubtree)
-        );
+        assert!(bridge.plan_arm_single_layer(&bridge.latest_frame().unwrap(), [260, 220], 1, 1).is_ok());
     }
 
     let mut fill_frames = 1usize;
@@ -458,8 +464,13 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
     }
     assert_eq!(rt.state.visible_reports.len(), reports0);
 
+    // Driver-less step fails closed on visible_range crossing, while driver-backed PoseOnly slides cleanly!
     rt.wheel_event(WheelEvent::new(0.0, -10.0).at(80.0, 80.0).precise(true));
-    assert!(rt.core().can_pose_only_frame().is_err());
+    assert!(rt.core().can_pose_only_frame().is_ok());
+    assert_eq!(
+        rt.core_mut().step_retained_pose_only([240, 190], 1, 1),
+        Err(PoseRejectReason::OutsidePaintedCoverage)
+    );
     let _ = rt.frame(1.0 / 120.0);
     assert_eq!(
         rt.state.visible_reports.last(),
@@ -471,6 +482,7 @@ fn visible_rows_observer_admits_intra_band_pose_and_falls_back_on_band_crossing(
         .present_layer_content(RetainedLayerId(2))
         .unwrap()
         .virtual_window
+        .clone()
         .unwrap();
     assert_eq!(
         (cert.observed_visible_start, cert.observed_visible_end),
@@ -806,6 +818,11 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         Env::new(true, 1.0),
     );
     settle_initial(&mut rt_rebased);
+    // Trailing `tail_omitted` alone keeps offset 0 eligible; scroll past 131,072 pt so
+    // leading `layout_origin > 0` triggers fail-closed rejection.
+    assert!(rt_rebased.present_layer_content(RetainedLayerId(17)).is_some());
+    rt_rebased.update(|_, tx| tx.scroll_to_instant_f64("sc-huge", 0.0, 156_000.0));
+    settle_initial(&mut rt_rebased);
     assert_blocks_arm(
         &rt_rebased,
         RetainedLayerId(17),
@@ -906,7 +923,7 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
 
     fn sib_view(s: &SibState, _: &mut Cx<SibState>) -> El {
         let (rows, row0_alt) = (s.rows, s.row0_alt);
-        let list_pane = crate::memo("tl-memo", (rows, row0_alt), move || {
+        let list_pane = crate::memo("sc-tl", (rows, row0_alt), move || {
             let list = col().key("vlist").w_full().growth(GrowthSpec::default()).virtual_rows(
                 rows,
                 32.0,
@@ -937,15 +954,15 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
     );
     settle_initial(&mut rt);
     arm_bridge_direct(&mut rt, [240, 210]);
-    let armed = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed");
-    let cert0 = armed.virtual_window.expect("VirtualWindowCertificate");
+    let armed = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed").clone();
+    let cert0 = armed.virtual_window.clone().expect("VirtualWindowCertificate");
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));
 
     // 1. Unrelated sibling commit bumps `commit_gen` without altering scrollport, descendants, or
     //    ancestor paint stamp: `verify_armed_virtual_window_live` stays `Ok(())`, and after normal
     //    paint (`begin_paint` resets the bridge arm to upload updated sibling pixels), the live
     //    `PresentBridge` cleanly re-arms and admits a subsequent `PoseOnly` scroll!
-    rt.update(|s, _| s.sibling_tick += 1);
+    rt.update(|s, tx| { s.sibling_tick += 1; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert!(rt.core().commit.commit_gen() > cert0.commit_gen);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed, None), Ok(()));
@@ -954,24 +971,24 @@ fn scrollport_scoped_virtual_window_cert_survives_sibling_commit_and_catches_chi
     assert!(rt.present_step_pose_headless([240, 210]).is_ok(), "live PresentBridge must admit subsequent PoseOnly scroll");
 
     // 2. Equal-sized mounted child row edit (same height & row count) MUST invalidate!
-    let armed1 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed1");
-    rt.update(|s, _| s.row0_alt = true);
+    let armed1 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed1").clone();
+    rt.update(|s, tx| { s.row0_alt = true; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed1, None), Err(PoseRejectReason::GenerationMismatch));
 
     // 3. Ancestor opacity/clip change wrapping the scrollport MUST invalidate!
     arm_bridge_direct(&mut rt, [240, 210]);
-    let armed2 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed2");
-    rt.update(|s, _| s.wrap_opacity = 0.85);
+    let armed2 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed2").clone();
+    rt.update(|s, tx| { s.wrap_opacity = 0.85; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed2, None), Err(PoseRejectReason::GenerationMismatch));
 
     // 4. Real virtual-list row count mutation MUST invalidate!
-    rt.update(|s, _| s.wrap_opacity = 1.0);
+    rt.update(|s, tx| { s.wrap_opacity = 1.0; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     arm_bridge_direct(&mut rt, [240, 210]);
-    let armed3 = *rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed3");
-    rt.update(|s, _| s.rows += 20);
+    let armed3 = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed3").clone();
+    rt.update(|s, tx| { s.rows += 20; tx.instant(); });
     let _ = rt.frame(1.0 / 60.0);
     assert_eq!(rt.core().verify_armed_virtual_window_live(&armed3, None), Err(PoseRejectReason::GenerationMismatch));
 }

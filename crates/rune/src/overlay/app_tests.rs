@@ -304,15 +304,15 @@ fn overlay_compositor_exposes_instance_and_adapter_when_gpu_is_attached() {
     #[derive(Default)]
     struct Seen {
         has_instance: bool,
-        adapter_info: Option<wgpu::AdapterInfo>,
-        device_info: Option<wgpu::AdapterInfo>,
+        adapter_info: Option<rune_gpu::AdapterInfo>,
+        device_info: Option<rune_gpu::AdapterInfo>,
     }
     struct Probe(Arc<Mutex<Seen>>);
     impl Compositor<()> for Probe {
         fn render(&mut self, f: &mut Frame<'_, ()>) {
             let mut seen = self.0.lock().unwrap();
             seen.has_instance = f.instance().is_some();
-            seen.adapter_info = f.adapter().map(wgpu::Adapter::get_info);
+            seen.adapter_info = f.adapter().map(rune_gpu::Adapter::get_info);
             seen.device_info = Some(f.device.adapter_info());
             f.restore_device_callbacks();
             f.draw_ui();
@@ -490,7 +490,7 @@ fn overlay_vsync_defaults_true_and_retains_opt_out() {
 
 #[test]
 fn overlay_present_mode_defaults_none_and_coordinates_with_vsync() {
-    use wgpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
+    use rune_gpu::PresentMode::{AutoNoVsync, FifoRelaxed, Immediate, Mailbox};
 
     fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
     let app = AppSpec::new("overlay-pm", (120.0, 80.0), || (), view);
@@ -552,7 +552,9 @@ fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame(
         col().size(240.0, 80.0).child(crate::text(LABEL).font(STYLE))
     }
 
-    // Run on a clean thread so no ambient `with_families` override bypasses `lend`.
+    // Run each overlay path on a clean thread so no ambient `with_families` override bypasses
+    // `lend` and the thread-local `MeasureCache` (`MeasureScope::Shared`) does not satisfy the
+    // second setup's `measure(LABEL, ...)` before shaping into `host.app.rt().text`.
     std::thread::spawn(|| {
         let app = AppSpec::new("overlay-setup-measure", (240.0, 80.0), State::default, view);
         let cfg = OverlaySpec::new("overlay-setup-measure", app.size, view)
@@ -574,8 +576,13 @@ fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame(
             "overlay's first frame must reuse the layout shaped during setup",
         );
         assert_eq!(overlay.rt.state.setup_width, overlay.rt.state.view_width.get());
+    })
+    .join()
+    .unwrap();
 
+    std::thread::spawn(|| {
         // Live host path (`TypedOverlayApp::run_setup`).
+        let app = AppSpec::new("overlay-setup-measure", (240.0, 80.0), State::default, view);
         let host_cfg = OverlaySpec::new("overlay-host-setup-measure", app.size, view)
             .options(Default::default())
             .setup(|s, _| {

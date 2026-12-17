@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::animated::clock::AnimClock;
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
-use crate::slots::{Slot, Slots};
+use crate::slots::{Slot, SlotExposure, Slots};
 
 mod allocate;
 mod blocks;
@@ -15,6 +15,7 @@ mod budget;
 mod dirty;
 mod hold;
 mod index;
+mod latch;
 mod lifecycle;
 mod standalone;
 mod tail;
@@ -30,6 +31,8 @@ pub const IMAGE_ATLAS_SIZE: u32 = 1024;
 pub const IMAGE_ATLAS_MAX_PAGES: usize = 12;
 /// Maximum retained decoded pixel bytes across atlas pages (48 MiB: exact 12 × 4 MiB match).
 pub const IMAGE_ATLAS_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum retained standalone per-image pages when evicting unshown slots (`12 + 128 = 140 <= 256`).
+pub const IMAGE_ATLAS_MAX_STANDALONE_PAGES: usize = 128;
 /// Maximum retained slot entries in the atlas (256 64×64 slots per page × 12 pages).
 pub const IMAGE_ATLAS_MAX_SLOTS: usize = 3072;
 
@@ -70,12 +73,13 @@ pub struct Placed {
     pub opaque: bool,
 }
 
-/// Old and new atlas-texel bounds of a live slot moved when [`ImageAtlas::rest`] compacts a
-/// shelf page so it can shrink to a smaller power-of-two height.
+/// Old and new atlas page and texel bounds of a live slot moved when [`ImageAtlas::rest`]
+/// compacts shelf pages within or across pages.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelocatedSlot {
-    pub page: usize,
+    pub old_page: usize,
+    pub new_page: usize,
     pub old: [u32; 4],
     pub new: [u32; 4],
 }
@@ -228,7 +232,7 @@ impl ImageAtlas {
         let old_scope = self.budget_scope();
         self.gpu_device_key = key;
         let new_scope = self.budget_scope();
-        if old_scope != new_scope && self.gpu_budget_active() {
+        if rune_core::render_used::image_used() && old_scope != new_scope && self.gpu_budget_active() {
             crate::residency::migrate_scope(old_scope, new_scope);
         }
     }
@@ -242,7 +246,7 @@ impl ImageAtlas {
 
     /// The atlas origin and size of `pixels`, copying a new frame in when it changed. None while
     /// it's empty or doesn't fit.
-    pub fn place(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<Placed> {
+    #[inline] pub fn place(&mut self, pixels: &Pixels, drawn: [f32; 2]) -> Option<Placed> {
         self.place_at(pixels, drawn, None).map(|(placed, _)| placed)
     }
 
@@ -250,7 +254,7 @@ impl ImageAtlas {
     /// the time since it was first drawn here, and says when (on the same clock) the next one
     /// shows, or `None` for a still or an animation that has stopped. `None` for `now` shows
     /// an animation's first frame.
-    #[doc(hidden)]
+    #[doc(hidden)] #[inline]
     pub fn place_at(&mut self, pixels: &Pixels, drawn: [f32; 2], now: Option<f64>) -> Option<(Placed, Option<f64>)> {
         self.place_at_filtered(pixels, drawn, now, ImageFilter::Linear)
     }
@@ -258,27 +262,23 @@ impl ImageAtlas {
     /// [`Self::place_at`] with an explicit sampling filter: [`ImageFilter::Nearest`] selects mip
     /// level 0 (the highest level within `max_side()`) instead of linear-prefiltered downsampled
     /// mips so crisp pixel edges stay sharp even when scaled down.
-    #[doc(hidden)]
-    pub fn place_at_filtered(
-        &mut self,
-        pixels: &Pixels,
-        drawn: [f32; 2],
-        now: Option<f64>,
-        filter: ImageFilter,
-    ) -> Option<(Placed, Option<f64>)> {
+    #[doc(hidden)] #[inline]
+    pub fn place_at_filtered(&mut self, pixels: &Pixels, drawn: [f32; 2], now: Option<f64>, filter: ImageFilter) -> Option<(Placed, Option<f64>)> {
+        if !rune_core::render_used::image_used() {
+            debug_assert!(false, "ImageAtlas::place_at_filtered called without mark_image()");
+            return None;
+        }
         self.place_at_inner(pixels, drawn, now, filter, |_| {}).map(|(p, next, _)| (p, next))
     }
 
     /// [`Self::place_at_filtered`] also returning a [`Held`] token for still images (`None` for
     /// animations) so paint keep can verify and touch the slot without re-placing.
-    #[doc(hidden)]
-    pub fn place_at_filtered_held(
-        &mut self,
-        pixels: &Pixels,
-        drawn: [f32; 2],
-        now: Option<f64>,
-        filter: ImageFilter,
-    ) -> Option<(Placed, Option<f64>, Option<Held>)> {
+    #[doc(hidden)] #[inline]
+    pub fn place_at_filtered_held(&mut self, pixels: &Pixels, drawn: [f32; 2], now: Option<f64>, filter: ImageFilter) -> Option<(Placed, Option<f64>, Option<Held>)> {
+        if !rune_core::render_used::image_used() {
+            debug_assert!(false, "ImageAtlas::place_at_filtered_held called without mark_image()");
+            return None;
+        }
         self.place_at_inner(pixels, drawn, now, filter, |_| {})
     }
 
@@ -293,7 +293,7 @@ impl ImageAtlas {
         self.place_at_inner(pixels, drawn, now, ImageFilter::Linear, on_copy_row).map(|(p, next, _)| (p, next))
     }
 
-    fn place_at_inner(
+    #[inline(never)] fn place_at_inner(
         &mut self,
         pixels: &Pixels,
         drawn: [f32; 2],
@@ -310,8 +310,8 @@ impl ImageAtlas {
                 && slot.generation != 0
                 && pixels.inner.generation.load(Ordering::Acquire) == slot.generation
             {
-                let was_touched = slot.touched;
-                slot.touched = true;
+                slot.gpu_only_reloadable = pixels.inner.is_gpu_only_reloadable();
+                let was_touched = slot.exposure.touch(true);
                 slot.last_frame = self.frame;
                 let page_idx = slot.page;
                 let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: page_idx, premultiplied: false, gamut: slot.gamut, linear: false, opaque: false };
@@ -606,11 +606,10 @@ impl ImageAtlas {
                     if let Some(slot) = self.slots.get_mut(&key)
                         .filter(|s| s.w == w && s.h == h && s.generation == generation && s.frame == 0)
                     {
-                        if slot.relocate && !slot.touched {
+                        if slot.relocate && !slot.exposure.is_touched() {
                             handle.request_reload();
                         }
-                        let was_touched = slot.touched;
-                        slot.touched = true;
+                        let was_touched = slot.exposure.touch(true);
                         slot.last_frame = self.frame;
                         let page_idx = slot.page;
                         let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: true, gamut, linear: false, opaque };
@@ -636,9 +635,9 @@ impl ImageAtlas {
                     if let Some(slot) = self.slots.get_mut(&key)
                         .filter(|s| s.w == w && s.h == h && s.generation == generation && s.frame == 0)
                     {
-                        let need_relocate = slot.relocate && !slot.touched;
-                        let was_touched = slot.touched;
-                        slot.touched = true;
+                        slot.gpu_only_reloadable = pixels.inner.is_gpu_only_reloadable();
+                        let need_relocate = slot.relocate && !slot.exposure.is_touched();
+                        let was_touched = slot.exposure.touch(true);
                         slot.last_frame = self.frame;
                         let page_idx = slot.page;
                         let placed = Placed { rect: [slot.x, slot.y, w, h], page: page_idx, premultiplied: false, gamut, linear: false, opaque };
@@ -661,14 +660,15 @@ impl ImageAtlas {
         if self.slots.get(&key).is_some_and(|s| s.w != w || s.h != h)
             && let Some(old) = self.remove_indexed_slot(&key)
         {
-            if old.touched {
+            if old.exposure.is_touched() {
                 self.deferred_this_frame.push((old.page, old.x, old.y, old.w));
             } else {
                 self.pages[old.page].free_rect(old.x, old.y, old.w);
             }
-        } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.touched).then_some((s.page, s.y))) {
-            let moved = if cur_page >= IMAGE_ATLAS_MAX_PAGES {
-                self.try_allocate_within(w, h, IMAGE_ATLAS_MAX_PAGES, true)
+        } else if let Some((cur_page, cur_y)) = self.slots.get(&key).and_then(|s| (s.relocate && !s.exposure.is_touched()).then_some((s.page, s.y))) {
+            let cutoff = self.non_standalone_slot_cutoff();
+            let moved = if cur_page >= cutoff {
+                self.try_allocate_within(w, h, cutoff, true)
             } else {
                 self.pages[cur_page]
                     .allocate_below(w, h, cur_y)
@@ -677,7 +677,7 @@ impl ImageAtlas {
             if let Some((page, x, y, disjoint)) = moved {
                 alloc_disjoint = disjoint;
                 if let Some(old) = self.remove_indexed_slot(&key) {
-                    if old.shown {
+                    if old.exposure.is_shown() {
                         self.deferred_prev_frame.push((old.page, old.x, old.y, old.w));
                     } else {
                         self.pages[old.page].free_rect(old.x, old.y, old.w);
@@ -686,8 +686,8 @@ impl ImageAtlas {
                 self.insert_indexed_slot(key, Slot {
                     page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                     live: Arc::downgrade(&pixels.inner),
-                    shown: false, touched: false, last_frame: self.frame, relocate: false,
-                    gamut: crate::ColorGamut::Srgb, static_rgba: false,
+                    exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
+                    gamut: crate::ColorGamut::Srgb, static_rgba: false, gpu_only_reloadable: false,
                 });
             } else if let Some(slot) = self.slots.get_mut(&key) {
                 slot.relocate = false;
@@ -699,12 +699,13 @@ impl ImageAtlas {
             self.insert_indexed_slot(key, Slot {
                 page, x, y, w, h, generation: 0, gpu_alloc_id: 0, upload_rev: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
-                shown: false, touched: false, last_frame: self.frame, relocate: false,
-                gamut: crate::ColorGamut::Srgb, static_rgba: false,
+                exposure: SlotExposure::Cold, last_frame: self.frame, relocate: false,
+                gamut: crate::ColorGamut::Srgb, static_rgba: false, gpu_only_reloadable: false,
             });
         }
         let touched_page = self.touch_slot_key(key).unwrap();
         let slot = self.slots.get_mut(&key).unwrap();
+        slot.gpu_only_reloadable = static_rgba && pixels.inner.is_gpu_only_reloadable();
         if slot.generation != generation || slot.frame != shown {
             let prev_gen = slot.generation;
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);

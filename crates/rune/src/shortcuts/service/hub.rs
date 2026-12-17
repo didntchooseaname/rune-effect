@@ -13,20 +13,22 @@ use super::{Control, Stamp};
 use crate::shortcuts::ShortcutModifier;
 use crate::shortcuts::{Shortcut, ShortcutDetails, ShortcutError, ShortcutId, ShortcutPhase, Trigger};
 
-type Pending<S> = (Result<Trigger, ShortcutError>, ShortcutDetails, Handler<S>);
+pub(crate) use crate::app::shell_hooks::ShortcutsCore as HubCore;
+
+type Pending = (Result<Trigger, ShortcutError>, ShortcutDetails, Handler);
 
 #[cfg(not(target_os = "linux"))]
 static NEXT_OWNER: AtomicUsize = AtomicUsize::new(1);
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-pub(crate) struct HubCore {
+pub(crate) struct HubCoreInner {
     pub(super) control: Arc<Control>,
     errors: Mutex<Vec<ShortcutError>>,
     pub(super) title: OnceLock<&'static str>,
     unmodified: AtomicBool,
 }
 
-impl Default for HubCore {
+impl Default for HubCoreInner {
     fn default() -> Self {
         Self {
             control: Arc::new(Control {
@@ -45,18 +47,37 @@ impl Default for HubCore {
     }
 }
 
-pub(crate) struct Hub<S: 'static> {
-    pub(crate) core: Arc<HubCore>,
-    pending: Mutex<Vec<Pending<S>>>,
-    #[allow(clippy::type_complexity)]
-    pub(super) handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler<S>)>>>,
-    pub(super) active_delivery: Arc<Mutex<Option<Weak<Delivery<S>>>>>,
+impl crate::app::shell_hooks::ShortcutsCoreHost for HubCoreInner {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> { Self::fire(self, shortcut) }
+    fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> { Self::fire_phase(self, shortcut, phase) }
+    #[cfg(test)]
+    fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> { Self::fire_double_press(self, modifier, phase) }
+    fn named(&self, title: &'static str) { Self::named(self, title); }
 }
 
-impl<S: 'static> Default for Hub<S> {
-    fn default() -> Self {
+pub(crate) trait ShortcutsCoreExt {
+    fn inner(&self) -> &HubCoreInner;
+}
+
+impl ShortcutsCoreExt for HubCore {
+    fn inner(&self) -> &HubCoreInner {
+        self.as_any().downcast_ref::<HubCoreInner>().expect("ShortcutsCore backing type")
+    }
+}
+
+pub(crate) struct Hub {
+    pub(crate) core: Arc<HubCore>,
+    pending: Mutex<Vec<Pending>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler)>>>,
+    pub(super) active_delivery: Arc<Mutex<Option<Weak<Delivery>>>>,
+}
+
+impl Hub {
+    pub(super) fn from_core(core: Arc<HubCore>) -> Self {
         Self {
-            core: Arc::default(),
+            core,
             pending: Mutex::default(),
             handlers: Arc::default(),
             active_delivery: Arc::default(),
@@ -64,12 +85,26 @@ impl<S: 'static> Default for Hub<S> {
     }
 }
 
-impl<S> std::ops::Deref for Hub<S> {
-    type Target = HubCore;
-    fn deref(&self) -> &HubCore { &self.core }
+impl std::ops::Deref for Hub {
+    type Target = HubCoreInner;
+    fn deref(&self) -> &HubCoreInner { self.core.inner() }
 }
 
-impl HubCore {
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(dead_code))]
+pub(crate) trait ShortcutsHubExt {
+    fn hub(&self) -> &Hub;
+}
+
+impl<S: 'static> ShortcutsHubExt for crate::app::shell_hooks::ShortcutsHub<S> {
+    fn hub(&self) -> &Hub {
+        self.get_or_init_hub(HubCoreInner::new_erased, Hub::from_core)
+    }
+}
+
+impl HubCoreInner {
+    pub(super) fn new_erased() -> Arc<HubCore> {
+        Arc::new(HubCore::from_host(Box::new(Self::default())))
+    }
     fn prepare_register(&self, trigger: &Trigger) -> Result<(ShortcutId, Stamp), ShortcutError> {
         match trigger {
             Trigger::Chord(shortcut) => {
@@ -118,11 +153,14 @@ impl HubCore {
         self.control.call(move |engine| Ok(engine.owner(&shortcut))).ok().flatten()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> {
         self.fire_phase(shortcut, ShortcutPhase::Pressed)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        super::register_shortcuts();
         let shortcut = shortcut.clone();
         let (id, sink) = self.control.call(move |engine| {
             let id = engine.bindings.find(&shortcut).ok_or(ShortcutError::UnknownId)?;
@@ -135,6 +173,7 @@ impl HubCore {
 
     #[cfg(test)]
     pub(crate) fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> {
+        super::register_shortcuts();
         let (id, sink) = self.control.call(move |engine| {
             let id = engine.bindings.find_double_press(modifier).ok_or(ShortcutError::UnknownId)?;
             Ok((id, engine.sink.clone()))
@@ -144,15 +183,17 @@ impl HubCore {
     }
 }
 
-impl<S: 'static> Hub<S> {
-    pub(in crate::shortcuts) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
+impl Hub {
+    pub(in crate::shortcuts) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler) {
+        super::register_shortcuts();
         self.pending.lock().unwrap().push((trigger, details, handler));
     }
 
-    pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
-        let (id, stamp) = self.core.prepare_register(&trigger)?;
+    pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler) -> Result<ShortcutId, ShortcutError> {
+        super::register_shortcuts();
+        let (id, stamp) = self.core.inner().prepare_register(&trigger)?;
         self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
-        if let Err(e) = self.core.commit_register(id, trigger, details, stamp) {
+        if let Err(e) = self.core.inner().commit_register(id, trigger, details, stamp) {
             self.handlers.lock().unwrap().remove(&id);
             return Err(e);
         }
@@ -162,7 +203,7 @@ impl<S: 'static> Hub<S> {
     pub(in crate::shortcuts) fn unregister(&self, id: ShortcutId) -> Result<(), ShortcutError> {
         let handlers = self.handlers.clone();
         let active_delivery = self.active_delivery.clone();
-        self.core.unregister_engine(id, Box::new(move || {
+        self.core.inner().unregister_engine(id, Box::new(move || {
             let removed = handlers.lock().unwrap().remove(&id);
             if let Some((_, handler)) = removed
                 && handler.wants_release()
@@ -174,6 +215,9 @@ impl<S: 'static> Hub<S> {
         }))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_pending(&self) -> bool { !self.pending.lock().unwrap().is_empty() }
+
     pub(super) fn register_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         if pending.is_empty() { return; }
@@ -183,7 +227,7 @@ impl<S: 'static> Hub<S> {
         let mut ready_items = Vec::new();
         let mut ready_stamps = Vec::new();
         for (idx, (trigger, details, handler)) in pending.into_iter().enumerate() {
-            match trigger.and_then(|t| self.core.prepare_register(&t).map(|(id, stamp)| (id, stamp, t))) {
+            match trigger.and_then(|t| self.core.inner().prepare_register(&t).map(|(id, stamp)| (id, stamp, t))) {
                 Ok((id, stamp, t)) => {
                     self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));
                     ready_indices.push(idx);
@@ -195,7 +239,7 @@ impl<S: 'static> Hub<S> {
             }
         }
         if !ready_items.is_empty() {
-            match self.core.commit_register_batch(ready_items, &ready_stamps) {
+            match self.core.inner().commit_register_batch(ready_items, &ready_stamps) {
                 Ok(results) => {
                     let mut handlers = self.handlers.lock().unwrap();
                     for ((idx, id), result) in ready_indices.into_iter().zip(ready_ids).zip(results) {
@@ -215,7 +259,7 @@ impl<S: 'static> Hub<S> {
             }
         }
         for error in outcomes.into_iter().flatten() {
-            self.core.record_error(error);
+            self.core.inner().record_error(error);
         }
     }
 }

@@ -1,5 +1,7 @@
-//! Open a local file or folder in its default application ([`crate::Tx::open_path`], [`open_path`])
-//! or reveal it selected in the system file manager ([`crate::Tx::reveal_path`], [`reveal_path`]).
+//! Open a local file or folder in its default application ([`crate::Tx::open_path`], [`open_path`]),
+//! open one or more local paths in a chosen application ([`crate::Tx::open_paths_with`],
+//! [`open_paths_with`]), or reveal an item selected in the system file manager
+//! ([`crate::Tx::reveal_path`], [`reveal_path`]).
 //!
 //! Only syntax is checked synchronously: empty paths return [`OpenPathError::Empty`], paths with
 //! embedded NUL bytes return [`OpenPathError::Invalid`], and non-desktop targets (`wasm32`, iOS,
@@ -18,8 +20,8 @@
 //!   back to `xdg-open` when D-Bus or the portal is unavailable.
 //!
 //! Headless runs and tests never launch external apps: `Tx` calls record each request for
-//! [`crate::Runtime::take_path_requests`], and standalone [`open_path`] / [`reveal_path`] validate
-//! and return `Ok(())`.
+//! [`crate::Runtime::take_path_requests`] or [`crate::Runtime::take_open_with_requests`], and
+//! standalone [`open_path`] / [`reveal_path`] / [`open_paths_with`] validate and return `Ok(())`.
 
 use std::ffi::OsStr;
 #[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test))]
@@ -34,123 +36,21 @@ mod macos;
 mod windows_shell;
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-use freedesktop::dispatch_native;
+use freedesktop::{dispatch_native, dispatch_open_with_native};
 #[cfg(target_os = "macos")]
-use macos::dispatch_native;
+use macos::{dispatch_native, dispatch_open_with_native};
 #[cfg(target_os = "windows")]
-use windows_shell::dispatch_native;
+use windows_shell::{dispatch_native, dispatch_open_with_native};
 
 #[cfg(all(test, target_os = "macos"))]
 use macos::build_macos_file_url;
 #[cfg(all(test, target_os = "windows"))]
 use windows_shell::build_shell_execute_info;
 
-/// Why a local path was refused or couldn't be opened.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OpenPathError {
-    /// Nothing to open: the path was empty.
-    Empty,
-    /// Not a valid path (for example, contains an embedded NUL byte).
-    Invalid,
-    /// This platform cannot open or reveal local paths (for example, `wasm32` or mobile).
-    Unsupported,
-    /// The system couldn't open or reveal the path.
-    Failed(String),
-}
-
-impl std::fmt::Display for OpenPathError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty => f.write_str("empty path"),
-            Self::Invalid => f.write_str("not a valid path"),
-            Self::Unsupported => f.write_str("opening local paths is not supported on this platform"),
-            Self::Failed(why) => write!(f, "couldn't open the path: {why}"),
-        }
-    }
-}
-impl std::error::Error for OpenPathError {}
-
-/// What a handler asked the system to do with a local path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathAction {
-    /// Open the file or folder in its default application ([`crate::Tx::open_path`]).
-    Open,
-    /// Show the item selected in the system file manager ([`crate::Tx::reveal_path`]).
-    Reveal,
-}
-
-impl PathAction {
-    pub(crate) fn verb(self) -> &'static str {
-        match self {
-            Self::Open => "open_path",
-            Self::Reveal => "reveal_path",
-        }
-    }
-}
-
-/// A local path request queued by [`crate::Tx::open_path`] or [`crate::Tx::reveal_path`],
-/// captured by headless runs and tests via [`crate::Runtime::take_path_requests`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PathRequest {
-    /// The path passed to `open_path` or `reveal_path`.
-    pub path: PathBuf,
-    /// Whether to open the path or reveal it in the file manager.
-    pub action: PathAction,
-}
-
-const SUPPORTED_PLATFORM: bool = cfg!(any(
-    target_os = "macos",
-    target_os = "windows",
-    all(unix, not(any(target_os = "ios", target_os = "android"))),
-));
-
-impl crate::Tx {
-    /// Open a local file or folder in the system's default application once this handler's frame
-    /// is done.
-    ///
-    /// Unlike [`crate::Tx::open_url`], which accepts only `http:`, `https:` and `mailto:` links, this
-    /// handles local filesystem paths on desktop platforms (macOS, Windows, Linux). Only syntax is
-    /// checked here (`Empty`, embedded NUL -> `Invalid`, web/mobile -> `Unsupported`); the
-    /// filesystem is never touched on the UI thread. Headless runs and tests open nothing; read
-    /// the requests with [`crate::Runtime::take_path_requests`].
-    ///
-    /// ```no_run
-    /// use std::path::Path;
-    /// use rune::{el, Tx};
-    ///
-    /// let _ = el().on_press(|_: &mut (), tx: &mut Tx| {
-    ///     let _ = tx.open_path(Path::new("/tmp/notes.txt"));
-    /// });
-    /// ```
-    pub fn open_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-        self.queue_path(path.as_ref(), PathAction::Open)
-    }
-
-    /// Reveal a local file or folder selected in the system file manager (Finder on macOS,
-    /// Explorer on Windows, the session file manager or OpenURI portal on Linux) once this
-    /// handler's frame is done.
-    ///
-    /// Only syntax is checked here (`Empty`, embedded NUL -> `Invalid`, web/mobile ->
-    /// `Unsupported`); the filesystem is never touched on the UI thread. Headless runs and tests
-    /// launch nothing; read the requests with [`crate::Runtime::take_path_requests`].
-    ///
-    /// ```no_run
-    /// use std::path::Path;
-    /// use rune::{el, Tx};
-    ///
-    /// let _ = el().on_press(|_: &mut (), tx: &mut Tx| {
-    ///     let _ = tx.reveal_path(Path::new("/tmp/notes.txt"));
-    /// });
-    /// ```
-    pub fn reveal_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
-        self.queue_path(path.as_ref(), PathAction::Reveal)
-    }
-
-    fn queue_path(&mut self, path: &Path, action: PathAction) -> Result<(), OpenPathError> {
-        self.cold_mut().open_paths.push(make_request(path, action, SUPPORTED_PLATFORM)?);
-        Ok(())
-    }
-}
+pub use rune_el::open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest};
+#[cfg(test)]
+use rune_el::open_path::check_for_platform;
+use rune_el::open_path::{SUPPORTED_PLATFORM, make_open_with_request, make_request};
 
 /// Open a local file or folder in the system's default application without a [`crate::Tx`], for
 /// windowless app-half services and background worker callers.
@@ -167,6 +67,7 @@ impl crate::Tx {
 /// without launching an external program. When a [`crate::Tx`] is available, prefer
 /// [`crate::Tx::open_path`] so headless runtimes record requests for [`crate::Runtime::take_path_requests`].
 pub fn open_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    rune_host::app::ensure_host_hooks();
     dispatch_path_for_platform(
         path.as_ref(),
         PathAction::Open,
@@ -182,6 +83,7 @@ pub fn open_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
 /// Shares the exact syntax validation, caller confinement responsibility, headless no-op, and
 /// off-thread OS launcher guarantees of [`open_path`] and [`crate::Tx::reveal_path`].
 pub fn reveal_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    rune_host::app::ensure_host_hooks();
     dispatch_path_for_platform(
         path.as_ref(),
         PathAction::Reveal,
@@ -191,22 +93,45 @@ pub fn reveal_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
     )
 }
 
+/// Open one or more local files or folders in a chosen application without a [`crate::Tx`], for
+/// windowless app-half services and background worker callers.
+///
+/// Validates `application` and `paths` syntactically (`Empty` if `application` is empty, `paths`
+/// is empty, or any path is empty; embedded NUL -> `Invalid`; web/mobile -> `Unsupported`) and
+/// dispatches through the same off-UI-thread OS launcher as [`crate::Tx::open_paths_with`].
+/// `application` must be an executable path/name (or, on macOS, a `.app` bundle directory path);
+/// bare macOS app names are never resolved via `open -a`.
+///
+/// Under headless runs (including background worker threads while any scoped headless `try_run*`
+/// is active), tests, and offscreen dialog suppression, this validates and returns `Ok(())`
+/// without launching an external program. When a [`crate::Tx`] is available, prefer
+/// [`crate::Tx::open_paths_with`] so headless runtimes record requests for
+/// [`crate::Runtime::take_open_with_requests`].
+pub fn open_paths_with(
+    application: impl AsRef<OsStr>,
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<(), OpenPathError> {
+    rune_host::app::ensure_host_hooks();
+    let mut iter = paths.into_iter();
+    let mut next = || iter.next().map(|p| p.as_ref().to_path_buf());
+    dispatch_open_with_for_platform(
+        application.as_ref(),
+        &mut next,
+        SUPPORTED_PLATFORM,
+        headless(),
+        dispatch_open_with_native,
+    )
+}
+
 fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
         || crate::credentials::any_scoped_headless_active()
-        || crate::tooling::headless_run().is_some()
-        || crate::is_headless()
+        || crate::app::headless_run().is_some()
+        || crate::app::is_headless()
         || crate::compose::offscreen_dialogs_suppressed()
 }
 
-fn make_request(
-    path: &Path,
-    action: PathAction,
-    supported: bool,
-) -> Result<PathRequest, OpenPathError> {
-    Ok(PathRequest { path: check_for_platform(path, supported)?, action })
-}
 
 fn dispatch_path_for_platform(
     path: &Path,
@@ -222,67 +147,32 @@ fn dispatch_path_for_platform(
     launch(request)
 }
 
-fn check_for_platform(path: &Path, supported: bool) -> Result<PathBuf, OpenPathError> {
-    if !supported {
-        return Err(OpenPathError::Unsupported);
+
+fn dispatch_open_with_for_platform(
+    application: &OsStr,
+    next_path: &mut dyn FnMut() -> Option<PathBuf>,
+    supported: bool,
+    is_headless: bool,
+    launch: impl FnOnce(OpenWithRequest) -> Result<(), OpenPathError>,
+) -> Result<(), OpenPathError> {
+    let request = make_open_with_request(application, next_path, supported)?;
+    if is_headless {
+        return Ok(());
     }
-    let os = path.as_os_str();
-    if os.is_empty() {
-        return Err(OpenPathError::Empty);
-    }
-    if has_embedded_nul(os) {
-        return Err(OpenPathError::Invalid);
-    }
-    Ok(path.to_path_buf())
+    launch(request)
 }
 
-fn has_embedded_nul(os: &OsStr) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        os.as_bytes().contains(&0)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        os.encode_wide().any(|u| u == 0)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        os.to_string_lossy().contains('\0')
-    }
+
+#[inline]
+pub(crate) fn dispatch_path_native(request: PathRequest) -> Result<(), OpenPathError> {
+    dispatch_native(request)
 }
 
-impl crate::runtime::HostState {
-    pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
-        self.dispatch_paths(requests, dispatch_native);
-    }
-
-    pub(crate) fn dispatch_paths(
-        &mut self,
-        requests: Vec<PathRequest>,
-        mut launch: impl FnMut(PathRequest) -> Result<(), OpenPathError>,
-    ) {
-        for request in requests {
-            if self.open_urls_natively {
-                let verb = request.action.verb();
-                let display = request.path.display().to_string();
-                if let Err(e) = launch(request) {
-                    eprintln!("rune: {verb}({display}): {e}");
-                }
-            } else {
-                self.push_path_request(request);
-            }
-        }
-    }
-}
-
-impl crate::runtime::RuntimeCore {
-    #[inline]
-    pub(crate) fn open_paths(&mut self, requests: Vec<PathRequest>) {
-        if crate::compose::offscreen_dialogs_suppressed() { return; }
-        self.host.open_paths(requests);
-    }
+#[inline]
+pub(crate) fn dispatch_open_with_path_native(
+    request: OpenWithRequest,
+) -> Result<(), OpenPathError> {
+    dispatch_open_with_native(request)
 }
 
 /// Encodes an absolute Unix path's raw bytes as an RFC 8089 `file://` URI for
@@ -394,6 +284,7 @@ fn windows_shell_wide_from_units(units: &[u16]) -> Vec<u16> {
     target_os = "macos",
     target_os = "windows",
     all(unix, not(any(target_os = "ios", target_os = "android"))),
+    test,
 ))]
 fn resolve_path(path: &Path) -> PathBuf {
     if path.is_relative() {
@@ -403,12 +294,115 @@ fn resolve_path(path: &Path) -> PathBuf {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(unix, not(any(target_os = "ios", target_os = "android"))),
+    test,
+))]
+fn has_path_separator(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&b'/')
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .any(|u| u == b'/' as u16 || u == b'\\' as u16 || u == b':' as u16)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.components().count() > 1
+    }
+}
+
+/// Resolves an application path with separators relative to CWD while keeping bare executable names
+/// untouched so `Command::new` can locate them on `PATH`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(unix, not(any(target_os = "ios", target_os = "android"))),
+    test,
+))]
+fn resolve_application_path(application: &Path) -> PathBuf {
+    if has_path_separator(application) {
+        resolve_path(application)
+    } else {
+        application.to_path_buf()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_app_bundle_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+/// Returns the resolved `.app` bundle directory path when `application` has a `.app` extension
+/// and exists on disk as a directory; otherwise returns `None` so callers fall through to
+/// executable `Command::new` (`PATH` lookup or direct path) without ever invoking `open -a`.
+#[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+pub(super) fn macos_app_bundle_dir(application: &Path) -> Option<PathBuf> {
+    if !is_macos_app_bundle_extension(application) {
+        return None;
+    }
+    let resolved = resolve_path(application);
+    std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()).then_some(resolved)
+}
+
+/// Spawns an executable with resolved target paths, detached stdio, and a guaranteed reaper thread.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(unix, not(any(target_os = "ios", target_os = "android"))),
+))]
+pub(super) fn spawn_application(request: &OpenWithRequest) -> Result<(), OpenPathError> {
+    let resolved_app = resolve_application_path(&request.application);
+    let resolved_paths: Vec<PathBuf> = request.paths.iter().map(|p| resolve_path(p)).collect();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), OpenPathError>>(1);
+    // Spawn the reaper thread first so `Command::spawn` is always paired with a guaranteed
+    // `child.wait()` and never leaves a zombie if thread creation fails.
+    std::thread::Builder::new()
+        .name("rune-open-with-reap".into())
+        .spawn(move || {
+            match std::process::Command::new(&resolved_app)
+                .args(&resolved_paths)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    tx.send(Ok(())).ok();
+                    child.wait().ok();
+                }
+                Err(e) => {
+                    tx.send(Err(OpenPathError::Failed(e.to_string()))).ok();
+                }
+            }
+        })
+        .map_err(|e| OpenPathError::Failed(e.to_string()))?;
+    rx.recv()
+        .unwrap_or_else(|_| Err(OpenPathError::Failed("open_paths_with launcher stopped".into())))
+}
+
 #[cfg(not(any(
     target_os = "macos",
     target_os = "windows",
     all(unix, not(any(target_os = "ios", target_os = "android"))),
 )))]
 fn dispatch_native(_: PathRequest) -> Result<(), OpenPathError> {
+    Err(OpenPathError::Unsupported)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(unix, not(any(target_os = "ios", target_os = "android"))),
+)))]
+fn dispatch_open_with_native(_: OpenWithRequest) -> Result<(), OpenPathError> {
     Err(OpenPathError::Unsupported)
 }
 

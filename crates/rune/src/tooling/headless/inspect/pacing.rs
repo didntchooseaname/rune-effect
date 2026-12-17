@@ -16,7 +16,16 @@ pub(super) fn poll_hidden_window(win: &mut HostedWindow, clock: &mut FrameClock,
         clock.hold(now);
     }
     win.app.with_driver(&mut |rt, app| {
-        rt.hidden_wake(app);
+        if rt.has_pending_clipboard() || rt.stale() {
+            rt.hidden_timer_frame(app);
+            let wake_clock = rt.polled_at();
+            rt.drain_hidden_input(app, wake_clock);
+        } else {
+            rt.hidden_wake(app);
+        }
+        if rt.has_pending_input() {
+            rt.hidden_timer_frame(app);
+        }
     });
 }
 
@@ -30,6 +39,7 @@ pub(super) fn window_needs_immediate_render(win: &HostedWindow) -> bool {
         || win.inspect.woken
         || win.inspect.host.has_pending_virtual_dt()
         || rt.has_pending_input()
+        || rt.has_pending_clipboard()
         || rt.has_pending_frame_captures()
         || rt.stale()
 }
@@ -88,10 +98,22 @@ pub(super) fn window_should_render_now(
     false
 }
 
+pub(super) fn sanitize_tick_dur(fps: f64) -> Duration {
+    const MIN: Duration = Duration::from_micros(100);
+    const MAX: Duration = Duration::from_secs(3600);
+    if fps.is_finite() && fps > 0.0 {
+        Duration::try_from_secs_f64(1.0 / fps)
+            .unwrap_or(MAX)
+            .clamp(MIN, MAX)
+    } else {
+        Duration::from_secs_f64(1.0 / 60.0)
+    }
+}
+
 pub(super) fn next_paced_tick(prev: Option<Instant>, now: Instant, tick_dur: Duration) -> Instant {
-    match prev {
-        Some(t) if t + tick_dur > now => t + tick_dur,
-        _ => now + tick_dur,
+    match prev.and_then(|t| t.checked_add(tick_dur)) {
+        Some(next) if next > now => next,
+        _ => now.checked_add(tick_dur).unwrap_or(now),
     }
 }
 

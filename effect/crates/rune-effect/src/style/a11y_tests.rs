@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 
 use crate::tests::{js, last, runtime, settle};
 

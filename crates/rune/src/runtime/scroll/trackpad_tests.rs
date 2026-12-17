@@ -1,6 +1,6 @@
 use super::*;
 use crate::el::{col, el, row};
-use crate::input::host_events::{WheelInput, line_delta_is_notch, wheel_core};
+use crate::input::host_events::{CompactOptF32, WheelInput, line_delta_is_notch, wheel_core};
 use crate::platform::layer_shell_machine::pointer as ls_pointer;
 use crate::{Cx, El, Env, GesturePhase, Mods, Runtime, ScrollPos, ScrollSource, ScrollSpec, WheelEvent};
 use std::cell::RefCell;
@@ -154,7 +154,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     let notch = line_delta_is_notch(delta, false, true);
     assert!(notch, "whole Linux LineDelta must be classified as a notch");
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, cancelled: false, precise: false, notch, pinch: true,
     });
     assert!(rt.frame(DT), "first frame after notch starts glide");
@@ -183,7 +183,7 @@ fn linux_discrete_wheel_notches_glide_and_respect_reduced_motion() {
     // Reduced motion jumps the full notch distance immediately.
     rt.set_system_reduced_motion(true);
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
     });
     assert!(!rt.frame(DT), "reduced motion must not animate wheel glide");
@@ -395,7 +395,7 @@ fn coasting_interrupts_immediately_on_next_trackpad_pointer_wheel_or_touch() {
     start_coast(&mut rt);
     let before_notch = scroll_offset(&rt, "list").0;
     wheel_core(rt.core_mut(), WheelInput {
-        dx: 0.0, dy: -120.0, ticks: Some(-1.0), unrouted_dy: None, page: false, mods: Mods::default(),
+        dx: 0.0, dy: -120.0, ticks: CompactOptF32::some(-1.0), ticks_x: CompactOptF32::some(0.0), unrouted_dy: None, page: false, mods: Mods::default(),
         phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true,
     });
     settle(&mut rt, 40);
@@ -816,7 +816,8 @@ fn tx_set_trackpad_momentum_toggles_at_runtime_and_halts_in_flight_bounce_or_coa
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
-    use crate::runtime::{SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::app::shared_runtime::{SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::runtime::SharedState;
     use crate::window::{TypedWindowApp, WindowApp};
 
     let waker: crate::Waker = std::sync::Arc::new(|| {});
@@ -835,7 +836,7 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     let win_off = TypedWindowApp::from_app(app_off, waker.clone());
     assert!(!win_off.rt().trackpad_momentum());
     let shared_off = SharedState::new(());
-    shared_off.set_defaults(defaults_off);
+    shared_off.set_defaults_any(Box::new(defaults_off));
     let shared_rt_off = shared_runtime_for_spec(
         &crate::SharedWindowSpec::new("secondary", "Secondary", (300.0, 300.0), list_view),
         shared_off,
@@ -855,7 +856,7 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     let win_on = TypedWindowApp::from_app(app_on, waker.clone());
     assert!(win_on.rt().trackpad_momentum());
     let shared_on = SharedState::new(());
-    shared_on.set_defaults(defaults_on);
+    shared_on.set_defaults_any(Box::new(defaults_on));
     let shared_rt_on = shared_runtime_for_spec(
         &crate::SharedWindowSpec::new("secondary", "Secondary", (300.0, 300.0), list_view),
         shared_on,

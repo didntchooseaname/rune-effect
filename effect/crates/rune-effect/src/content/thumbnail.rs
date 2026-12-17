@@ -1,5 +1,5 @@
 //! `thumbnail`: a still frame of a video at `time` seconds, decoded off the UI thread
-//! (rune-media's `Thumbnails`). It reports `load` once the frame is in, or `error`.
+//! (Rune's `media::Thumbnails`). It reports `load` once the frame is in, or `error`.
 
 use rune::{El, SurfaceFit, ThumbnailPrecision, Thumbnails, el};
 use rune_effect_js::Data;
@@ -12,7 +12,7 @@ use crate::tree::{Node, NodeId};
 /// The longest side a frame decodes at, in pixels, unless `maxSize` says.
 const MAX_SIZE: u32 = 320;
 
-/// The largest `maxSize`, as rune-media caps it.
+/// The largest `maxSize`, as Rune's media layer caps it.
 const MAX_SIDE: u32 = 8192;
 
 #[derive(Clone, PartialEq)]

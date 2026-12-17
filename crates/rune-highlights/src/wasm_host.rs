@@ -24,10 +24,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
+use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use wasm_bindgen_futures::JsFuture;
 use web_sys::{RequestInit, RequestMode, Response};
 
 use crate::rt::PAGE;
@@ -58,6 +58,7 @@ struct LoaderState {
 
 struct JsInstance {
     memory: WebAssembly::Memory,
+    input_ptr: usize,
     live_stage: Function,
     live_init_doc: Function,
     live_apply_edits: Function,
@@ -78,6 +79,9 @@ struct JsInstance {
     mem_slot: Rc<RefCell<Option<WebAssembly::Memory>>>,
     _is_id_start: Closure<dyn Fn(i32, i32) -> i32>,
     _is_id_continue: Closure<dyn Fn(i32, i32) -> i32>,
+    _fence_language: Closure<dyn Fn(i32, i32) -> i32>,
+    _fence_lex: Closure<dyn Fn(i32, i32, i32, i32, i32, i32) -> i32>,
+    _lex_line: Closure<dyn Fn(i32, i32, i32, i32, i32) -> i32>,
 }
 
 impl JsInstance {
@@ -119,8 +123,30 @@ pub(crate) fn notify_waker() {
     }
 }
 
+fn read_stamped_highlights_url() -> Option<String> {
+    let window = web_sys::window()?;
+    let map = Reflect::get(&window, &JsValue::from_str("__runeAssetUrls")).ok()?;
+    if !map.is_object() {
+        return None;
+    }
+    Reflect::get(&map, &JsValue::from_str("highlights.wasm"))
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
+fn apply_stamped_if_needed() {
+    if LOADER.with(|cell| cell.borrow().machine.can_apply_stamped_url())
+        && let Some(url) = read_stamped_highlights_url()
+    {
+        LOADER.with(|cell| {
+            cell.borrow_mut().machine.apply_stamped_url(Some(&url));
+        });
+    }
+}
+
 /// Ensures `highlights.wasm` fetch/compilation has been requested and returns its current status.
 pub(crate) fn request_module_status() -> ModuleStatus {
+    apply_stamped_if_needed();
     let (status, effect) = LOADER.with(|cell| {
         let mut loader = cell.borrow_mut();
         if loader.machine.ready_module().is_some() {
@@ -140,7 +166,7 @@ fn run_effect(effect: Option<ModuleEffect>) {
     match effect {
         None => {}
         Some(ModuleEffect::StartFetch { attempt, url }) => {
-            wasm_bindgen_futures::spawn_local(async move {
+            spawn_local(async move {
                 let event = match fetch_and_compile(url).await {
                     Some(module) => ModuleEvent::Loaded { attempt, module },
                     None => ModuleEvent::LoadFailed { attempt },
@@ -309,10 +335,16 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
     let is_id_continue = Closure::<dyn Fn(i32, i32) -> i32>::new(move |ptr: i32, len: i32| {
         read_guest_id_check(&cont_mem, ptr, len, crate::env::is_id_continue)
     });
+    let fence_language = Closure::<dyn Fn(i32, i32) -> i32>::new(|_, _| 0);
+    let fence_lex = Closure::<dyn Fn(i32, i32, i32, i32, i32, i32) -> i32>::new(|_, _, _, _, _, _| 0);
+    let lex_line = Closure::<dyn Fn(i32, i32, i32, i32, i32) -> i32>::new(|_, _, _, _, _| 0);
 
     let env_obj = Object::new();
     Reflect::set(&env_obj, &JsValue::from_str("is_id_start"), is_id_start.as_ref()).ok()?;
     Reflect::set(&env_obj, &JsValue::from_str("is_id_continue"), is_id_continue.as_ref()).ok()?;
+    Reflect::set(&env_obj, &JsValue::from_str("fence_language"), fence_language.as_ref()).ok()?;
+    Reflect::set(&env_obj, &JsValue::from_str("fence_lex"), fence_lex.as_ref()).ok()?;
+    Reflect::set(&env_obj, &JsValue::from_str("lex_line"), lex_line.as_ref()).ok()?;
     let imports = Object::new();
     Reflect::set(&imports, &JsValue::from_str("env"), &env_obj).ok()?;
 
@@ -322,10 +354,17 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
         .ok()?
         .dyn_into()
         .ok()?;
+    let input_ptr_global = Reflect::get(&exports, &JsValue::from_str("inputPtr")).ok()?;
+    let input_ptr = Reflect::get(&input_ptr_global, &JsValue::from_str("value"))
+        .ok()?
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
+        .map(|n| n as u32 as usize)?;
     *mem_slot.borrow_mut() = Some(memory.clone());
 
     let js_inst = JsInstance {
         memory,
+        input_ptr,
         live_stage: get_export_fn(&exports, "liveStage")?,
         live_init_doc: get_export_fn(&exports, "liveInitDoc")?,
         live_apply_edits: get_export_fn(&exports, "liveApplyEdits")?,
@@ -344,6 +383,9 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
         mem_slot,
         _is_id_start: is_id_start,
         _is_id_continue: is_id_continue,
+        _fence_language: fence_language,
+        _fence_lex: fence_lex,
+        _lex_line: lex_line,
     };
 
     let mut id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
@@ -492,6 +534,7 @@ impl Wasm {
     /// `highlights.wasm` is already compiled and validated; otherwise starts streaming compilation
     /// (if unloaded) and returns `None` so callers delegate to [`crate::Lang::AUTO`].
     pub(crate) fn try_new() -> Option<Wasm> {
+        apply_stamped_if_needed();
         let (module, effect) = LOADER.with(|cell| {
             let mut loader = cell.borrow_mut();
             if let Some(module) = loader.machine.ready_module() {
@@ -662,11 +705,12 @@ impl Wasm {
         if self.poisoned {
             crate::rt::trap();
         }
+        let input_ptr = with_instance(self.id, |inst| inst.input_ptr);
         let len = src.len();
-        let Some(need) = len
-            .checked_add(crate::SLACK)
-            .and_then(|n| n.div_ceil(PAGE).checked_add(1))
-            .and_then(|p| p.checked_mul(PAGE))
+        let Some(need) = input_ptr
+            .checked_add(len)
+            .and_then(|n| n.checked_add(crate::SLACK))
+            .and_then(|n| n.div_ceil(PAGE).checked_mul(PAGE))
         else {
             self.trap_poisoned();
         };
@@ -681,8 +725,8 @@ impl Wasm {
         let wrote = with_instance(self.id, |inst| {
             ensure_guest_capacity_checked(&inst.memory, need)
                 && write_guest_bytes_checked(&inst.memory, 0, &header)
-                && write_guest_bytes_checked(&inst.memory, crate::INPUT, src.as_bytes())
-                && write_guest_bytes_checked(&inst.memory, crate::INPUT + len, &[0u8])
+                && write_guest_bytes_checked(&inst.memory, input_ptr, src.as_bytes())
+                && write_guest_bytes_checked(&inst.memory, input_ptr + len, &[0u8])
         });
         if !wrote {
             self.trap_poisoned();

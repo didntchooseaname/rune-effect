@@ -9,3 +9,5 @@ mod headless_lifecycle;
 mod paste_requests;
 mod copy_requests;
 mod clipboard_read_requests;
+mod motion_reexports;
+mod retained_region_latch;

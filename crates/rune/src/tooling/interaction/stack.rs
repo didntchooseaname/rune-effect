@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Return addresses kept per sample, innermost first.
 pub(crate) const DEPTH: usize = 32;
@@ -263,7 +263,7 @@ pub(crate) fn frames(_: &Raw) -> Vec<Frame> { Vec::new() }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn demangled(symbol: &str) -> String {
     #[cfg(feature = "devtools")]
-    let mut name = format!("{:#}", rustc_demangle::demangle(symbol.strip_prefix('_').filter(|s| s.starts_with("_ZN") || s.starts_with("_R")).unwrap_or(symbol)));
+    let mut name = super::demangle::demangle_alt(symbol);
     #[cfg(not(feature = "devtools"))]
     let mut name = symbol.to_owned();
     if name.len() > 160 {

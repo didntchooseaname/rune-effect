@@ -35,15 +35,19 @@ fn drain_isolated(pl: &Rc<ParagraphLayout>) -> Rc<ParagraphLayout> {
         return pl.clone();
     }
     let mut verify_ts = local_text_system();
+    // Align `verify_ts` with `pl`'s epoch after additive fallbacks without mutating `pl`.
+    let epoch = pl.shaped_epoch.get();
+    verify_ts.shaped_epoch = epoch;
+    verify_ts.fallback_chain = (epoch, epoch);
     let mut cloned = pl.clone();
     let _ = verify_ts.fill_paragraphs_in_place(&mut cloned, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
     assert!(!cloned.waiting(), "isolated drain must finish all waiting paragraphs");
     cloned
 }
 
-fn cold_drained(content: &str, spans: &[Span], style: TextStyle, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
+fn cold_drained_input(spec: &TextInput<'_>, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
     let mut cold_ts = local_text_system();
-    let TextLayout::Paragraphs(raw) = cold_ts.layout_text(&editor_input(content, spans, style), true, scale, max_w, Alignment::Start, None) else {
+    let TextLayout::Paragraphs(raw) = cold_ts.layout_text(spec, true, scale, max_w, Alignment::Start, None) else {
         panic!("expected cold ParagraphLayout");
     };
     if !raw.waiting() {
@@ -55,11 +59,52 @@ fn cold_drained(content: &str, spans: &[Span], style: TextStyle, scale: f32, max
     out
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn cold_drained(content: &str, spans: &[Span], style: TextStyle, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
+    cold_drained_input(&editor_input(content, spans, style), scale, max_w)
+}
+
+fn relayout_with_mode(
+    ts: &mut TextSystem,
+    spec: &TextInput<'_>,
+    scale: f32,
+    max_w: Option<f32>,
+    prev: Rc<ParagraphLayout>,
+    use_owned: bool,
+    label: &str,
+) -> Rc<ParagraphLayout> {
+    let tl = if use_owned {
+        ts.layout_text_owned(spec, true, scale, max_w, Alignment::Start, Some(TextLayout::Paragraphs(prev)))
+    } else {
+        ts.layout_text(spec, true, scale, max_w, Alignment::Start, Some(&TextLayout::Paragraphs(prev)))
+    };
+    let TextLayout::Paragraphs(pl) = tl else {
+        panic!("{label}: expected ParagraphLayout");
+    };
+    pl
+}
+
+fn assert_line27_retained(
+    pl: &ParagraphLayout,
+    start: usize,
+    end: usize,
+    line27_rc: &Rc<BrokenParagraph>,
+    label: &str,
+) {
+    let p = pl
+        .resolved_paragraphs()
+        .find(|p| p.start_byte() == start && p.end_byte() == end && p.is_shaped())
+        .unwrap_or_else(|| panic!("{label}: line 27 must remain shaped at {start}..{end}"));
+    assert!(
+        Rc::ptr_eq(&p.layout, line27_rc),
+        "{label}: filled line 27 must keep identical Rc<BrokenParagraph> before any refill"
+    );
+}
+
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -72,7 +117,7 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(&cold.paragraphs).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -86,15 +131,15 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     }
     let (fi, fc) = (TextFlow::Paragraphs(inc), TextFlow::Paragraphs(cold));
     for &at in sample_bytes {
-        let ci = fi.caret(at, parley::layout::Affinity::Downstream, 2.0);
-        let cc = fc.caret(at, parley::layout::Affinity::Downstream, 2.0);
+        let ci = fi.caret(at, crate::Affinity::Downstream, 2.0);
+        let cc = fc.caret(at, crate::Affinity::Downstream, 2.0);
         assert_eq!(
             (ci.x0.to_bits(), ci.y0.to_bits(), ci.x1.to_bits(), ci.y1.to_bits()),
             (cc.x0.to_bits(), cc.y0.to_bits(), cc.x1.to_bits(), cc.y1.to_bits()),
             "{label}: caret at {at}"
         );
-        let mid_x = ((ci.x0 + ci.x1) * 0.5) as f32;
-        let mid_y = ((ci.y0 + ci.y1) * 0.5) as f32;
+        let mid_x = (ci.x0 + ci.x1) * 0.5;
+        let mid_y = (ci.y0 + ci.y1) * 0.5;
         let hi = fi.hit(mid_x, mid_y);
         let hc = fc.hit(mid_x, mid_y);
         assert_eq!((hi.index, hi.side, hi.before), (hc.index, hc.side, hc.before), "{label}: hit at {at}");
@@ -141,8 +186,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         assert!(pl0.waiting(), "{label}: lines outside 25..=30 stay waiting");
 
         let line27_rc = pl0
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
             .expect("filled line 27")
             .layout
@@ -150,7 +194,7 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         let snapshot_rev1 = pl0.clone();
         let snap_id = snapshot_rev1.id();
         let snap_line0_key = snapshot_rev1.paragraphs[0].key;
-        let snap_line0_range = (snapshot_rev1.paragraphs[0].start, snapshot_rev1.paragraphs[0].end);
+        let snap_line0_range = { let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) };
 
         // Register rev 3 with `last_edit: 2 -> 3` (skipping layout at rev 2).
         ParagraphLayout::note_edit_hint(
@@ -188,19 +232,18 @@ fn two_edits_before_one_layout_retain_filled_interior_lines_and_snapshot_immutab
         assert!(pl3.waiting(), "{label}: offscreen waiting runs must stay deferred");
 
         let reused_27 = pl3
-            .paragraphs
-            .iter()
+            .resolved_paragraphs()
             .find(|p| p.start_byte() == l27_s + 2 && p.end_byte() == l27_e + 2 && p.is_shaped())
             .expect("line 27 must remain shaped at shifted bytes +2");
         assert!(
             Rc::ptr_eq(&reused_27.layout, &line27_rc),
-            "{label}: filled line 27 must keep identical Rc<Layout<Ink>> across revision jump"
+            "{label}: filled line 27 must keep identical Rc<BrokenParagraph> across revision jump"
         );
 
         // Held rev 1 snapshot stays completely immutable.
         assert_eq!(snapshot_rev1.id(), snap_id);
         assert_eq!(snapshot_rev1.paragraphs[0].key, snap_line0_key);
-        assert_eq!((snapshot_rev1.paragraphs[0].start, snapshot_rev1.paragraphs[0].end), snap_line0_range);
+        assert_eq!({ let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) }, snap_line0_range);
 
         // Drain on isolated `TextSystem` and verify metrics + glyphs + caret + hit parity.
         let filled_inc = drain_isolated(&pl3);
@@ -245,8 +288,7 @@ fn revision_jump_preserves_utf8_crlf_bidi_direction_flips_and_spans() {
         .expect("fill around line 32");
     let (l32_s, l32_e) = ranges[32];
     let line32_rc = pl
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l32_s && p.end_byte() == l32_e && p.is_shaped())
         .expect("filled line 32")
         .layout
@@ -282,8 +324,7 @@ fn revision_jump_preserves_utf8_crlf_bidi_direction_flips_and_spans() {
     assert_eq!(ts.shaped - shaped_before, 1, "shared UTF-8 lead byte backoff must reshape only line 0");
     assert!(pl_utf8.waiting());
     let l32_after_utf8 = pl_utf8
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l32_s && p.end_byte() == l32_e && p.is_shaped())
         .expect("line 32 after utf8 burst");
     assert!(Rc::ptr_eq(&l32_after_utf8.layout, &line32_rc), "line 32 Rc must survive UTF-8 revision jump");
@@ -326,8 +367,7 @@ fn revision_jump_preserves_utf8_crlf_bidi_direction_flips_and_spans() {
     assert!(pl_flip.waiting(), "converged direction flip must keep offscreen runs deferred");
     let shift = prefix_rtl.len();
     let l32_after_flip = pl_flip
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == l32_s + shift && p.end_byte() == l32_e + shift && p.is_shaped())
         .expect("line 32 after converged RTL flip");
     assert!(Rc::ptr_eq(&l32_after_flip.layout, &line32_rc), "line 32 Rc must survive converged RTL flip");
@@ -404,5 +444,372 @@ fn revision_jump_preserves_utf8_crlf_bidi_direction_flips_and_spans() {
         &cold_drained(&neutral_doc, &[], style, scale, max_w),
         &[0, "مرحبا".len(), neutral_doc.len() / 2, neutral_doc.len()],
         "neutral-tail-rtl-defer",
+    );
+}
+
+#[test]
+fn ime_preedit_lifecycle_retains_filled_paragraphs_and_snapshot_before_refill() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 1.0;
+    let max_w = Some(360.0);
+    let (doc0, ranges) = build_doc_sep(120, "\n", |i| format!("ime line {i:03} content"));
+    let (l27_s, l27_e) = ranges[27];
+
+    let mut doc_pre1 = doc0.clone();
+    doc_pre1.insert(3, 'n');
+    let mut doc_pre2 = doc0.clone();
+    doc_pre2.insert(3, 'に');
+    let mut doc_commit = doc0.clone();
+    doc_commit.insert(3, '日');
+    let hi_len = "日".len();
+    let ni_len = "に".len();
+    let mut doc_next = doc_commit.clone();
+    doc_next.insert(3 + hi_len, 'y');
+    let mut doc_cancel_y = doc0.clone();
+    doc_cancel_y.insert(3, 'y');
+
+    let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+    let h_commit = keying::fx_hash_bytes(doc_commit.as_bytes());
+    let h_next = keying::fx_hash_bytes(doc_next.as_bytes());
+    let h_cancel_y = keying::fx_hash_bytes(doc_cancel_y.as_bytes());
+
+    for (use_owned, label) in [(false, "borrowed-layout_text"), (true, "owned-layout_text_owned")] {
+        let model = if use_owned { 8402u64 } else { 8401u64 };
+        let mut ts = local_text_system();
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+        let TextLayout::Paragraphs(mut pl0) = ts.layout_text_owned(
+            &editor_input(&doc0, &[], style),
+            true,
+            scale,
+            max_w,
+            Alignment::Start,
+            None,
+        ) else {
+            panic!("{label}: expected initial ParagraphLayout");
+        };
+        assert!(pl0.waiting(), "{label}: initial 120-line layout must be waiting");
+        let lh = pl0.waiting_ascii().expect("waiting ascii").height;
+        let _ = ts
+            .fill_paragraphs_in_place(&mut pl0, std::time::Duration::MAX, (25.5 * lh, 30.5 * lh), 0.0)
+            .expect("partial fill 25..=30");
+        assert!(pl0.waiting(), "{label}: offscreen lines outside 25..=30 must stay waiting");
+
+        let line27_rc = pl0
+            .resolved_paragraphs()
+            .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
+            .expect("filled line 27")
+            .layout
+            .clone();
+        let snapshot_rev1 = pl0.clone();
+        let snap_id = snapshot_rev1.id();
+        let snap_line0_key = snapshot_rev1.paragraphs[0].key;
+        let snap_line0_range = { let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) };
+
+        // 1. Start preedit "n" at byte 3 (display text has no EditHint).
+        keying::clear_edit_hints();
+        let shaped_before = ts.shaped;
+        let pl_pre1 = relayout_with_mode(&mut ts, &editor_input(&doc_pre1, &[], style), scale, max_w, pl0, use_owned, label);
+        assert_eq!(ts.shaped - shaped_before, 1, "{label}: preedit start must reshape only line 0");
+        assert!(pl_pre1.waiting(), "{label}: preedit start must keep offscreen waiting runs");
+        assert_line27_retained(&pl_pre1, l27_s + 1, l27_e + 1, &line27_rc, &format!("{label}/preedit-start"));
+        assert_full_parity(
+            &drain_isolated(&pl_pre1),
+            &cold_drained(&doc_pre1, &[], style, scale, max_w),
+            &[0, 3, 4, ranges[1].0 + 1, l27_s + 1, doc_pre1.len()],
+            &format!("{label}/preedit-start"),
+        );
+
+        // 2. Update preedit "n" -> "に" (still unhinted).
+        keying::clear_edit_hints();
+        let shaped_before = ts.shaped;
+        let pl_pre2 = relayout_with_mode(&mut ts, &editor_input(&doc_pre2, &[], style), scale, max_w, pl_pre1, use_owned, label);
+        assert_eq!(ts.shaped - shaped_before, 1, "{label}: preedit update must reshape only line 0");
+        assert!(pl_pre2.waiting(), "{label}: preedit update must keep offscreen waiting runs");
+        assert_line27_retained(&pl_pre2, l27_s + ni_len, l27_e + ni_len, &line27_rc, &format!("{label}/preedit-update"));
+        assert_full_parity(
+            &drain_isolated(&pl_pre2),
+            &cold_drained(&doc_pre2, &[], style, scale, max_w),
+            &[0, 3, 3 + ni_len, ranges[1].0 + ni_len, l27_s + ni_len, doc_pre2.len()],
+            &format!("{label}/preedit-update"),
+        );
+
+        // 3. Accept "に" -> "日" (direct hint rev = 2, last_edit: 1 -> 2).
+        ParagraphLayout::note_edit_hint(
+            doc_commit.as_ptr().addr(),
+            doc_commit.len(),
+            model,
+            2,
+            h_commit,
+            Some((1, 2, h0, h_commit, 3, 0, hi_len as u32)),
+        );
+        let shaped_before = ts.shaped;
+        let pl_commit = relayout_with_mode(&mut ts, &editor_input(&doc_commit, &[], style), scale, max_w, pl_pre2, use_owned, label);
+        assert_eq!(ts.shaped - shaped_before, 1, "{label}: preedit commit must reshape only line 0");
+        assert!(pl_commit.waiting(), "{label}: preedit commit must keep offscreen waiting runs");
+        assert_line27_retained(&pl_commit, l27_s + hi_len, l27_e + hi_len, &line27_rc, &format!("{label}/preedit-commit"));
+        assert_full_parity(
+            &drain_isolated(&pl_commit),
+            &cold_drained(&doc_commit, &[], style, scale, max_w),
+            &[0, 3, 3 + hi_len, ranges[1].0 + hi_len, l27_s + hi_len, doc_commit.len()],
+            &format!("{label}/preedit-commit"),
+        );
+
+        // 4. Next ordinary key 'y' (rev = 3, last_edit: 2 -> 3) resumes O(1) hint_diff fast path.
+        ParagraphLayout::note_edit_hint(
+            doc_next.as_ptr().addr(),
+            doc_next.len(),
+            model,
+            3,
+            h_next,
+            Some((2, 3, h_commit, h_next, (3 + hi_len) as u32, 0, 1)),
+        );
+        let shaped_before = ts.shaped;
+        let pl_next = relayout_with_mode(&mut ts, &editor_input(&doc_next, &[], style), scale, max_w, pl_commit, use_owned, label);
+        assert_eq!(ts.shaped - shaped_before, 1, "{label}: post-commit key must reshape only line 0");
+        assert!(pl_next.waiting(), "{label}: post-commit key must keep offscreen waiting runs");
+        assert_line27_retained(&pl_next, l27_s + hi_len + 1, l27_e + hi_len + 1, &line27_rc, &format!("{label}/post-commit-key"));
+        assert_eq!(snapshot_rev1.id(), snap_id);
+        assert_eq!(snapshot_rev1.paragraphs[0].key, snap_line0_key);
+        assert_eq!({ let p0 = snapshot_rev1.paragraph(0).unwrap(); (p0.start, p0.end) }, snap_line0_range);
+        assert_full_parity(
+            &drain_isolated(&pl_next),
+            &cold_drained(&doc_next, &[], style, scale, max_w),
+            &[0, 3, 3 + hi_len + 1, ranges[1].0 + hi_len + 1, l27_s + hi_len + 1, doc_next.len()],
+            &format!("{label}/post-commit-key"),
+        );
+
+        // 5. Cancel branch: start preedit "n" -> cancel back to doc0 (rev = 1) -> type 'y' (rev = 2).
+        let model_c = model + 100;
+        let mut ts_c = local_text_system();
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model_c, 1, h0, None);
+        let TextLayout::Paragraphs(mut pl_c0) = ts_c.layout_text_owned(
+            &editor_input(&doc0, &[], style),
+            true,
+            scale,
+            max_w,
+            Alignment::Start,
+            None,
+        ) else {
+            panic!("{label}/cancel: expected initial ParagraphLayout");
+        };
+        let lh_c = pl_c0.waiting_ascii().expect("waiting ascii").height;
+        let _ = ts_c
+            .fill_paragraphs_in_place(&mut pl_c0, std::time::Duration::MAX, (25.5 * lh_c, 30.5 * lh_c), 0.0)
+            .expect("partial fill cancel branch");
+        let line27_c_rc = pl_c0
+            .resolved_paragraphs()
+            .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
+            .expect("filled line 27 cancel branch")
+            .layout
+            .clone();
+        let snap_c = pl_c0.clone();
+        let snap_c_id = snap_c.id();
+        let snap_c_key = snap_c.paragraphs[0].key;
+
+        keying::clear_edit_hints();
+        let shaped_before = ts_c.shaped;
+        let pl_c_pre = relayout_with_mode(&mut ts_c, &editor_input(&doc_pre1, &[], style), scale, max_w, pl_c0, use_owned, label);
+        assert_eq!(ts_c.shaped - shaped_before, 1, "{label}/cancel: preedit start must reshape only line 0");
+        assert_line27_retained(&pl_c_pre, l27_s + 1, l27_e + 1, &line27_c_rc, &format!("{label}/cancel-start"));
+
+        // Clear caches so canceling back to doc0 exercises `reuse_bounds` instead of a cache hit.
+        ts_c.paragraphs.clear();
+        ts_c.layouts.clear();
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model_c, 1, h0, None);
+        let shaped_before = ts_c.shaped;
+        let pl_c_back = relayout_with_mode(&mut ts_c, &editor_input(&doc0, &[], style), scale, max_w, pl_c_pre, use_owned, label);
+        assert_eq!(ts_c.shaped - shaped_before, 1, "{label}/cancel: cancel to doc0 must reshape only line 0");
+        assert!(pl_c_back.waiting(), "{label}/cancel: cancel to doc0 must keep offscreen waiting runs");
+        assert_line27_retained(&pl_c_back, l27_s, l27_e, &line27_c_rc, &format!("{label}/cancel-back"));
+        assert_full_parity(
+            &drain_isolated(&pl_c_back),
+            &cold_drained(&doc0, &[], style, scale, max_w),
+            &[0, 3, ranges[1].0, l27_s, doc0.len()],
+            &format!("{label}/cancel-back"),
+        );
+
+        ParagraphLayout::note_edit_hint(
+            doc_cancel_y.as_ptr().addr(),
+            doc_cancel_y.len(),
+            model_c,
+            2,
+            h_cancel_y,
+            Some((1, 2, h0, h_cancel_y, 3, 0, 1)),
+        );
+        let shaped_before = ts_c.shaped;
+        let pl_c_y = relayout_with_mode(&mut ts_c, &editor_input(&doc_cancel_y, &[], style), scale, max_w, pl_c_back, use_owned, label);
+        assert_eq!(ts_c.shaped - shaped_before, 1, "{label}/cancel: post-cancel key must reshape only line 0");
+        assert!(pl_c_y.waiting(), "{label}/cancel: post-cancel key must keep offscreen waiting runs");
+        assert_line27_retained(&pl_c_y, l27_s + 1, l27_e + 1, &line27_c_rc, &format!("{label}/cancel-key"));
+        assert_eq!(snap_c.id(), snap_c_id);
+        assert_eq!(snap_c.paragraphs[0].key, snap_c_key);
+        assert_full_parity(
+            &drain_isolated(&pl_c_y),
+            &cold_drained(&doc_cancel_y, &[], style, scale, max_w),
+            &[0, 3, 4, ranges[1].0 + 1, l27_s + 1, doc_cancel_y.len()],
+            &format!("{label}/cancel-key"),
+        );
+    }
+    keying::clear_edit_hints();
+}
+
+#[test]
+fn unhinted_display_transitions_preserve_prepared_lines_across_scripts_combining_marks_newlines_and_spans() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 1.0;
+    let max_w = Some(460.0);
+    let (mut doc, ranges) = build_doc_sep(140, "\r\n", |i| match i {
+        0 => "café initial display line 000".into(),
+        1 => "Strong LTR line 001 absorbs RTL flip".into(),
+        27 => "spanned prepared target line 027".into(),
+        _ => format!("ascii waiting line {i:03} payload"),
+    });
+    let (l27_s, l27_e) = ranges[27];
+    let mut spans = vec![Span::new(l27_s, l27_s + 7).bold()];
+
+    let mut ts = local_text_system();
+    let h0 = keying::fx_hash_bytes(doc.as_bytes());
+    ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), 8501, 1, h0, None);
+    let TextLayout::Paragraphs(mut pl) = ts.layout_text_owned(
+        &editor_input(&doc, &spans, style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected initial ParagraphLayout");
+    };
+    assert!(pl.waiting(), "initial 140-line CRLF layout must have waiting runs");
+    let lh = pl.waiting_ascii().expect("waiting ascii").height;
+    let _ = ts
+        .fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (25.5 * lh, 30.5 * lh), 0.0)
+        .expect("partial fill around line 27");
+    assert!(pl.waiting(), "offscreen runs outside 25..=30 must stay waiting");
+    let line27_rc = pl
+        .resolved_paragraphs()
+        .find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped())
+        .expect("filled bold line 27")
+        .layout
+        .clone();
+
+    let mut shift = 0usize;
+    let shift_spans = |spans: &mut [Span], delta: usize| {
+        for s in spans {
+            s.start += delta as u32;
+            s.end += delta as u32;
+        }
+    };
+
+    // 1. Japanese multi-byte preedit text on line 0 (unhinted).
+    keying::clear_edit_hints();
+    let jp = "日本語かな";
+    let jp_at = doc.find("initial").unwrap();
+    doc.insert_str(jp_at, jp);
+    shift += jp.len();
+    shift_spans(&mut spans, jp.len());
+    let shaped_before = ts.shaped;
+    pl = relayout_with_mode(&mut ts, &editor_input(&doc, &spans, style), scale, max_w, pl, true, "unhinted-japanese");
+    assert_eq!(ts.shaped - shaped_before, 1, "Japanese unhinted edit must reshape only line 0");
+    assert!(pl.waiting());
+    assert_line27_retained(&pl, l27_s + shift, l27_e + shift, &line27_rc, "unhinted-japanese");
+    assert_full_parity(
+        &drain_isolated(&pl),
+        &cold_drained(&doc, &spans, style, scale, max_w),
+        &[0, jp_at, jp_at + jp.len(), ranges[1].0 + shift, l27_s + shift],
+        "unhinted-japanese",
+    );
+
+    // 2. Hebrew RTL flip on line 0 converging against strong LTR line 1 while retaining line 27.
+    let heb = "שלום ";
+    doc.insert_str(0, heb);
+    shift += heb.len();
+    shift_spans(&mut spans, heb.len());
+    let shaped_before = ts.shaped;
+    pl = relayout_with_mode(&mut ts, &editor_input(&doc, &spans, style), scale, max_w, pl, true, "unhinted-hebrew-rtl");
+    assert_eq!(ts.shaped - shaped_before, 1, "converged Hebrew RTL flip must reshape only line 0");
+    assert_eq!(pl.paragraphs[0].flow(), Flow::Rtl);
+    assert_eq!(pl.paragraphs[1].flow(), Flow::Ltr);
+    assert!(pl.waiting());
+    assert_line27_retained(&pl, l27_s + shift, l27_e + shift, &line27_rc, "unhinted-hebrew-rtl");
+    let l27_after_heb = pl
+        .resolved_paragraphs()
+        .find(|p| p.start_byte() == l27_s + shift && p.end_byte() == l27_e + shift)
+        .expect("line 27 after Hebrew flip");
+    assert_eq!(l27_after_heb.flow(), Flow::Ltr, "line 27 must keep Flow::Ltr after converged RTL flip");
+    assert_full_parity(
+        &drain_isolated(&pl),
+        &cold_drained(&doc, &spans, style, scale, max_w),
+        &[0, heb.len(), ranges[1].0 + shift, l27_s + shift],
+        "unhinted-hebrew-rtl",
+    );
+
+    // 3a. Shared UTF-8 lead byte ('é' C3 A9 -> 'ê' C3 AA) exercises char-boundary backoff.
+    let e_pos = doc.find('é').unwrap();
+    doc.replace_range(e_pos..e_pos + 'é'.len_utf8(), "ê");
+    let shaped_before = ts.shaped;
+    pl = relayout_with_mode(&mut ts, &editor_input(&doc, &spans, style), scale, max_w, pl, true, "unhinted-utf8-lead");
+    assert_eq!(ts.shaped - shaped_before, 1, "shared UTF-8 lead byte edit must reshape only line 0");
+    assert!(pl.waiting());
+    assert_line27_retained(&pl, l27_s + shift, l27_e + shift, &line27_rc, "unhinted-utf8-lead");
+    assert_full_parity(
+        &drain_isolated(&pl),
+        &cold_drained(&doc, &spans, style, scale, max_w),
+        &[0, e_pos, ranges[1].0 + shift, l27_s + shift],
+        "unhinted-utf8-lead",
+    );
+
+    // 3b. Decomposed combining mark "e\u{0301}" inserted on line 0.
+    let comb = "e\u{0301}";
+    let comb_at = e_pos + 'ê'.len_utf8();
+    doc.insert_str(comb_at, comb);
+    shift += comb.len();
+    shift_spans(&mut spans, comb.len());
+    let shaped_before = ts.shaped;
+    pl = relayout_with_mode(&mut ts, &editor_input(&doc, &spans, style), scale, max_w, pl, true, "unhinted-combining");
+    assert_eq!(ts.shaped - shaped_before, 1, "combining mark insert must reshape only line 0");
+    assert!(pl.waiting());
+    assert_line27_retained(&pl, l27_s + shift, l27_e + shift, &line27_rc, "unhinted-combining");
+    assert_full_parity(
+        &drain_isolated(&pl),
+        &cold_drained(&doc, &spans, style, scale, max_w),
+        &[0, comb_at, comb_at + comb.len(), ranges[1].0 + shift, l27_s + shift],
+        "unhinted-combining",
+    );
+
+    // 4. Multi-line preedit "pre1\r\npre2" splits line 0 into 2 paragraphs while keeping line 27.
+    let ml = "pre1\r\npre2";
+    let ml_at = doc.find("display").unwrap();
+    doc.insert_str(ml_at, ml);
+    shift += ml.len();
+    shift_spans(&mut spans, ml.len());
+    let shaped_before = ts.shaped;
+    pl = relayout_with_mode(&mut ts, &editor_input(&doc, &spans, style), scale, max_w, pl, true, "unhinted-multiline");
+    assert_eq!(ts.shaped - shaped_before, 2, "multi-line CRLF preedit split must reshape only the 2 split lines");
+    assert!(pl.waiting());
+    assert_line27_retained(&pl, l27_s + shift, l27_e + shift, &line27_rc, "unhinted-multiline");
+    assert_full_parity(
+        &drain_isolated(&pl),
+        &cold_drained(&doc, &spans, style, scale, max_w),
+        &[0, ml_at, ml_at + 6, ranges[1].0 + shift, l27_s + shift],
+        "unhinted-multiline",
+    );
+
+    // 5. Negative control: wrap_anywhere false -> true must reject reuse and match cold_drained bit-for-bit.
+    let mut wrap_spec = editor_input(&doc, &spans, style);
+    wrap_spec.wrap_anywhere = true;
+    let shaped_before = ts.shaped;
+    let pl_wrap = relayout_with_mode(&mut ts, &wrap_spec, scale, max_w, pl, true, "wrap-anywhere-negative");
+    assert!(ts.shaped - shaped_before > 2, "wrap_anywhere change must reject reuse and rebuild eager lines");
+    let wrap_l27 = pl_wrap
+        .resolved_paragraphs()
+        .find(|p| p.start_byte() == l27_s + shift && p.end_byte() == l27_e + shift && p.is_shaped())
+        .expect("spanned line 27 must be eagerly shaped under wrap_anywhere");
+    assert!(!Rc::ptr_eq(&wrap_l27.layout, &line27_rc), "wrap_anywhere change must not reuse prior Rc<BrokenParagraph>");
+    assert_full_parity(
+        &drain_isolated(&pl_wrap),
+        &cold_drained_input(&wrap_spec, scale, max_w),
+        &[0, ml_at, ranges[1].0 + shift, l27_s + shift, doc.len()],
+        "wrap-anywhere-negative",
     );
 }

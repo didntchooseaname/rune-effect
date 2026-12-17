@@ -11,13 +11,14 @@ use super::drop_shadow::{
 use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32,
+    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer,
+    RendererFxAccessExt as _, pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Live, Pixels, Runtime, Shadow, Tx, el};
 use rune_motion::Vec2;
 use rune_paint::Kind;
-use rune_render::damaged::{LayerHazards, hazards::check_patched_slots};
+use rune_render_core::damaged::{LayerHazards, hazards::check_patched_slots};
 
 fn pixel_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * width + x) * 4) as usize;
@@ -114,7 +115,7 @@ fn size_invariants_and_uniform_abi_preserved() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     assert!(std::mem::size_of::<Tx>() <= 400, "Tx must remain <= 400 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<LayerSpec>(), 16, "LayerSpec must remain 16 bytes");
@@ -127,16 +128,18 @@ fn size_invariants_and_uniform_abi_preserved() {
 
 #[test]
 fn drop_shadow_wgsl_validates_in_naga() {
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    let blur_mod = naga::front::wgsl::parse_str(ALPHA_BLUR_WGSL).expect("parse ALPHA_BLUR_WGSL");
-    validator.validate(&blur_mod).expect("validate ALPHA_BLUR_WGSL");
+    rune_wgsl::parse_and_validate_with_caps(
+        ALPHA_BLUR_WGSL,
+        rune_wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate ALPHA_BLUR_WGSL");
 
     let comp_src = composite_source();
-    let comp_mod = naga::front::wgsl::parse_str(&comp_src).expect("parse drop shadow composite WGSL");
-    validator.validate(&comp_mod).expect("validate drop shadow composite WGSL");
+    rune_wgsl::parse_and_validate_with_caps(
+        &comp_src,
+        rune_wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate drop shadow composite WGSL");
 }
 
 #[test]
@@ -590,32 +593,32 @@ fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
         let mut dropped_enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut dropped_enc, &target.view, core.clear_color());
     }
-    let misses_after_drop = renderer.core.layers.drop_shadow.cache_misses;
-    let hits_after_drop = renderer.core.layers.drop_shadow.cache_hits;
+    let misses_after_drop = renderer.core.layers_fx().drop_shadow.cache_misses;
+    let hits_after_drop = renderer.core.layers_fx().drop_shadow.cache_hits;
     assert_eq!(hits_after_drop, 0, "unsubmitted dropped encoder must not yield hits");
 
     // 2. Real submitted frame: must re-blur (0 cache hits from the dropped encoder!).
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     assert_eq!(
-        renderer.core.layers.drop_shadow.cache_hits, hits_after_drop,
+        renderer.core.layers_fx().drop_shadow.cache_hits, hits_after_drop,
         "submitted frame must NOT reuse blur textures from an unsubmitted dropped encoder",
     );
     assert!(
-        renderer.core.layers.drop_shadow.cache_misses > misses_after_drop,
+        renderer.core.layers_fx().drop_shadow.cache_misses > misses_after_drop,
         "submitted frame must encode fresh blurs after dropped encoder",
     );
 
     // 3. Pan via live_offset (both integer and fractional) with nested layers: must re-blur 0 times!
     for &(dx, dy) in &[(12.0, 8.0), (19.5, 14.25), (31.0, 22.0)] {
-        let misses_before = renderer.core.layers.drop_shadow.cache_misses;
-        let hits_before = renderer.core.layers.drop_shadow.cache_hits;
-        let passes_before = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        let misses_before = renderer.core.layers_fx().drop_shadow.cache_misses;
+        let hits_before = renderer.core.layers_fx().drop_shadow.cache_hits;
+        let passes_before = renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         pan.set([dx, dy]);
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-        let misses_after = renderer.core.layers.drop_shadow.cache_misses;
-        let hits_after = renderer.core.layers.drop_shadow.cache_hits;
-        let passes_after = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        let misses_after = renderer.core.layers_fx().drop_shadow.cache_misses;
+        let hits_after = renderer.core.layers_fx().drop_shadow.cache_hits;
+        let passes_after = renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         assert_eq!(misses_after, misses_before, "pan ({dx}, {dy}) must have 0 blur cache misses");
         assert_eq!(passes_after, passes_before, "pan ({dx}, {dy}) must encode 0 blur passes");
         assert_eq!(hits_after - hits_before, 20, "pan ({dx}, {dy}) must reuse all 20 cached 300x300 blurs");
@@ -646,14 +649,14 @@ fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
     let mut r6 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let t6 = Offscreen::new(&gpu.device, 320, 320);
     r6.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t6, &mut rt6);
-    assert_eq!(r6.core.layers.drop_shadow.cache_misses, 6, "all 6 distinct sigmas blurred separately");
+    assert_eq!(r6.core.layers_fx().drop_shadow.cache_misses, 6, "all 6 distinct sigmas blurred separately");
     let rgba6 = t6.read(&gpu.device);
     let far = pixel_at(&rgba6, 320, 160, 275);
     assert!(far[0] < 245, "6th shadow (sigma=20) must visibly extend past 5th shadow reach, got {far:?}");
     // Second frame reuses all 6 cached blurs with 0 extra misses.
     r6.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t6, &mut rt6);
-    assert_eq!(r6.core.layers.drop_shadow.cache_misses, 6);
-    assert_eq!(r6.core.layers.drop_shadow.cache_hits, 6);
+    assert_eq!(r6.core.layers_fx().drop_shadow.cache_misses, 6);
+    assert_eq!(r6.core.layers_fx().drop_shadow.cache_hits, 6);
 }
 
 #[test]
@@ -697,40 +700,40 @@ fn gpu_nested_drop_shadow_pan_reuses_blur_cache_and_bounds_preserve_halo() {
     rt.frame(0.0);
     assert_eq!(rt.core().layer_drop_shadows().len(), 2);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_misses, 2);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_hits, 0);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses, 2);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_hits, 0);
 
     for &(dx, dy) in &[(14.0, 10.0), (23.5, 17.25), (36.0, 28.0)] {
-        let misses = renderer.core.layers.drop_shadow.cache_misses;
-        let hits = renderer.core.layers.drop_shadow.cache_hits;
-        let passes = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        let misses = renderer.core.layers_fx().drop_shadow.cache_misses;
+        let hits = renderer.core.layers_fx().drop_shadow.cache_hits;
+        let passes = renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         pan.set([dx, dy]);
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-        assert_eq!(renderer.core.layers.drop_shadow.cache_misses, misses, "nested pan ({dx}, {dy}): 0 misses");
+        assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses, misses, "nested pan ({dx}, {dy}): 0 misses");
         assert_eq!(
-            renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed),
+            renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed),
             passes,
             "nested pan ({dx}, {dy}): 0 blur passes",
         );
-        assert_eq!(renderer.core.layers.drop_shadow.cache_hits - hits, 2, "parent + child reuse cached blurs");
+        assert_eq!(renderer.core.layers_fx().drop_shadow.cache_hits - hits, 2, "parent + child reuse cached blurs");
     }
 
     // Relative child move invalidates parent blur while child still reuses its own cached blur.
-    let misses_before_move = renderer.core.layers.drop_shadow.cache_misses;
-    let hits_before_move = renderer.core.layers.drop_shadow.cache_hits;
+    let misses_before_move = renderer.core.layers_fx().drop_shadow.cache_misses;
+    let hits_before_move = renderer.core.layers_fx().drop_shadow.cache_hits;
     rt.update(|s, _| s.child_dx = 12.0);
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_misses - misses_before_move, 1);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_hits - hits_before_move, 1);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses - misses_before_move, 1);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_hits - hits_before_move, 1);
 
     // Changing child blur radius invalidates both child and parent blurs.
-    let misses_before_blur = renderer.core.layers.drop_shadow.cache_misses;
+    let misses_before_blur = renderer.core.layers_fx().drop_shadow.cache_misses;
     rt.update(|s, _| s.child_blur = 24.0);
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_misses - misses_before_blur, 2);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses - misses_before_blur, 2);
 
     // 2. Recursive nested drop-shadow halo expansion (grandparent -> parent -> child): child's red
     //    shadow extends +110 px right of primitive bounds, parent casts a blue shadow of that halo
@@ -776,4 +779,112 @@ fn gpu_nested_drop_shadow_pan_reuses_blur_cache_and_bounds_preserve_halo() {
     assert!(parent_halo[0] < 15 && parent_halo[1] < 15 && parent_halo[2] > 240, "parent blue shadow of child halo uncropped: {parent_halo:?}");
     let grand_halo = pixel_at(&rgba, 360, 190, 210);
     assert!(grand_halo[0] < 15 && grand_halo[1] > 240 && grand_halo[2] < 15, "grandparent green shadow of nested halo uncropped: {grand_halo:?}");
+}
+
+#[test]
+fn gpu_drop_shadow_absorbs_opacity_without_bleed_or_double_fade() {
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+
+    // 1. Single opaque white card with opacity(0.5) + zero-offset red drop_shadow: opacity folds
+    //    onto the drop-shadow layer so the card draws opaque inside and composites cleanly at 50%
+    //    white over black with zero red bleed-through.
+    let mut rt = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(120.0, 120.0).fill(Color::BLACK).child(
+                el().key("card")
+                    .absolute(20.0, 20.0)
+                    .size(80.0, 80.0)
+                    .fill(Color::WHITE)
+                    .opacity(0.5)
+                    .drop_shadow(0.0, 0.0, 0.0, RED),
+            )
+        },
+        (120.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let layers: Vec<_> = rt.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).collect();
+    assert_eq!(layers.len(), 1, "opacity folds onto the single drop-shadow layer");
+    assert_eq!(layers[0].params[3], LAYER_DROP_SHADOW_PARAM);
+    assert!(approx(layers[0].fill[3], 0.5, 1e-4), "drop-shadow layer carries 0.5 opacity");
+    let card_rect = rt.instances.iter().find(|i| i.kind() == Some(Kind::Rect) && approx(i.rect[2], 80.0, 1.0)).expect("card rect");
+    assert!(approx(card_rect.fill[3], 1.0, 1e-4), "card paints at full alpha inside drop-shadow layer");
+
+    if let Some(gpu) = Gpu::test_headless() {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, 120, 120);
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let rgba = target.read(&gpu.device);
+        let center = pixel_at(&rgba, 120, 60, 60);
+        assert!(
+            center[0].abs_diff(128) <= 2 && center[1].abs_diff(128) <= 2 && center[2].abs_diff(128) <= 2
+                && center[0].abs_diff(center[1]) <= 1 && center[1].abs_diff(center[2]) <= 1,
+            "50% white card with zero-offset red drop_shadow must sample pure 50% white (zero red bleed), got {center:?}",
+        );
+    }
+
+    // 2. Multi-child fading container with drop_shadow emits a single Kind::Layer (no redundant
+    //    nested opacity layer) and paints children at full alpha inside it.
+    let mut rt_multi = Runtime::new(
+        (),
+        |(), _: &mut Cx<()>| {
+            el().size(160.0, 120.0).child(
+                el().key("group")
+                    .absolute(20.0, 20.0)
+                    .size(100.0, 80.0)
+                    .opacity(0.5)
+                    .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.5))
+                    .child(el().absolute(0.0, 0.0).size(40.0, 40.0).fill(Color::WHITE))
+                    .child(el().absolute(50.0, 0.0).size(40.0, 40.0).fill(Color::WHITE)),
+            )
+        },
+        (160.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_multi.frame(0.0);
+    let multi_layers: Vec<_> = rt_multi.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).collect();
+    assert_eq!(multi_layers.len(), 1, "fading multi-child drop_shadow uses one Kind::Layer");
+    assert_eq!(multi_layers[0].params[3], LAYER_DROP_SHADOW_PARAM);
+    assert!(approx(multi_layers[0].fill[3], 0.5, 1e-4));
+    let child_rects: Vec<_> = rt_multi.instances.iter().filter(|i| i.kind() == Some(Kind::Rect)).collect();
+    assert_eq!(child_rects.len(), 2);
+    assert!(child_rects.iter().all(|r| approx(r.fill[3], 1.0, 1e-4)));
+
+    // 3. Presence BlurAtlas turn folding keeps opacity on the outer turned layer and leaves the
+    //    inner drop-shadow layer at opacity 1.0 (no double-fade).
+    let mut rt_pres = Runtime::new(
+        false,
+        |show: &bool, _: &mut Cx<bool>| {
+            let tr = rune_motion::Transition::scale(0.92)
+                .combined(rune_motion::Transition::opacity())
+                .combined(rune_motion::Transition::blur(2.0));
+            let mut root = el().size(160.0, 160.0);
+            if *show {
+                root = root.child(
+                    el().key("card")
+                        .absolute(20.0, 20.0)
+                        .size(80.0, 80.0)
+                        .fill(Color::WHITE)
+                        .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.5))
+                        .transition(tr)
+                        .child(el().absolute(10.0, 10.0).size(40.0, 40.0).fill(Color::BLACK)),
+                );
+            }
+            root
+        },
+        (160.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt_pres.frame(0.0);
+    rt_pres.update(|show, _| *show = true);
+    rt_pres.frame(0.0);
+    rt_pres.frame(0.05);
+    let pres_layers: Vec<_> = rt_pres.instances.iter().filter(|i| i.kind() == Some(Kind::Layer)).collect();
+    assert_eq!(pres_layers.len(), 2, "presence turn + drop_shadow emit exactly 2 layers");
+    assert!(pres_layers[0].layer_transform().is_some(), "outer layer is hoisted presence turn");
+    assert!(pres_layers[0].params[2] > 0.0, "outer presence layer carries folded blur");
+    assert!(pres_layers[0].fill[3] > 0.0 && pres_layers[0].fill[3] < 1.0, "outer presence layer carries folded opacity");
+    assert_eq!(pres_layers[1].params[3], LAYER_DROP_SHADOW_PARAM);
+    assert!(approx(pres_layers[1].fill[3], 1.0, 1e-4), "inner drop_shadow layer stays 1.0 (no double-fade)");
 }

@@ -31,21 +31,11 @@
 // The web build runs no native window, so nothing here is reached there.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::app::{App, AppHandle};
-use crate::el::Tx;
-
-/// `App::on_open_url`'s hook.
-pub(crate) type OnOpenUrl<S> = fn(&mut S, &str, &mut Tx);
-
-/// `App::on_open_files`'s hook.
-pub(crate) type OnOpenFiles<S> = fn(&mut S, &[PathBuf], &mut Tx);
-
-/// `App::on_open_args`'s hook.
-pub(crate) type OnOpenArgs<S> = Box<dyn Fn(&mut S, super::instance::LaunchArgs, &mut Tx)>;
-
-type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
+pub(crate) use crate::app::service::{ColdLaunchGuard, ColdLaunchInbox, Sink};
+pub(crate) use crate::app::shell_hooks::{OnOpenFiles, OnOpenUrl};
 
 /// The platform's incoming-open handler.
 pub(crate) trait Glue {
@@ -56,93 +46,32 @@ pub(crate) trait Glue {
     fn remove(&self);
 }
 
-/// Where an incoming link or file batch goes, from launch until every window has started.
-enum Funnel<T> {
-    /// Nothing installed here (or the handler can't be): deliveries are kept for the first window
-    /// whose app has the hook, as on Windows before the loop starts.
-    Unprepared { kept: Vec<T> },
-    /// The platform handler is Rune's; deliveries wait here for the first window with the hook.
-    Launch { kept: Vec<T> },
-    /// A window listens: deliveries go to the first one still running, in start order. Nothing
-    /// waits for a later window, including after every window has started.
-    Listening { listeners: Vec<(u64, Sink<T>)> },
-    /// No handler is installed and no window listens: deliveries are dropped.
-    Closed,
-}
-
-struct State<T> {
-    funnel: Funnel<T>,
-    next: u64,
-}
+// `ColdLaunchInbox` and `ColdLaunchGuard` live in `crate::app::service` (re-exported above).
 
 /// Where incoming links (`T = String`) or file batches (`T = Vec<PathBuf>`) go.
 pub(crate) struct Inbox<T: Send + 'static = String> {
-    state: Mutex<State<T>>,
+    inner: ColdLaunchInbox<T, ()>,
 }
 
 impl<T: Send + 'static> Inbox<T> {
     pub(crate) const fn new() -> Self {
-        Inbox { state: Mutex::new(State { funnel: Funnel::Unprepared { kept: Vec::new() }, next: 0 }) }
+        Inbox { inner: ColdLaunchInbox::new() }
     }
 
     /// Before the event loop: install the handler and keep deliveries until a window listens,
     /// unless something else handles them already.
     pub(crate) fn prepare(&self, glue: &dyn Glue) {
-        let mut state = self.state.lock().unwrap();
-        state.funnel = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-            Funnel::Unprepared { kept } if !glue.handled_elsewhere() && glue.install() => Funnel::Launch { kept },
-            funnel => funnel,
-        };
+        self.inner.prepare_with(false, || glue.handled_elsewhere(), || glue.install());
     }
 
     pub(crate) fn listen_sink(&'static self, glue: &dyn Glue, sink: Sink<T>) -> Option<Listening<T>> {
-        let mut state = self.state.lock().unwrap();
-        let (mut listeners, kept) = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-            // `Listening` and `Launch` already have the handler; `Unprepared` and `Closed`
-            // install it here.
-            Funnel::Listening { listeners } => (listeners, Vec::new()),
-            Funnel::Launch { kept } => (Vec::new(), kept),
-            Funnel::Unprepared { kept } => {
-                if !glue.install() {
-                    state.funnel = Funnel::Unprepared { kept };
-                    return None;
-                }
-                (Vec::new(), kept)
-            }
-            Funnel::Closed => {
-                if !glue.install() {
-                    state.funnel = Funnel::Closed;
-                    return None;
-                }
-                (Vec::new(), Vec::new())
-            }
-        };
-        let id = state.next;
-        state.next += 1;
-        listeners.push((id, sink.clone()));
-        state.funnel = Funnel::Listening { listeners };
-        drop(state);
-        for item in kept { sink(item); }
-        Some(Listening { inbox: self, id })
+        self.inner
+            .listen_with(false, false, (), || glue.install(), |_, _| true, sink)
     }
 
     /// Every window has started: stop keeping deliveries, and remove the handler if none listens.
     pub(crate) fn settle(&self, glue: &dyn Glue) {
-        let (remove, dropped) = {
-            let mut state = self.state.lock().unwrap();
-            match std::mem::replace(&mut state.funnel, Funnel::Closed) {
-                Funnel::Listening { listeners } if !listeners.is_empty() => {
-                    state.funnel = Funnel::Listening { listeners };
-                    (false, None)
-                }
-                old @ (Funnel::Launch { .. } | Funnel::Listening { .. }) => (true, Some(old)),
-                old @ (Funnel::Unprepared { .. } | Funnel::Closed) => (false, Some(old)),
-            }
-        };
-        if remove {
-            glue.remove();
-        }
-        drop(dropped);
+        self.inner.settle_with(|| glue.remove());
     }
 
     /// A delivery arrived: to the first listener, kept before one exists, else dropped.
@@ -155,22 +84,7 @@ impl<T: Send + 'static> Inbox<T> {
     /// listener or kept before [`settle`](Self::settle), and `false` if it was dropped.
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")), allow(dead_code))]
     pub(crate) fn try_receive(&self, item: T) -> bool {
-        let sink = {
-            let mut state = self.state.lock().unwrap();
-            match &mut state.funnel {
-                Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
-                    kept.push(item);
-                    return true;
-                }
-                Funnel::Listening { listeners } => match listeners.first() {
-                    Some((_, sink)) => sink.clone(),
-                    None => return false,
-                },
-                Funnel::Closed => return false,
-            }
-        };
-        sink(item);
-        true
+        self.inner.try_receive_with(item, None, |_, _| true)
     }
 }
 
@@ -178,13 +92,12 @@ impl Inbox<String> {
     /// The links the app was launched with, ahead of any that arrived since.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
     pub(crate) fn launched(&self, urls: Vec<String>) {
-        if urls.is_empty() { return; }
-        let mut state = self.state.lock().unwrap();
-        if let Funnel::Unprepared { kept } | Funnel::Launch { kept } = &mut state.funnel { kept.splice(0..0, urls); }
+        self.inner.prepend_launched(urls);
     }
 
     /// Sends links to `app`'s hook while the returned guard lives, after the links kept so far,
     /// if the app has the hook. Installs the handler if `prepare` didn't.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<String>> {
         let hook = app.on_open_url?;
@@ -192,7 +105,7 @@ impl Inbox<String> {
         self.listen_sink(glue, Arc::new(move |url: String| {
             handle.update(move |s, tx| {
                 #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("on_open_url", hook, s, url.as_str(), tx);
+                crate::app::tooling_hooks::patched_or_original!("on_open_url", hook, s, url.as_str(), tx);
                 #[cfg(not(feature = "hot"))]
                 hook(s, &url, tx);
             });
@@ -201,6 +114,7 @@ impl Inbox<String> {
 
     /// Sends CoreSpotlight item identifiers to `app`'s `on_spotlight_open` hook while the returned
     /// guard lives, after any identifiers kept before the window started, if the app has the hook.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen_spotlight<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<String>> {
         app.on_spotlight_open.as_ref()?;
@@ -214,6 +128,7 @@ impl Inbox<String> {
 impl Inbox<Vec<PathBuf>> {
     /// Sends opened file batches to `app`'s hook while the returned guard lives, after the
     /// batches kept so far, if the app has the hook. Installs the handler if `prepare` didn't.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen_files<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<Vec<PathBuf>>> {
         let hook = app.on_open_files?;
@@ -221,7 +136,7 @@ impl Inbox<Vec<PathBuf>> {
         self.listen_sink(glue, Arc::new(move |paths: Vec<PathBuf>| {
             handle.update(move |s, tx| {
                 #[cfg(feature = "hot")]
-                crate::hot::patched_or_original!("on_open_files", hook, s, paths.as_slice(), tx);
+                crate::app::tooling_hooks::patched_or_original!("on_open_files", hook, s, paths.as_slice(), tx);
                 #[cfg(not(feature = "hot"))]
                 hook(s, &paths, tx);
             });
@@ -232,6 +147,7 @@ impl Inbox<Vec<PathBuf>> {
 impl Inbox<super::instance::LaunchArgs> {
     /// Sends secondary-instance launch payloads to `app`'s `on_open_args` hook while the returned
     /// guard lives, after any payloads kept before the window started, if the app has the hook.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn listen_args<S: 'static>(&'static self, app: &App<S>, glue: &dyn Glue) -> Option<Listening<super::instance::LaunchArgs>> {
         app.on_open_args.as_ref()?;
@@ -243,26 +159,7 @@ impl Inbox<super::instance::LaunchArgs> {
 }
 
 /// A window's place among one inbox's listeners; dropping it stops deliveries to that window.
-pub(crate) struct Listening<T: Send + 'static = String> {
-    inbox: &'static Inbox<T>,
-    id: u64,
-}
-
-impl<T: Send + 'static> Drop for Listening<T> {
-    fn drop(&mut self) {
-        let removed = {
-            let Ok(mut state) = self.inbox.state.lock() else { return };
-            if let Funnel::Listening { listeners } = &mut state.funnel
-                && let Some(pos) = listeners.iter().position(|(id, _)| *id == self.id)
-            {
-                Some(listeners.remove(pos))
-            } else {
-                None
-            }
-        };
-        drop(removed);
-    }
-}
+pub(crate) type Listening<T = String> = ColdLaunchGuard<T, ()>;
 
 /// A window's place among the listeners for links (`App::on_open_url`), files
 /// (`App::on_open_files`), forwarded secondary-instance arguments (`App::on_open_args`),
@@ -413,8 +310,97 @@ pub(crate) fn receive_args(launch: super::instance::LaunchArgs) -> bool { ARGS_I
 #[cfg(target_os = "macos")]
 pub(crate) fn receive_spotlight_open(id: String) -> bool { SPOTLIGHT_INBOX.try_receive(id) }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct Sinks {
+    shared_core: Arc<crate::app::SharedCore>,
+    urls: Option<Sink<String>>,
+    files: Option<Sink<Vec<PathBuf>>>,
+    args: bool,
+    spotlight: bool,
+    shares: bool,
+    services: Option<crate::app::service::ServiceListening>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn listen_sinks(sinks: Sinks) -> Listeners {
+    let _urls = sinks.urls.and_then(|sink| INBOX.listen_sink(&NativeUrl, sink));
+    let _files = sinks.files.and_then(|sink| FILES_INBOX.listen_sink(&NativeFiles, sink));
+    let _args = sinks
+        .args
+        .then(|| {
+            let core = sinks.shared_core.clone();
+            ARGS_INBOX.listen_sink(
+                &NativeArgs,
+                Arc::new(move |launch| core.push_open_args(launch)),
+            )
+        })
+        .flatten();
+    let _spotlight = sinks
+        .spotlight
+        .then(|| {
+            let core = sinks.shared_core.clone();
+            SPOTLIGHT_INBOX.listen_sink(
+                &NativeSpotlight,
+                Arc::new(move |id| core.push_spotlight_open(id)),
+            )
+        })
+        .flatten();
+    let _shares = sinks
+        .shares
+        .then(|| crate::share::incoming::listen_core(sinks.shared_core))
+        .flatten();
+    Listeners {
+        _urls,
+        _files,
+        _args,
+        _spotlight,
+        _shares,
+        _services: sinks.services,
+    }
+}
+
 /// For a starting window: its app's links, opened files, forwarded secondary-instance arguments,
 /// and CoreSpotlight opens, while the guard lives.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl crate::window::shell_hooks::IncomingListenersHost for Listeners {}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) fn listen_erased(
+    sinks: crate::window::shell_hooks::IncomingSinks,
+) -> Box<dyn crate::window::shell_hooks::IncomingListenersHost> {
+    Box::new(listen_sinks(Sinks {
+        shared_core: sinks.shared_core,
+        urls: sinks.urls,
+        files: sinks.files,
+        args: sinks.args,
+        spotlight: sinks.spotlight,
+        shares: sinks.shares,
+        services: None,
+    }))
+}
+
+/// For a starting mobile host: subscribes type-erased incoming sinks while the guard lives.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+pub(crate) fn listen_mobile(sinks: crate::platform::target_hooks::MobileIncomingSinks) -> Listeners {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        listen_sinks(Sinks {
+            shared_core: sinks.shared_core,
+            urls: sinks.urls,
+            files: sinks.files,
+            args: sinks.args,
+            spotlight: sinks.spotlight,
+            shares: sinks.shares,
+            services: sinks.services,
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Listeners { _services: sinks.services, ..Listeners::default() }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn listen<S: 'static>(app: &App<S>) -> Listeners {
     Listeners {
         _urls: INBOX.listen(app, &NativeUrl),

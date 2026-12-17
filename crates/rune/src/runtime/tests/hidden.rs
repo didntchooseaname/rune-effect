@@ -2,6 +2,8 @@
 //! state (scroll offsets, memo caches, virtual list measurements, text fields) and exclusion from
 //! paint, loops, hit-testing, focus/Tab order, modals, AccessKit, web a11y mirror, and HTML export.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -29,7 +31,7 @@ fn size_invariants_hold_with_hidden() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
     }
     assert!(
         std::mem::size_of::<Tx>() <= 400,

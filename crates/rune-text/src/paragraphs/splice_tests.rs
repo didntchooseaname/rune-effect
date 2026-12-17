@@ -71,7 +71,7 @@ fn build_partially_filled_direct_editor(
     };
     assert!(pl0.waiting(), "initial large direct editor layout must leave interior lines waiting");
     assert!(
-        pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(1) && k.model_id == Some(model)),
+        pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev.get() == Some(1) && k.model_id == Some(model)),
         "direct editor layout should omit Keyed::content and carry edit hint metadata"
     );
     assert!(pl0.lazy.is_some());
@@ -87,7 +87,7 @@ fn build_partially_filled_direct_editor(
     for line_idx in fill_lines {
         let (s, e) = ranges[line_idx];
         assert!(
-            pl_partial.paragraphs.iter().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
+            pl_partial.resolved_paragraphs().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
             "line {line_idx} should be shaped after partial fill"
         );
     }
@@ -115,7 +115,7 @@ fn assert_layouts_identical(inc: &ParagraphLayout, cold: &ParagraphLayout) {
     assert_eq!(inc.height.to_bits(), cold.height.to_bits());
     assert_eq!(inc.width.to_bits(), cold.width.to_bits());
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits());
-    for (i, (a, b)) in inc.paragraphs.iter().zip(&cold.paragraphs).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "para {i} byte range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "para {i} y_frac");
@@ -138,7 +138,7 @@ fn splice_single_char_edit_matches_cold_build_and_skips_tail_shift() {
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
     let tl0 = ts.layout_text(&plain_para_input(&doc0, style), true, scale, max_w, Alignment::Start, None);
     let TextLayout::Paragraphs(pl0) = tl0 else { panic!("expected ParagraphLayout") };
-    assert!(pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(1) && k.model_id == Some(model)));
+    assert!(pl0.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev.get() == Some(1) && k.model_id == Some(model)));
 
     // Single-char edit inside paragraph 2 (`"para two"` -> `"para tXwo"`): height and lines unchanged.
     let mut doc1 = doc0.clone();
@@ -164,11 +164,11 @@ fn splice_single_char_edit_matches_cold_build_and_skips_tail_shift() {
     );
     let TextLayout::Paragraphs(pl1) = tl1 else { panic!("expected ParagraphLayout") };
     assert_eq!(ts.shaped - shaped_before, 1, "only the edited paragraph should be reshaped");
-    assert!(pl1.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev == Some(2)));
+    assert!(pl1.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev.get() == Some(2)));
     for i in [0usize, 1, 3, 4, 5] {
         assert!(Rc::ptr_eq(&pl0.paragraphs[i].layout, &pl1.paragraphs[i].layout), "para {i} layout reused");
-        assert_eq!(pl0.paragraphs[i].y.to_bits(), pl1.paragraphs[i].y.to_bits(), "para {i} y unchanged");
-        assert_eq!(pl0.paragraphs[i].line_offset, pl1.paragraphs[i].line_offset, "para {i} line_offset unchanged");
+        assert_eq!(pl0.paragraph(i).unwrap().y.to_bits(), pl1.paragraph(i).unwrap().y.to_bits(), "para {i} y unchanged");
+        assert_eq!(pl0.paragraph(i).unwrap().line_offset, pl1.paragraph(i).unwrap().line_offset, "para {i} line_offset unchanged");
     }
 
     let mut cold_ts = TextSystem::default();
@@ -334,7 +334,7 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     for line_idx in 25..=30 {
         let (s, e) = ranges[line_idx];
         assert!(
-            pl_wide.paragraphs.iter().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
+            pl_wide.resolved_paragraphs().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
             "filled middle line {line_idx} must remain shaped after widening"
         );
     }
@@ -352,11 +352,11 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     ) else {
         panic!("expected ParagraphLayout");
     };
-    assert!(!pl_narrow.waiting(), "waiting lines that wrap at 40px must be revalidated and shaped");
+    assert!(pl_narrow.waiting(), "eligible proportional waiting lines that wrap at 40px stay deferred");
     assert_eq!(
-        (ts.shaped - shaped_before_narrow) as usize,
-        waiting_lines_before,
-        "narrowing must rebreak all already-shaped paragraphs with 0 fresh shaping and shape only revalidated waiting lines"
+        ts.shaped - shaped_before_narrow,
+        0,
+        "narrowing must rebreak already-shaped paragraphs and defer eligible wrapped waiting lines with 0 fresh shaping"
     );
     assert!(pl_narrow.height > pl_partial.height, "narrowing to 40px must wrap lines");
 
@@ -366,7 +366,10 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     else {
         panic!("expected ParagraphLayout");
     };
-    assert_layouts_identical(&pl_narrow, &cold_narrow);
+    assert_eq!(pl_narrow.height.to_bits(), cold_narrow.height.to_bits());
+    let filled_narrow = finish_fill(&mut ts, pl_narrow);
+    let filled_cold_narrow = finish_fill(&mut cold_ts_narrow, cold_narrow);
+    assert_layouts_identical(&filled_narrow, &filled_cold_narrow);
 
     let mut cold_ts_wide = local_text_system();
     let TextLayout::Paragraphs(cold_wide) =
@@ -390,8 +393,7 @@ fn rebreak_unfinished_direct_editor_same_length_replacement_does_not_falsely_reu
     let (pl_partial, h0) = build_partially_filled_direct_editor(&mut ts, &doc0, &ranges, style, model, 25..=30);
     let (mid_s, mid_e) = ranges[27];
     let old_mid_key = pl_partial
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == mid_s && p.end_byte() == mid_e)
         .expect("filled middle paragraph")
         .key;
@@ -466,8 +468,7 @@ fn rebreak_unfinished_direct_editor_respects_layout_span_changes() {
     let (pl_partial, h0) = build_partially_filled_direct_editor(&mut ts, &doc, &ranges, style, model, 25..=30);
     let (mid_s, mid_e) = ranges[27];
     let old_mid_key = pl_partial
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == mid_s && p.end_byte() == mid_e)
         .expect("filled middle paragraph")
         .key;
@@ -495,7 +496,7 @@ fn rebreak_unfinished_direct_editor_respects_layout_span_changes() {
     for line_idx in 25..=30 {
         let (s, e) = ranges[line_idx];
         assert!(
-            pl_spanned.paragraphs.iter().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
+            pl_spanned.resolved_paragraphs().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
             "filled middle line {line_idx} must remain shaped"
         );
     }
@@ -771,4 +772,139 @@ fn splice_top2_width_shrink_on_backspace_matches_cold_build() {
     };
     assert_layouts_identical(&pl_tie1, &cold_tie1);
     assert_eq!(pl_tie1.keyed.as_ref().unwrap().width_top2, cold_tie1.keyed.as_ref().unwrap().width_top2);
+}
+
+fn layout_owned_para(
+    ts: &mut TextSystem,
+    doc: &str,
+    style: TextStyle,
+    scale: f32,
+    max_w: Option<f32>,
+    prev: Option<Rc<ParagraphLayout>>,
+) -> Rc<ParagraphLayout> {
+    let TextLayout::Paragraphs(pl) = ts.layout_text_owned(
+        &plain_para_input(doc, style),
+        true,
+        scale,
+        max_w,
+        Alignment::Start,
+        prev.map(TextLayout::Paragraphs),
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    pl
+}
+
+#[test]
+fn settled_small_doc_preserves_cache_on_backspace_while_waiting_and_large_docs_splice_in_place() {
+    let style = TextStyle::new(15.0, 400.0).lh(22.0);
+    let (scale, max_w, model) = (2.0, Some(764.0 * 2.0), 404u64);
+
+    // 1. Settled 48-paragraph document (95 records, `< INPLACE_SPLICE_MIN_PARAS`):
+    //    `insert("a")` followed by `Backspace` hits `self.paragraphs` on the return edit
+    //    (`D0 -> D1 -> D0`) with zero re-shapes and preserved `LayoutId`.
+    let mut doc0 = String::new();
+    let mut para_starts = Vec::with_capacity(48);
+    for p in 0..48 {
+        if p > 0 {
+            doc0.push_str("\n\n");
+        }
+        para_starts.push(doc0.len());
+        doc0.push_str(&format!(
+            "Paragraph {}: Amber lantern orchard quiet harbor, copper meadow signal drift.",
+            p + 1
+        ));
+    }
+    let mut ts = local_text_system();
+    let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+    ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+    let pl0_raw = layout_owned_para(&mut ts, &doc0, style, scale, max_w, None);
+    let pl0 = finish_fill(&mut ts, pl0_raw);
+    assert!(!pl0.waiting(), "48-paragraph prose doc should be settled");
+    assert_eq!(pl0.paragraphs.len(), 95);
+    assert!(pl0.paragraphs.len() < layout::INPLACE_SPLICE_MIN_PARAS);
+
+    let (edited_rec, edit_at) = (24 * 2, para_starts[24] + 15);
+    let (pl0_rc_ptr, pl0_id) = (Rc::as_ptr(&pl0), pl0.id());
+    let pl0_edited_ptr = Rc::as_ptr(&pl0.paragraphs[edited_rec].layout);
+    let pl0_edited_lid = ts.layout_id(&pl0.paragraphs[edited_rec].layout).expect("initial LayoutId");
+    let pl0_first_ptr = Rc::as_ptr(&pl0.paragraphs[0].layout);
+
+    // Forward edit: insert("a") (`D0 -> D1`) with sole-owner `pl0`.
+    let mut doc1 = doc0.clone();
+    doc1.insert(edit_at, 'a');
+    let h1 = keying::fx_hash_bytes(doc1.as_bytes());
+    ParagraphLayout::note_edit_hint(doc1.as_ptr().addr(), doc1.len(), model, 2, h1, Some((1, 2, h0, h1, edit_at as u32, 0, 1)));
+    let pl1 = layout_owned_para(&mut ts, &doc1, style, scale, max_w, Some(pl0));
+    assert_ne!(pl1.id(), pl0_id);
+    assert_eq!(Rc::as_ptr(&pl1.paragraphs[0].layout), pl0_first_ptr, "unchanged paragraphs shared");
+    assert_ne!(Rc::as_ptr(&pl1.paragraphs[edited_rec].layout), pl0_edited_ptr);
+    let (pl1_rc_ptr, pl1_id) = (Rc::as_ptr(&pl1), pl1.id());
+
+    // Return edit: Backspace (`D1 -> D0`) hits `self.paragraphs` with zero re-shapes.
+    ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 3, h0, Some((2, 3, h1, h0, edit_at as u32, 1, 0)));
+    let pl0_back = layout_owned_para(&mut ts, &doc0, style, scale, max_w, Some(pl1));
+    assert_eq!(Rc::as_ptr(&pl0_back), pl0_rc_ptr, "Backspace on settled <256-para doc must hit cache");
+    assert_eq!(pl0_back.id(), pl0_id);
+    assert_eq!(Rc::as_ptr(&pl0_back.paragraphs[edited_rec].layout), pl0_edited_ptr);
+    assert_eq!(ts.layout_id(&pl0_back.paragraphs[edited_rec].layout), Some(pl0_edited_lid));
+    assert_eq!(pl0_back.keyed.as_ref().expect("keyed").rev.get(), Some(3), "cache hit must refresh rev watermark");
+
+    // Divergent edit `D0 -> D2` (typing `'b'` after Backspace) must still hit O(1) `reuse_bounds`
+    // using the refreshed rev watermark instead of falling back to full-document re-keying.
+    let mut doc2 = doc0.clone();
+    doc2.insert(edit_at, 'b');
+    let h2 = keying::fx_hash_bytes(doc2.as_bytes());
+    ParagraphLayout::note_edit_hint(doc2.as_ptr().addr(), doc2.len(), model, 4, h2, Some((3, 4, h0, h2, edit_at as u32, 0, 1)));
+    let k0 = pl0_back.keyed.as_ref().expect("keyed");
+    let mut last_diff = None;
+    let b2 = reuse_bounds(&pl0_back, &doc2, lookup_edit_hint(&doc2), None, false, None, &[], true, k0.style_key, None, k0.start_flow, &mut last_diff)
+        .expect("D0 -> D2 after Backspace cache hit must still compute O(1) ReuseBounds");
+    assert_eq!((b2.head_len, b2.tail_start, b2.byte_delta), (edited_rec, edited_rec + 1, 1));
+    let pl2 = layout_owned_para(&mut ts, &doc2, style, scale, max_w, Some(pl0_back));
+    assert_eq!(Rc::as_ptr(&pl2.paragraphs[0].layout), pl0_first_ptr, "D0 -> D2 shares unchanged paragraphs");
+    assert_eq!(pl2.keyed.as_ref().expect("keyed").rev.get(), Some(4));
+    let mut cold_ts = local_text_system();
+    let cold_pl2_raw = layout_owned_para(&mut cold_ts, &doc2, style, scale, max_w, None);
+    let cold_pl2 = finish_fill(&mut cold_ts, cold_pl2_raw);
+    assert_layouts_identical(&pl2, &cold_pl2);
+
+    // Repeating `insert("a")` (`D2 -> D1`) still hits the cached `D1` layout, while a tampered
+    // `text_hash` hint must never advance the cached revision watermark.
+    ParagraphLayout::note_edit_hint(doc1.as_ptr().addr(), doc1.len(), model, 99, h1 ^ 1, None);
+    let pl1_tamper = layout_owned_para(&mut ts, &doc1, style, scale, max_w, Some(pl2));
+    assert_eq!((Rc::as_ptr(&pl1_tamper), pl1_tamper.id()), (pl1_rc_ptr, pl1_id));
+    assert_eq!(pl1_tamper.keyed.as_ref().expect("keyed").rev.get(), Some(2), "mismatched hash must not advance rev");
+    drop(pl1_tamper);
+
+    // 2. Waiting (`lazy`) document below `INPLACE_SPLICE_MIN_PARAS` still splices in place.
+    let s14 = TextStyle::new(14.0, 400.0);
+    let (mut wait_doc, wait_ranges) = build_lines_doc(180, |i| format!("waiting line {i:03} ok"));
+    let hw0 = keying::fx_hash_bytes(wait_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(wait_doc.as_ptr().addr(), wait_doc.len(), model + 1, 1, hw0, None);
+    let pl_w0 = layout_owned_para(&mut ts, &wait_doc, s14, 1.0, Some(360.0), None);
+    assert!(pl_w0.waiting() && pl_w0.paragraphs.len() < layout::INPLACE_SPLICE_MIN_PARAS);
+    let (wait_vec_ptr, w_at) = (pl_w0.paragraphs.as_ptr(), wait_ranges[0].0 + 4);
+    wait_doc.replace_range(w_at..w_at + 1, "Z");
+    let hw1 = keying::fx_hash_bytes(wait_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(wait_doc.as_ptr().addr(), wait_doc.len(), model + 1, 2, hw1, Some((1, 2, hw0, hw1, w_at as u32, 1, 1)));
+    let pl_w1 = layout_owned_para(&mut ts, &wait_doc, s14, 1.0, Some(360.0), Some(pl_w0));
+    assert!(pl_w1.waiting());
+    assert_eq!(pl_w1.paragraphs.as_ptr(), wait_vec_ptr, "waiting doc must splice Vec<Paragraph> in place");
+    drop(pl_w1);
+
+    // 3. Settled document with `>= INPLACE_SPLICE_MIN_PARAS` records also splices in place.
+    let (mut big_doc, big_ranges) = build_lines_doc(260, |i| format!("settled line {i:03} ok"));
+    let hb0 = keying::fx_hash_bytes(big_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(big_doc.as_ptr().addr(), big_doc.len(), model + 2, 1, hb0, None);
+    let pl_b0_raw = layout_owned_para(&mut ts, &big_doc, s14, 1.0, Some(360.0), None);
+    let pl_b0 = finish_fill(&mut ts, pl_b0_raw);
+    assert!(!pl_b0.waiting() && pl_b0.paragraphs.len() >= layout::INPLACE_SPLICE_MIN_PARAS);
+    let (big_vec_ptr, b_at) = (pl_b0.paragraphs.as_ptr(), big_ranges[1].0 + 4);
+    big_doc.replace_range(b_at..b_at + 1, "Q");
+    let hb1 = keying::fx_hash_bytes(big_doc.as_bytes());
+    ParagraphLayout::note_edit_hint(big_doc.as_ptr().addr(), big_doc.len(), model + 2, 2, hb1, Some((1, 2, hb0, hb1, b_at as u32, 1, 1)));
+    let pl_b1 = layout_owned_para(&mut ts, &big_doc, s14, 1.0, Some(360.0), Some(pl_b0));
+    assert!(!pl_b1.waiting());
+    assert_eq!(pl_b1.paragraphs.as_ptr(), big_vec_ptr, "settled >=256-para doc must splice in place");
 }

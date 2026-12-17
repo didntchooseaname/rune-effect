@@ -37,7 +37,7 @@ impl TextEdit {
             edited_tag: EditedTag::default(),
             content_rev: EditRevision::default(),
             column: Column::Free,
-            affinity: parley::Affinity::Downstream,
+            affinity: Affinity::Downstream,
             dir: FieldDir::Natural,
             concealed: Vec::new(),
             replacements: Vec::new(),
@@ -46,6 +46,7 @@ impl TextEdit {
             substitutions: TextSubstitutions::NONE,
             text_replacements: None,
             quote_style: None,
+            drag_anchor: amend::DragAnchorSlot::default(),
         }
     }
 
@@ -241,6 +242,21 @@ impl TextEdit {
         self.selected_html_inner(None)
     }
 
+    /// Serialize model byte range `range` of `self` to HTML, or `""` when `range` is empty or the
+    /// field is secure.
+    pub fn selected_html_range(&self, range: std::ops::Range<usize>) -> String {
+        if self.secure {
+            return String::new();
+        }
+        let len = self.text.len();
+        let a = Self::clamp_char_boundary(&self.text, range.start.min(len));
+        let b = Self::clamp_char_boundary(&self.text, range.end.min(len));
+        if a >= b {
+            return String::new();
+        }
+        html::serialize_html_with(&self.synced(), a..b, None)
+    }
+
     /// Like [`selected_html`](Self::selected_html), mapping each wholly selected [`Mark::Pill`] to
     /// an `<img>` element via `export_image(id, label)`. Does not invoke `export_image` when the
     /// selection is empty, the field is secure, or a pill is only partially covered by the
@@ -348,6 +364,7 @@ impl TextEdit {
         wipe(&mut self.text);
         self.text = text;
         self.content_rev.bump();
+        self.clear_drag_anchor();
         self.anchor = self.text.len();
         self.focus = self.anchor;
         self.secondary.clear();

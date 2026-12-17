@@ -31,6 +31,9 @@ impl<S: 'static> Live<S> {
         let stage_size = self.core.stage_size(viewport);
         let content = self.stage_content(app, view, cx, env, stage_size);
         let side_slot = self.side_slot(app, cx);
+        // A page can set its own preference while building the stage. Keep
+        // the preview override authoritative after the nested contexts merge.
+        if self.core.reduce_motion { cx.reduced_motion(true); }
         cx.time_scale(self.core.time.composed_scale());
         let chrome = Chrome {
             accent: cx.accent(),
@@ -232,11 +235,11 @@ impl LiveCore {
             .child(icon(&CHEVRON_DOWN, 16.0).color(t.text_secondary))
             .role("button").label("Stage size")
             .on_press(move |_: &mut Controls, tx: &mut Tx| {
-                if !crate::popup_menu_supported() {
+                if !rune_runtime::runtime::host_hooks::popup_menu_supported() {
                     tx.cold_mut().playground.push(Request::Size((size + 1) % count));
                     return;
                 }
-                let menu = crate::PopupMenu::picker(options.clone(), &size.to_string());
+                let menu = rune_el::popup_menu::PopupMenu::picker(options.clone(), &size.to_string());
                 tx.popup_menu(menu, "playground-size", |_: &mut Controls, picked, tx| {
                     if let Some(i) = picked.and_then(|id| id.parse().ok()) { tx.cold_mut().playground.push(Request::Size(i)); }
                 });

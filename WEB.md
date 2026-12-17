@@ -107,6 +107,120 @@ import { bootRune } from './loader.js';
 await bootRune();
 ```
 
+### Browser baseline and unsupported browsers
+
+Before probing `navigator.gpu` or fetching any JS/Wasm bundle, `bootRune()` calls
+`checkWasmSupport()` to verify `WebAssembly` availability, confirm that an 8-byte minimal module
+validates and instantiates, and validate minimal probes for each required WebAssembly feature.
+
+- **Default feature baseline:** `mutable-globals`, `sign-ext`, `nontrapping-float-to-int`,
+  `multivalue`, `bulk-memory`, and `reference-types` (matching Chrome/Edge 96+, Firefox 79+, and
+  Safari/iOS Safari 15.0+). `scripts/web-build.sh` also scans each pre-`wasm-bindgen` `.wasm`
+  `target_features` custom section for extra opt-in features (`extended-const`, `simd128`,
+  `relaxed-simd`, `tail-call`, `exception-handling`, `atomics` → `threads`, and
+  `wide-arithmetic`), recording the merged list in `assets.json` (`wasm_features`) and stamping
+  it into `loader.js`.
+- **Content Security Policy:** Sites serving a CSP header must include `script-src
+  'wasm-unsafe-eval'`. If the browser blocks compiling the 8-byte probe, the check reports
+  `reason: 'csp-blocked'` with `unsupported: ['wasm-unsafe-eval']` without downloading the app.
+- **Handling unsupported browsers:** Pass `onUnsupported(unsupported, result)` to render fallback
+  UI instead of throwing (add `throwOnUnsupported: true` to still reject with `WasmUnsupportedError`),
+  or call `checkWasmSupport()` directly:
+
+```js
+import { bootRune, checkWasmSupport } from './loader.js';
+
+const support = await checkWasmSupport();
+if (!support.supported) {
+    console.warn(support.reason, support.unsupported);
+}
+
+await bootRune({
+    onUnsupported(missing, result) {
+        document.querySelector('#status').textContent = result.error.message;
+    },
+});
+```
+
+## Code splitting and lazy loading (`--split`)
+
+Large features that are not needed on the first frame (inspectors, settings dialogs, charting or
+markdown editors) can live behind `#[rune::split]` boundaries so the browser downloads only the
+initial `app_bg.wasm` at startup and fetches feature chunks on demand:
+
+```sh
+scripts/web-build.sh web-split --split --out target/web-split
+# Verify determinism, stripped ceilings, symbol ownership, and planted-leak rejection:
+node scripts/check-web-split.mjs
+```
+
+`--split` is a release-only build that runs `rune split`, optimizes `app_bg.wasm` and each chunk
+independently, stamps `split-manifest.json` into `chunk-loader.js`, and exposes
+`window.__runeSplitLoad`, `window.__runeSplitPrefetch`, and `window.__runeSplitChunks` so
+chunks share `main`'s linear memory, indirect function table, and stack pointer without duplicating
+`wasm-bindgen` glue.
+
+### Wiring a split entrypoint with `rune::split::slot`
+
+Pair `#[rune::split("inspector")]` with `rune::split::slot` so deadlines, bounded retries,
+placeholder rendering, and fail-fast stale-build handling stay wired into `LazyView`:
+
+```rust,ignore
+use rune::lazy::LazyView;
+use rune::split::{SplitError, SplitSlot, prefetch_idle, slot};
+
+#[rune::split("inspector")]
+async fn load_inspector() -> InspectorRegistry {
+    InspectorRegistry::new()
+}
+
+struct AppState {
+    inspector: SplitSlot<InspectorRegistry>,
+}
+
+fn setup(s: &mut AppState, waker: rune::Waker) {
+    s.inspector.set_waker(waker);
+    prefetch_idle(); // warm manifest chunks during browser idle slices
+}
+
+fn poll(s: &mut AppState, _now: f64, tx: &mut rune::Tx) -> bool {
+    s.inspector.poll(tx)
+}
+```
+
+- `SplitSlot<T>` defaults to a 15-second per-attempt deadline and 2 automatic exponential-backoff
+  retries for transient errors (`SplitError::Fetch`, `SplitError::Compile`, `SplitError::Timeout`).
+  `SplitError::Stale` (mismatched deployment `build_id`) skips retries immediately so the UI can
+  prompt the user to reload the page.
+- `SplitSlot<T>` dereferences to `LazySlot<T, SplitError>`, so `LazyView::new(&s.inspector)` and
+  `lazy_el(&s.inspector, ...)` accept `&s.inspector` directly without wrapper glue.
+- Call `s.inspector.load(tx)` on first open, `s.inspector.retry(tx)` from the error card, and
+  `s.inspector.reset(tx)` to drop any in-flight future and cancel its timer.
+
+### Manifest-backed prefetch (`prefetch` and `prefetch_idle`)
+
+- `rune::split::prefetch("inspector")` starts fetching and compiling a single logical chunk early
+  (for example on hover or route preparation) without running any `#[rune::split]` function body.
+  If the user opens the feature while prefetch is in flight, the foreground call coalesces onto the
+  same fetch; once loaded, first open serves from cache.
+- `rune::split::prefetch_idle()` reads `window.__runeSplitChunks()` and drains manifest chunks one
+  per browser idle slice (`requestIdleCallback`, falling back to `setTimeout(..., 50)`), skipping
+  any chunk already loading or loaded.
+- `rune::split::manifest_chunks()`, `rune::split::chunk_state(name)`, and
+  `rune::split::is_chunk_loaded(name)` expose current chunk readiness; on native targets, prefetch
+  calls are safe no-ops and non-empty chunks report loaded immediately.
+
+### Registry patterns for split features
+
+Two patterns keep `main` decoupled from heavy feature code:
+
+- **App-owned registry (preferred):** The `#[rune::split]` entrypoint constructs and returns a
+  feature struct (such as `InspectorRegistry`, see `crates/rune/examples/split_lazy.rs`) stored
+  directly inside `SplitSlot<InspectorRegistry>` on your app state. Each window or headless
+  `Runtime` test stays completely isolated with zero shared globals.
+- **Process-wide registry:** When a split chunk registers shared codecs, syntax grammars, or
+  format handlers once per page, call a `#[rune::split]` initializer that populates an app-defined
+  `OnceLock` / `RefCell` registry and resolves `SplitSlot<()>` to `LazyState::Ready(())`.
 ## Your own page
 
 The script writes `index.html` only if there is none, or if the existing one still has the
@@ -456,7 +570,7 @@ it at its size in points on any display.
 
 ## Fonts and browser input
 
-Web includes subsetted Inter Regular, Medium and SemiBold plus IBM Plex Mono Regular (the `embedded-fonts` feature). There is
+Web includes subsetted Inter Regular, Medium and SemiBold plus IBM Plex Mono Regular (the `embedded-fonts` feature, which enables `embedded-sans` and `embedded-mono`). Build with `default-features = false` and `features = ["embedded-sans", "web-browser"]` (or its `embedded-inter` alias; keep `web-browser` enabled so browser `ui-monospace` resolves through the browser's platform face instead of falling back to proportional Inter) to keep bundled Inter while omitting `IBMPlexMono-Regular.ttf` (~152 KiB) when you supply your own monospace font or rely on the browser's `ui-monospace`, or enable `features = ["embedded-mono", "web-browser"]` to bundle IBM Plex Mono without Inter. There is
 no system-font discovery. `App::font_url("fonts/brand.ttf")` fetches a TrueType, OpenType, or
 WOFF2 font alongside GPU setup, before the first frame, and adds it to `AppSpec::fonts` (WOFF2 is
 decoded on web with bounded size limits);
@@ -486,7 +600,7 @@ Apps that ship their own brand or UI fonts can use the same cut-then-full patter
 embedding full font files with `include_bytes!`:
 
 1. Disable Rune's bundled fonts in `Cargo.toml` (`default-features = false`, or omit
-   `embedded-fonts`) so Inter and IBM Plex Mono are not packed into the wasm.
+   `embedded-fonts` / `embedded-sans` (`embedded-inter`) / `embedded-mono`) so Inter and IBM Plex Mono are not packed into the wasm.
 2. Subset each first-frame face to the scripts needed on launch (for example with HarfBuzz's
    `hb-subset`, keeping `--layout-features='*' --layout-scripts='*' --name-IDs='*' --name-languages='*' --no-hinting`,
    and compress to WOFF2) so covered glyphs keep the exact family name, metrics, and kerning.
@@ -533,7 +647,7 @@ corrupt downloads log once and latch without retry-looping.
 ### ICU and Unicode data in the wasm build
 
 Rune's `wasm32` text pipeline links the following compiled Unicode data crates unconditionally
-(via `rune-text` and `parley_engine`; they cannot be feature-gated off because layout, bidi,
+(via first-party `rune-text`; they cannot be feature-gated off because layout, bidi,
 script fallback, emoji routing, and line breaking depend on them):
 
 - **`icu_properties` (`compiled_data` / `icu_properties_data`)**: `BidiClass`
@@ -544,13 +658,13 @@ script fallback, emoji routing, and line breaking depend on them):
 - **`icu_segmenter` (`compiled_data` / `icu_segmenter_data`, rule tables only)**: UAX #14
   line-break and UAX #29 non-complex-script word-break rule tables. The ~3.8 MB of ICU4X
   complex-script dictionaries (Chinese, Japanese, Thai, Lao, Khmer, and Burmese word and line
-  dictionaries enabled by `parley/complex-scripts` on Linux) are **not** linked on `wasm32`;
+  dictionaries enabled by `rune-text/segmenter-dictionaries`) are **not** linked on `wasm32`;
   Rune delegates those scripts to the browser's `Intl.Segmenter` instead.
-- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)** and **`parley_data` (`baked`)**:
-  Unicode normalization tables and Parley shaping/bidi metadata pulled in by `parley_engine`.
+- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)**:
+  Unicode normalization tables used by `rune-text`'s first-party shaper and bidi analyzer.
 
 Together these non-dictionary tables account for a small fraction of the wasm (roughly 100–250 KB
-raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`) and
+raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`, or individually `embedded-sans` / `embedded-inter` and `embedded-mono`) and
 optional codecs (`png`, `svg`, `web-video`) dominate transfer size and can be dropped with
 `default-features = false`. Apps that opt into the separate `rune-i18n` crate additionally pull
 in `icu_decimal`, `icu_list`, `icu_locale`, and `icu_plurals` data for locale formatting.

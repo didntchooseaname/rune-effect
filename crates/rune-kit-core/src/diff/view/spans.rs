@@ -83,29 +83,37 @@ pub(super) fn layer(
     let line_fill = Color { a: 1.0, ..surface.line_fill };
     let floor = surface.contrast_floor;
     let line_ink = legible(surface.base_ink, line_fill, floor);
-    if syntax.is_empty() && words.is_empty() {
+    if len == 0 || (syntax.is_empty() && words.is_empty()) {
         return (line_ink, Vec::new());
     }
     let word_fill = surface.word_fill.map(|w| opaque_over(w, line_fill));
     let word_ink = word_fill.map(|wb| legible(surface.base_ink, wb, floor));
     let max_end = len.min(u32::MAX as usize);
+    let syntax_ordered = syntax.windows(2).all(|w| w[0].0.start <= w[0].0.end && w[0].0.end <= w[1].0.start)
+        && syntax.last().is_none_or(|(r, _)| r.start <= r.end);
+    let words_ordered = words.windows(2).all(|w| w[0].start <= w[0].end && w[0].end <= w[1].start)
+        && words.last().is_none_or(|r| r.start <= r.end);
     let out = CUTS_SCRATCH.with_borrow_mut(|cuts| {
         cuts.clear();
         cuts.reserve(syntax.len().saturating_add(words.len()).saturating_mul(2));
         for (r, _) in syntax {
-            if r.start <= max_end {
-                cuts.push(r.start as u32);
-            }
-            if r.end <= max_end {
-                cuts.push(r.end as u32);
+            if r.start < r.end {
+                let s = r.start.min(max_end);
+                let e = r.end.min(max_end);
+                if s < e {
+                    cuts.push(s as u32);
+                    cuts.push(e as u32);
+                }
             }
         }
         for r in words {
-            if r.start <= max_end {
-                cuts.push(r.start as u32);
-            }
-            if r.end <= max_end {
-                cuts.push(r.end as u32);
+            if r.start < r.end {
+                let s = r.start.min(max_end);
+                let e = r.end.min(max_end);
+                if s < e {
+                    cuts.push(s as u32);
+                    cuts.push(e as u32);
+                }
             }
         }
         cuts.sort_unstable();
@@ -115,14 +123,22 @@ pub(super) fn layer(
         for w in cuts.windows(2) {
             let (a_u32, b_u32) = (w[0], w[1]);
             let (a, b) = (a_u32 as usize, b_u32 as usize);
-            while si < syntax.len() && syntax[si].0.end <= a {
-                si += 1;
-            }
-            let raw_color = syntax.get(si).filter(|(r, _)| r.start <= a).map(|(_, c)| *c);
-            while wi < words.len() && words[wi].end <= a {
-                wi += 1;
-            }
-            let on = words.get(wi).is_some_and(|r| r.start <= a);
+            let raw_color = if syntax_ordered {
+                while si < syntax.len() && syntax[si].0.end <= a {
+                    si += 1;
+                }
+                syntax.get(si).filter(|(r, _)| r.start <= a).map(|(_, c)| *c)
+            } else {
+                syntax.iter().rev().find(|(r, _)| r.start <= a && b <= r.end).map(|(_, c)| *c)
+            };
+            let on = if words_ordered {
+                while wi < words.len() && words[wi].end <= a {
+                    wi += 1;
+                }
+                words.get(wi).is_some_and(|r| r.start <= a)
+            } else {
+                words.iter().any(|r| r.start <= a && b <= r.end)
+            };
             let bg = word_fill.filter(|_| on);
             let color = match (raw_color, bg) {
                 (Some(c), Some(wb)) => Some(legible(c, wb, floor)),
@@ -176,7 +192,7 @@ pub(super) fn tabbed(
     mut spans: Vec<Span>,
     highlights: Vec<TextHighlight>,
     wrap: bool,
-) -> (String, Vec<Span>, Vec<TextHighlight>, Vec<Range<usize>>) {
+) -> (Cow<'_, str>, Vec<Span>, Vec<TextHighlight>, Vec<Range<usize>>) {
     if !code.contains('\t') && !(wrap && code.contains(['.', '(', '[', '/'])) {
         let mapped = if highlights.is_empty() {
             Vec::new()
@@ -186,7 +202,7 @@ pub(super) fn tabbed(
                 .filter_map(|h| clamp_char_range(code, h.range()).map(|r| h.with_range(r)))
                 .collect()
         };
-        return (code.to_owned(), spans, mapped, Vec::new());
+        return (Cow::Borrowed(code), spans, mapped, Vec::new());
     }
     let mut shown = String::with_capacity(code.len() + 8);
     let mut shifts: Vec<Shift> = Vec::new();
@@ -250,7 +266,49 @@ pub(super) fn tabbed(
             })
             .collect()
     };
-    (shown, spans, mapped, pads)
+    (Cow::Owned(shown), spans, mapped, pads)
+}
+
+/// Maps a UTF-8 byte offset in the display string produced by [`tabbed`] back to the
+/// corresponding UTF-8 character boundary in the raw source line `code`.
+pub(super) fn raw_byte_from_tabbed(code: &str, shown_byte: usize, wrap: bool) -> usize {
+    if shown_byte == 0 || code.is_empty() {
+        return 0;
+    }
+    let mut disp = 0usize;
+    let mut col = 0usize;
+    let mut chars = code.char_indices().peekable();
+    while let Some((raw_i, ch)) = chars.next() {
+        if shown_byte <= disp {
+            return raw_i;
+        }
+        let ch_len = ch.len_utf8();
+        let raw_after = raw_i + ch_len;
+        let disp_after_ch = disp + ch_len;
+        col += 1;
+        if ch == '\t' {
+            let pad = 3 - (col - 1) % 4;
+            col += pad;
+            let disp_after_tab = disp_after_ch + pad;
+            if shown_byte < disp_after_tab {
+                return if (shown_byte - disp) * 2 < (1 + pad) { raw_i } else { raw_after };
+            }
+            disp = disp_after_tab;
+        } else {
+            if shown_byte < disp_after_ch {
+                return raw_i;
+            }
+            disp = disp_after_ch;
+            if wrap && matches!(ch, '.' | '(' | '[' | '/') && chars.peek().is_some_and(|(_, c)| !c.is_whitespace()) {
+                let disp_after_zwsp = disp + '\u{200B}'.len_utf8();
+                if shown_byte <= disp_after_zwsp {
+                    return raw_after;
+                }
+                disp = disp_after_zwsp;
+            }
+        }
+    }
+    code.len()
 }
 
 #[cfg(test)]

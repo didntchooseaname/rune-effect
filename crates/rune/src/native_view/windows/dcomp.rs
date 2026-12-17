@@ -21,18 +21,17 @@
 
 #![allow(unsafe_code)]
 
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BORDER_MODE_SOFT, IDCompositionDevice, IDCompositionEffectGroup,
-    IDCompositionRectangleClip, IDCompositionVisual,
+use rune_gpu::win_com::{
+    ComResult, DCOMPOSITION_BORDER_MODE_SOFT, DxWrapper, IDCompositionDevice, IDCompositionEffect,
+    IDCompositionEffectGroup, IDCompositionRectangleClip, IDCompositionVisual,
 };
-use windows::core::Interface;
 
 use crate::platform::win32::dcomp_handover::Handover;
 
-use super::super::{NativeViewDraw, NativeViewId, NativeViewInner};
+use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, upgrade_inner};
 use super::plan::{DcompUnderState, dcomp_needs_opacity_effect, dcomp_under_plan_from_draws};
 
 static NEXT_DCOMP_GEN: AtomicU64 = AtomicU64::new(1);
@@ -152,13 +151,13 @@ impl UnderVisualHost {
             let Some(draw) = draws.iter().rev().find(|d| d.view_id == state.view_id) else {
                 continue;
             };
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             let slot_idx = if let Some(idx) = self.slots.iter().position(|s| s.id == state.view_id) {
                 idx
             } else {
-                let Ok(slot) = create_slot(state.view_id, draw.weak.clone(), device) else {
+                let Ok(slot) = create_slot(state.view_id, Rc::downgrade(&inner), device) else {
                     continue;
                 };
                 if !inner.backend.set_dcomp_binding(
@@ -307,7 +306,7 @@ fn create_slot(
     id: NativeViewId,
     weak: Weak<NativeViewInner>,
     device: &IDCompositionDevice,
-) -> windows::core::Result<UnderSlot> {
+) -> ComResult<UnderSlot> {
     // SAFETY: COM calls on our live `IDCompositionDevice` and freshly created visuals/clips.
     unsafe {
         let clip_visual = device.CreateVisual()?;
@@ -316,8 +315,8 @@ fn create_slot(
         let inner_clip = device.CreateRectangleClip()?;
         clip_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
         container_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
-        clip_visual.SetClip(&*outer_clip)?;
-        container_visual.SetClip(&*inner_clip)?;
+        clip_visual.SetClip(&outer_clip)?;
+        container_visual.SetClip(&inner_clip)?;
         clip_visual.AddVisual(&container_visual, true, None)?;
         Ok(UnderSlot {
             id,
@@ -338,7 +337,7 @@ fn apply_slot_state(
     slot: &mut UnderSlot,
     device: &IDCompositionDevice,
     state: DcompUnderState,
-) -> windows::core::Result<()> {
+) -> ComResult<()> {
     // SAFETY: COM calls on live visuals, rectangle clips, and optional effect group owned by
     // `slot` on `device`.
     unsafe {
@@ -369,14 +368,14 @@ fn apply_slot_state(
         if dcomp_needs_opacity_effect(state.opacity) {
             if slot.effect.is_none() {
                 let created = device.CreateEffectGroup()?;
-                slot.clip_visual.SetEffect(&*created)?;
+                slot.clip_visual.SetEffect(&created)?;
                 slot.effect = Some(created);
             }
             if let Some(effect) = slot.effect.as_ref() {
                 effect.SetOpacity2(state.opacity)?;
             }
         } else if slot.effect.take().is_some() {
-            slot.clip_visual.SetEffect(None)?;
+            slot.clip_visual.SetEffect(None::<&IDCompositionEffect>)?;
         }
         Ok(())
     }

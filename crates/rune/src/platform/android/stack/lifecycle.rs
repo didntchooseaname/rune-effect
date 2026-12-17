@@ -24,7 +24,11 @@ impl PageStack {
             eprintln!("rune: a window keyed {:?} is already open", spec.key());
             return None;
         }
-        let PageEntry(mut page) = spec.into_android_page();
+        let mut incoming = None;
+        let erased = spec.into_android_page(&mut |sinks| {
+            incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+        });
+        let PageEntry(mut page) = PageEntry::from_erased(erased, incoming.unwrap_or_default());
         let slot = self.slots.len();
         let start_visible = force_root || page.start_visible();
         let queue = Arc::clone(&self.handle_events);
@@ -256,6 +260,11 @@ impl PageStack {
                 }
                 WakeEvent::ExcludeFromCapture(slot, exclude) => {
                     changed |= self.set_slot_exclude_from_capture(slot, exclude);
+                }
+                WakeEvent::InhibitShortcuts(slot, inhibit) => {
+                    if let Some(Some(page)) = self.slots.get_mut(slot) {
+                        changed |= page.set_inhibit_shortcuts(inhibit);
+                    }
                 }
                 _ => {}
             }
