@@ -1,6 +1,8 @@
 //! Regression tests for `El::cycle` loop-only stepping on elements with children or leaf text,
 //! icons, and borders (#3621).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::time::Duration;
 
 use super::*;
@@ -61,12 +63,14 @@ fn assert_instances_close(stepped: &[Instance], ordinary: &[Instance], eps: f32,
 fn assert_inh_close<S: 'static>(stepped: &Runtime<S>, ordinary: &Runtime<S>, node: usize, label: &str) {
     let s = stepped.core().paint.inh_scratch[node];
     let o = ordinary.core().paint.inh_scratch[node];
+    let sm = stepped.core().paint.inh_mod_of(&s);
+    let om = ordinary.core().paint.inh_mod_of(&o);
     assert!(
         (s.opacity - o.opacity).abs() <= 1e-5
-            && (s.paint_opacity - o.paint_opacity).abs() <= 1e-5
-            && (s.hit_opacity - o.hit_opacity).abs() <= 1e-5,
+            && (sm.paint_opacity - om.paint_opacity).abs() <= 1e-5
+            && (sm.hit_opacity - om.hit_opacity).abs() <= 1e-5,
         "{label}: inh_scratch[{node}] mismatch: stepped=({}, {}, {}) ordinary=({}, {}, {})",
-        s.opacity, s.paint_opacity, s.hit_opacity, o.opacity, o.paint_opacity, o.hit_opacity,
+        s.opacity, sm.paint_opacity, sm.hit_opacity, o.opacity, om.paint_opacity, om.hit_opacity,
     );
 }
 

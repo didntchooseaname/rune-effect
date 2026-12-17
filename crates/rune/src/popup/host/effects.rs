@@ -1,13 +1,17 @@
 //! Effect execution, buffer-commit handoff, and topmost-first native teardown for
 //! [`super::PopupHost`].
 
+use crate::time::Instant;
+
 use super::super::machine::{PopupEffect, PopupEffects, PopupEvent, PopupState};
 use super::super::types::{
     MAX_POPUP_DEPTH, PopupAnchorRect, PopupDismissReason, PopupFallbackReason, PopupId,
     PopupNotification, PopupParent,
 };
 use super::content::PopupContent;
-use super::{PendingFrameWait, PopupEntry, PopupHost, PresentOutcome, SubtreeFocus};
+use super::{
+    PendingFrameWait, PopupEntry, PopupHost, PresentOutcome, SubtreeFocus, expand_surface_rect,
+};
 
 /// Queues `id` once on `list` for a deferred present retry.
 fn defer(list: Option<&mut Vec<PopupId>>, id: PopupId) {
@@ -24,6 +28,7 @@ impl PopupHost {
         id: PopupId,
         effects: PopupEffects,
         mut deferred: Option<&mut Vec<PopupId>>,
+        now: Instant,
     ) {
         let (mut pending_ack, mut pending_geom, mut pending_present) = (None, None, None);
 
@@ -66,7 +71,7 @@ impl PopupHost {
                         .get(&id)
                         .and_then(|e| e.state.rect().map(|r| (r, e.state.is_mapped())))
                     {
-                        match self.present_mapped_surface(id, rect, scale_factor) {
+                        match self.present_mapped_surface(id, rect, scale_factor, now) {
                             Ok(PresentOutcome::Presented) => {}
                             Ok(
                                 PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback,
@@ -132,7 +137,7 @@ impl PopupHost {
                 .entries
                 .get(&id)
                 .map_or(scale_factor, |e| e.effective_scale(scale_factor));
-            if self.commit_and_ack(id, serial, commit_rect, auth_scale) {
+            if self.commit_and_ack(id, serial, commit_rect, auth_scale, now) {
                 defer(deferred, id);
             }
         }
@@ -146,11 +151,12 @@ impl PopupHost {
         serial: u32,
         rect: PopupAnchorRect,
         scale_factor: f32,
+        now: Instant,
     ) -> bool {
-        match self.present_surface(id, Some(serial), rect, scale_factor) {
+        match self.present_surface(id, Some(serial), rect, scale_factor, now) {
             Ok(PresentOutcome::Presented) => {
                 let configure_serial = serial;
-                self.step_popup(id, PopupEvent::FrameCommitted { configure_serial });
+                self.step_popup_at(id, PopupEvent::FrameCommitted { configure_serial }, now);
                 false
             }
             Ok(PresentOutcome::Deferred | PresentOutcome::DeferredForFrameCallback) => true,
@@ -175,6 +181,7 @@ impl PopupHost {
         id: PopupId,
         rect: PopupAnchorRect,
         scale_factor: f32,
+        now: Instant,
     ) -> bool {
         let need_runtime = self.backend.as_ref().needs_runtime();
         let (dark, srgb) = (self.system_dark, self.srgb_blend);
@@ -183,22 +190,24 @@ impl PopupHost {
             .get(&id)
             .is_some_and(|e| e.content.is_none() && need_runtime);
         let sender = should_alloc.then(|| self.ensure_action_queue().sender(id));
+        let bleed = self.effective_shadow_insets(id);
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
+        let surface_rect = expand_surface_rect(rect, bleed);
         if entry.content.is_none()
             && let Some(sender) = sender
         {
             entry.content = Some(Box::new(PopupContent::new_context(
                 sender,
-                (rect.width(), rect.height()),
+                (surface_rect.width(), surface_rect.height()),
                 scale_factor,
                 dark,
                 srgb,
             )));
         }
         if let Some(content) = entry.content.as_deref_mut() {
-            content.prepare(rect, scale_factor, dark, srgb);
+            content.prepare(surface_rect, scale_factor, dark, srgb, now);
         }
         true
     }
@@ -228,8 +237,9 @@ impl PopupHost {
         serial: Option<u32>,
         rect: PopupAnchorRect,
         scale_factor: f32,
+        now: Instant,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        if !self.prepare_entry_runtime(id, rect, scale_factor) {
+        if !self.prepare_entry_runtime(id, rect, scale_factor, now) {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         }
         let rt = self
@@ -251,11 +261,22 @@ impl PopupHost {
         id: PopupId,
         rect: PopupAnchorRect,
         scale_factor: f32,
+        now: Instant,
     ) -> Result<PresentOutcome, PopupFallbackReason> {
-        self.present_surface(id, None, rect, scale_factor)
+        self.present_surface(id, None, rect, scale_factor, now)
     }
 
-    pub(super) fn flush_dirty_popups(&mut self, skip: &[PopupId]) {
+    pub(super) fn flush_dirty_popups(&mut self, skip: &[PopupId], now: Instant) {
+        // Recover automatically if a noisy `FrameReady` event was evicted from a full mailbox
+        // while the backend's `wl_surface.frame` callback already completed.
+        for &id in &self.order {
+            if let Some(entry) = self.entries.get_mut(&id)
+                && entry.frame_wait == PendingFrameWait::AwaitingFrameCallback
+                && !self.backend.as_ref().is_frame_pending(id)
+            {
+                entry.frame_wait = PendingFrameWait::None;
+            }
+        }
         // `(id, configure serial to commit, rect, scale)`; a `None` serial repaints a mapped popup.
         let work: Vec<(PopupId, Option<u32>, PopupAnchorRect, f32)> = self
             .order
@@ -274,9 +295,18 @@ impl PopupHost {
                     let scale = entry.effective_scale(scale_factor);
                     return Some((id, Some(configure_serial), rect, scale));
                 }
-                if !entry.state.is_mapped()
-                    || !entry.content.as_deref().is_some_and(PopupContent::is_dirty)
-                {
+                if !entry.state.is_mapped() {
+                    return None;
+                }
+                let is_dirty = entry.content.as_deref().is_some_and(PopupContent::is_dirty);
+                let motion_due = !is_dirty
+                    && entry.frame_wait != PendingFrameWait::AwaitingFrameCallback
+                    && !self.backend.as_ref().is_frame_pending(id)
+                    && entry
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.motion_is_due(now));
+                if !is_dirty && !motion_due {
                     return None;
                 }
                 let rect = entry.state.rect()?;
@@ -285,11 +315,46 @@ impl PopupHost {
             .collect();
         for (id, serial, rect, scale) in work {
             if let Some(serial) = serial {
-                self.commit_and_ack(id, serial, rect, scale);
-            } else if let Err(reason) = self.present_mapped_surface(id, rect, scale) {
-                self.fail_popup_surface(id, reason);
+                self.commit_and_ack(id, serial, rect, scale, now);
+            } else {
+                match self.present_mapped_surface(id, rect, scale, now) {
+                    Ok(_) => {
+                        let close = self
+                            .entries
+                            .get_mut(&id)
+                            .and_then(|e| e.content.as_deref_mut())
+                            .map(|c| (c.take_shell_close(), c.take_user_close_request()));
+                        if let Some((shell_close, user_close)) = close {
+                            if shell_close {
+                                self.dismiss(id, PopupDismissReason::Programmatic);
+                            } else if user_close {
+                                self.dismiss(id, PopupDismissReason::Escape);
+                            }
+                        }
+                    }
+                    Err(reason) => self.fail_popup_surface(id, reason),
+                }
             }
         }
+    }
+
+    /// True when open popup `id`'s native backing surface supports per-pixel alpha transparency
+    /// (macOS `NSPanel`, Wayland `wl_surface`, Win32 DirectComposition, or X11 32-bit ARGB visual),
+    /// or `false` when `id` is closed or backed by an opaque WSI fallback that clamped
+    /// `shadow_insets` to `0.0`.
+    pub fn popup_supports_transparency(&self, id: PopupId) -> bool {
+        self.entries.get(&id).is_some_and(|e| e.state.is_open())
+            && self.backend.as_ref().supports_transparency(id)
+    }
+
+    /// Effective symmetric logical shadow bleed (in points) active on open popup `id`'s backing
+    /// surface. Returns `0.0` when `id` is not open, when no insets were requested, or when an
+    /// opaque WSI fallback clamped requested insets to `0.0`.
+    pub fn effective_shadow_insets(&self, id: PopupId) -> f32 {
+        if !self.entries.get(&id).is_some_and(|e| e.state.is_open()) {
+            return 0.0;
+        }
+        self.backend.as_ref().effective_shadow_insets(id)
     }
 
     /// Latest committed rectangle translated into root parent-window content-local logical points
@@ -365,7 +430,8 @@ impl PopupHost {
             self.pending_parent_focus_restore = false;
             return;
         }
-        let _ = self.drain_backend_events();
+        let now = self.clock.now();
+        let _ = self.drain_backend_events(now);
         if self.owns_keyboard_focus() {
             return;
         }

@@ -16,15 +16,15 @@ pub(crate) mod displays;
 #[cfg(test)] mod fit_anchor_tests;
 #[cfg(test)] mod frame_spring_tests;
 mod frames;
-#[cfg(not(target_arch = "wasm32"))] mod overlay;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] mod overlay;
 mod shared;
 #[cfg(test)] mod tests;
 mod window;
 
 use composite::Slot;
 pub(crate) use frames::run;
-#[cfg(not(target_arch = "wasm32"))] pub(crate) use overlay::DesktopOverlay;
-pub(crate) use window::{Changes, Member, Window};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(crate) use overlay::DesktopOverlay;
+pub(crate) use window::{AnyWindowSpecDesktopExt, Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.
 const PASSES: usize = 8;
@@ -42,6 +42,7 @@ struct Desk {
     /// Output origin in global points, and points to pixels.
     origin: (f32, f32),
     scale: f32,
+    clipboard: crate::clipboard::MemoryClipboard,
     script_prefs: crate::tooling::LivePrefs,
 }
 
@@ -127,7 +128,7 @@ impl Desk {
         self.z.retain(|&j| j != i);
         self.z.push(i);
         let members = &self.members;
-        self.z.sort_by_key(|&j| members[j].z_rank());
+        rune_core::sort::sort_by_u64_key_stable(&mut self.z, |&j| u64::from(members[j].z_rank()));
     }
 
     /// The window that gets the keyboard when no window asks for it: the topmost visible one
@@ -195,6 +196,7 @@ impl Desk {
                 let is_target = args.window.as_deref() == Some(spec.key());
                 let mut member = spec.desktop(args, false, self.scale)?;
                 member.apply_prefs(self.script_prefs);
+                member.use_clipboard(&self.clipboard);
                 if is_target && args.tree.is_some() { member.enable_key_warnings(); }
                 member.start(desktop);
                 let idx = self.members.len();
@@ -203,7 +205,9 @@ impl Desk {
                 self.opened_on_frame.push(opened_on_frame);
                 self.z.push(idx);
                 let members = &self.members;
-                self.z.sort_by_key(|&j| members[j].z_rank());
+                rune_core::sort::sort_by_u64_key_stable(&mut self.z, |&j| {
+                    u64::from(members[j].z_rank())
+                });
                 if is_target { *selected = Some(idx); }
                 if visible {
                     self.front(idx);
@@ -367,6 +371,6 @@ impl Desk {
 
     fn snapshot(&self, i: usize, t: f64) -> WindowFrame {
         let (frame, visible, focused) = self.state(i);
-        WindowFrame { t, key: self.members[i].key().to_owned(), frame, visible, focused }
+        WindowFrame::from_parts(t, self.members[i].key().to_owned(), frame, visible, focused)
     }
 }

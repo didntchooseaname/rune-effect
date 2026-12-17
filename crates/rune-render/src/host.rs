@@ -44,7 +44,7 @@ pub trait HostDeviceHooks: Send + Sync {
     /// Upgrades the weak device lease briefly to shrink oversized GPU buffers or trim backend
     /// caches when the device is still live and unremoved.
     #[cfg(not(target_arch = "wasm32"))]
-    fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&wgpu::Device));
+    fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&rune_gpu::Device));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,19 +74,22 @@ pub(crate) fn maybe_trim_heap_post_compile() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn thread_cpu() -> Option<u64> {
+#[doc(hidden)]
+pub fn thread_cpu() -> Option<u64> {
     NATIVE_SERVICES.get().and_then(|s| (s.thread_cpu)())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn cpu_ns(raw: u64) -> Option<f64> {
+#[doc(hidden)]
+pub fn cpu_ns(raw: u64) -> Option<f64> {
     NATIVE_SERVICES.get().and_then(|s| (s.cpu_ns)(raw))
 }
 
 #[cfg(target_os = "windows")]
 #[inline]
-pub(crate) fn calibrate_cpu_clock() {
+#[doc(hidden)]
+pub fn calibrate_cpu_clock() {
     if let Some(s) = NATIVE_SERVICES.get() {
         (s.calibrate_cpu_clock)();
     }
@@ -112,8 +115,8 @@ impl WebScopes {
 
 #[cfg(target_arch = "wasm32")]
 pub struct WebHostServices {
-    pub push_scopes: fn(&wgpu::Device) -> Option<WebScopes>,
-    pub device_summary: fn(&wgpu::Device) -> String,
+    pub push_scopes: fn(&rune_gpu::Device) -> Option<WebScopes>,
+    pub device_summary: fn(&rune_gpu::Device) -> String,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -126,13 +129,13 @@ pub fn register_web_host_services(services: WebHostServices) {
 
 #[cfg(target_arch = "wasm32")]
 #[inline]
-pub(crate) fn push_web_scopes(device: &wgpu::Device) -> Option<WebScopes> {
+pub(crate) fn push_web_scopes(device: &rune_gpu::Device) -> Option<WebScopes> {
     WEB_SERVICES.get().and_then(|s| (s.push_scopes)(device))
 }
 
 #[cfg(target_arch = "wasm32")]
 #[inline]
-pub(crate) fn web_device_summary(device: &wgpu::Device) -> String {
+pub(crate) fn web_device_summary(device: &rune_gpu::Device) -> String {
     WEB_SERVICES
         .get()
         .map_or_else(|| "WebGPU".to_owned(), |s| (s.device_summary)(device))

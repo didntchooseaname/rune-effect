@@ -142,13 +142,13 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
     use super::ActivePass;
     use crate::{OFFSCREEN_FORMAT, Renderer};
 
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(target_os = "windows")]
     {
-        desc.backends = wgpu::Backends::DX12;
+        desc.backends = rune_gpu::Backends::DX12;
     }
-    desc.flags &= !wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
-    let instance = wgpu::Instance::new(desc);
+    desc.flags &= !rune_gpu::InstanceFlags::VALIDATION_INDIRECT_CALL;
+    let instance = rune_gpu::Instance::new(desc);
     let pick = match rune_gpu::pick::pick(&instance, None, false) {
         Ok(pick) => pick,
         Err(err) => {
@@ -156,14 +156,14 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
             return;
         }
     };
-    let limits = wgpu::Limits::downlevel_defaults()
+    let limits = rune_gpu::Limits::downlevel_defaults()
         .using_resolution(pick.adapter.limits())
         .using_alignment(pick.adapter.limits());
-    let Ok((device, _queue)) = pollster::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor {
+    let Ok((device, _queue)) = rune_core::task::block_on(pick.adapter.request_device(&rune_gpu::DeviceDescriptor {
         label: Some("rune-render-pass-tests"),
         required_features: rune_gpu::backend::free_features(&pick.adapter),
         required_limits: limits,
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        memory_hints: rune_gpu::MemoryHints::MemoryUsage,
         ..Default::default()
     })) else {
         return;
@@ -179,28 +179,28 @@ fn owned_pass_tracks_render_state_resets_on_deref_mut_and_seeds_on_split() {
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
     renderer.ensure_backdrop(&device, OFFSCREEN_FORMAT, [0, 0], [64, 64]);
 
-    let target = device.create_texture(&wgpu::TextureDescriptor {
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("owned pass render state test target"),
-        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        size: rune_gpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+            | rune_gpu::TextureUsages::COPY_SRC
+            | rune_gpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
     let mut enc = device.create_command_encoder(&Default::default());
     let pass = enc
-        .begin_render_pass(&wgpu::RenderPassDescriptor {
+        .begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("owned pass render state test"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                 view: &view,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                ops: rune_gpu::Operations { load: rune_gpu::LoadOp::Load, store: rune_gpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
@@ -316,25 +316,25 @@ fn split_failure_classifies_only_missing_target_copy_usages_for_surfacing() {
     assert!(!SplitFailure::ParkedPass.is_missing_target_copy_usage());
     assert!(
         SplitFailure::UnsupportedCopyPath {
-            src_format: wgpu::TextureFormat::Rgba8Unorm,
-            src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            src_format: rune_gpu::TextureFormat::Rgba8Unorm,
+            src_usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             prefer_blit: false,
         }
         .is_missing_target_copy_usage()
     );
     assert!(
         SplitFailure::UnsupportedCopyPath {
-            src_format: wgpu::TextureFormat::Bgra8Unorm,
-            src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            src_format: rune_gpu::TextureFormat::Bgra8Unorm,
+            src_usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             prefer_blit: true,
         }
         .is_missing_target_copy_usage()
     );
     assert!(
         SplitFailure::UnpackableBlitOffset {
-            src_format: wgpu::TextureFormat::Bgra8Unorm,
-            src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING,
+            src_format: rune_gpu::TextureFormat::Bgra8Unorm,
+            src_usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT
+                | rune_gpu::TextureUsages::TEXTURE_BINDING,
         }
         .is_missing_target_copy_usage()
     );
@@ -352,8 +352,8 @@ fn report_missing_backdrop_copy_usage_deduplicates_per_tap_and_delivers_to_new_t
 
     const TAG: &str = "pass_tests::report_missing_backdrop_copy_usage_dedup";
     let missing = SplitFailure::UnsupportedCopyPath {
-        src_format: wgpu::TextureFormat::Rgba8Unorm,
-        src_usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        src_format: rune_gpu::TextureFormat::Rgba8Unorm,
+        src_usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
         prefer_blit: false,
     };
 
@@ -374,7 +374,7 @@ fn report_missing_backdrop_copy_usage_deduplicates_per_tap_and_delivers_to_new_t
         super::split::report_missing_backdrop_copy_usage(
             TAG,
             ignored,
-            wgpu::TextureFormat::Rgba8Unorm,
+            rune_gpu::TextureFormat::Rgba8Unorm,
             false,
             &[],
         );
@@ -382,14 +382,14 @@ fn report_missing_backdrop_copy_usage_deduplicates_per_tap_and_delivers_to_new_t
     super::split::report_missing_backdrop_copy_usage(
         TAG,
         missing,
-        wgpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
         false,
         &[],
     );
     super::split::report_missing_backdrop_copy_usage(
         TAG,
         missing,
-        wgpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
         false,
         &[],
     );
@@ -416,14 +416,14 @@ fn report_missing_backdrop_copy_usage_deduplicates_per_tap_and_delivers_to_new_t
     super::split::report_missing_backdrop_copy_usage(
         TAG,
         missing,
-        wgpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
         false,
         &[],
     );
     super::split::report_missing_backdrop_copy_usage(
         TAG,
         missing,
-        wgpu::TextureFormat::Rgba8Unorm,
+        rune_gpu::TextureFormat::Rgba8Unorm,
         false,
         &[],
     );
@@ -475,4 +475,64 @@ fn missing_copy_diagnostic_dedup_suppresses_overflow_and_resets_on_new_tap_epoch
         "new epoch must admit previously seen fingerprint again",
     );
     assert!(!should_emit_diagnostic_for_epoch(BASE, EPOCH_B));
+}
+
+#[test]
+fn clamp_copy_rect_and_plan_copy_use_exact_i64_bounds() {
+    use super::blit::{CopyPlan, plan_copy};
+    use super::{CopyRect, clamp_copy_rect};
+
+    // Reject non-finite rects/origins, inverted/empty rects, and zero target dimensions.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(clamp_copy_rect([bad, 0.0, 10.0, 10.0], [0.0, 0.0], [32, 32], [0, 0], [32, 32]), None);
+        assert_eq!(clamp_copy_rect([0.0, 0.0, 10.0, 10.0], [bad, 0.0], [32, 32], [0, 0], [32, 32]), None);
+        assert_eq!(plan_copy(None, [bad, 0.0], [32, 32], [0, 0], [32, 32]), CopyPlan::Empty);
+    }
+    assert_eq!(clamp_copy_rect([10.0, 0.0, 10.0, 10.0], [0.0, 0.0], [32, 32], [0, 0], [32, 32]), None);
+    assert_eq!(clamp_copy_rect([0.0, 10.0, 10.0, 5.0], [0.0, 0.0], [32, 32], [0, 0], [32, 32]), None);
+    assert_eq!(clamp_copy_rect([0.0, 0.0, 10.0, 10.0], [0.0, 0.0], [0, 32], [0, 0], [32, 32]), None);
+    assert_eq!(clamp_copy_rect([0.0, 0.0, 10.0, 10.0], [0.0, 0.0], [32, 32], [0, 0], [32, 0]), None);
+
+    // Exact `i64` arithmetic above `2^24` (`16_777_217`) avoids `f32` rounding underflow/overflow.
+    assert_eq!(
+        clamp_copy_rect([0.0, 0.0, 20_000_000.0, 4.0], [0.0, 0.0], [16_777_219, 4], [16_777_217, 0], [10, 4]),
+        Some(CopyRect { src_x: 16_777_217, src_y: 0, dst_x: 0, dst_y: 0, w: 2, h: 4 }),
+    );
+
+    // Extreme finite bounds clamp without overflowing `i64` or `bd_origin + bd_size`.
+    let huge = [-f32::MAX, -f32::MAX, f32::MAX, f32::MAX];
+    assert_eq!(
+        clamp_copy_rect(huge, [0.0, 0.0], [64, 32], [0, 0], [64, 32]),
+        Some(CopyRect { src_x: 0, src_y: 0, dst_x: 0, dst_y: 0, w: 64, h: 32 }),
+    );
+    assert_eq!(clamp_copy_rect(huge, [-f32::MAX, 0.0], [64, 32], [0, 0], [64, 32]), None);
+    assert_eq!(clamp_copy_rect(huge, [f32::MAX, 0.0], [64, 32], [0, 0], [64, 32]), None);
+    assert_eq!(clamp_copy_rect(huge, [0.0, 0.0], [64, 32], [u32::MAX - 2, 0], [10, 4]), None);
+
+    // `plan_copy(None, ...)` matches full-target `clamp_copy_rect` across shifted/fractional/huge origins.
+    for (origin, src_size, bd_origin, bd_size) in [
+        ([15.0, 25.0], [40, 30], [10, 30], [100, 100]),
+        ([-10.0, -20.0], [100, 100], [0, 0], [80, 80]),
+        ([0.3, -1.7], [20, 20], [0, 0], [20, 20]),
+        ([16_777_216.0, 0.0], [5, 1], [16_777_217, 0], [10, 1]),
+    ] {
+        let expected = match clamp_copy_rect(huge, origin, src_size, bd_origin, bd_size) {
+            Some(r) => CopyPlan::Single(r),
+            None => CopyPlan::Empty,
+        };
+        assert_eq!(plan_copy(None, origin, src_size, bd_origin, bd_size), expected);
+    }
+
+    // `CopyRect::union` saturates endpoints and keeps mismatched offsets within both spans.
+    let hi = CopyRect { src_x: u32::MAX - 5, src_y: 0, dst_x: u32::MAX - 5, dst_y: 0, w: 10, h: 2 };
+    let u_hi = hi.union(hi);
+    assert_eq!(u_hi.src_x, u32::MAX - 5);
+    assert_eq!(u_hi.w, 5);
+    assert_eq!(u_hi.src_x.checked_add(u_hi.w), Some(u32::MAX));
+
+    let a = CopyRect { src_x: 10, src_y: 0, dst_x: 0, dst_y: 0, w: 5, h: 4 };
+    let b = CopyRect { src_x: 10, src_y: 0, dst_x: 100, dst_y: 0, w: 5, h: 4 };
+    let u_mis = a.union(b);
+    assert_eq!(u_mis.w, 5);
+    assert!(u_mis.src_x + u_mis.w <= 15 && u_mis.dst_x + u_mis.w <= 105);
 }

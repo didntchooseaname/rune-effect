@@ -1,7 +1,7 @@
 //! Opt-in witness groups, exemptions, content-ownership invariants, reveal predicates, seam/port
 //! watches, and scripted action completion contracts stored on a [`super::Recording`].
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::Recording;
 use super::codec::{dec_f32, dec_range, enc_f32, enc_range};
@@ -153,12 +153,13 @@ impl AlphaWitness {
     }
 }
 
-/// Content-ownership invariant checked by `exclusive-ink`.
+/// Content-ownership invariant checked by `exclusive-ink`. See [`Self::continuous()`] for handoffs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExclusiveInkSpec {
     pub token: String,
     pub owners: Vec<String>,
     pub allow_coincident_crossfade: bool,
+    pub continuous: bool,
     pub legible_alpha: f32,
     pub promised_destination: Option<(usize, String)>,
     pub frames: Option<(usize, usize)>,
@@ -174,6 +175,7 @@ impl ExclusiveInkSpec {
             token: token.into(),
             owners: owners.into_iter().map(Into::into).collect(),
             allow_coincident_crossfade: false,
+            continuous: false,
             legible_alpha: 0.05,
             promised_destination: None,
             frames: None,
@@ -181,6 +183,16 @@ impl ExclusiveInkSpec {
     }
     pub fn allow_coincident_crossfade(mut self, allow: bool) -> Self {
         self.allow_coincident_crossfade = allow;
+        self
+    }
+    /// Follow one visible anchor across owner changes. Reports frames without
+    /// visible ink between owners (`ink-gap`) and jumps at the swap (`handoff-jump`).
+    /// Scope the selectors to one logical item, e.g.
+    /// `ExclusiveInkSpec::new("row 7", ["row-7/title"]).continuous().during(10, 30)`.
+    /// A suffix can match both branches; list both selectors if the suffix changes.
+    /// The token labels findings; matching never searches for equal text elsewhere.
+    pub fn continuous(mut self) -> Self {
+        self.continuous = true;
         self
     }
     pub fn legible_alpha(mut self, alpha: f32) -> Self {
@@ -408,45 +420,46 @@ pub(super) fn enc_witnesses(w: &WitnessSet) -> Value {
     json!({
         "finish_snap_all": w.finish_snap_all,
         "anchors": w.anchors.iter().map(|a| json!({
-            "label": a.label, "selector": a.selector, "viewport": a.viewport, "frames": enc_range(a.frames),
+            "label": &a.label, "selector": &a.selector, "viewport": a.viewport.as_deref(), "frames": enc_range(a.frames),
         })).collect::<Vec<_>>(),
         "anchor_exemptions": w.anchor_exemptions.iter().map(|e| json!({
-            "viewport": e.viewport, "event": e.event, "frames": [e.frames.0, e.frames.1],
+            "viewport": &e.viewport, "event": &e.event, "frames": [e.frames.0, e.frames.1],
             "expected_dy": e.expected_dy.map(enc_f32),
         })).collect::<Vec<_>>(),
         "folds": w.folds.iter().map(|f| json!({
-            "container": f.container, "header": f.header, "row_selector": f.row_selector,
+            "container": &f.container, "header": f.header.as_deref(), "row_selector": &f.row_selector,
             "min_body_pt": enc_f32(f.min_body_pt), "check_sticky_impact": f.check_sticky_impact,
             "frames": enc_range(f.frames),
         })).collect::<Vec<_>>(),
         "viewports": w.viewports.iter().map(|vp| json!({
-            "viewport": vp.viewport, "thumb": vp.thumb, "track": vp.track,
+            "viewport": &vp.viewport, "thumb": vp.thumb.as_deref(), "track": vp.track.as_deref(),
             "min_thumb_pt": enc_f32(vp.min_thumb_pt), "clear_border_pt": enc_f32(vp.clear_border_pt),
             "snap_device_pixels": vp.snap_device_pixels,
             "frames": enc_range(vp.frames),
         })).collect::<Vec<_>>(),
         "alphas": w.alphas.iter().map(|a| json!({
-            "selector": a.selector, "frames": enc_range(a.frames),
+            "selector": &a.selector, "frames": enc_range(a.frames),
         })).collect::<Vec<_>>(),
         "exclusive_ink": w.exclusive_ink.iter().map(|x| json!({
-            "token": x.token, "owners": x.owners, "allow_coincident_crossfade": x.allow_coincident_crossfade,
+            "token": &x.token, "owners": &x.owners, "allow_coincident_crossfade": x.allow_coincident_crossfade,
+            "continuous": x.continuous,
             "legible_alpha": enc_f32(x.legible_alpha),
             "promised_destination": x.promised_destination.as_ref().map(|(k, s)| json!([k, s])),
             "frames": enc_range(x.frames),
         })).collect::<Vec<_>>(),
         "reveal_gates": w.reveal_gates.iter().map(|g| json!({
-            "dependent": g.dependent, "alpha_floor": enc_f32(g.alpha_floor), "frames": enc_range(g.frames),
+            "dependent": &g.dependent, "alpha_floor": enc_f32(g.alpha_floor), "frames": enc_range(g.frames),
             "predicates": g.predicates.iter().map(|p| match p {
                 RevealPredicate::Retired { selector, max_op } => json!({"kind": "retired", "selector": selector, "max_op": enc_f32(*max_op)}),
                 RevealPredicate::AtRest { selector, tol_pt } => json!({"kind": "at_rest", "selector": selector, "tol_pt": enc_f32(*tol_pt)}),
             }).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "edge_ports": w.edge_ports.iter().map(|e| json!({
-            "edge": e.edge, "from_node": e.from_node, "to_node": e.to_node,
+            "edge": &e.edge, "from_node": &e.from_node, "to_node": &e.to_node,
             "max_gap_px": enc_f32(e.max_gap_px), "frames": enc_range(e.frames),
         })).collect::<Vec<_>>(),
         "raster_seams": w.raster_seams.iter().map(|s| json!({
-            "selector": s.selector, "line_drop_pt": enc_f32(s.line_drop_pt),
+            "selector": &s.selector, "line_drop_pt": enc_f32(s.line_drop_pt),
             "max_luma_step": enc_f32(s.max_luma_step), "frames": enc_range(s.frames),
         })).collect::<Vec<_>>(),
         "actions": w.actions.iter().map(|a| {
@@ -457,7 +470,7 @@ pub(super) fn enc_witnesses(w: &WitnessSet) -> Value {
                 ExpectedEffect::OpacityDelta { selector, min_delta } => json!({"kind": "opacity", "selector": selector, "min": enc_f32(*min_delta)}),
                 ExpectedEffect::AnyPresentedChange { selector } => json!({"kind": "any", "selector": selector}),
             };
-            json!({ "action": a.action, "at_frame": a.at_frame, "within_frames": a.within_frames, "effect": eff })
+            json!({ "action": &a.action, "at_frame": a.at_frame, "within_frames": a.within_frames, "effect": eff })
         }).collect::<Vec<_>>(),
     })
 }
@@ -544,6 +557,7 @@ pub(super) fn dec_witnesses(v: &Value) -> Result<WitnessSet, String> {
                 token: req_str(x, "token")?,
                 owners,
                 allow_coincident_crossfade: x["allow_coincident_crossfade"].as_bool().unwrap_or(false),
+                continuous: x["continuous"].as_bool().unwrap_or(false),
                 legible_alpha: dec_f32(&x["legible_alpha"])?,
                 promised_destination,
                 frames: dec_range(&x["frames"])?,

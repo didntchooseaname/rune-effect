@@ -59,7 +59,16 @@ impl ImageAtlas {
     /// and `Damage::plan` already diffs unmounted quads; full resets, clears, and in-place page
     /// reclaims (`dirty_whole`) still return [`DirtyImages::Whole`].
     #[doc(hidden)]
+    #[inline]
     pub fn dirty_images(&self) -> DirtyImages {
+        if !rune_core::render_used::image_used() {
+            return DirtyImages::None;
+        }
+        self.dirty_images_impl()
+    }
+
+    #[inline(never)]
+    fn dirty_images_impl(&self) -> DirtyImages {
         if self.dirty_whole {
             return DirtyImages::Whole;
         }
@@ -106,7 +115,16 @@ impl ImageAtlas {
     /// Returns `Some(updated)` containing `(pixels_id, new_generation)` for each refreshed slot,
     /// or `None` without mutating any slot or page when a full `build()` pass is required.
     #[doc(hidden)]
+    #[inline]
     pub fn try_refresh_shown_in_place(&mut self) -> Option<Vec<(u64, u64)>> {
+        if !rune_core::render_used::image_used() {
+            return Some(Vec::new());
+        }
+        self.try_refresh_shown_in_place_impl()
+    }
+
+    #[inline(never)]
+    fn try_refresh_shown_in_place_impl(&mut self) -> Option<Vec<(u64, u64)>> {
         if !self.deferred_this_frame.is_empty() || !self.deferred_prev_frame.is_empty() {
             return None;
         }
@@ -114,7 +132,7 @@ impl ImageAtlas {
         let mut pending: Vec<(crate::slots::SlotKey, u64, FrameData, Option<Vec<[u32; 4]>>)> = Vec::new();
         for &key @ (id, level) in &self.shown_slots {
             let Some(slot) = self.slots.get(&key) else { continue };
-            if !slot.shown {
+            if !slot.exposure.is_shown() {
                 continue;
             }
             if slot.frame != 0
@@ -124,7 +142,10 @@ impl ImageAtlas {
                 || slot.w > limit
                 || slot.h > limit
                 || self.starts.contains_key(&id)
-                || !self.pages.get(slot.page).is_some_and(ImagePage::is_active)
+                || !self.pages.get(slot.page).is_some_and(|p: &ImagePage| {
+                    p.is_active() && p.shared_tail_ref().is_none_or(|r| r.is_live())
+                })
+                || !self.is_held_budget_valid(id, slot.page, slot.generation, slot.gpu_alloc_id)
             {
                 return None;
             }
@@ -204,6 +225,7 @@ impl ImageAtlas {
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
             slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
+            slot.gpu_only_reloadable = false;
             slot.last_frame = self.frame;
             self.copies += 1;
             self.mark_page_dirty(page_idx);
@@ -308,7 +330,7 @@ impl ImageAtlas {
         for &key in active_slots {
             if let Some(slot) = self.slots.get(&key)
                 && slot.page == index
-                && if mid_frame { slot.touched } else { slot.shown }
+                && if mid_frame { slot.exposure.is_touched() } else { slot.exposure.is_shown() }
             {
                 let rect = [slot.x, slot.y, slot.w, slot.h];
                 if !visible_rects.contains(&rect) {
@@ -512,7 +534,11 @@ impl ImageAtlas {
             handle.release_cpu(&decoded);
         }
         for rgba in pixel_releases {
-            rgba.release();
+            if let Some(inner) = rgba.release()
+                && let Some(slot) = self.slots.get_mut(&(inner.source_id, 0))
+            {
+                slot.gpu_only_reloadable = slot.static_rgba && slot.generation != 0 && inner.is_gpu_only_reloadable();
+            }
         }
         self.sync_gauge();
         any_deferred

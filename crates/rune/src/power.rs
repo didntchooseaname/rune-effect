@@ -14,37 +14,7 @@ mod win32;
 
 use std::time::Duration;
 
-/// System power, screen-lock, and user-session transitions delivered to
-/// [`App::on_power`](crate::App::on_power) and [`WindowSpec::on_power`](crate::WindowSpec::on_power).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum PowerEvent {
-    /// The machine is about to enter sleep or suspend.
-    WillSleep,
-    /// The machine resumed from sleep or suspend.
-    ///
-    /// `user` is `true` when the wake is interactive (displays awake or user-initiated resume),
-    /// and `false` for an automatic background ("dark") wake such as macOS Power Nap before
-    /// displays wake or Windows `PBT_APMRESUMEAUTOMATIC` without user presence.
-    DidWake { user: bool },
-    /// The user's screen or session was locked.
-    ScreenLocked,
-    /// The user's screen or session was unlocked.
-    ScreenUnlocked,
-    /// The user's console session became active (for example, returning via Fast User Switching).
-    ///
-    /// Emitted on macOS via `NSWorkspaceSessionDidBecomeActiveNotification`. Windows and Linux
-    /// do not currently emit this event; headless scripts deliver it with
-    /// `{"power": "session-active"}`.
-    SessionActive,
-    /// The user's console session resigned active status (for example, switching away via Fast
-    /// User Switching).
-    ///
-    /// Emitted on macOS via `NSWorkspaceSessionDidResignActiveNotification`. Windows and Linux
-    /// do not currently emit this event; headless scripts deliver it with
-    /// `{"power": "session-inactive"}`.
-    SessionInactive,
-}
+pub use crate::app::PowerEvent;
 
 /// Returns how long the user has been idle across the entire OS session (time since the last
 /// keyboard, pointer, or other HID input event in any application), or `None` when the platform
@@ -312,8 +282,8 @@ mod idle_cache {
 ))]
 pub(crate) use idle_cache::AsyncIdleCache;
 
-/// [`App::on_power`](crate::App::on_power)'s hook signature.
-pub(crate) type OnPower<S> = fn(&mut S, PowerEvent, &mut crate::Tx);
+#[allow(unused_imports)]
+pub(crate) use crate::app::OnPower;
 
 /// Shared emitter handed to platform power watchers so notifications from OS callbacks or D-Bus
 /// threads wake the event loop with [`WakeEvent::Power`](crate::window::WakeEvent::Power).
@@ -492,7 +462,7 @@ pub(crate) fn step_logind_locked_hint(
     Some(if locked { PowerEvent::ScreenLocked } else { PowerEvent::ScreenUnlocked })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants hold RAII platform watchers for their Drop impls.
 enum PlatformPowerWatch {
@@ -510,14 +480,14 @@ enum PlatformPowerWatch {
 ///
 /// Starts lazily when at least one live host registers [`App::on_power`](crate::App::on_power)
 /// and tears down when no live host watches power events or the event loop exits.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 pub(crate) struct PowerWatch {
     started: bool,
     platform: PlatformPowerWatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl PowerWatch {
     /// Starts the platform watcher once any live host has `App::on_power`, or tears it down if
     /// no live host remains that listens for power events.
@@ -586,6 +556,21 @@ impl PowerWatch {
     pub(crate) fn shutdown(&mut self) {
         self.platform = PlatformPowerWatch::None;
         self.started = false;
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl crate::window::shell_hooks::PowerWatcher for PowerWatch {
+    fn sync(
+        &mut self,
+        hosts: &[Option<Box<dyn crate::window::AnyHost>>],
+        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
+    ) {
+        Self::sync(self, hosts, proxy);
+    }
+
+    fn shutdown(&mut self) {
+        Self::shutdown(self);
     }
 }
 

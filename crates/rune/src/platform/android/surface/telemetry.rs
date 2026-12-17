@@ -18,7 +18,7 @@ const PENDING_GPU_TIMES_CAP: usize = 8;
 const ARMED_OBS_CAP: usize = 8;
 
 /// Deduplication key for `FrameObservation::GpuMeta` on an Android page.
-pub(crate) type GpuMetaKey = (u64, wgpu::TextureFormat, wgpu::PresentMode, u32, bool);
+pub(crate) type GpuMetaKey = (u64, rune_gpu::TextureFormat, rune_gpu::PresentMode, u32, bool);
 
 /// Returns whether Android should arm asynchronous GPU timestamp queries for this frame:
 /// enabled whenever API 35+ ADPF `reportActualWorkDuration2` OR a gated `FrameObservation`
@@ -27,6 +27,75 @@ pub(crate) type GpuMetaKey = (u64, wgpu::TextureFormat, wgpu::PresentMode, u32, 
 #[inline]
 pub(crate) const fn should_arm_gpu_timing(adpf_v2: bool, obs_enabled: bool) -> bool {
     adpf_v2 || obs_enabled
+}
+
+/// Returns whether an attached custom compositor blocks Android's pre-acquire unchanged-frame
+/// skip because it draws its own content, is animating, requested a follow-up redraw, or the UI
+/// stream carries compositor markers (`El::effect` or non-zero `El::mark`).
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) fn compositor_state_blocks_unchanged_skip(
+    has_compositor: bool,
+    draws_own: bool,
+    animating: bool,
+    rt: &crate::runtime::RuntimeCore,
+) -> bool {
+    has_compositor
+        && (draws_own
+            || animating
+            || rt.frame.compositor_redraw_requested()
+            || rt.paint.has_compositor_markers())
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn compositor_blocks_unchanged_skip<S: 'static>(
+    compositor: Option<&dyn crate::compose::Compositor<S>>,
+    rt: &crate::runtime::RuntimeCore,
+) -> bool {
+    compositor_state_blocks_unchanged_skip(
+        compositor.is_some(),
+        compositor.is_some_and(|c| c.draws_own()),
+        compositor.is_some_and(|c| c.animating()),
+        rt,
+    )
+}
+
+/// Returns whether Android may snapshot the just-presented surface as an unchanged-frame skip
+/// baseline for subsequent turns.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) const fn can_record_android_presented(
+    surface_presented: bool,
+    gpu_lost: bool,
+    compositor_active: bool,
+    revs_advanced: bool,
+) -> bool {
+    surface_presented && !gpu_lost && !compositor_active && !revs_advanced
+}
+
+/// Returns whether Android may arm asynchronous GPU timestamp queries for the current frame.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) const fn can_time_android_gpu(
+    wants_gpu_timing: bool,
+    gpu_lost: bool,
+    features: rune_gpu::Features,
+) -> bool {
+    wants_gpu_timing && !gpu_lost && features.contains(rune_gpu::Features::TIMESTAMP_QUERY)
+}
+
+/// Returns whether Android should bracket the frame command encoder with encoder-level timestamps
+/// instead of relying on `Renderer`'s internal render-pass timestamp writes.
+#[cfg(any(target_os = "android", test))]
+#[inline]
+pub(crate) const fn use_encoder_gpu_timer(
+    has_compositor: bool,
+    features: rune_gpu::Features,
+) -> bool {
+    has_compositor
+        && features.contains(rune_gpu::Features::TIMESTAMP_QUERY)
+        && features.contains(rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
 }
 
 /// Shifts `t0` forward by any post-step `Acquire` wait (`acquire_dur`) so
@@ -49,28 +118,28 @@ pub(crate) fn compute_report_started(
 /// Maps `wgpu::Backend` to a stable lowercase static identifier for `meta.gpu.backend`.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[inline]
-pub(crate) const fn backend_str(backend: wgpu::Backend) -> &'static str {
+pub(crate) const fn backend_str(backend: rune_gpu::Backend) -> &'static str {
     match backend {
-        wgpu::Backend::Vulkan => "vulkan",
-        wgpu::Backend::Metal => "metal",
-        wgpu::Backend::Dx12 => "dx12",
-        wgpu::Backend::Gl => "gl",
-        wgpu::Backend::BrowserWebGpu => "webgpu",
-        wgpu::Backend::Noop => "noop",
+        rune_gpu::Backend::Vulkan => "vulkan",
+        rune_gpu::Backend::Metal => "metal",
+        rune_gpu::Backend::Dx12 => "dx12",
+        rune_gpu::Backend::Gl => "gl",
+        rune_gpu::Backend::BrowserWebGpu => "webgpu",
+        rune_gpu::Backend::Noop => "noop",
     }
 }
 
 /// Maps `wgpu::PresentMode` to a stable PascalCase static identifier for `meta.gpu.presentMode`.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 #[inline]
-pub(crate) const fn present_mode_str(mode: wgpu::PresentMode) -> &'static str {
+pub(crate) const fn present_mode_str(mode: rune_gpu::PresentMode) -> &'static str {
     match mode {
-        wgpu::PresentMode::Fifo => "Fifo",
-        wgpu::PresentMode::FifoRelaxed => "FifoRelaxed",
-        wgpu::PresentMode::Immediate => "Immediate",
-        wgpu::PresentMode::Mailbox => "Mailbox",
-        wgpu::PresentMode::AutoVsync => "AutoVsync",
-        wgpu::PresentMode::AutoNoVsync => "AutoNoVsync",
+        rune_gpu::PresentMode::Fifo => "Fifo",
+        rune_gpu::PresentMode::FifoRelaxed => "FifoRelaxed",
+        rune_gpu::PresentMode::Immediate => "Immediate",
+        rune_gpu::PresentMode::Mailbox => "Mailbox",
+        rune_gpu::PresentMode::AutoVsync => "AutoVsync",
+        rune_gpu::PresentMode::AutoNoVsync => "AutoNoVsync",
     }
 }
 
@@ -78,7 +147,7 @@ pub(crate) const fn present_mode_str(mode: wgpu::PresentMode) -> &'static str {
 #[cfg(target_os = "android")]
 pub(crate) fn build_gpu_meta(
     gpu: &crate::render::Gpu,
-    config: &wgpu::SurfaceConfiguration,
+    config: &rune_gpu::SurfaceConfiguration,
 ) -> crate::GpuMeta {
     let info = gpu.adapter.get_info();
     crate::GpuMeta {
@@ -222,7 +291,7 @@ impl AndroidGpuTelemetry {
         gate_epoch: u64,
         renderer: &crate::render::Renderer,
         gpu: &crate::render::Gpu,
-        config: Option<&wgpu::SurfaceConfiguration>,
+        config: Option<&rune_gpu::SurfaceConfiguration>,
         damage: crate::platform::embed_frame::EmbedDamageReport,
     ) {
         let draw_stats = renderer.take_frame_draw_stats();

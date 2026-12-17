@@ -4,8 +4,23 @@ use std::num::NonZeroU8;
 
 use super::*;
 
-mod keep;
-mod reuse;
+pub(crate) mod keep;
+pub(crate) mod reuse;
+
+/// Whether `i` is a `Kind::Layer` record requiring `LAYER_SHADER_EFFECTS_HOOK` (blur, mask,
+/// motion blur, scroll-fade blur, drop shadow, circular cutout, affine, or perspective).
+#[inline]
+pub(super) fn instance_needs_layer_shaders(i: &Instance) -> bool {
+    i.kind() == Some(Kind::Layer)
+        && (layer_blur::sigma(i.params[2]) > 0.0
+            || i.params[3] == LAYER_MASK_PARAM
+            || i.params[3] == LAYER_MOTION_BLUR_PARAM
+            || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
+            || i.params[3] == LAYER_DROP_SHADOW_PARAM
+            || (i.params[3] != 1.0 && i.radii != [0.0; 4])
+            || i.is_affine_layer()
+            || i.is_perspective_layer())
+}
 
 /// Content fingerprint of an uncached isolated layer's encoded offscreen target.
 ///
@@ -37,12 +52,12 @@ impl LayerRenderSig {
     const FORMAT_SRGB_MASK: u8 = 0x1E;
 
     #[inline]
-    const fn format_and_srgb_bits(format: wgpu::TextureFormat, srgb_blend: bool) -> u8 {
+    const fn format_and_srgb_bits(format: rune_gpu::TextureFormat, srgb_blend: bool) -> u8 {
         ((srgb_blend as u8) << 1) | (super::policy::layer_format_tag(format) << 2)
     }
 
     #[inline]
-    const fn matches_format_and_srgb(self, format: wgpu::TextureFormat, srgb_blend: bool) -> bool {
+    const fn matches_format_and_srgb(self, format: rune_gpu::TextureFormat, srgb_blend: bool) -> bool {
         (self.flags.get() & Self::FORMAT_SRGB_MASK)
             == Self::format_and_srgb_bits(format, srgb_blend)
     }
@@ -53,7 +68,7 @@ impl LayerRenderSig {
 pub struct PlanGuard {
     pub instance_len: usize,
     viewport: (u32, u32),
-    format: wgpu::TextureFormat,
+    format: rune_gpu::TextureFormat,
     cache_budget: u64,
     extra_len: u32,
     /// Packed `breaker_mask(bits 0..=5) | (srgb_blend << 6)`.
@@ -64,6 +79,13 @@ pub struct PlanGuard {
     bindings: u64,
     surface_count: u32,
     surface_hash: [u64; 2],
+}
+
+impl PlanGuard {
+    #[inline]
+    pub(super) fn matches_ignoring_viewport(self, other: Self) -> bool {
+        Self { viewport: other.viewport, ..self } == other
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -108,10 +130,10 @@ fn element_shader_eq(
             .all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits))
 }
 
-impl Renderer {
+impl LayersScanFxExt for crate::Renderer {
     /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices
     /// into `self.layers`, skipping any slice whose pending records already match.
-    pub fn sync_effect_slices(
+    fn sync_effect_slices(
         &mut self,
         shaders: &[element_shader::ElementShaderDraw],
         masks: &[mask::LayerMaskDraw],
@@ -143,11 +165,15 @@ impl Renderer {
             self.set_layer_drop_shadows(drop_shadows);
         }
         if self.layers.pending_backdrop_filters.as_slice() != backdrop_filters {
+            debug_assert!(
+                backdrop_filters.is_empty() || backdrop_blur::hooks::get().is_some(),
+                "BackdropFilterDraw synced without BACKDROP_BLUR_HOOK registered"
+            );
             self.set_backdrop_filters(backdrop_filters);
         }
     }
 
-    pub fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
+    fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
         let lost_gen = self
             .uploads
             .staging
@@ -156,7 +182,42 @@ impl Renderer {
         self.layer_plan_guard_with_lost(instance_len, viewport, lost_gen)
     }
 
-    pub(super) fn layer_plan_guard_with_lost(
+    /// Scans one instance into `self.layers.plan`, registering `LAYER_EFFECTS_HOOK` (or
+    /// `LAYER_SHADER_EFFECTS_HOOK` for shader-backed layers) when a `Kind::Layer` is pushed.
+    fn scan_layer_instance(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
+        self.scan_layer_instance_impl::<true>(index, i, viewport, record_top_scopes);
+    }
+
+    /// Internal non-registering form called from `prepare_layers_inner_impl` (already behind
+    /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
+    fn scan_layer_instance_inner(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
+        self.scan_layer_instance_impl::<false>(index, i, viewport, record_top_scopes);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScanFxExt {
+    fn sync_effect_slices(&mut self, p0: &[element_shader::ElementShaderDraw], p1: &[mask::LayerMaskDraw], p2: &[motion_blur::LayerMotionBlurDraw], p3: &[scroll_fade_blur::LayerScrollFadeBlurDraw], p4: &[drop_shadow::LayerDropShadowDraw], p5: &[backdrop_blur::BackdropFilterDraw]);
+    fn layer_plan_guard(&self, p0: usize, p1: (u32, u32)) -> PlanGuard;
+    fn scan_layer_instance(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
+    fn scan_layer_instance_inner(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
+}
+
+impl LayersScanSuperFxExt for crate::Renderer {
+
+    fn layer_plan_guard_with_lost(
         &self,
         instance_len: usize,
         viewport: (u32, u32),
@@ -198,6 +259,7 @@ impl Renderer {
         #[cfg(not(feature = "media"))]
         let (surface_count, mut h1, mut h2) = (0u32, 0u64, 0u64);
         let layers = &self.layers;
+        let fx = layers.fx.layers_ref();
         let ba_bits = match self.breakers.blur_atlas {
             breaker::Health::Untried => 0u64,
             breaker::Health::Checking { .. } => 1,
@@ -209,8 +271,7 @@ impl Renderer {
         }
         let has_retained_effects = !layers.pending_masks.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()
-            || !layers.tiled.active.is_empty()
-            || !layers.inline_cutouts.is_empty();
+            || fx.is_some_and(|fx| !fx.tiled.active.is_empty() || !fx.inline_cutouts.is_empty());
         if has_retained_effects {
             if !layers.pending_masks.is_empty() {
                 mix_u64(&mut h1, &mut h2, 0x4d41_534b);
@@ -282,13 +343,13 @@ impl Renderer {
                     &mut h2,
                     pack_u32(self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()),
                 );
-                mix_u64(&mut h1, &mut h2, layers.slabs.generation());
+                mix_u64(&mut h1, &mut h2, fx.map_or(0, |fx| fx.slabs.generation()));
             }
-            if !layers.tiled.active.is_empty() {
+            if let Some(fx) = fx && !fx.tiled.active.is_empty() {
                 mix_u64(&mut h1, &mut h2, 0x5449_4c45);
-                mix_u64(&mut h1, &mut h2, layers.tiled.active.len() as u64);
-                mix_u64(&mut h1, &mut h2, layers.slabs.generation());
-                for al in &layers.tiled.active {
+                mix_u64(&mut h1, &mut h2, fx.tiled.active.len() as u64);
+                mix_u64(&mut h1, &mut h2, fx.slabs.generation());
+                for al in &fx.tiled.active {
                     mix_u64(
                         &mut h1,
                         &mut h2,
@@ -343,8 +404,16 @@ impl Renderer {
             surface_hash: [h1, h2],
         }
     }
+}
 
-    pub fn scan_layer_instance(
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) trait LayersScanSuperFxExt {
+    fn layer_plan_guard_with_lost(&self, p0: usize, p1: (u32, u32), p2: u64) -> PlanGuard;
+}
+
+impl LayersScanPrivFxExt for crate::Renderer {
+
+    fn scan_layer_instance_impl<const REGISTER: bool>(
         &mut self,
         index: usize,
         i: &Instance,
@@ -352,11 +421,20 @@ impl Renderer {
         record_top_scopes: bool,
     ) {
         if i.kind() == Some(Kind::Layer) {
-            let parent = self.layers.stack.last().copied();
-            let parent_cached_hit = parent.is_some_and(|p| self.layers.plan[p].cached_hit);
-            let opacity = i.fill[3].clamp(0.0, 1.0);
+            if REGISTER {
+                if instance_needs_layer_shaders(i) {
+                    super::hooks::register_layer_effects();
+                } else {
+                    super::hooks::register_layer_isolation();
+                }
+            }
+            let core = &mut self.layers;
+            let fx = core.fx.layers_or_init();
+            let parent = fx.stack.last().copied();
+            let parent_cached_hit = parent.is_some_and(|p| fx.plan[p].cached_hit);
+            let opacity = super::policy::sanitize_layer_opacity(i.fill[3]);
             let empty_clip = !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1]);
-            let planned = match parent.map(|p| self.layers.plan[p].planned) {
+            let planned = match parent.map(|p| fx.plan[p].planned) {
                 _ if opacity == 0.0 || empty_clip => Planned::Hidden,
                 Some(Planned::Hidden) => Planned::Hidden,
                 Some(Planned::Covered) => Planned::Covered,
@@ -366,7 +444,7 @@ impl Renderer {
             // Bound storage by the ancestor's required input, including filter support.
             // Keep the actual clip separate so rounded corners never move.
             let limit = parent.map_or(NO_CLIP, |p| {
-                let p = &self.layers.plan[p];
+                let p = &fx.plan[p];
                 let eff = [
                     p.clip[0].max(p.limit[0]),
                     p.clip[1].max(p.limit[1]),
@@ -390,52 +468,47 @@ impl Renderer {
             let cache =
                 (i.params[3] == 1.0).then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
             let cached_hit =
-                cache.is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)));
+                cache.is_some_and(|key| fx.retained.iter().any(|t| t.cache == Some(key)));
             let shader = (i.params[3] == LAYER_SHADER_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_shaders
+                    core.pending_shaders
                         .binary_search_by_key(&(index as u32), |s| s.layer_instance)
                         .ok()
                 })
                 .flatten();
             let mask = (i.params[3] == LAYER_MASK_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_masks
+                    core.pending_masks
                         .binary_search_by_key(&(index as u32), |m| m.layer_instance)
                         .ok()
                 })
                 .flatten();
             let motion_blur = (i.params[3] == LAYER_MOTION_BLUR_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_motion_blurs
+                    core.pending_motion_blurs
                         .binary_search_by_key(&(index as u32), |m| m.layer_instance)
                         .ok()
                 })
                 .flatten();
             let scroll_fade_blur = (i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_scroll_fade_blurs
+                    core.pending_scroll_fade_blurs
                         .binary_search_by_key(&(index as u32), |m| m.layer_instance)
                         .ok()
                 })
                 .flatten();
             let drop_shadow = (i.params[3] == LAYER_DROP_SHADOW_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_drop_shadows
+                    core.pending_drop_shadows
                         .binary_search_by_key(&(index as u32), |d| d.layer_instance)
                         .ok()
                 })
                 .flatten();
             let motion_blur_reach = motion_blur
-                .and_then(|idx| self.layers.pending_motion_blurs.get(idx))
+                .and_then(|idx| core.pending_motion_blurs.get(idx))
                 .map_or([0.0; 2], |d| d.reach_px);
             let drop_shadow_reach = drop_shadow
-                .and_then(|idx| self.layers.pending_drop_shadows.get(idx))
+                .and_then(|idx| core.pending_drop_shadows.get(idx))
                 .map_or([0.0; 4], |d| d.reach_px);
             let turn = i.layer_transform();
             let planned = if turn.is_some_and(LayerTransform::is_singular) {
@@ -443,13 +516,13 @@ impl Renderer {
             } else {
                 planned
             };
-            let parent_free = parent.is_some_and(|p| self.layers.plan[p].free);
+            let parent_free = parent.is_some_and(|p| fx.plan[p].free);
             let free = turn.is_some() || parent_free;
             let frame = if free {
                 let outer = match parent {
-                    Some(p) if parent_free => self.layers.plan[p].frame,
+                    Some(p) if parent_free => fx.plan[p].frame,
                     _ => {
-                        let support = parent.map_or(0.0, |p| self.layers.plan[p].support);
+                        let support = parent.map_or(0.0, |p| fx.plan[p].support);
                         [
                             -support,
                             -support,
@@ -480,8 +553,8 @@ impl Renderer {
                 planned
             };
             let limit = if parent_free { NO_CLIP } else { limit };
-            self.layers.stack.push(self.layers.plan.len());
-            self.layers.plan.push(Layer {
+            fx.stack.push(fx.plan.len());
+            fx.plan.push(Layer {
                 begin: index as u32,
                 end: 0,
                 parent,
@@ -509,7 +582,7 @@ impl Renderer {
                 drop_shadow,
                 drop_shadow_reach,
                 fade_stops: i.layer_fade_stops(),
-                support: parent.map_or(0.0, |p| self.layers.plan[p].support)
+                support: parent.map_or(0.0, |p| fx.plan[p].support)
                     + (3.0 * blur).ceil()
                     + motion_blur_reach[0].max(motion_blur_reach[1]).ceil()
                     + drop_shadow_reach[0]
@@ -529,13 +602,17 @@ impl Renderer {
                 inline_cutout: cutout::InlineCutout::None,
             });
         } else if i.kind() == Some(Kind::LayerEnd) {
-            let Some(at) = self.layers.stack.pop() else {
+            let core = &mut self.layers;
+            let Some(fx) = core.fx.layers_mut() else {
+                return;
+            };
+            let Some(at) = fx.stack.pop() else {
                 return;
             }; // A stray end closes nothing.
-            let l = &mut self.layers.plan[at];
+            let l = &mut fx.plan[at];
             l.end = index as u32;
             if record_top_scopes && l.parent.is_none() {
-                self.layers.top_scopes.push((l.begin, l.end));
+                core.top_scopes.push((l.begin, l.end));
             }
             let grow = (3.0 * l.blur).ceil();
             let rx = l.motion_blur_reach[0].ceil();
@@ -642,15 +719,22 @@ impl Renderer {
                     edges[3] + ry + dsb,
                 ];
             }
-            if let Some(parent) = l.parent.filter(|&p| self.layers.plan[p].cache.is_none()) {
-                union(&mut self.layers.plan[parent].edges, edges);
+            if let Some(parent) = l.parent.filter(|&p| fx.plan[p].cache.is_none()) {
+                union(&mut fx.plan[parent].edges, edges);
             }
-        } else if let Some(&at) = self.layers.stack.last() {
-            if self.layers.plan[at].cache.is_some() {
+        } else if let Some(fx) = self.layers.fx.layers_mut()
+            && let Some(&at) = fx.stack.last()
+        {
+            if fx.plan[at].cache.is_some() {
                 return;
             }
             let (x0, y0, x1, y1) = i.layer_bounds_non_scope();
-            union(&mut self.layers.plan[at].edges, [x0, y0, x1, y1]);
+            union(&mut fx.plan[at].edges, [x0, y0, x1, y1]);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersScanPrivFxExt {
+    fn scan_layer_instance_impl<const REGISTER: bool>(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
 }

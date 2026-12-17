@@ -28,16 +28,8 @@ import {
 } from './web.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const ENV_RS_PATH = path.join(HERE, 'env.rs');
 const LANGS_RS_PATH = path.join(HERE, 'langs.rs');
 const HIGHLIGHTS_WASM_PATH = path.join(HERE, '..', 'vendor', 'highlights.wasm');
-
-function parseRustHexArray(src, constName) {
-    const re = new RegExp(`const\\s+${constName}:\\s*&\\[u32\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`);
-    const m = src.match(re);
-    assert.ok(m, `could not locate ${constName} in env.rs`);
-    return [...m[1].matchAll(/0x([0-9a-fA-F]+)/g)].map((hit) => Number.parseInt(hit[1], 16));
-}
 
 function parseLangId(langsRs, alias) {
     const m = langsRs.match(new RegExp(`\\("${alias}",\\s*(\\d+)\\)`));
@@ -93,15 +85,24 @@ function withGlobals(overrides, fn) {
         });
 }
 
-test('is_id_start and is_id_continue match env.rs including all 23 supplemental codepoints and BOM preservation', () => {
-    const envRs = fs.readFileSync(ENV_RS_PATH, 'utf8');
-    const rustStartOnly = parseRustHexArray(envRs, 'ID_START_ONLY');
-    const rustContinueOnly = parseRustHexArray(envRs, 'ID_CONTINUE_ONLY');
-
-    assert.equal(rustStartOnly.length, 23, 'env.rs ID_START_ONLY has 23 codepoints');
-    assert.equal(rustContinueOnly.length, 19, 'env.rs ID_CONTINUE_ONLY has 19 codepoints');
-    assert.deepEqual([...ID_START_ONLY], rustStartOnly, 'web.js ID_START_ONLY matches env.rs exactly');
-    assert.deepEqual([...ID_CONTINUE_ONLY], rustContinueOnly, 'web.js ID_CONTINUE_ONLY matches env.rs exactly');
+test('is_id_start and is_id_continue match Unicode ID_Start / ID_Continue (incl. 23/19 UAX #31 supplemental codepoints) and BOM preservation', () => {
+    // UAX #31 `ID_Start \ XID_Start` (23) and `ID_Continue \ XID_Continue` (19); native `env.rs`
+    // resolves full Unicode `ID_Start` / `ID_Continue` directly via `rune-unicode`.
+    const expectedStartOnly = [
+        0x037a, 0x0e33, 0x0eb3, 0x309b, 0x309c,
+        0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+        0xfdfa, 0xfdfb,
+        0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+        0xff9e, 0xff9f,
+    ];
+    const expectedContinueOnly = [
+        0x037a, 0x309b, 0x309c,
+        0xfc5e, 0xfc5f, 0xfc60, 0xfc61, 0xfc62, 0xfc63,
+        0xfdfa, 0xfdfb,
+        0xfe70, 0xfe72, 0xfe74, 0xfe76, 0xfe78, 0xfe7a, 0xfe7c, 0xfe7e,
+    ];
+    assert.deepEqual([...ID_START_ONLY], expectedStartOnly, 'web.js ID_START_ONLY has the 23 supplemental codepoints');
+    assert.deepEqual([...ID_CONTINUE_ONLY], expectedContinueOnly, 'web.js ID_CONTINUE_ONLY has the 19 supplemental codepoints');
 
     const enc = new TextEncoder();
     const checkStart = (str) => {
@@ -113,23 +114,29 @@ test('is_id_start and is_id_continue match env.rs including all 23 supplemental 
         return isIdContinueBytes(b, 0, b.byteLength);
     };
 
-    // Every single one of the 23 supplemental ID_START_ONLY codepoints must return 1.
-    for (const cp of rustStartOnly) {
+    const reIdStart = /^\p{ID_Start}$/u;
+    const reIdContinue = /^[\u200C\u200D\p{ID_Continue}]$/u;
+
+    // Every single one of the 23 supplemental ID_START_ONLY codepoints must match both the shim and Unicode `ID_Start`/`ID_Continue`.
+    for (const cp of expectedStartOnly) {
         const ch = String.fromCodePoint(cp);
-        assert.equal(
-            checkStart(ch),
-            1,
-            `U+${cp.toString(16).toUpperCase()} must satisfy is_id_start`,
-        );
+        assert.equal(reIdStart.test(ch), true, `U+${cp.toString(16).toUpperCase()} must be \\p{ID_Start}`);
+        assert.equal(checkStart(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_start`);
+        assert.equal(checkCont(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`);
     }
-    // Every single one of the 19 supplemental ID_CONTINUE_ONLY codepoints must return 1.
-    for (const cp of rustContinueOnly) {
+    // Every single one of the 19 supplemental ID_CONTINUE_ONLY codepoints must match both the shim and Unicode `ID_Continue`.
+    for (const cp of expectedContinueOnly) {
         const ch = String.fromCodePoint(cp);
-        assert.equal(
-            checkCont(ch),
-            1,
-            `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`,
-        );
+        assert.equal(reIdContinue.test(ch), true, `U+${cp.toString(16).toUpperCase()} must be \\p{ID_Continue}`);
+        assert.equal(checkCont(ch), 1, `U+${cp.toString(16).toUpperCase()} must satisfy is_id_continue`);
+    }
+    // Full behavioral parity against ECMAScript Unicode `ID_Start` / `ID_Continue` across representative BMP & astral ranges.
+    for (const [lo, hi] of [[0x0000, 0x0400], [0x0e00, 0x0f00], [0x2000, 0x2070], [0x3040, 0x30ff], [0xfe50, 0xffff], [0x1d400, 0x1d460]]) {
+        for (let cp = lo; cp <= hi; cp++) {
+            const ch = String.fromCodePoint(cp);
+            assert.equal(checkStart(ch), reIdStart.test(ch) ? 1 : 0, `start parity U+${cp.toString(16)}`);
+            assert.equal(checkCont(ch), reIdContinue.test(ch) ? 1 : 0, `continue parity U+${cp.toString(16)}`);
+        }
     }
 
     // ZWNJ (U+200C) and ZWJ (U+200D) continue identifiers but do not start them.
@@ -171,11 +178,13 @@ test('is_id_start and is_id_continue match env.rs including all 23 supplemental 
     assert.equal(isIdStartBytes(enc.encode('0a'), 0, 1), 0);
 });
 
-test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 62, serialized > 2 MiB recycle, isolated live lines, 8 MiB threshold, and pagehide/pageshow/CSP', async () => {
+test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 145, Twig/BSL, serialized > 2 MiB recycle, isolated live lines, 8 MiB threshold, and pagehide/pageshow/CSP', async () => {
     const langsRs = fs.readFileSync(LANGS_RS_PATH, 'utf8');
     const RUST_LANG_ID = parseLangId(langsRs, 'rust');
     const PYTHON_LANG_ID = parseLangId(langsRs, 'python');
-    assert.equal(RUST_LANG_ID, 62, 'Rust language id in langs.rs must be 62');
+    const TWIG_LANG_ID = parseLangId(langsRs, 'twig');
+    const BSL_LANG_ID = parseLangId(langsRs, 'bsl');
+    assert.equal(RUST_LANG_ID, 145, 'Rust language id in langs.rs must be 145');
 
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const compiledModule = await WebAssembly.compile(wasmBytes);
@@ -191,6 +200,9 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
                 is_id_continue(ptr, len) {
                     return refMem ? isIdContinueBytes(new Uint8Array(refMem.buffer), ptr, len) : 0;
                 },
+                fence_language() { return 0; },
+                fence_lex() { return 0; },
+                lex_line() { return 0; },
             },
         });
         refMem = inst.exports.memory;
@@ -199,14 +211,15 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
 
     function runDirectOneShot(langId, src) {
         const ex = makeRefInstance();
+        const inputPtr = Number(ex.inputPtr.value) >>> 0;
         const bytes = new TextEncoder().encode(src);
-        const need = (1 + Math.ceil((bytes.byteLength + 96) / 65536)) * 65536;
+        const need = Math.ceil((inputPtr + bytes.byteLength + 96) / 65536) * 65536;
         if (ex.memory.buffer.byteLength < need) {
             ex.memory.grow(Math.ceil((need - ex.memory.buffer.byteLength) / 65536));
         }
         const u8 = new Uint8Array(ex.memory.buffer);
-        u8.set(bytes, 65536);
-        u8[65536 + bytes.byteLength] = 0;
+        u8.set(bytes, inputPtr);
+        u8[inputPtr + bytes.byteLength] = 0;
         u8[0] = langId;
         u8[1] = 3;
         new DataView(ex.memory.buffer).setUint32(2, bytes.byteLength, true);
@@ -350,6 +363,14 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
             const resPy = await send(3, makeHighlightPayload(OP_HIGHLIGHT, PYTHON_LANG_ID, pySrc));
             assert.equal(resPy.kind, WIRE_KIND_REPLY_OK);
             assert.deepEqual(resPy.body, runDirectOneShot(PYTHON_LANG_ID, pySrc));
+            const twigSrc = '{% for item in items %}{{ item.name }}{% endfor %}\n';
+            const resTwig = await send(31, makeHighlightPayload(OP_HIGHLIGHT, TWIG_LANG_ID, twigSrc));
+            assert.equal(resTwig.kind, WIRE_KIND_REPLY_OK);
+            assert.deepEqual(resTwig.body, runDirectOneShot(TWIG_LANG_ID, twigSrc));
+            const bslSrc = 'Процедура Тест()\n    Сообщить("Привет");\nКонецПроцедуры\n';
+            const resBsl = await send(32, makeHighlightPayload(OP_HIGHLIGHT, BSL_LANG_ID, bslSrc));
+            assert.equal(resBsl.kind, WIRE_KIND_REPLY_OK);
+            assert.deepEqual(resBsl.body, runDirectOneShot(BSL_LANG_ID, bslSrc));
             assert.equal(instantiateCount, 2, 'One-shot instance remained clean after isolated live job');
 
             // 3. Back-to-back concurrent posts across a > 2 MiB async re-instantiation must

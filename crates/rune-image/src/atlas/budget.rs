@@ -44,7 +44,11 @@ impl Default for ImageAtlas {
             head_slots_by_source: HashMap::new(),
             tail_slots_by_source: HashMap::new(),
             shared_tail_pages: HashMap::new(),
-            residency_event_cursor: crate::residency::current_event_seq(),
+            residency_event_cursor: if rune_core::render_used::image_used() {
+                crate::residency::current_event_seq()
+            } else {
+                0
+            },
             unmanaged_slots: HashSet::new(),
             unmanaged_pages: HashSet::new(),
             budget_pages_dirty: false,
@@ -148,7 +152,7 @@ impl ImageAtlas {
         for level in levels {
             let key = (source_id, level);
             if let Some(s) = self.slots.remove(&mut self.pages, &key) {
-                if s.touched {
+                if s.exposure.is_touched() {
                     self.deferred_this_frame.push((s.page, s.x, s.y, s.w));
                 } else {
                     self.pages[s.page].free_rect(s.x, s.y, s.w);

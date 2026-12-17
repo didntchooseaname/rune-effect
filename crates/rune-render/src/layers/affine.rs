@@ -4,6 +4,8 @@
 //! Pure rotations (`El::rotate` alone) stay on the uber shader's `Instance::turned` path so the
 //! precompiled Metal `.metallib` and DX12 `.dxbc` uber blobs remain untouched and fresh.
 use super::plan::Planned;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
 use super::*;
 
 /// Fragment + vertex shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).
@@ -151,17 +153,17 @@ pub fn source() -> String {
 /// Compiles the affine layer composite pipeline directly from WGSL (bypassing DXBC), for
 /// `regen_dxbc` and `dxbc_tests`.
 pub(crate) fn compile_wgsl_now(
-    device: &wgpu::Device,
-    bind_layout: &wgpu::BindGroupLayout,
-    format: wgpu::TextureFormat,
+    device: &rune_gpu::Device,
+    bind_layout: &rune_gpu::BindGroupLayout,
+    format: rune_gpu::TextureFormat,
 ) {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
         label: Some("affine layer composite"),
         bind_group_layouts: &[Some(bind_layout)],
         immediate_size: 0,
     });
     let wgsl = source();
-    let shaders = crate::dxbc::Shaders::from_wgsl(device, Some("affine layer composite"), &wgsl);
+    let shaders = crate::dxbc::Shaders::from_effect_wgsl(device, Some("affine layer composite"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -172,10 +174,10 @@ pub(crate) fn compile_wgsl_now(
             primitive: super::super::metallib::uber_primitive(),
             fragment_entry: Some("fs"),
             fragment_constants: &[],
-            targets: &[Some(wgpu::ColorTargetState {
+            targets: &[Some(rune_gpu::ColorTargetState {
                 format,
                 blend: Some(super::super::blend_mode_state(BlendMode::Normal)),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: rune_gpu::ColorWrites::ALL,
             })],
             cache: None,
         },
@@ -185,22 +187,23 @@ pub(crate) fn compile_wgsl_now(
 /// Lazily compiled per-`(format, blend)` composite pipelines for general 2×3 affine layers.
 pub struct AffinePipelines {
     uber_key: crate::pipelines::cache::UberKey,
-    layout: wgpu::PipelineLayout,
+    layout: rune_gpu::PipelineLayout,
     shader: Option<crate::dxbc::Shaders>,
     #[cfg(target_os = "windows")]
     shaders_precompiled: bool,
     #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
     last_built_precompiled: bool,
-    entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
+    entries: Vec<(rune_gpu::TextureFormat, BlendMode, rune_gpu::RenderPipeline)>,
 }
 
 impl AffinePipelines {
     pub fn new(
-        device: &wgpu::Device,
-        bind_layout: &wgpu::BindGroupLayout,
+        device: &rune_gpu::Device,
+        bind_layout: &rune_gpu::BindGroupLayout,
         uber_key: crate::pipelines::cache::UberKey,
     ) -> Self {
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        rune_gpu::register_effects_metallib();
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
             label: Some("affine layer composite"),
             bind_group_layouts: &[Some(bind_layout)],
             immediate_size: 0,
@@ -235,13 +238,13 @@ impl AffinePipelines {
         self.shader.is_some()
     }
 
-    fn ensure_shaders(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    fn ensure_shaders(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         if self.shader.is_some() {
             return;
         }
         let wgsl = source();
         #[cfg(target_os = "windows")]
-        let precompiled = if format != wgpu::TextureFormat::Rgba8Snorm
+        let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm
             && matches!(self.uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true })
         {
             crate::dxbc::affine(device, &wgsl)
@@ -259,12 +262,12 @@ impl AffinePipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("affine layer composite"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("affine layer composite"), &wgsl)
         });
         self.shader = Some(shaders);
     }
 
-    pub fn ensure(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, blend: BlendMode) {
+    pub fn ensure(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, blend: BlendMode) {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
@@ -281,10 +284,10 @@ impl AffinePipelines {
                     primitive: super::super::metallib::uber_primitive(),
                     fragment_entry: Some("fs"),
                     fragment_constants: &[],
-                    targets: &[Some(wgpu::ColorTargetState {
+                    targets: &[Some(rune_gpu::ColorTargetState {
                         format,
                         blend: Some(super::super::blend_mode_state(blend)),
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: rune_gpu::ColorWrites::ALL,
                     })],
                     cache: pipeline_cache.as_deref(),
                 },
@@ -308,7 +311,7 @@ impl AffinePipelines {
                 return;
             }
             let wgsl = source();
-            self.shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("affine layer composite"),
                 &wgsl,
@@ -324,7 +327,7 @@ impl AffinePipelines {
         self.entries.push((format, blend, pipeline));
     }
 
-    pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         // `Normal` plus at most one mode per entry, so the pushes below never reallocate.
         let mut modes: Vec<BlendMode> = Vec::with_capacity(self.entries.len() + 1);
         modes.push(BlendMode::Normal);
@@ -339,18 +342,21 @@ impl AffinePipelines {
     }
 
     #[inline]
-    pub fn get(&self, format: wgpu::TextureFormat, blend: BlendMode) -> Option<&wgpu::RenderPipeline> {
+    pub fn get(&self, format: rune_gpu::TextureFormat, blend: BlendMode) -> Option<&rune_gpu::RenderPipeline> {
         self.entries.iter().find(|(f, b, _)| *f == format && *b == blend).map(|(_, _, p)| p)
     }
 }
 
-impl Renderer {
+impl LayersAffineFxExt for crate::Renderer {
     /// Ensures the lazy affine layer composite pipeline exists for every active target format when
     /// the current frame contains at least one visible non-rotation affine layer.
-    pub fn ensure_affine_layer_pipelines(&mut self, device: &wgpu::Device, plus_lighter: bool) {
+    fn ensure_affine_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
         let mut modes: Vec<BlendMode> = Vec::new();
         let mut has_affine = false;
-        for l in &self.layers.plan {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        for l in &fx.plan {
             if l.planned != Planned::Hidden
                 && matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_)))
             {
@@ -371,11 +377,12 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
+        let need_warmed = fx.affine.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let warmed = if self.layers.affine.is_none() { self.harvest_warmed_affine() } else { None };
+        let warmed = if need_warmed { self.harvest_warmed_affine() } else { None };
         #[cfg(target_arch = "wasm32")]
-        let warmed: Option<AffinePipelines> = None;
-        let cache = self.layers.affine.get_or_insert_with(|| {
+        let warmed: Option<AffinePipelines> = { let _ = need_warmed; None };
+        let cache = self.layers.fx.layers_or_init().affine.get_or_insert_with(|| {
             warmed.unwrap_or_else(|| AffinePipelines::new(device, &self.bind_layout, self.uber_key))
         });
         for &mode in &modes {
@@ -386,4 +393,9 @@ impl Renderer {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersAffineFxExt {
+    fn ensure_affine_layer_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
 }

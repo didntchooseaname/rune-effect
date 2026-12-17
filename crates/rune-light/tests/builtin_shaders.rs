@@ -1,8 +1,10 @@
-//! Every pipeline Rune, rune-fx, rune-light and rune-media ship finds its function in Rune's
+//! Every pipeline Rune, rune-fx, rune-light and rune-media-surface ship finds its function in Rune's
 //! precompiled Metal libraries under `RUNE_GPU_BACKEND=metal`. A miss means a shader or its
 //! layout changed: run `scripts/precompile-metal-shaders.sh` on a Mac, which runs this test with
 //! `RUNE_METAL_CAPTURE` set to capture and partition them into core + crate-local `.metallib`s.
 
+#[path = "builtin_shaders/spv_dxbc.rs"]
+mod spv_dxbc;
 #[path = "support/builtin.rs"]
 mod builtin;
 
@@ -53,8 +55,10 @@ fn windfoil_wgsl(clip: &str, shader: &str, outline: &str) -> String {
 }
 
 /// Canonical `(group, label, wgsl)` inventory of all 46 built-in shaders partitioned by owning
-/// Metal library: `"core"`, `"uber"` (iOS core only; macOS uses `uber*_native.metallib`),
-/// `"media"` (`rune-media`), `"fx"` (`rune-fx`), and `"light"` (`rune-light`).
+/// Metal library: `"core"` (flat-frame shaders), `"uber"` (iOS core only; macOS uses
+/// `uber*_native.metallib`), `"effects"` (lazily registered offscreen layer effects,
+/// backdrop-blur, and mipmap shaders), `"media"` (`rune-media-surface`), `"fx"` (`rune-fx`), and
+/// `"light"` (`rune-light`).
 fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
     let clip = include_str!("../../rune-render/src/shaders/clip.wgsl");
     let shader = include_str!("../../rune-render/src/shaders/shader.wgsl");
@@ -94,13 +98,14 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "rune/glyph_compact_unfaded.wgsl",
             include_str!("../../rune-render/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
         ),
+        // effects (lazily registered via rune_gpu::register_effects_metallib)
         (
-            "core",
+            "effects",
             "rune/backdrop_blur.wgsl",
             include_str!("../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned(),
         ),
         (
-            "core",
+            "effects",
             "rune/backdrop_composite.wgsl",
             format!(
                 "{clip}\n{}",
@@ -108,7 +113,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune/backdrop_blur_filter",
             format!(
                 "{clip}\n{}",
@@ -119,17 +124,17 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune/layer_blur.wgsl",
             include_str!("../../rune-render/src/shaders/layer_blur.wgsl").to_owned(),
         ),
         (
-            "core",
+            "effects",
             "rune/blur_atlas.wgsl",
             include_str!("../../rune-render/src/shaders/blur_atlas.wgsl").to_owned(),
         ),
         (
-            "core",
+            "effects",
             "rune/blur_atlas_composite.wgsl",
             format!(
                 "{clip}\n{}",
@@ -169,12 +174,12 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune/drop_shadow_blur",
             extract_raw_wgsl(drop_shadow_rs, "pub const ALPHA_BLUR_WGSL: &str = r#\""),
         ),
         (
-            "core",
+            "effects",
             "rune/drop_shadow_composite",
             format!(
                 "{clip}\n{}",
@@ -182,17 +187,17 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune/scroll_fade_blur_pass1",
             format!("{sfb_pass1_body}\n{sfb_gauss}"),
         ),
         (
-            "core",
+            "effects",
             "rune/scroll_fade_blur_composite",
             format!("{clip}\n{sfb_comp_body}\n{sfb_gauss}"),
         ),
         (
-            "core",
+            "effects",
             "rune/mask",
             format!(
                 "{clip}\n{}",
@@ -203,7 +208,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune/affine",
             format!(
                 "{clip}\n{}",
@@ -214,7 +219,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune/cutout",
             format!(
                 "{clip}\n{}",
@@ -225,7 +230,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune/motion_blur",
             format!(
                 "{clip}\n{}",
@@ -236,7 +241,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             ),
         ),
         (
-            "core",
+            "effects",
             "rune-gpu/mipmap",
             extract_raw_wgsl(
                 include_str!("../../rune-gpu/src/mipmap.rs"),
@@ -248,11 +253,11 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "rune/surface_alpha.wgsl",
             include_str!("../../rune-render/src/shaders/surface_alpha.wgsl").to_owned(),
         ),
-        // rune-media
+        // rune-media-surface
         (
             "media",
             "rune-media/video.wgsl",
-            include_str!("../../rune-media/src/native_surface/video.wgsl").to_owned(),
+            include_str!("../../rune-media-surface/src/native_surface/video.wgsl").to_owned(),
         ),
         // rune-fx
         (
@@ -437,6 +442,11 @@ fn parse_function_keys<'a>(src: &'a str, marker: &str) -> Vec<&'a str> {
 
 #[test]
 fn every_builtin_pipeline_is_precompiled() {
+    if std::env::var_os("RUNE_METAL_CAPTURE").is_some()
+        || rune_core::env::flag("RUNE_DISABLE_METALLIB")
+    {
+        rune::gpu::register_wgsl_compiler();
+    }
     let Some(gpu) = rune::render::Gpu::test_headless() else {
         return;
     };
@@ -461,7 +471,7 @@ fn every_builtin_pipeline_is_precompiled() {
 }
 
 /// Cross-platform, GPU-free freshness guard: runs on Windows, Linux and macOS and fails as soon
-/// as any built-in WGSL shader in `rune`, `rune-gpu`, `rune-media`, `rune-fx` or `rune-light`
+/// as any built-in WGSL shader in `rune`, `rune-gpu`, `rune-media-surface`, `rune-fx` or `rune-light`
 /// drifts from its owning precompiled table (`builtin_table.rs` or crate-local `metal_table.rs`).
 #[test]
 fn every_builtin_shader_source_matches_precompiled_table() {
@@ -483,6 +493,18 @@ fn every_builtin_shader_source_matches_precompiled_table() {
         (
             "crates/rune-gpu/src/shaders/builtin_native_ios_sim.metallib",
             include_bytes!("../../rune-gpu/src/shaders/builtin_native_ios_sim.metallib").as_slice(),
+        ),
+        (
+            "crates/rune-gpu/src/shaders/effects_native.metallib",
+            include_bytes!("../../rune-gpu/src/shaders/effects_native.metallib").as_slice(),
+        ),
+        (
+            "crates/rune-gpu/src/shaders/effects_native_ios.metallib",
+            include_bytes!("../../rune-gpu/src/shaders/effects_native_ios.metallib").as_slice(),
+        ),
+        (
+            "crates/rune-gpu/src/shaders/effects_native_ios_sim.metallib",
+            include_bytes!("../../rune-gpu/src/shaders/effects_native_ios_sim.metallib").as_slice(),
         ),
         (
             "crates/rune-fx/src/shaders/fx_native.metallib",
@@ -509,16 +531,16 @@ fn every_builtin_shader_source_matches_precompiled_table() {
             include_bytes!("../src/shaders/light_native_ios_sim.metallib").as_slice(),
         ),
         (
-            "crates/rune-media/shaders/metal/video_native.metallib",
-            include_bytes!("../../rune-media/shaders/metal/video_native.metallib").as_slice(),
+            "crates/rune-media-surface/shaders/metal/video_native.metallib",
+            include_bytes!("../../rune-media-surface/shaders/metal/video_native.metallib").as_slice(),
         ),
         (
-            "crates/rune-media/shaders/metal/video_native_ios.metallib",
-            include_bytes!("../../rune-media/shaders/metal/video_native_ios.metallib").as_slice(),
+            "crates/rune-media-surface/shaders/metal/video_native_ios.metallib",
+            include_bytes!("../../rune-media-surface/shaders/metal/video_native_ios.metallib").as_slice(),
         ),
         (
-            "crates/rune-media/shaders/metal/video_native_ios_sim.metallib",
-            include_bytes!("../../rune-media/shaders/metal/video_native_ios_sim.metallib")
+            "crates/rune-media-surface/shaders/metal/video_native_ios_sim.metallib",
+            include_bytes!("../../rune-media-surface/shaders/metal/video_native_ios_sim.metallib")
                 .as_slice(),
         ),
     ] {
@@ -529,24 +551,27 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     }
 
     assert!(
-        core_macos.len() < 460 * 1024,
-        "core builtin_native.metallib must stay strictly under 460 KB (actual: {} bytes)",
+        core_macos.len() < 100 * 1024,
+        "core builtin_native.metallib must stay strictly under 100 KB (actual: {} bytes)",
         core_macos.len()
     );
 
     let core_table = include_str!("../../rune-gpu/src/metal/builtin_table.rs");
+    let effects_table = include_str!("../../rune-gpu/src/metal/effects_table.rs");
     let fx_table = include_str!("../../rune-fx/src/metal_table.rs");
     let light_table = include_str!("../src/metal_table.rs");
-    let media_table = include_str!("../../rune-media/src/native_surface/metal_table.rs");
+    let media_table = include_str!("../../rune-media-surface/src/native_surface/metal_table.rs");
 
     let rec_core_macos = parse_string_array(core_table, "const MACOS_SOURCES:");
     let rec_core_ios = parse_string_array(core_table, "const IOS_SOURCES:");
+    let rec_effects = parse_string_array(effects_table, "static SOURCES:");
     let rec_fx = parse_string_array(fx_table, "const SOURCES:");
     let rec_light = parse_string_array(light_table, "const SOURCES:");
     let rec_media = parse_string_array(media_table, "const SOURCES:");
 
     let mut exp_core_macos = Vec::new();
     let mut exp_core_ios = Vec::new();
+    let mut exp_effects = Vec::new();
     let mut exp_fx = Vec::new();
     let mut exp_light = Vec::new();
     let mut exp_media = Vec::new();
@@ -559,6 +584,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
                 exp_core_ios.push(hash);
             }
             "uber" => exp_core_ios.push(hash),
+            "effects" => exp_effects.push(hash),
             "fx" => exp_fx.push(hash),
             "light" => exp_light.push(hash),
             "media" => exp_media.push(hash),
@@ -569,6 +595,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     for list in [
         &mut exp_core_macos,
         &mut exp_core_ios,
+        &mut exp_effects,
         &mut exp_fx,
         &mut exp_light,
         &mut exp_media,
@@ -591,6 +618,11 @@ fn every_builtin_shader_source_matches_precompiled_table() {
         "core IOS_SOURCES drifted; run scripts/precompile-metal-shaders.sh"
     );
     assert_eq!(
+        rec_effects,
+        as_strs(&exp_effects),
+        "effects SOURCES drifted; run scripts/precompile-metal-shaders.sh"
+    );
+    assert_eq!(
         rec_fx,
         as_strs(&exp_fx),
         "rune-fx SOURCES drifted; run scripts/precompile-metal-shaders.sh"
@@ -603,12 +635,12 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     assert_eq!(
         rec_media,
         as_strs(&exp_media),
-        "rune-media SOURCES drifted; run scripts/precompile-metal-shaders.sh"
+        "rune-media-surface SOURCES drifted; run scripts/precompile-metal-shaders.sh"
     );
 
-    // Verify zero overlap across core (iOS), fx, light, and media, and full 46-shader coverage.
+    // Verify zero overlap across core (iOS), effects, fx, light, and media, and full 46-shader coverage.
     let mut all_sources = Vec::new();
-    for part in [&rec_core_ios, &rec_fx, &rec_light, &rec_media] {
+    for part in [&rec_core_ios, &rec_effects, &rec_fx, &rec_light, &rec_media] {
         all_sources.extend_from_slice(part);
     }
     let total_sources = all_sources.len();
@@ -617,7 +649,7 @@ fn every_builtin_shader_source_matches_precompiled_table() {
     assert_eq!(
         all_sources.len(),
         total_sources,
-        "crate-local shader tables must not overlap"
+        "split shader tables must not overlap"
     );
     assert_eq!(
         all_sources.len(),
@@ -625,10 +657,11 @@ fn every_builtin_shader_source_matches_precompiled_table() {
         "expected 46 total precompiled built-in shaders across split libraries"
     );
 
-    // Verify all 109 pipeline keys resolve across core (iOS) + fx + light + media with zero overlap.
+    // Verify all 109 pipeline keys resolve across core (iOS) + effects + fx + light + media with zero overlap.
     let mut all_keys = Vec::new();
     for keys in [
         parse_function_keys(core_table, "const IOS_FUNCTIONS:"),
+        parse_function_keys(effects_table, "static FUNCTIONS:"),
         parse_function_keys(fx_table, "const FUNCTIONS:"),
         parse_function_keys(light_table, "const FUNCTIONS:"),
         parse_function_keys(media_table, "const FUNCTIONS:"),
@@ -648,5 +681,25 @@ fn every_builtin_shader_source_matches_precompiled_table() {
         all_keys.len(),
         109,
         "expected all 109 precompiled pipeline keys across split libraries"
+    );
+    assert!(
+        effects_table.contains("pub(super) static SOURCES:"),
+        "effects_table.rs must declare `pub(super) static SOURCES:`"
+    );
+    assert!(
+        effects_table.contains("pub(super) static FUNCTIONS:"),
+        "effects_table.rs must declare `pub(super) static FUNCTIONS:`"
+    );
+    assert!(
+        fx_table.contains(", &[(0, 1)], "),
+        "rune-fx/src/metal_table.rs must retain `&[(0, 1)]` sized entries"
+    );
+    assert!(
+        fx_table.contains(", &[(0, 1), (0, 2)], "),
+        "rune-fx/src/metal_table.rs must retain `&[(0, 1), (0, 2)]` sized entries"
+    );
+    assert!(
+        light_table.contains(", [16, 16, 1], &[1024, 4])"),
+        "rune-light/src/metal_table.rs must retain field.wgsl's `&[1024, 4]` workgroup_memory"
     );
 }

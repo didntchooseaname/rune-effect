@@ -1,7 +1,7 @@
 //! Armed GPU layout, staged op and GPU state types of the pose-only draw path.
 
 use rune_present::{LayerContentKey, POSE_MAX_CHROME_QUADS, PosePlan, PoseSubmit, RetainedLayerId};
-use rune_text::Atlas;
+use rune_paint::atlas::GlyphAtlas;
 
 use crate::{ElementShaderDraw, Instance, LayerDropShadowDraw, LayerMaskDraw, LayerMotionBlurDraw};
 
@@ -16,7 +16,7 @@ pub struct ArmedGpuLayout {
     pub retained_end: u32,
     pub total_instances: u32,
     pub viewport: (u32, u32),
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     pub srgb_blend: bool,
     pub atlas_epoch: u64,
     pub binding_epoch: u64,
@@ -42,7 +42,7 @@ pub enum StagedPoseOp {
 /// Borrowed frame inputs for arming and drawing one retained pose layer on [`Renderer`](crate::Renderer) without
 /// copying the instance stream.
 pub struct PoseArmInput<'a> {
-    pub atlas: &'a mut Atlas,
+    pub atlas: &'a mut dyn GlyphAtlas,
     pub prefix: &'a [Instance],
     pub retained: &'a [Instance],
     pub suffix: &'a [Instance],
@@ -68,9 +68,9 @@ pub struct ArmedPoseDraw {
 /// Lazily allocated GPU resources for one armed retained pose layer on [`Renderer`](crate::Renderer).
 pub struct PoseGpuState {
     pub projection_buf: rune_staging::OwnedBuffer,
-    pub base_bind: wgpu::BindGroup,
-    pub image_binds: Vec<Option<wgpu::BindGroup>>,
-    pub glyph_binds: Vec<Option<wgpu::BindGroup>>,
+    pub base_bind: rune_gpu::BindGroup,
+    pub image_binds: Vec<Option<rune_gpu::BindGroup>>,
+    pub glyph_binds: Vec<Option<rune_gpu::BindGroup>>,
     pub armed: Option<ArmedGpuLayout>,
     /// True once any stationary prefix/suffix layer targets for `armed` have been encoded into the
     /// active command encoder (immediately `true` when `layers.plan_is_empty()`).

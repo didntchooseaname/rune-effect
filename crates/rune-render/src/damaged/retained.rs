@@ -3,10 +3,9 @@
 //! Requiring two consecutive matching eligible partial-damage frames before allocating `"last frame"`
 //! (`Cold -> Priming -> Primed -> Behind -> Current`) keeps sparse boot updates, single post-rest
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
-//! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `24 MiB` stay `Cold` and draw
-//! whole directly into the AFBC drawable, while `8..=24 MiB` Retina windows gate `> 1 px` partial
-//! updates on `8` small-area frames, admit 2-frame priming for `1 px` synthetic-present empty-damage
-//! blits, release `Behind` after `16` whole frames, and drop on `IdleTrim` (`GiveBackUnused`).
+//! GPU texture. On Apple Silicon TBDR and `wasm32`, viewports above `8 MiB` stay `Cold` and draw
+//! whole directly in TBDR tile SRAM with `0 B` retained VRAM (keeping `<= 8 MiB` popups on 2-frame
+//! priming), while cold `1 px` synthetic-present empty-damage frames never allocate `"last frame"`.
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
@@ -35,13 +34,11 @@ pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
 const _: () = assert!(!IS_APPLE_SILICON_TBDR || USE_TBDR_RETAINED_GATE);
 
 /// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
-/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`24 MiB`).
+/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`8 MiB`).
 ///
-/// Covers standard Retina laptop windows (`2560 × 1640` at `16.02 MiB`, `2940 × 1847` at
-/// `20.70 MiB`, `3024 × 1964` at `22.66 MiB`) so quiet unchanged frames hit the fullscreen blit
-/// fast path while capping 4K/5K/HDR viewports (`> 24 MiB`). Visible idle rest (`IdleTrim` /
-/// `GiveBackUnused`) drops the texture back to `Cold` after 2 s so idle footprint adds 0 bytes.
-pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 24 << 20;
+/// Keeps `<= 8 MiB` popups/panels on 2-frame priming while full Retina windows (`> 8 MiB`) draw
+/// whole directly in Apple TBDR tile SRAM with `0 B` retained-damage VRAM.
+pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 8 << 20;
 
 /// Maximum logical byte size allowed on mobile Vulkan/GLES TBDR GPUs (`32 MiB`).
 pub const MOBILE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
@@ -64,7 +61,7 @@ const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES >= 2);
 const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES);
 
 /// Tracks the clear-quad `Instance` bytes confirmed resident in `Renderer::clear_quad` via
-/// [`crate::layers::descriptor::SlotMeta`] + [`crate::layers::descriptor::DescriptorCommit`].
+/// [`crate::layers_core::descriptor::SlotMeta`] + [`crate::layers_core::descriptor::DescriptorCommit`].
 ///
 /// Staged writes stay pending until the flushing `CommandEncoder` finishes on the GPU
 /// (`on_submitted_work_done`), so held unsubmitted encoders, dropped encoders (`Staging::lost()`),
@@ -73,7 +70,7 @@ const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES)
 pub struct ClearQuadCache {
     fills: [crate::Instance; super::MAX_RECTS],
     len: u8,
-    meta: crate::layers::descriptor::SlotMeta,
+    meta: crate::layers_core::descriptor::SlotMeta,
 }
 
 impl Default for ClearQuadCache {
@@ -82,7 +79,7 @@ impl Default for ClearQuadCache {
         Self {
             fills: [bytemuck::Zeroable::zeroed(); super::MAX_RECTS],
             len: 0,
-            meta: crate::layers::descriptor::SlotMeta::new(),
+            meta: crate::layers_core::descriptor::SlotMeta::new(),
         }
     }
 }
@@ -96,7 +93,7 @@ impl ClearQuadCache {
 
     /// Returns `true` when `fills` must be uploaded into `Renderer::clear_quad`.
     #[inline]
-    pub fn needs_upload(&self, fills: &[crate::Instance], ctx: crate::layers::descriptor::DescriptorCtx) -> bool {
+    pub fn needs_upload(&self, fills: &[crate::Instance], ctx: crate::layers_core::descriptor::DescriptorCtx) -> bool {
         if fills.is_empty() { return false; }
         if ctx.device_lost || self.len == 0 || usize::from(self.len) < fills.len() || !self.meta.is_confirmed_for(ctx) {
             return true;
@@ -111,8 +108,8 @@ impl ClearQuadCache {
     pub fn record_upload(
         &mut self,
         fills: &[crate::Instance],
-        ctx: crate::layers::descriptor::DescriptorCtx,
-        commit: &mut crate::layers::descriptor::DescriptorCommit,
+        ctx: crate::layers_core::descriptor::DescriptorCtx,
+        commit: &mut crate::layers_core::descriptor::DescriptorCommit,
     ) {
         if ctx.device_lost || fills.is_empty() || fills.len() > super::MAX_RECTS {
             self.len = 0;
@@ -143,22 +140,22 @@ pub fn armed_rect_pixels(rects: &[[u32; 4]], size: (u32, u32)) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetainedSpec {
     pub size: (u32, u32),
-    pub format: wgpu::TextureFormat,
-    pub view_format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
+    pub view_format: rune_gpu::TextureFormat,
     pub needs_blit: bool,
 }
 
 impl RetainedSpec {
     /// Logical texel size (`width * height * bpp`) of a retained `"last frame"` texture.
     #[inline]
-    pub fn logical_bytes_for(size: (u32, u32), format: wgpu::TextureFormat) -> u64 {
+    pub fn logical_bytes_for(size: (u32, u32), format: rune_gpu::TextureFormat) -> u64 {
         let bpp = u64::from(format.block_copy_size(None).unwrap_or(4));
         u64::from(size.0).saturating_mul(u64::from(size.1)).saturating_mul(bpp)
     }
     #[inline]
-    pub fn exceeds_apple_tbdr_cap_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES }
+    pub fn exceeds_apple_tbdr_cap_for(size: (u32, u32), format: rune_gpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_RETAINED_MAX_BYTES }
     #[inline]
-    pub fn exceeds_apple_tbdr_gate_for(size: (u32, u32), format: wgpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES }
+    pub fn exceeds_apple_tbdr_gate_for(size: (u32, u32), format: rune_gpu::TextureFormat) -> bool { Self::logical_bytes_for(size, format) > APPLE_TBDR_GATE_MIN_BYTES }
     #[inline]
     pub fn is_small_area_for(size: (u32, u32), armed_pixels: u64) -> bool {
         let viewport = u64::from(size.0).saturating_mul(u64::from(size.1));
@@ -177,9 +174,9 @@ impl RetainedSpec {
 /// The window's allocated `"last frame"` texture and its hazard snapshot.
 pub struct Retained {
     pub texture: rune_staging::OwnedTexture,
-    pub view: wgpu::TextureView,
-    pub view_format: wgpu::TextureFormat,
-    pub blit_bind: Option<wgpu::BindGroup>,
+    pub view: rune_gpu::TextureView,
+    pub view_format: rune_gpu::TextureFormat,
+    pub blit_bind: Option<rune_gpu::BindGroup>,
     pub hazards: RetainedHazards,
     /// Lazily allocated ping-pong backing texture used during active GPU scroll-blit bursts.
     pub scroll_back: Option<super::scroll_blit::ScrollBack>,
@@ -200,7 +197,7 @@ impl Retained {
     /// `ScrollBlit` reallocates when switching from `copy_dst = false` to `true`.
     pub fn matches_scroll(&self, spec: RetainedSpec) -> bool {
         self.matches(spec)
-            && (spec.needs_blit || self.texture.usage().contains(wgpu::TextureUsages::COPY_DST))
+            && (spec.needs_blit || self.texture.usage().contains(rune_gpu::TextureUsages::COPY_DST))
     }
 
     #[inline]
@@ -363,9 +360,8 @@ impl RetainedState {
         synthetic_present: bool,
         policy: RetainedDamagePolicy,
     ) -> (RetainedEffect, Option<Retained>) {
-        let synthetic_empty = policy == RetainedDamagePolicy::AppleTbdr && synthetic_present;
-        let gated = !scroll_blit && !synthetic_empty && policy.gates_small_area_for(spec.size, spec.format);
-        let eligible = !gated || spec.is_small_area(armed_pixels);
+        let gated = !scroll_blit && policy.gates_small_area_for(spec.size, spec.format);
+        let eligible = !gated || synthetic_present || spec.is_small_area(armed_pixels);
         if policy.exceeds_cap_for(spec.size, spec.format) {
             return (RetainedEffect::None, self.release());
         }
@@ -380,17 +376,23 @@ impl RetainedState {
                     *self = Self::ColdUnfocused { since };
                     return (RetainedEffect::None, retired);
                 }
-                *self = if gated {
-                    Self::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 })
-                } else {
-                    Self::Priming(spec)
-                };
+                if !synthetic_present {
+                    *self = if gated {
+                        Self::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 })
+                    } else {
+                        Self::Priming(spec)
+                    };
+                }
                 return (RetainedEffect::PrimeDirect, retired);
             }
             return (RetainedEffect::Reuse, None);
         }
         if !eligible {
             return (RetainedEffect::None, self.release());
+        }
+        // Cold empty-damage synthetic presents never advance priming or allocate `"last frame"`.
+        if synthetic_present && self.as_allocated().is_none() {
+            return (RetainedEffect::PrimeDirect, None);
         }
         // Same geometry but upgraded usage (TEXTURE_BINDING / COPY_DST): demand is already proven.
         let upgrade = self

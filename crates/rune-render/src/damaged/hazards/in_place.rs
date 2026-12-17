@@ -7,7 +7,6 @@ use super::{
     check_patched_slots, f32_bits, f32x4_bits, max_blur_prefix_len, padded_edges_to_i32,
     prefix_matches_blurs,
 };
-use crate::backdrop_blur;
 use crate::damaged::cull::{effect_pixel_bounds, rect_union, u32_rect_to_i32};
 use crate::damaged::{DamageState, INSTANCE_WORDS, Instance, Kind, MAX_RECTS, Renderer, lock};
 
@@ -142,7 +141,7 @@ impl Renderer {
                 .layers
                 .enclosing_layer_sig_for_instance(at)
                 .ok_or("backdrop blur")?;
-            let Some(plan) = backdrop_blur::plan_region(inst, self.layers.viewport) else {
+            let Some(plan) = rune_paint::backdrop_math::plan_region(inst, self.layers.viewport) else {
                 continue;
             };
             let clipped_rect = [
@@ -259,14 +258,14 @@ impl Renderer {
         &self,
         d: &mut DamageState,
         slots: bool,
-        dst: &wgpu::Texture,
+        dst: &rune_gpu::Texture,
     ) -> Result<(), &'static str> {
         if d.scroll_blit.is_some() && slots {
             return Err("effect");
         }
         self.non_spatial_in_place(slots)?;
         let dst_size = (dst.width(), dst.height());
-        let dst_copy_src = dst.usage().contains(wgpu::TextureUsages::COPY_SRC);
+        let dst_copy_src = dst.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
         let armed_count = d.armed.len().min(MAX_RECTS);
         let mut count = armed_count;
         let mut buf = [[0i32; 4]; MAX_RECTS + 2];

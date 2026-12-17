@@ -1,7 +1,9 @@
-//! Core precompiled native Metal pipelines (`builtin_native*.metallib`) plus extensible
-//! crate-local `.metallib` registration for companion crates (`rune-fx`, `rune-light`,
-//! `rune-media`), so first use skips naga and Metal's front end (MSL to AIR) while binaries that
-//! never link or construct optional subsystems dead-strip their `.metallib` bitcode under Thin LTO.
+//! Core flat-frame precompiled native Metal pipelines (`builtin_native*.metallib`) plus
+//! lazy registration for offscreen layer-effects, backdrop-blur, and mipmap pipelines
+//! (`effects_native*.metallib` via [`register_effects_metallib`]) and companion crates
+//! (`rune-fx`, `rune-light`, `rune-media`), so first use skips naga and Metal's front end
+//! (MSL to AIR) while binaries that never construct optional subsystems dead-strip their
+//! `.metallib` bitcode completely under Thin LTO.
 //!
 //! On macOS, `builtin_native.metallib` excludes `uber (classic)` and `uber (windfoil)` because
 //! `rune-render` already loads `uber_native.metallib` and `uber_windfoil_native.metallib`
@@ -24,9 +26,9 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use objc2::rc::autoreleasepool;
-use objc2_metal::MTLLibrary;
-use parking_lot::RwLock;
+use rune_objc::autoreleasepool;
+use rune_objc::metal::MTLLibrary;
+use rune_core::sync::RwLock;
 
 use crate::BuiltinMetalFunction;
 use crate::builtin_lib::{self, BuiltinLibEvent, BuiltinLibPhase};
@@ -38,14 +40,27 @@ use super::{Obj, Shared};
 
 include!("builtin_table.rs");
 
+#[cfg(any(feature = "effects-shaders", test))]
+#[path = "effects_table.rs"]
+mod effects_table;
+
 #[cfg(target_os = "macos")]
-const LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native.metallib");
+static LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native.metallib");
 #[cfg(all(target_os = "ios", not(target_abi = "sim")))]
-const LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios.metallib");
+static LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios.metallib");
 #[cfg(all(target_os = "ios", target_abi = "sim"))]
-const LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios_sim.metallib");
+static LIBRARY: &[u8] = include_bytes!("../shaders/builtin_native_ios_sim.metallib");
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-const LIBRARY: &[u8] = &[];
+static LIBRARY: &[u8] = &[];
+
+#[cfg(all(target_os = "macos", any(feature = "effects-shaders", test)))]
+static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native.metallib");
+#[cfg(all(target_os = "ios", not(target_abi = "sim"), any(feature = "effects-shaders", test)))]
+static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios.metallib");
+#[cfg(all(target_os = "ios", target_abi = "sim", any(feature = "effects-shaders", test)))]
+static EFFECTS_LIBRARY: &[u8] = include_bytes!("../shaders/effects_native_ios_sim.metallib");
+#[cfg(all(not(any(target_os = "macos", target_os = "ios")), any(feature = "effects-shaders", test)))]
+static EFFECTS_LIBRARY: &[u8] = &[];
 
 #[derive(Clone, Copy)]
 struct RegisteredLibrary {
@@ -75,9 +90,8 @@ pub fn register_builtin_library(
     }
     let mut libs = EXTRA_LIBRARIES.write();
     if libs.iter().any(|existing| {
-        std::ptr::eq(existing.metallib, metallib)
-            && std::ptr::eq(existing.sources, sources)
-            && std::ptr::eq(existing.functions, functions)
+        (std::ptr::eq(existing.sources, sources) || existing.sources == sources)
+            && (std::ptr::eq(existing.functions, functions) || existing.functions == functions)
     }) {
         return;
     }
@@ -87,6 +101,49 @@ pub fn register_builtin_library(
         functions,
     });
     EXTRA_COUNT.store(libs.len(), Ordering::Release);
+}
+
+/// Lazily registers Rune's precompiled offscreen layer-effects, backdrop-blur, and mipmap native
+/// Metal library (`effects_native*.metallib`) alongside the core flat-frame library.
+///
+/// Kept behind a dedicated `OnceLock` so flat-frame binaries that never touch offscreen layers,
+/// backdrop blur, or mipmaps never reference `effects_native*.metallib` or `effects_table` and
+/// Thin LTO dead-strips both completely from `__TEXT,__const`. Idempotent; no-op when the
+/// `effects-shaders` feature is disabled outside tests.
+#[inline]
+pub fn register_effects_metallib() {
+    #[cfg(any(feature = "effects-shaders", test))]
+    {
+        static REGISTERED: OnceLock<()> = OnceLock::new();
+        REGISTERED.get_or_init(|| {
+            register_builtin_library(
+                EFFECTS_LIBRARY,
+                effects_table::SOURCES,
+                effects_table::FUNCTIONS,
+            );
+        });
+    }
+}
+
+/// How many pipelines compiled at runtime because the precompiled library lacked them.
+#[doc(hidden)]
+pub fn builtin_misses() -> usize {
+    misses()
+}
+
+/// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
+/// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
+/// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
+pub fn drop_builtin_shader_library(device: &crate::Device) -> bool {
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        device.0.drop_builtin_shader_library()
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let _ = device;
+        false
+    }
 }
 
 fn capture_dir() -> Option<&'static std::path::Path> {
@@ -103,13 +160,13 @@ fn enabled() -> bool {
     })
 }
 
-fn short(hash: &blake3::Hash) -> String {
+fn short(hash: &rune_core::blake3::Hash) -> String {
     hash.to_hex()[..32].to_string()
 }
 
 /// Whether `source` is a built-in shader's WGSL in the core table or any registered crate-local
 /// precompiled library.
-pub(super) fn known(source: &blake3::Hash) -> bool {
+pub(super) fn known(source: &rune_core::blake3::Hash) -> bool {
     if !enabled() {
         return false;
     }
@@ -152,13 +209,63 @@ pub(super) fn ios_functions() -> &'static [BuiltinMetalFunction] {
 }
 
 #[cfg(test)]
+pub(super) fn effects_source_hashes() -> &'static [&'static str] {
+    effects_table::SOURCES
+}
+
+#[cfg(test)]
+pub(super) fn effects_functions() -> &'static [BuiltinMetalFunction] {
+    effects_table::FUNCTIONS
+}
+
+#[cfg(test)]
 pub(super) fn library_bytes() -> &'static [u8] {
     LIBRARY
 }
 
 #[cfg(test)]
-pub(super) fn registered_count() -> usize {
-    EXTRA_COUNT.load(Ordering::Acquire)
+pub(super) fn effects_library_bytes() -> &'static [u8] {
+    EFFECTS_LIBRARY
+}
+
+#[cfg(test)]
+pub(super) fn core_contains_source(hash: &rune_core::blake3::Hash) -> bool {
+    let hex = hash.to_hex();
+    SOURCES.binary_search(&&hex[..32]).is_ok()
+}
+
+#[cfg(test)]
+pub(super) fn core_lookup_key(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction)> {
+    FUNCTIONS
+        .binary_search_by(|f| f.0.cmp(key))
+        .ok()
+        .map(|at| (0, LIBRARY, FUNCTIONS[at]))
+}
+
+#[cfg(test)]
+pub(super) fn registered_occurrences(
+    metallib: &'static [u8],
+    sources: &'static [&'static str],
+    functions: &'static [BuiltinMetalFunction],
+) -> usize {
+    EXTRA_LIBRARIES
+        .read()
+        .iter()
+        .filter(|existing| {
+            std::ptr::eq(existing.metallib, metallib)
+                && std::ptr::eq(existing.sources, sources)
+                && std::ptr::eq(existing.functions, functions)
+        })
+        .count()
+}
+
+#[cfg(test)]
+pub(super) fn registered_occurrences_for_sources(sources: &'static [&'static str]) -> usize {
+    EXTRA_LIBRARIES
+        .read()
+        .iter()
+        .filter(|existing| std::ptr::eq(existing.sources, sources) || existing.sources == sources)
+        .count()
 }
 
 #[cfg(test)]
@@ -167,7 +274,7 @@ pub(super) fn lookup_key(key: &str) -> Option<(usize, &'static [u8], BuiltinMeta
 }
 
 #[cfg(test)]
-pub(super) fn short_hash(hash: &blake3::Hash) -> String {
+pub(super) fn short_hash(hash: &rune_core::blake3::Hash) -> String {
     short(hash)
 }
 
@@ -177,7 +284,7 @@ pub(super) fn key(
     resources: &EntryPointResources,
     points: bool,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = rune_core::blake3::Hasher::new();
     hasher.update(ir.hash.as_bytes());
     let Point {
         kind,
@@ -192,6 +299,11 @@ pub(super) fn key(
         .as_bytes(),
     );
     format!("k{}", short(&hasher.finalize()))
+}
+
+#[cfg(test)]
+pub(super) fn has_function_key(key: &str) -> bool {
+    lookup_entry(key).is_some()
 }
 
 fn lookup_entry(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction)> {
@@ -217,7 +329,7 @@ fn lookup_entry(key: &str) -> Option<(usize, &'static [u8], BuiltinMetalFunction
 /// while this thread was loading, so lean Metal-only builds do not fall back to an absent WGSL
 /// compiler on a transient rest/park race. Returns `None` immediately on permanent `Failed` or
 /// `disable_all()`.
-fn load_or_get(shared: &Shared, slot: usize, bytes: &'static [u8]) -> Option<Obj<dyn MTLLibrary>> {
+fn load_or_get(shared: &Shared, slot: usize, bytes: &'static [u8]) -> Option<Obj<MTLLibrary>> {
     const MAX_GENERATION_RETRIES: usize = 4;
     for _ in 0..MAX_GENERATION_RETRIES {
         let load_gen = {
@@ -250,7 +362,7 @@ fn load_or_get(shared: &Shared, slot: usize, bytes: &'static [u8]) -> Option<Obj
             (outcome, retry_cold)
         };
         if let Some(extra) = outcome.drop_outside_lock {
-            autoreleasepool(|_| drop(extra));
+            autoreleasepool(|| drop(extra));
         }
         if outcome.library.is_some() || !retry_cold {
             return outcome.library;
@@ -270,7 +382,7 @@ pub(super) fn drop_library(shared: &Shared) -> bool {
     };
     let released = !dropped.is_empty();
     if released {
-        autoreleasepool(|_| drop(dropped));
+        autoreleasepool(|| drop(dropped));
     }
     released
 }
@@ -283,7 +395,7 @@ pub(super) fn disable_library(shared: &Shared) {
         state.disable_all()
     };
     if !dropped.is_empty() {
-        autoreleasepool(|_| drop(dropped));
+        autoreleasepool(|| drop(dropped));
     }
 }
 
@@ -345,7 +457,7 @@ pub(super) fn capture(
         msl.workgroup_memory.iter().map(|n| n.to_string()).collect();
     let [x, y, z] = msl.workgroup;
     // Pipelines whose MSL is the same share one function.
-    let space = format!("m{}", short(&blake3::hash(body.as_bytes())));
+    let space = format!("m{}", short(&rune_core::blake3::hash(body.as_bytes())));
     let source = short(&ir.hash);
     let write = |name: String, text: String| {
         std::fs::write(dir.join(name), text).expect("RUNE_METAL_CAPTURE: write")

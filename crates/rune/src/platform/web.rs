@@ -1,12 +1,13 @@
 //! Single-threaded browser shell. GPU initialization yields to the browser; winit owns
 //! demand-driven rAF and its device-pixel-content-box ResizeObserver (with DPR fallback).
+use crate::platform::web::app::WebAppExt as _;
 use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
-use winit::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+use rune_window::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::web::{EventLoopExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
-use crate::{App, app::SharedCore, time::Instant};
+use crate::{app::SharedCore, time::Instant};
 use super::web_math;
-use app::{PendingApp, TypedWebApp, WebApp};
+use app::{PendingApp, WebApp};
 use gpu::Draw;
 
 mod app;
@@ -39,6 +40,7 @@ pub(crate) mod platform;
 mod pointer_telemetry;
 mod present;
 mod readback;
+mod ready;
 mod recovery;
 mod setup;
 mod static_snapshot;
@@ -56,6 +58,7 @@ pub use islands::mount_island;
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
 pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
+#[allow(unused_imports)]
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 use setup::{error, error_with_options, text_probe, warn_native_window};
 
@@ -243,27 +246,41 @@ fn cpu_first_asked() -> Option<String> {
     js_sys::Reflect::get(&js_sys::global(), &"RUNE_CPU_FIRST".into()).ok().and_then(|v| v.as_string())
 }
 
-pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+fn run_erased(app: crate::platform::target_hooks::ErasedWebApp) -> Result<(), String> {
     panic_hook::install();
-    if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
+    ensure_target_host_hooks();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
+    if app.web_inline && !app.document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
         let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
-        let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
+        let window_key = app.explicit_window_key.clone().unwrap_or_else(|| canvas_id.clone());
         let control = crate::app::IslandControl::new(canvas_id.clone());
-        let pending = islands::pending_from_app(canvas_id, window_key, app, control, true)?;
+        let pending = islands::pending_from_erased(canvas_id, window_key, app, control, true)?;
         if let Ok(res) = page::try_attach_island(pending) {
             return res;
         }
         return Err("failed to attach inline island to active web event loop".into());
     }
-    run_pending(TypedWebApp::pending(app)?)
+    run_pending(PendingApp::from_erased(app)?)
+}
+
+fn report_island_error(canvas_id: &str, msg: &str) {
+    let target_canvas = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(canvas_id))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+    error(msg, target_canvas.as_ref(), true, false);
 }
 
 /// Starts a shared browser event loop in island-only mode (no primary full-page app) when
 /// `web::mount_island` is called before any `App::run`.
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
     panic_hook::install();
+    ensure_target_host_hooks();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
     #[cfg(feature = "web-video")]
-    crate::runtime::hooks::enable_video_playback();
+    crate::render::runtime_hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -282,7 +299,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target: None });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects: crate::PrewarmEffects::NONE, panic_target: None });
     Ok(())
 }
 
@@ -301,7 +318,7 @@ fn quitting(shared: &Arc<SharedCore>) -> Box<dyn Fn() -> bool> {
 fn spawn(mut app: PendingApp) -> Result<(), String> {
     if app.shared.quitting.load(Ordering::Acquire) { return Ok(()); }
     #[cfg(feature = "web-video")]
-    crate::runtime::hooks::enable_video_playback();
+    crate::render::runtime_hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -319,6 +336,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     let running: Rc<RefCell<Option<Running>>> = Rc::default();
+    let prewarm_effects = app.prewarm_effects;
     let panic_target = Some(panic_hook::register_target(app.canvas_id.clone(), None, shared.clone(), Rc::downgrade(&running)));
     event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
         borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), running,
@@ -326,7 +344,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), prewarm_effects, panic_target });
     Ok(())
 }
 
@@ -361,6 +379,8 @@ struct Browser {
     shared_webgpu: Option<SharedWebGpu>,
     /// Configured `App::gpu_loss_policy`.
     gpu_loss_policy: crate::GpuLossPolicy,
+    /// Resolved optional effect pipelines warmed asynchronously after WebGPU core handover.
+    prewarm_effects: crate::PrewarmEffects,
     /// Permanently latched once `GpuLossPolicy::Terminal` sees a GPU failure, and whether its
     /// one-shot `AppSpec::poll` wake is still owed.
     terminal: web_math::gpu_recovery::WebTerminal,
@@ -402,6 +422,10 @@ struct Running {
     clock: crate::frame::clock::FrameClock,
     frame_cap: rune_present::pacing::frame_cap::FrameCap,
     rest: crate::window::Rest,
+    rest_after: std::time::Duration,
+    idle_surface_after: Option<std::time::Duration>,
+    idle_surface_config: web_math::idle_surface::WebIdleSurfaceConfig,
+    idle_surface: web_math::idle_surface::IdleSurfaceState,
     suspended: bool,
     /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
     frame_touch: web_math::present::WebFrameTouch,
@@ -427,8 +451,14 @@ struct Running {
     shares_gpu_device: bool,
     /// Set once a device/context loss arrives so lost renderers never republish stale GPU bytes.
     gpu_device_lost: bool,
-    /// `App::on_ready`, which runs once that first frame is presented, as a window's does.
+    /// `App::on_ready`, which runs once on Frame 0 presentation, a covered skip, or 1 s fallback.
     on_ready: Option<crate::app::OnWindow>,
+    /// One-shot readiness latch mirroring native `FirstFrame`'s `OnReady` machine.
+    first_ready: web_math::ready::WebFirstReady,
+    /// Shared liveness flag cleared on close/quit/unmount so a queued `on_ready` task never runs.
+    ready_alive: Rc<std::cell::Cell<bool>>,
+    /// Whether an initial covered `AppSpec::poll` already ran before Frame 0 presented.
+    initial_covered_polled: bool,
     /// `App::on_frame_encoded`'s reports: each drawn frame, numbered.
     frame_reports: crate::frame::encoded::FrameReports,
     observability: crate::frame::stage::HostObservability,
@@ -467,12 +497,13 @@ impl Running {
     /// Keeps the panic registry's WebGPU canvas marker and owned-device cleanup guard in sync
     /// with `self.draw`.
     pub(super) fn sync_gpu_panic_state(&mut self) {
-        let is_webgpu = self.draw.gpu().is_some_and(|s| s.backend == wgpu::Backend::BrowserWebGpu);
+        let is_webgpu = self.draw.gpu().is_some_and(|s| s.backend == rune_gpu::Backend::BrowserWebGpu);
         panic_hook::set_target_webgpu(self.panic_target.id, is_webgpu);
         self._gpu_panic_cleanup = self
             .owns_gpu_device
             .then(|| self.draw.gpu().map(|s| panic_hook::register_gpu_device(s.gpu.device.clone())))
             .flatten();
+        self.sync_idle_surface_config();
     }
 
     fn on_page_hide(&mut self) {
@@ -532,6 +563,7 @@ impl Running {
     /// page, marks `SharedCore` invisible only when `mark_invisible` is true (never when other
     /// mounted sibling islands still share it), then destroys any owned GPU device.
     fn close(mut self, mark_invisible: bool) {
+        self.disarm_first_ready();
         self.flush_on_quit();
         self.teardown_handles(mark_invisible);
     }
@@ -543,6 +575,7 @@ impl Running {
     }
 
     fn teardown_handles(mut self, mark_invisible: bool) {
+        self.disarm_first_ready();
         self.quit_consent.reset();
         self.clear_gpu_residency(None);
         self.native_views.detach_all();
@@ -600,7 +633,7 @@ impl Browser {
         }
         self.panic_target = None;
         self.occluded = false;
-        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() {
+        if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.html_canvas() {
             canvas.remove();
         }
         std::mem::take(&mut self.borrowed).give_back();
@@ -699,5 +732,38 @@ async fn sleep_turn(delay: Duration) {
             }
         }
     });
-    wasm_bindgen_futures::JsFuture::from(promise).await.ok();
+    rune_core::web_promise::JsFuture::from(promise).await.ok();
+}
+
+/// Publishes `rune_render`'s companion web host services and the `wasm32` callbacks in
+/// `platform::target_hooks`.
+///
+/// The companion `WebHostServices` table is published strictly before `TargetHostHooks` so no
+/// reader observes `TargetHostHooks` while `rune_render` lacks its web scope/summary hooks.
+pub(crate) fn ensure_target_host_hooks() {
+    crate::ensure_el_hooks();
+    health::ensure_web_host_services();
+    crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
+        web_sample_primary_memory: sample_primary_memory,
+        web_sample_island_memory: sample_island_memory,
+        web_notify_opened: notify_opened,
+        web_system_hour_cycle: platform::system_hour_cycle,
+        web_preferred_languages: platform::preferred_languages,
+        web_object_url: platform::object_url,
+        web_revoke_url: platform::revoke_url,
+        web_set_cursor: platform::set_cursor,
+        web_push_owned_scopes: health::push_owned_scopes,
+        web_device_summary: health::summary,
+        web_restore_webgpu: health::restore_webgpu,
+        web_current_url: current_url,
+        web_push_url_resolved: push_url_resolved,
+        web_replace_url_resolved: replace_url_resolved,
+        web_safe_area: safe_area,
+        web_hover_none: hover_none,
+        web_touch_controls: touch_controls,
+        web_run_app: run_erased,
+        web_report_island_error: report_island_error,
+        #[cfg(debug_assertions)]
+        web_take_dev_state: dev_state::take_stored,
+    });
 }

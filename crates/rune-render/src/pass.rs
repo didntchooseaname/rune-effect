@@ -14,12 +14,13 @@ use super::*;
 pub use copy_rect::{CopyRect, clamp_copy_rect};
 pub use retention::{BACKDROP_IDLE_FRAMES, BackdropRetention, BackdropRetentionEffect, BackdropRetentionEvent};
 pub use split::SplitFailure;
+#[cfg(any(feature = "layer-effects", test))]
 pub(crate) use split::report_missing_backdrop_copy_usage;
 
 pub struct Backdrop {
-    pub format: wgpu::TextureFormat,
+    pub format: rune_gpu::TextureFormat,
     pub texture: rune_staging::OwnedTexture,
-    pub view: wgpu::TextureView,
+    pub view: rune_gpu::TextureView,
     /// Where its first texel sits in the window, in device pixels: `[0, 0]` for a copy of the
     /// whole target, the corner of the frame's blurred regions for one that holds only those.
     pub origin: [u32; 2],
@@ -33,15 +34,15 @@ pub struct Backdrop {
 }
 
 impl Backdrop {
-    fn select_copy_path(&self, src_tex: &wgpu::Texture) -> Option<blit::BackdropCopyPath> {
+    fn select_copy_path(&self, src_tex: &rune_gpu::Texture) -> Option<blit::BackdropCopyPath> {
         match &self.copy {
             blit::BackdropCopyMode::PreferBlit(_) => blit::backdrop_copy_path(
                 src_tex.usage(),
-                wgpu::Backend::Metal,
+                rune_gpu::Backend::Metal,
                 blit::is_sampleable_d2_source(src_tex, self.format),
             ),
             blit::BackdropCopyMode::CopyTexture => {
-                src_tex.usage().contains(wgpu::TextureUsages::COPY_SRC).then_some(blit::BackdropCopyPath::CopyTexture)
+                src_tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC).then_some(blit::BackdropCopyPath::CopyTexture)
             }
         }
     }
@@ -146,7 +147,7 @@ pub(crate) fn clamp_scissor(rect: [u32; 4], bound: Option<[u32; 4]>) -> [u32; 4]
 /// through `ActivePass`'s `DerefMut` (which clears cached render state automatically) or through
 /// `ActivePass`'s deduplicating helpers.
 pub struct BorrowedPass<'a, 'p> {
-    pass: &'a mut wgpu::RenderPass<'p>,
+    pass: &'a mut rune_gpu::RenderPass<'p>,
     /// The scissor a scope set (`None`: the whole target), restored after a nested scope.
     scissor: Option<[u32; 4]>,
     /// What every scissor stays inside: the part of the target a frame redraws
@@ -154,6 +155,9 @@ pub struct BorrowedPass<'a, 'p> {
     bound: Option<[u32; 4]>,
     /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
     opaque: bool,
+    /// Whether this pass's backing `CommandEncoder` is tracked by `Renderer::flush_uploads`.
+    #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
+    tracked_encoder: bool,
     /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
     /// prepared target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
     unscaled_viewport: bool,
@@ -162,6 +166,8 @@ pub struct BorrowedPass<'a, 'p> {
     cached_blur_epoch: Option<u64>,
     /// Set once any `draw_backdrop_blur` in this pass sampled the cached pyramid directly.
     reused_blur: bool,
+    /// Set once any `Disposition::Tiled` composite in this pass bound a cached tile texture.
+    read_tiled: bool,
     /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
     render_state: PassRenderState,
 }
@@ -183,13 +189,13 @@ pub enum ActivePass<'a, 'p> {
 
 /// An owned pass, with everything a re-opened pass restores.
 pub struct OpenPass<'a, 'p> {
-    pass: wgpu::RenderPass<'p>,
-    pub encoder: &'a mut wgpu::CommandEncoder,
-    pub view: &'a wgpu::TextureView,
+    pass: rune_gpu::RenderPass<'p>,
+    pub encoder: &'a mut rune_gpu::CommandEncoder,
+    pub view: &'a rune_gpu::TextureView,
     /// The scissor a scope set (`None`: the whole target), restored when the pass re-opens.
     pub scissor: Option<[u32; 4]>,
     /// The frame pass's timestamp writes: a re-opened pass writes the end index again.
-    pub timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
+    pub timestamps: Option<rune_gpu::RenderPassTimestampWrites<'a>>,
     /// Whether every destination pixel in `view` is guaranteed to have `alpha == 1.0`.
     pub opaque: bool,
     /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the prepared
@@ -205,55 +211,62 @@ pub struct OpenPass<'a, 'p> {
     pub root_clear_bits: Option<[u64; 4]>,
     /// Set once any `draw_backdrop_blur` in this pass sampled the cached pyramid directly.
     pub reused_blur: bool,
+    /// Set once any `Disposition::Tiled` composite in this pass bound a cached tile texture.
+    #[doc(hidden)]
+    pub read_tiled: bool,
     /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
     render_state: PassRenderState,
 }
 
 impl<'a, 'p> ActivePass<'a, 'p> {
-    pub fn borrowed(pass: &'a mut wgpu::RenderPass<'p>) -> Self {
+    pub fn borrowed(pass: &'a mut rune_gpu::RenderPass<'p>) -> Self {
         ActivePass::Borrowed {
             state: BorrowedPass {
                 pass,
                 scissor: None,
                 bound: None,
                 opaque: false,
+                tracked_encoder: false,
                 unscaled_viewport: false,
                 cached_blur_epoch: None,
                 reused_blur: false,
+                read_tiled: false,
                 render_state: PassRenderState::default(),
             },
         }
     }
 
     /// A caller's pass whose scissors all stay inside `bound` (`[x, y, width, height]`).
-    pub fn borrowed_within(pass: &'a mut wgpu::RenderPass<'p>, bound: [u32; 4]) -> Self {
+    pub fn borrowed_within(pass: &'a mut rune_gpu::RenderPass<'p>, bound: [u32; 4]) -> Self {
         ActivePass::Borrowed {
             state: BorrowedPass {
                 pass,
                 scissor: None,
                 bound: Some(bound),
                 opaque: false,
+                tracked_encoder: false,
                 unscaled_viewport: false,
                 cached_blur_epoch: None,
                 reused_blur: false,
+                read_tiled: false,
                 render_state: PassRenderState::default(),
             },
         }
     }
 
     pub fn owned(
-        pass: wgpu::RenderPass<'p>,
-        encoder: &'a mut wgpu::CommandEncoder,
-        view: &'a wgpu::TextureView,
+        pass: rune_gpu::RenderPass<'p>,
+        encoder: &'a mut rune_gpu::CommandEncoder,
+        view: &'a rune_gpu::TextureView,
     ) -> Self {
         Self::owned_timed(pass, encoder, view, None)
     }
 
     pub fn owned_timed(
-        pass: wgpu::RenderPass<'p>,
-        encoder: &'a mut wgpu::CommandEncoder,
-        view: &'a wgpu::TextureView,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
+        pass: rune_gpu::RenderPass<'p>,
+        encoder: &'a mut rune_gpu::CommandEncoder,
+        view: &'a rune_gpu::TextureView,
+        timestamps: Option<rune_gpu::RenderPassTimestampWrites<'a>>,
     ) -> Self {
         ActivePass::Owned(OpenPass {
             pass,
@@ -267,6 +280,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             cached_blur_epoch: None,
             root_clear_bits: None,
             reused_blur: false,
+            read_tiled: false,
             render_state: PassRenderState::default(),
         })
     }
@@ -303,6 +317,28 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             ActivePass::Parked => {}
         }
         self
+    }
+
+    /// Marks whether the `CommandEncoder` backing a [`ActivePass::Borrowed`] pass is tracked by
+    /// `Renderer::flush_uploads` (internal draw, damage, and pose passes). External passes
+    /// (`Renderer::draw_range`) default to `false` so caches fail closed even while an unrelated
+    /// internal encoder is outstanding.
+    #[inline]
+    pub(crate) fn with_tracked_encoder(mut self, tracked: bool) -> Self {
+        if let ActivePass::Borrowed { state } = &mut self { state.tracked_encoder = tracked; }
+        self
+    }
+
+    /// Whether this pass's backing `CommandEncoder` is known to be tracked by this renderer.
+    #[cfg(any(feature = "layer-effects", test))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_tracked_encoder(&self) -> bool {
+        match self {
+            ActivePass::Borrowed { state } => state.tracked_encoder,
+            ActivePass::Owned(_) => true,
+            ActivePass::Parked => false,
+        }
     }
 
     /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching prepared size.
@@ -376,6 +412,29 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         }
     }
 
+    /// Notes that this pass bound and drew a cached tiled `El::cache` texture.
+    #[cfg(any(feature = "layer-effects", test))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn mark_read_tiled(&mut self) {
+        match self {
+            ActivePass::Owned(owned) => owned.read_tiled = true,
+            ActivePass::Borrowed { state } => state.read_tiled = true,
+            ActivePass::Parked => {}
+        }
+    }
+
+    /// Whether any draw in this pass bound a cached tiled `El::cache` texture.
+    #[inline]
+    #[doc(hidden)]
+    pub fn read_tiled(&self) -> bool {
+        match self {
+            ActivePass::Owned(owned) => owned.read_tiled,
+            ActivePass::Borrowed { state } => state.read_tiled,
+            ActivePass::Parked => false,
+        }
+    }
+
     /// Whether every destination pixel in the target is still guaranteed to have `alpha == 1.0`.
     pub fn is_opaque(&self) -> bool {
         match self {
@@ -420,7 +479,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     #[inline]
     pub(crate) fn pass_and_state<'s>(
         &'s mut self,
-    ) -> (&'s mut wgpu::RenderPass<'p>, &'s mut PassRenderState) {
+    ) -> (&'s mut rune_gpu::RenderPass<'p>, &'s mut PassRenderState) {
         match self {
             ActivePass::Borrowed { state } => (&mut *state.pass, &mut state.render_state),
             ActivePass::Owned(owned) => (&mut owned.pass, &mut owned.render_state),
@@ -487,7 +546,7 @@ fn parked_pass() -> ! {
 }
 
 impl<'p> std::ops::Deref for ActivePass<'_, 'p> {
-    type Target = wgpu::RenderPass<'p>;
+    type Target = rune_gpu::RenderPass<'p>;
     fn deref(&self) -> &Self::Target {
         match self {
             ActivePass::Borrowed { state } => state.pass,
@@ -530,22 +589,30 @@ impl Renderer {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(non_bb);
-        let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
+        let edge = |v: f32, o: f32, max: u32| ((v - o).clamp(0.0, max as f32) as u32).min(max);
         for (at, instance) in &self.effects {
             if instance.kind() == Some(Kind::BackdropBlur) {
                 continue;
             }
             let Some((target, inline_clip)) = self.effect_target(*at) else { continue };
             let (origin, size) = self.target_frame(target);
-            if let Some(ic) = inline_clip {
+            if !instance.clip.iter().all(|v| v.is_finite()) || !origin.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let outer = if let Some(ic) = inline_clip {
+                if !ic.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
                 let (ix0, iy0) = (edge(ic[0].floor(), origin[0], size[0]), edge(ic[1].floor(), origin[1], size[1]));
                 let (ix1, iy1) = (edge(ic[2].ceil(), origin[0], size[0]), edge(ic[3].ceil(), origin[1], size[1]));
                 if ix1 <= ix0 || iy1 <= iy0 { continue; }
-            }
-            let c = instance.clip;
-            let (x0, y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
-            let (x1, y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
-            if x1 <= x0 || y1 <= y0 { continue; }
+                Some([ix0, iy0, ix1 - ix0, iy1 - iy0])
+            } else {
+                None
+            };
+            let Some((scissor, _)) = rune_paint::backdrop_math::slot_scissor(instance, self.effect_backdrop_at(*at), origin, size, outer, None) else {
+                continue;
+            };
             let format = if target.is_some() { self.layer_format() } else { self.format };
             out.push(EffectSite {
                 index: *at,
@@ -558,7 +625,7 @@ impl Renderer {
                 format,
                 origin,
                 size,
-                scissor: [x0, y0, x1 - x0, y1 - y0],
+                scissor,
                 in_layer: target.is_some(),
                 srgb_blend: self.srgb_blend,
                 backdrop: None,
@@ -570,14 +637,14 @@ impl Renderer {
 
     /// The pooled backdrop of `format` sits at `origin` in the window and is `size` device
     /// pixels (`Renderer::backdrop_frame`): kept when it has that size, made again otherwise.
-    pub fn ensure_backdrop(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, origin: [u32; 2], size: [u32; 2]) {
+    pub fn ensure_backdrop(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, origin: [u32; 2], size: [u32; 2]) {
         if let Some(b) = self.backdrops.iter_mut().find(|b| b.format == format)
             && [b.texture.width(), b.texture.height()] == size
         {
             b.origin = origin;
             let _ = b.retention.step(BackdropRetentionEvent::Used);
             if let Some(blur) = &mut self.backdrop_blur
-                && !blur.first.iter().any(|(f, _)| *f == format)
+                && !blur.has_backdrop_binding(format)
             {
                 blur.bind_backdrop(device, format, &b.view);
             }
@@ -596,18 +663,20 @@ impl Renderer {
             _ => blit::BackdropCopyMode::CopyTexture,
         };
         let (width, height) = (size[0].max(1), size[1].max(1));
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&wgpu::TextureDescriptor {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("effect backdrop"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            dimension: rune_gpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC | rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         }));
         let view = texture.create_view(&Default::default());
-        if let Some(blur) = &mut self.backdrop_blur { blur.bind_backdrop(device, format, &view); }
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.bind_backdrop(device, format, &view);
+        }
         let entry = Backdrop {
             format,
             texture,
@@ -634,8 +703,8 @@ impl Renderer {
 /// Returns `false` when the target texture is smaller than `viewport` (clamping and scaling NDC)
 /// or `viewport` is empty.
 pub fn apply_subrect_viewport(
-    pass: &mut wgpu::RenderPass<'_>,
-    view: &wgpu::TextureView,
+    pass: &mut rune_gpu::RenderPass<'_>,
+    view: &rune_gpu::TextureView,
     viewport: [u32; 2],
 ) -> bool {
     let [vw, vh] = viewport;
@@ -657,7 +726,21 @@ pub fn apply_subrect_viewport(
 
 impl Renderer {
     /// Whether this frame contains at least one active, non-occluded `Kind::BackdropBlur`.
-    pub(crate) fn has_active_backdrop_blur(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
+    #[inline]
+    pub(crate) fn has_active_backdrop_blur(&self, viewport: (u32, u32), cull_root_blurs: bool) -> bool {
+        if layers_core::fx_hooks::backdrop_blur_active() {
+            self.has_active_backdrop_blur_impl(viewport, cull_root_blurs)
+        } else {
+            debug_assert!(
+                !self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur)),
+                "Kind::BackdropBlur queried without BACKDROP_BLUR_HOOK registered"
+            );
+            false
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
         vw > 0
             && vh > 0
             && self.effects.iter().any(|(at, i)| {
@@ -665,7 +748,7 @@ impl Renderer {
                     && self.effect_target(*at).is_some_and(|(target, _)| {
                         !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
                     })
-                    && backdrop_blur::plan_region(i, (vw, vh)).is_some()
+                    && rune_paint::backdrop_math::plan_region(i, (vw, vh)).is_some()
             })
     }
 }

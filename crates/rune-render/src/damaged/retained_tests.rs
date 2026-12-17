@@ -6,7 +6,7 @@
 
 use super::*;
 
-fn spec(size: (u32, u32), format: wgpu::TextureFormat, needs_blit: bool) -> RetainedSpec {
+fn spec(size: (u32, u32), format: rune_gpu::TextureFormat, needs_blit: bool) -> RetainedSpec {
     RetainedSpec {
         size,
         format,
@@ -38,20 +38,20 @@ fn tbdr_retained_gate_flag_enables_apple_silicon_and_wasm32() {
     );
 
     // 3× DPR iPhone Pro Max canvas (`430×932` logical -> `1290×2796` physical = `13.76 MiB`).
-    let iphone_bgra = spec((1290, 2796), wgpu::TextureFormat::Bgra8Unorm, true);
-    let iphone_rgba = spec((1290, 2796), wgpu::TextureFormat::Rgba8Unorm, true);
-    let iphone_hdr = spec((1290, 2796), wgpu::TextureFormat::Rgba16Float, true);
-    let retina_5k_web = spec((5120, 2696), wgpu::TextureFormat::Rgba8Unorm, true);
-    let small_canvas = spec((1280, 720), wgpu::TextureFormat::Rgba8Unorm, true);
+    let iphone_bgra = spec((1290, 2796), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let iphone_rgba = spec((1290, 2796), rune_gpu::TextureFormat::Rgba8Unorm, true);
+    let iphone_hdr = spec((1290, 2796), rune_gpu::TextureFormat::Rgba16Float, true);
+    let retina_5k_web = spec((5120, 2696), rune_gpu::TextureFormat::Rgba8Unorm, true);
+    let small_canvas = spec((1280, 720), rune_gpu::TextureFormat::Rgba8Unorm, true);
 
     assert_eq!(iphone_bgra.logical_bytes(), 1290 * 2796 * 4);
     assert_eq!(iphone_rgba.logical_bytes(), 1290 * 2796 * 4);
     assert_eq!(iphone_hdr.logical_bytes(), 1290 * 2796 * 8);
-    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 24 << 20);
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 8 << 20);
     assert!(iphone_bgra.exceeds_apple_tbdr_gate());
-    assert!(!iphone_bgra.exceeds_apple_tbdr_cap());
+    assert!(iphone_bgra.exceeds_apple_tbdr_cap());
     assert!(iphone_rgba.exceeds_apple_tbdr_gate());
-    assert!(!iphone_rgba.exceeds_apple_tbdr_cap());
+    assert!(iphone_rgba.exceeds_apple_tbdr_cap());
     assert!(iphone_hdr.exceeds_apple_tbdr_gate());
     assert!(iphone_hdr.exceeds_apple_tbdr_cap());
     assert!(retina_5k_web.exceeds_apple_tbdr_cap());
@@ -81,9 +81,9 @@ fn tbdr_retained_gate_flag_enables_apple_silicon_and_wasm32() {
 #[test]
 fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_sustained_small_updates()
 {
-    let iphone = spec((1290, 2796), wgpu::TextureFormat::Rgba8Unorm, true);
-    let iphone_landscape = spec((2796, 1290), wgpu::TextureFormat::Rgba8Unorm, true);
-    let retina_air = spec((2940, 1847), wgpu::TextureFormat::Bgra8Unorm, true);
+    let iphone = spec((1290, 2796), rune_gpu::TextureFormat::Rgba8Unorm, true);
+    let iphone_landscape = spec((2796, 1290), rune_gpu::TextureFormat::Rgba8Unorm, true);
+    let retina_air = spec((2940, 1847), rune_gpu::TextureFormat::Bgra8Unorm, true);
     let mobile = RetainedDamagePolicy::MobileTbdr;
     let viewport_px = u64::from(iphone.size.0) * u64::from(iphone.size.1);
     let exact_20_pct = viewport_px / 5;
@@ -103,19 +103,17 @@ fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_susta
     assert!(!iphone.is_small_area(scroll_px));
     assert!(!iphone.is_small_area(0));
 
-    // Apple Silicon TBDR skips > 24 MiB viewports (4K SDR, 3x HDR) immediately, while <= 24 MiB
-    // Retina viewports (2940×1847) gate > 1 px partial damage on `TbdrDamageGate`.
-    let uhd_4k_sdr = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true);
-    let iphone_hdr = spec((1290, 2796), wgpu::TextureFormat::Rgba16Float, true);
+    // Apple Silicon TBDR skips > 8 MiB viewports (Retina Air, 3x iPhone, 4K SDR, HDR) immediately.
+    let uhd_4k_sdr = spec((3840, 2160), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    let iphone_hdr = spec((1290, 2796), rune_gpu::TextureFormat::Rgba16Float, true);
     let mut apple_st = RetainedState::Cold;
-    for target in [uhd_4k_sdr, iphone_hdr] {
+    for target in [iphone, retina_air, uhd_4k_sdr, iphone_hdr] {
         assert!(target.exceeds_apple_tbdr_cap());
         for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES {
             assert_eq!(apple_st.step_with_apple_tbdr(arm_px(target, cursor_px), true).0, RetainedEffect::None);
             assert!(matches!(apple_st, RetainedState::Cold));
         }
     }
-    assert!(!retina_air.exceeds_apple_tbdr_cap() && retina_air.exceeds_apple_tbdr_gate());
 
     // Mobile TBDR (> 8 MiB, <= 32 MiB): any > 20% or zero-area arm stays Cold.
     let mut st = RetainedState::Cold;
@@ -183,7 +181,7 @@ fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_susta
     assert_eq!(st.step_with_policy(arm_px(iphone, cursor_px), mobile).0, RetainedEffect::Allocate);
 
     // Small `<= 8 MiB` web canvases keep fast 2-frame priming even under the TBDR gate.
-    let small_canvas = spec((1280, 720), wgpu::TextureFormat::Rgba8Unorm, true);
+    let small_canvas = spec((1280, 720), rune_gpu::TextureFormat::Rgba8Unorm, true);
     let full_small = u64::from(small_canvas.size.0) * u64::from(small_canvas.size.1);
     let mut small_st = RetainedState::Cold;
     assert_eq!(
@@ -206,7 +204,7 @@ fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_susta
     );
 
     // `> 32 MiB` canvases never allocate even after `>= 8` small-area arms.
-    let retina_5k_web = spec((5120, 2696), wgpu::TextureFormat::Rgba8Unorm, true);
+    let retina_5k_web = spec((5120, 2696), rune_gpu::TextureFormat::Rgba8Unorm, true);
     let mut cap_st = RetainedState::Cold;
     for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES + 2 {
         assert_eq!(
@@ -220,26 +218,26 @@ fn tbdr_gate_rejects_short_streaks_and_large_areas_on_3x_iphone_and_admits_susta
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_device() -> Option<wgpu::Device> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+fn test_device() -> Option<rune_gpu::Device> {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
         && let Ok((device, _queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     {
         return Some(device);
     }
     #[cfg(feature = "test-gpu-noop")]
     {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::NOOP;
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
         descriptor.backend_options.noop.enable = true;
-        let instance = wgpu::Instance::new(descriptor);
+        let instance = rune_gpu::Instance::new(descriptor);
         let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
                 .ok()?;
         let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()?;
         Some(device)
     }
     #[cfg(not(feature = "test-gpu-noop"))]
@@ -252,7 +250,7 @@ fn test_device() -> Option<wgpu::Device> {
 #[test]
 fn tbdr_gate_releases_3x_iphone_retained_texture_after_16_behind_frames() {
     let Some(device) = test_device() else { return };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
     // Prefer exact `3×` iPhone (`1290×2796` = `13.76 MiB`); fall back to `2048×1025` (`8.01 MiB`)
     // only on downlevel adapters with a `2048` max 2D texture dimension.
     let size = if device.limits().max_texture_dimension_2d >= 2796 {
@@ -263,7 +261,7 @@ fn tbdr_gate_releases_3x_iphone_retained_texture_after_16_behind_frames() {
     let iphone = spec(size, format, false);
     let mobile = RetainedDamagePolicy::MobileTbdr;
     assert!(iphone.exceeds_apple_tbdr_gate());
-    assert!(!iphone.exceeds_apple_tbdr_cap());
+    assert!(iphone.exceeds_apple_tbdr_cap());
     assert!(!mobile.exceeds_cap_for(iphone.size, iphone.format));
 
     let make_retained = || test_retained(&device, size, "tbdr-iphone-3x-retained-test");
@@ -335,24 +333,24 @@ fn tbdr_gate_releases_3x_iphone_retained_texture_after_16_behind_frames() {
 }
 
 fn make_adapter_info(
-    backend: wgpu::Backend,
-    device_type: wgpu::DeviceType,
+    backend: rune_gpu::Backend,
+    device_type: rune_gpu::DeviceType,
     vendor: u32,
     device: u32,
     name: &str,
-) -> wgpu::AdapterInfo {
-    wgpu::AdapterInfo {
+) -> rune_gpu::AdapterInfo {
+    rune_gpu::AdapterInfo {
         name: name.into(),
         vendor,
         device,
-        ..wgpu::AdapterInfo::new(device_type, backend)
+        ..rune_gpu::AdapterInfo::new(device_type, backend)
     }
 }
 
 #[test]
 fn low_fill_rate_uma_policy_targets_pre_xe_intel_and_software_while_keeping_discrete_and_xe_standard()
  {
-    use wgpu::{Backend, DeviceType};
+    use rune_gpu::{Backend, DeviceType};
     let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
 
     let low_fill_adapters = [
@@ -598,10 +596,10 @@ fn low_fill_rate_uma_policy_targets_pre_xe_intel_and_software_while_keeping_disc
 
 #[test]
 fn low_fill_rate_uma_primes_in_two_frames_and_splits_behind_release_from_tbdr_area_gate() {
-    let fhd = spec((1920, 1080), wgpu::TextureFormat::Bgra8Unorm, false);
-    let hd = spec((1280, 720), wgpu::TextureFormat::Bgra8Unorm, false);
-    let exact_4_mib = spec((1024, 1024), wgpu::TextureFormat::Bgra8Unorm, false);
-    let over_8_mib = spec((2048, 1025), wgpu::TextureFormat::Bgra8Unorm, false);
+    let fhd = spec((1920, 1080), rune_gpu::TextureFormat::Bgra8Unorm, false);
+    let hd = spec((1280, 720), rune_gpu::TextureFormat::Bgra8Unorm, false);
+    let exact_4_mib = spec((1024, 1024), rune_gpu::TextureFormat::Bgra8Unorm, false);
+    let over_8_mib = spec((2048, 1025), rune_gpu::TextureFormat::Bgra8Unorm, false);
     let uma = RetainedDamagePolicy::LowFillRateUma;
     let tbdr = RetainedDamagePolicy::AppleTbdr;
     let standard = RetainedDamagePolicy::Standard;
@@ -648,18 +646,16 @@ fn low_fill_rate_uma_primes_in_two_frames_and_splits_behind_release_from_tbdr_ar
         RetainedEffect::Allocate
     );
 
-    // AppleTbdr > 24 MiB bypasses retained allocation immediately, while 16.02 MiB Retina windows
-    // admit small-area frames via `TbdrDamageGate`; MobileTbdr > 8 MiB retains its 8-frame gate.
-    let over_24_mib = spec((3072, 2049), wgpu::TextureFormat::Bgra8Unorm, false); // 24.01 MiB
-    let retina_16_mib = spec((2560, 1640), wgpu::TextureFormat::Bgra8Unorm, false); // 16.02 MiB
+    // AppleTbdr > 8 MiB bypasses retained allocation immediately; MobileTbdr > 8 MiB retains its 8-frame gate.
+    let retina_16_mib = spec((2560, 1640), rune_gpu::TextureFormat::Bgra8Unorm, false); // 16.02 MiB
     let big_viewport = u64::from(over_8_mib.size.0) * u64::from(over_8_mib.size.1);
     let big_over_20 = big_viewport / 5 + 1;
     let big_small = armed_rect_pixels(&[[16, 16, 40, 20]], over_8_mib.size);
     let mut apple_st = RetainedState::Cold;
-    assert_eq!(apple_st.step_with_policy(arm_px(over_24_mib, big_small), tbdr).0, RetainedEffect::None);
-    assert!(matches!(apple_st, RetainedState::Cold));
-    assert_eq!(apple_st.step_with_policy(arm_px(retina_16_mib, big_small), tbdr).0, RetainedEffect::PrimeDirect);
-    assert!(matches!(apple_st, RetainedState::TbdrGate(TbdrDamageGate::Armed { spec: s, streak: 0 }) if s == retina_16_mib));
+    for target in [over_8_mib, retina_16_mib] {
+        assert_eq!(apple_st.step_with_policy(arm_px(target, big_small), tbdr).0, RetainedEffect::None);
+        assert!(matches!(apple_st, RetainedState::Cold));
+    }
 
     let mobile = RetainedDamagePolicy::MobileTbdr;
     let mut tbdr_st = RetainedState::Cold;
@@ -682,7 +678,7 @@ fn low_fill_rate_uma_primes_in_two_frames_and_splits_behind_release_from_tbdr_ar
 fn low_fill_rate_uma_reuses_current_across_alternating_small_and_medium_partial_frames() {
     let Some(device) = test_device() else { return };
     let uma = RetainedDamagePolicy::LowFillRateUma;
-    let fhd = spec((1920, 1080), wgpu::TextureFormat::Rgba8Unorm, false);
+    let fhd = spec((1920, 1080), rune_gpu::TextureFormat::Rgba8Unorm, false);
     let mut st = RetainedState::Cold;
     st.install(test_retained(&device, fhd.size, "uma-1080p-partial-reuse"));
     st.step_with_policy(RetainedEvent::BeginDraw, uma);
@@ -716,19 +712,17 @@ fn low_fill_rate_uma_and_standard_release_behind_after_16_frames_across_target_s
     let Some(device) = test_device() else { return };
     assert_eq!(BEHIND_RELEASE_FRAMES, 16);
     assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 16);
-    let fhd_size = (1920u32, 1080u32);
-    let hd_size = (1280u32, 720u32);
-    let make_retained = |size, label| test_retained(&device, size, label);
-
-    for (policy, size, label) in [
-        (RetainedDamagePolicy::LowFillRateUma, fhd_size, "uma-1080p-behind-16"),
-        (RetainedDamagePolicy::LowFillRateUma, hd_size, "uma-720p-behind-16"),
-        (RetainedDamagePolicy::Standard, fhd_size, "std-1080p-behind-16"),
-        (RetainedDamagePolicy::AppleTbdr, fhd_size, "tbdr-1080p-behind-16"),
-        (RetainedDamagePolicy::MobileTbdr, (1220, 2712), "mobile-tbdr-behind-16"),
+    let fmt = rune_gpu::TextureFormat::Rgba8Unorm;
+    for (policy, size, shortens, label) in [
+        (RetainedDamagePolicy::LowFillRateUma, (1920, 1080), true, "uma-1080p-behind-16"),
+        (RetainedDamagePolicy::LowFillRateUma, (1280, 720), false, "uma-720p-behind-16"),
+        (RetainedDamagePolicy::Standard, (1920, 1080), false, "std-1080p-behind-16"),
+        (RetainedDamagePolicy::AppleTbdr, (1920, 1080), false, "tbdr-1080p-behind-16"),
+        (RetainedDamagePolicy::MobileTbdr, (1220, 2712), true, "mobile-tbdr-behind-16"),
     ] {
+        assert_eq!(policy.shortens_behind_release_for(size, fmt), shortens, "{label}");
         let mut st = RetainedState::Cold;
-        st.install(make_retained(size, label));
+        st.install(test_retained(&device, (64, 64), label));
         st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
         for expected in 1..BEHIND_RELEASE_FRAMES {
             let (_, retired) = st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy);
@@ -741,20 +735,20 @@ fn low_fill_rate_uma_and_standard_release_behind_after_16_frames_across_target_s
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_retained(device: &wgpu::Device, size: (u32, u32), label: &'static str) -> Retained {
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
+fn test_retained(device: &rune_gpu::Device, size: (u32, u32), label: &'static str) -> Retained {
+    let format = rune_gpu::TextureFormat::Rgba8Unorm;
+    let texture = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some(label),
-        size: wgpu::Extent3d {
+        size: rune_gpu::Extent3d {
             width: size.0,
             height: size.1,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
         sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
+        dimension: rune_gpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -780,7 +774,7 @@ fn active_trim_expires_sparse_damage_at_4s_and_unfocus_at_2s() {
     let partial = RetainedEvent::FinishDraw { partial: true };
     let whole = RetainedEvent::FinishDraw { partial: false };
     let trim = RetainedEvent::ActiveTrim;
-    let s64 = spec((64, 64), wgpu::TextureFormat::Rgba8Unorm, false);
+    let s64 = spec((64, 64), rune_gpu::TextureFormat::Rgba8Unorm, false);
 
     // Behind expires at 2 s (ACTIVE_TRIM_BEHIND_MAX_AGE / ACTIVE_TRIM_CURRENT_MAX_AGE).
     st.install(test_retained(&device, (64, 64), "sparse behind"));
@@ -843,7 +837,7 @@ fn standard_behind_cap_releases_all_target_sizes_at_16_frames() {
 #[test]
 fn mobile_tbdr_policy_selects_mobile_gpus_and_preserves_apple_and_desktop() {
     use rune_gpu::present_policy::{ARM_VENDOR_ID, IMAGINATION_VENDOR_ID, QUALCOMM_VENDOR_ID};
-    use wgpu::{Backend, DeviceType};
+    use rune_gpu::{Backend, DeviceType};
 
     let mobile = [
         make_adapter_info(Backend::Vulkan, DeviceType::IntegratedGpu, QUALCOMM_VENDOR_ID, 0, "Adreno (TM) 750"),
@@ -881,9 +875,9 @@ fn mobile_tbdr_policy_selects_mobile_gpus_and_preserves_apple_and_desktop() {
 
 #[test]
 fn mobile_tbdr_rejects_large_sheet_damage_and_primes_scroll_blit_in_two_frames() {
-    let phone = spec((1220, 2712), wgpu::TextureFormat::Rgba8Unorm, false);
-    let small = spec((1280, 720), wgpu::TextureFormat::Rgba8Unorm, false);
-    let huge = spec((5120, 2696), wgpu::TextureFormat::Rgba8Unorm, false);
+    let phone = spec((1220, 2712), rune_gpu::TextureFormat::Rgba8Unorm, false);
+    let small = spec((1280, 720), rune_gpu::TextureFormat::Rgba8Unorm, false);
+    let huge = spec((5120, 2696), rune_gpu::TextureFormat::Rgba8Unorm, false);
     let mobile = RetainedDamagePolicy::MobileTbdr;
 
     assert_eq!(phone.logical_bytes(), 1220 * 2712 * 4);
@@ -922,42 +916,51 @@ fn mobile_tbdr_rejects_large_sheet_damage_and_primes_scroll_blit_in_two_frames()
     let apple = RetainedDamagePolicy::AppleTbdr;
     let mut apple_scroll = RetainedState::Cold;
     assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: huge }, apple).0, RetainedEffect::None);
-    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, apple).0, RetainedEffect::PrimeDirect);
+    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, apple).0, RetainedEffect::None);
+    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: small }, apple).0, RetainedEffect::PrimeDirect);
     apple_scroll.step_with_policy(RetainedEvent::FinishDraw { partial: false }, apple);
-    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: phone }, apple).0, RetainedEffect::Allocate);
+    assert_eq!(apple_scroll.step_with_policy(RetainedEvent::ArmScroll { spec: small }, apple).0, RetainedEffect::Allocate);
 }
 
 #[test]
-fn apple_tbdr_24_mib_cap_admits_retina_quiet_blits_and_skips_4k_windows() {
-    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 24 << 20);
-    let popover = spec((800, 600), wgpu::TextureFormat::Bgra8Unorm, true); // 1.83 MiB
-    let retina_1280 = spec((2560, 1640), wgpu::TextureFormat::Bgra8Unorm, true); // 16.02 MiB
-    let uhd_4k = spec((3840, 2160), wgpu::TextureFormat::Bgra8Unorm, true); // 31.64 MiB
+fn apple_tbdr_8_mib_cap_skips_retina_and_cold_synthetic_present_never_allocates() {
+    assert_eq!(APPLE_TBDR_RETAINED_MAX_BYTES, 8 << 20);
+    let popover = spec((800, 600), rune_gpu::TextureFormat::Bgra8Unorm, true); // 1.83 MiB
+    let retina_1280 = spec((2560, 1640), rune_gpu::TextureFormat::Bgra8Unorm, true); // 16.02 MiB
+    let uhd_4k = spec((3840, 2160), rune_gpu::TextureFormat::Bgra8Unorm, true); // 31.64 MiB
     let policy = RetainedDamagePolicy::AppleTbdr;
 
-    assert!(!policy.exceeds_cap_for(popover.size, popover.format));
-    assert!(!policy.exceeds_cap_for(retina_1280.size, retina_1280.format));
-    assert!(policy.exceeds_cap_for(uhd_4k.size, uhd_4k.format));
-
-    // Retina (`2560x1640`, 16.02 MiB): explicit `synthetic_present` primes in 2 frames and drops on
-    // `IdleTrim`, while genuine 1-px edits (`synthetic_present: false`) still gate on `TbdrGate`.
-    let mut quiet = RetainedState::Cold;
-    assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::PrimeDirect);
-    quiet.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
-    assert_eq!(quiet.step_with_policy(arm_synthetic(retina_1280), policy).0, RetainedEffect::Allocate);
-    assert_eq!(quiet.step_with_policy(RetainedEvent::IdleTrim, policy).0, RetainedEffect::None);
-    assert!(matches!(quiet, RetainedState::Cold));
-
-    let mut gated = RetainedState::Cold;
-    assert_eq!(gated.step_with_policy(arm_px(retina_1280, 1), policy).0, RetainedEffect::PrimeDirect);
-    assert!(matches!(gated, RetainedState::TbdrGate(TbdrDamageGate::Armed { streak: 0, .. })));
-
-    // 4K > 24 MiB target stays Cold (never allocates retained texture or ScrollBack).
-    let mut big = RetainedState::Cold;
-    for _ in 0..3 {
-        assert_eq!(big.step_with_policy(arm_synthetic(uhd_4k), policy).0, RetainedEffect::None);
-        assert_eq!(big.step_with_policy(RetainedEvent::ArmScroll { spec: uhd_4k }, policy).0, RetainedEffect::None);
+    assert!(!policy.exceeds_cap_for(popover.size, popover.format)
+        && policy.exceeds_cap_for(retina_1280.size, retina_1280.format)
+        && policy.exceeds_cap_for(uhd_4k.size, uhd_4k.format));
+    for big_target in [retina_1280, uhd_4k] {
+        let mut big = RetainedState::Cold;
+        for _ in 0..3 {
+            assert_eq!(big.step_with_policy(arm_synthetic(big_target), policy).0, RetainedEffect::None);
+            assert_eq!(big.step_with_policy(RetainedEvent::ArmScroll { spec: big_target }, policy).0, RetainedEffect::None);
+        }
         assert!(matches!(big, RetainedState::Cold));
+    }
+    for (p, target) in [
+        (policy, popover), (RetainedDamagePolicy::Standard, retina_1280),
+        (RetainedDamagePolicy::LowFillRateUma, retina_1280), (RetainedDamagePolicy::MobileTbdr, retina_1280),
+    ] {
+        let mut st = RetainedState::Cold;
+        for _ in 0..=APPLE_TBDR_SMALL_AREA_FRAMES + 2 {
+            assert_eq!(st.step_with_policy(arm_synthetic(target), p).0, RetainedEffect::PrimeDirect);
+            st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, p);
+            assert!(matches!(st, RetainedState::Cold));
+        }
+    }
+    let mut pop = RetainedState::Cold;
+    assert_eq!(pop.step_with_policy(arm_px(popover, 64), policy).0, RetainedEffect::PrimeDirect);
+    pop.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
+    assert_eq!(pop.step_with_policy(arm_px(popover, 64), policy).0, RetainedEffect::Allocate);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(device) = test_device() {
+        let s64 = spec((64, 64), rune_gpu::TextureFormat::Rgba8Unorm, false);
+        let mut alloc = RetainedState::Cold; alloc.install(test_retained(&device, s64.size, "synthetic-reuse"));
+        assert_eq!(alloc.step_with_policy(arm_synthetic(s64), policy).0, RetainedEffect::Reuse);
     }
 }
 

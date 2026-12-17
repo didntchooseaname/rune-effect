@@ -39,7 +39,7 @@ fn assert_rgba_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
 fn size_invariants_preserved() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
     #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain strictly 144 bytes");
+    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
     assert_eq!(std::mem::size_of::<Instance>(), 128, "Instance ABI must remain 128 bytes");
     assert_eq!(std::mem::size_of::<MaskUniforms>(), 160, "MaskUniforms ABI must remain 160 bytes");
 }
@@ -343,12 +343,11 @@ fn scaled_subtree_capture_translates_mask_box_and_hash() {
 #[test]
 fn mask_layer_wgsl_validates_in_naga() {
     let src = source();
-    let module = naga::front::wgsl::parse_str(&src).expect("parse mask_layer WGSL");
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
-    );
-    validator.validate(&module).expect("validate mask_layer WGSL");
+    rune_wgsl::parse_and_validate_with_caps(
+        &src,
+        rune_wgsl::WgslCapabilities::empty(),
+    )
+    .expect("validate mask_layer WGSL");
 }
 
 #[test]

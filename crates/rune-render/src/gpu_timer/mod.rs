@@ -210,11 +210,11 @@ impl CompletedTimestamps {
     }
 }
 
-fn create_staging_buffer(device: &wgpu::Device) -> rune_staging::OwnedBuffer {
-    rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+fn create_staging_buffer(device: &rune_gpu::Device) -> rune_staging::OwnedBuffer {
+    rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("rune-gpu-timer-read"),
         size: TIMESTAMP_PAIR_BYTES,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     }))
 }
@@ -232,13 +232,13 @@ impl TimerSlot {
         let signal = Arc::clone(&self.signal);
         self.staging
             .slice(..)
-            .map_async(wgpu::MapMode::Read, move |res| {
+            .map_async(rune_gpu::MapMode::Read, move |res| {
                 let tag = res.map_or(SIGNAL_MAP_ERR, |()| SIGNAL_MAP_OK);
                 signal.fetch_max(pack_signal(generation, tag), Ordering::AcqRel);
             });
     }
 
-    fn recover_staging(&mut self, device: &wgpu::Device) {
+    fn recover_staging(&mut self, device: &rune_gpu::Device) {
         let _ = advance_generation(&mut self.generation);
         // Dropping the old staging buffer cancels any pending map/mapped-range bookkeeping
         // cleanly without calling `unmap()` on an unmapped failed-map buffer.
@@ -248,12 +248,13 @@ impl TimerSlot {
 
 /// Lazily allocated 4-slot asynchronous `wgpu::Features::TIMESTAMP_QUERY` ring.
 pub struct GpuTimestampRing {
-    queries: wgpu::QuerySet,
+    queries: rune_gpu::QuerySet,
     resolve: rune_staging::OwnedBuffer,
     slots: [TimerSlot; GPU_TIMER_SLOTS],
     period_ns: f32,
     deferred_resolve: bool,
     defer_end_to_post_pass: bool,
+    encoder_bracketed: bool,
     next_slot: usize,
     active_slot: Option<usize>,
 }
@@ -262,25 +263,25 @@ impl GpuTimestampRing {
     /// Allocates timestamp query and staging buffers iff `device` supports
     /// [`wgpu::Features::TIMESTAMP_QUERY`] and `queue.get_timestamp_period()` is finite and
     /// positive.
-    pub(crate) fn try_new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    pub(crate) fn try_new(device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> Option<Self> {
+        if !device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
         let period_ns = queue.get_timestamp_period();
         if !period_ns.is_finite() || period_ns <= 0.0 {
             return None;
         }
-        let deferred_resolve = device.adapter_info().backend == wgpu::Backend::Metal;
-        let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+        let deferred_resolve = device.adapter_info().backend == rune_gpu::Backend::Metal;
+        let queries = device.create_query_set(&rune_gpu::QuerySetDescriptor {
             label: Some("rune-gpu-timer"),
-            ty: wgpu::QueryType::Timestamp,
+            ty: rune_gpu::QueryType::Timestamp,
             count: (GPU_TIMER_SLOTS * 2) as u32,
         });
         let resolve =
-            rune_staging::OwnedBuffer::from(device.create_buffer(&wgpu::BufferDescriptor {
+            rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
                 label: Some("rune-gpu-timer-resolve"),
-                size: (GPU_TIMER_SLOTS as u64) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                size: (GPU_TIMER_SLOTS as u64) * rune_gpu::QUERY_RESOLVE_BUFFER_ALIGNMENT,
+                usage: rune_gpu::BufferUsages::QUERY_RESOLVE | rune_gpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }));
         let slots = std::array::from_fn(|_| TimerSlot {
@@ -296,6 +297,7 @@ impl GpuTimestampRing {
             period_ns,
             deferred_resolve,
             defer_end_to_post_pass: false,
+            encoder_bracketed: false,
             next_slot: 0,
             active_slot: None,
         })
@@ -317,9 +319,9 @@ impl GpuTimestampRing {
         self.slots.iter().any(|slot| slot.phase == SlotPhase::Idle)
     }
 
-    fn encode_resolve_for_slot(&self, idx: usize, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_resolve_for_slot(&self, idx: usize, encoder: &mut rune_gpu::CommandEncoder) {
         let first = (idx * 2) as u32;
-        let resolve_offset = (idx as u64) * wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+        let resolve_offset = (idx as u64) * rune_gpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
         encoder.resolve_query_set(
             &self.queries,
             first..first + 2,
@@ -339,8 +341,8 @@ impl GpuTimestampRing {
     /// `device.poll(Poll)` only for `TimerPollMode::PollDevice`. Returns `Err(())` on device loss.
     pub(crate) fn poll_completed(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         device_lost: bool,
         mode: TimerPollMode,
     ) -> Result<CompletedTimestamps, ()> {
@@ -355,11 +357,11 @@ impl GpuTimestampRing {
 
     fn poll_completed_with(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         device_lost: bool,
         mode: TimerPollMode,
-        poll_device: &mut dyn FnMut(&wgpu::Device) -> bool,
+        poll_device: &mut dyn FnMut(&rune_gpu::Device) -> bool,
     ) -> Result<CompletedTimestamps, ()> {
         let mut out = CompletedTimestamps::default();
         if device_lost {
@@ -380,7 +382,7 @@ impl GpuTimestampRing {
                 && step_slot(&mut self.slots[idx].phase, SlotEvent::GpuWorkDone)
                     == Some(SlotEffect::ResolveAndMap)
             {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
                     label: Some("rune-gpu-timer-resolve"),
                 });
                 self.encode_resolve_for_slot(idx, &mut encoder);
@@ -421,6 +423,7 @@ impl GpuTimestampRing {
     /// straight-alpha conversion) writes `end_of_pass_write_index`.
     pub(crate) fn arm_frame(&mut self, frame_seq: u64, defer_end_to_post_pass: bool) -> bool {
         self.abort_active();
+        self.encoder_bracketed = false;
         for offset in 0..GPU_TIMER_SLOTS {
             let idx = (self.next_slot + offset) % GPU_TIMER_SLOTS;
             if self.slots[idx].phase == SlotPhase::Idle {
@@ -442,8 +445,8 @@ impl GpuTimestampRing {
     }
 
     #[inline]
-    fn end_only_writes(&self, first: u32) -> wgpu::RenderPassTimestampWrites<'_> {
-        wgpu::RenderPassTimestampWrites {
+    fn end_only_writes(&self, first: u32) -> rune_gpu::RenderPassTimestampWrites<'_> {
+        rune_gpu::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: None,
             end_of_pass_write_index: Some(first + 1),
@@ -452,9 +455,10 @@ impl GpuTimestampRing {
 
     /// Returns render-pass timestamp writes for the currently armed `Recorded` slot's UI passes.
     #[inline]
-    pub(crate) fn active_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    pub(crate) fn active_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
+        if self.encoder_bracketed { return None; }
         let first = self.active_recorded_first()?;
-        Some(wgpu::RenderPassTimestampWrites {
+        Some(rune_gpu::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(first),
             end_of_pass_write_index: (!self.defer_end_to_post_pass).then_some(first + 1),
@@ -464,33 +468,23 @@ impl GpuTimestampRing {
     /// Returns end-only timestamp writes for subsequent `draw()` calls in the same frame after
     /// `begin` was already written (when `!self.defer_end_to_post_pass`).
     #[inline]
-    pub(crate) fn active_continuation_end_writes(
-        &self,
-    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        if self.defer_end_to_post_pass {
-            return None;
-        }
-        self.active_recorded_first()
-            .map(|f| self.end_only_writes(f))
+    pub(crate) fn active_continuation_end_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
+        if self.encoder_bracketed || self.defer_end_to_post_pass { return None; }
+        self.active_recorded_first().map(|f| self.end_only_writes(f))
     }
 
     /// Returns end-of-pass timestamp writes for the final host post-pass (CSD corners or
     /// straight-alpha conversion) when `defer_end_to_post_pass` was requested for this frame.
     #[inline]
-    pub(crate) fn active_post_pass_end_writes(
-        &self,
-    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        if !self.defer_end_to_post_pass {
-            return None;
-        }
-        self.active_recorded_first()
-            .map(|f| self.end_only_writes(f))
+    pub(crate) fn active_post_pass_end_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
+        if self.encoder_bracketed || !self.defer_end_to_post_pass { return None; }
+        self.active_recorded_first().map(|f| self.end_only_writes(f))
     }
 
     /// On non-Metal backends, encodes `resolve_query_set` + `copy_buffer_to_buffer` into the
     /// frame's command encoder. On Metal, this is a no-op because resolve+copy is deferred until
     /// `queue.on_submitted_work_done` fires.
-    pub(crate) fn resolve_active(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub(crate) fn resolve_active(&self, encoder: &mut rune_gpu::CommandEncoder) {
         if self.deferred_resolve {
             return;
         }
@@ -503,8 +497,9 @@ impl GpuTimestampRing {
 
     /// Transitions the active `Recorded` slot after `queue.submit(...)`: issues `map_async(Read)`
     /// immediately on non-Metal, or arms `queue.on_submitted_work_done` on Metal.
-    pub(crate) fn on_submitted(&mut self, queue: &wgpu::Queue) {
+    pub(crate) fn on_submitted(&mut self, queue: &rune_gpu::Queue) {
         self.defer_end_to_post_pass = false;
+        self.encoder_bracketed = false;
         let Some(idx) = self.active_slot.take() else {
             return;
         };
@@ -526,6 +521,7 @@ impl GpuTimestampRing {
     /// Aborts any unsubmitted `Recorded` slot back to `Idle`.
     pub(crate) fn abort_active(&mut self) {
         self.defer_end_to_post_pass = false;
+        self.encoder_bracketed = false;
         if let Some(idx) = self.active_slot.take() {
             let _ = step_slot(&mut self.slots[idx].phase, SlotEvent::AbortEncode);
         }
@@ -540,11 +536,11 @@ fn read_mapped_ticks(staging: &rune_staging::OwnedBuffer) -> Option<(u64, u64)> 
     ))
 }
 
-fn poll_device_nonblocking(device: &wgpu::Device) -> bool {
+fn poll_device_nonblocking(device: &rune_gpu::Device) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         !matches!(
-            rune_gpu::health::poll(device, wgpu::PollType::Poll),
+            rune_gpu::health::poll(device, rune_gpu::PollType::Poll),
             Err(rune_gpu::health::PollFailed::Lost)
         )
     }
@@ -580,51 +576,18 @@ impl FrameDrawCounters {
         }
     }
 
-    #[inline]
-    pub(crate) fn reset(&self) {
+    #[inline] pub(crate) fn reset(&self) {
         self.draw_calls.store(0, Ordering::Relaxed);
         self.render_passes.store(0, Ordering::Relaxed);
         self.timestamps_written.store(false, Ordering::Relaxed);
     }
-
-    #[inline]
-    pub(crate) fn add_draws(&self, count: u32) {
-        if count > 0 {
-            self.draw_calls.fetch_add(count, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn add_pass(&self) {
-        self.render_passes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn add_passes(&self, count: u32) {
-        if count > 0 {
-            self.render_passes.fetch_add(count, Ordering::Relaxed);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn mark_timestamps_written(&self) {
-        self.timestamps_written.store(true, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn timestamps_written(&self) -> bool {
-        self.timestamps_written.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub(crate) fn clear_timestamps_written(&self) {
-        self.timestamps_written.store(false, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(crate) fn take_timestamps_written(&self) -> bool {
-        self.timestamps_written.swap(false, Ordering::Relaxed)
-    }
+    #[inline] pub(crate) fn add_draws(&self, count: u32) { if count > 0 { self.draw_calls.fetch_add(count, Ordering::Relaxed); } }
+    #[inline] pub(crate) fn add_pass(&self) { self.render_passes.fetch_add(1, Ordering::Relaxed); }
+    #[inline] pub(crate) fn add_passes(&self, count: u32) { if count > 0 { self.render_passes.fetch_add(count, Ordering::Relaxed); } }
+    #[inline] pub(crate) fn mark_timestamps_written(&self) { self.timestamps_written.store(true, Ordering::Relaxed); }
+    #[inline] pub(crate) fn timestamps_written(&self) -> bool { self.timestamps_written.load(Ordering::Relaxed) }
+    #[inline] pub(crate) fn clear_timestamps_written(&self) { self.timestamps_written.store(false, Ordering::Relaxed); }
+    #[inline] pub(crate) fn take_timestamps_written(&self) -> bool { self.timestamps_written.swap(false, Ordering::Relaxed) }
 
     #[inline]
     pub(crate) fn take(&self) -> FrameDrawStats {
@@ -642,8 +605,8 @@ impl Renderer {
     #[inline]
     pub fn poll_gpu_timer(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         device_lost: bool,
     ) -> CompletedTimestamps {
         self.poll_gpu_timer_with_mode(device, queue, device_lost, TimerPollMode::PollDevice)
@@ -653,8 +616,8 @@ impl Renderer {
     #[inline]
     pub fn poll_gpu_timer_with_mode(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
         device_lost: bool,
         mode: TimerPollMode,
     ) -> CompletedTimestamps {
@@ -671,111 +634,88 @@ impl Renderer {
     }
 
     /// Whether the timestamp ring has an `Idle` slot (also `true` when unallocated).
-    #[inline]
-    pub fn gpu_timer_has_idle_slot(&self) -> bool {
-        self.gpu_timer
-            .as_deref()
-            .is_none_or(GpuTimestampRing::has_idle_slot)
-    }
-
+    #[inline] pub fn gpu_timer_has_idle_slot(&self) -> bool { self.gpu_timer.as_deref().is_none_or(GpuTimestampRing::has_idle_slot) }
     /// Whether a GPU timestamp ring is currently allocated on this renderer.
-    #[inline]
-    pub fn has_gpu_timer(&self) -> bool {
-        self.gpu_timer.is_some()
-    }
+    #[inline] pub fn has_gpu_timer(&self) -> bool { self.gpu_timer.is_some() }
 
     /// Lazily allocates the timestamp ring and arms an idle slot for `frame_seq`.
     pub fn begin_gpu_timer(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        frame_seq: u64,
-        defer_end_to_post_pass: bool,
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, frame_seq: u64, defer_end_to_post_pass: bool,
     ) -> bool {
-        if self.gpu_timer.is_none() {
-            self.gpu_timer = GpuTimestampRing::try_new(device, queue).map(Box::new);
-        }
+        if self.gpu_timer.is_none() { self.gpu_timer = GpuTimestampRing::try_new(device, queue).map(Box::new); }
         self.frame_draw_counters.clear_timestamps_written();
-        self.gpu_timer
-            .as_deref_mut()
-            .is_some_and(|ring| ring.arm_frame(frame_seq, defer_end_to_post_pass))
+        self.gpu_timer.as_deref_mut().is_some_and(|ring| ring.arm_frame(frame_seq, defer_end_to_post_pass))
+    }
+
+    /// Lazily allocates the timestamp ring, arms an idle slot for `frame_seq`, and writes the
+    /// opening encoder-level timestamp when `TIMESTAMP_QUERY_INSIDE_ENCODERS` is enabled.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin_gpu_timer_encoder(
+        &mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, frame_seq: u64, encoder: &mut rune_gpu::CommandEncoder,
+    ) -> bool {
+        if !device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+            || !self.begin_gpu_timer(device, queue, frame_seq, false)
+        {
+            return false;
+        }
+        if let Some(ring) = self.gpu_timer.as_deref_mut() && let Some(first) = ring.active_recorded_first() {
+            ring.encoder_bracketed = true;
+            encoder.write_timestamp(&ring.queries, first);
+            return true;
+        }
+        self.abort_gpu_timer();
+        false
     }
 
     /// Returns render-pass timestamp writes for the armed slot (full on first draw, end-only after).
     #[inline]
-    pub(crate) fn claim_active_gpu_timestamp_writes(
-        &self,
-    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    pub(crate) fn claim_active_gpu_timestamp_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
         let ring = self.gpu_timer.as_deref()?;
-        if self.frame_draw_counters.timestamps_written() {
-            ring.active_continuation_end_writes()
-        } else {
-            ring.active_writes()
-        }
+        if self.frame_draw_counters.timestamps_written() { ring.active_continuation_end_writes() } else { ring.active_writes() }
     }
 
     /// Returns end-of-pass timestamp writes for the final host post-pass when `begin` was written.
     #[inline]
-    pub fn active_gpu_post_pass_end_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
-        self.frame_draw_counters
-            .timestamps_written()
-            .then(|| self.gpu_timer.as_deref()?.active_post_pass_end_writes())
-            .flatten()
+    pub fn active_gpu_post_pass_end_writes(&self) -> Option<rune_gpu::RenderPassTimestampWrites<'_>> {
+        self.frame_draw_counters.timestamps_written().then(|| self.gpu_timer.as_deref()?.active_post_pass_end_writes()).flatten()
     }
 
     /// Resolves and copies the active timestamp slot if written this frame; otherwise aborts it.
-    pub fn resolve_gpu_timer(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn resolve_gpu_timer(&mut self, encoder: &mut rune_gpu::CommandEncoder) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ring) = self.gpu_timer.as_deref_mut()
+            && ring.encoder_bracketed
+            && let Some(first) = ring.active_recorded_first()
+        {
+            encoder.write_timestamp(&ring.queries, first + 1);
+            ring.encoder_bracketed = false;
+            self.frame_draw_counters.clear_timestamps_written();
+            ring.resolve_active(encoder);
+            return true;
+        }
         if self.frame_draw_counters.take_timestamps_written() {
             if let Some(ring) = self.gpu_timer.as_deref() {
                 ring.resolve_active(encoder);
+                return true;
             }
-        } else if let Some(ring) = self.gpu_timer.as_deref_mut() {
-            ring.abort_active();
+            return false;
         }
+        if let Some(ring) = self.gpu_timer.as_deref_mut() { ring.abort_active(); }
+        false
     }
 
     /// Transitions the active timestamp slot after `queue.submit(...)`.
-    #[inline]
-    pub fn finish_gpu_timer_submit(&mut self, queue: &wgpu::Queue) {
-        if let Some(ring) = self.gpu_timer.as_deref_mut() {
-            ring.on_submitted(queue);
-        }
-    }
-
+    #[inline] pub fn finish_gpu_timer_submit(&mut self, queue: &rune_gpu::Queue) { if let Some(r) = self.gpu_timer.as_deref_mut() { r.on_submitted(queue); } }
     /// Aborts any unsubmitted timestamp slot back to `Idle`.
-    #[inline]
-    pub fn abort_gpu_timer(&mut self) {
-        self.frame_draw_counters.clear_timestamps_written();
-        if let Some(ring) = self.gpu_timer.as_deref_mut() {
-            ring.abort_active();
-        }
-    }
-
+    #[inline] pub fn abort_gpu_timer(&mut self) { self.frame_draw_counters.clear_timestamps_written(); if let Some(r) = self.gpu_timer.as_deref_mut() { r.abort_active(); } }
     /// Drops the lazily allocated GPU timestamp ring so zero query/staging resources stay resident.
-    #[inline]
-    pub fn release_gpu_timer(&mut self) {
-        self.frame_draw_counters.clear_timestamps_written();
-        self.gpu_timer = None;
-    }
-
+    #[inline] pub fn release_gpu_timer(&mut self) { self.frame_draw_counters.clear_timestamps_written(); self.gpu_timer = None; }
     /// Resets per-frame GPU draw-call and render-pass counters before encoding a frame.
-    #[inline]
-    pub fn reset_frame_draw_stats(&self) {
-        self.frame_draw_counters.reset();
-    }
-
+    #[inline] pub fn reset_frame_draw_stats(&self) { self.frame_draw_counters.reset(); }
     /// Records auxiliary host-encoded render passes and draw calls alongside renderer counters.
-    #[inline]
-    pub fn note_extra_draw_pass(&self, passes: u32, draws: u32) {
-        self.frame_draw_counters.add_passes(passes);
-        self.frame_draw_counters.add_draws(draws);
-    }
-
+    #[inline] pub fn note_extra_draw_pass(&self, passes: u32, draws: u32) { self.frame_draw_counters.add_passes(passes); self.frame_draw_counters.add_draws(draws); }
     /// Returns and resets accumulated per-frame draw-call and render-pass counts.
-    #[inline]
-    pub fn take_frame_draw_stats(&self) -> FrameDrawStats {
-        self.frame_draw_counters.take()
-    }
+    #[inline] pub fn take_frame_draw_stats(&self) -> FrameDrawStats { self.frame_draw_counters.take() }
 }
 
 #[cfg(test)]

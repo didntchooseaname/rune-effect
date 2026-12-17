@@ -44,6 +44,31 @@ pub(crate) fn fx_hash_from_prefix(mut h: u64, tail_bytes: &[u8], total_len: usiz
     fx_hash_step(h, total_len as u64)
 }
 
+/// Finishes two FxHashes from a shared aligned-prefix state `h` by interleaving their 8-byte
+/// chunk streams so both serial dependency chains execute in parallel on out-of-order CPUs.
+/// Bit-for-bit identical to calling [`fx_hash_from_prefix`] independently on each tail.
+#[inline]
+pub(crate) fn fx_hash_pair_from_prefix(
+    h: u64,
+    tail_a: &[u8],
+    total_len_a: usize,
+    tail_b: &[u8],
+    total_len_b: usize,
+) -> (u64, u64) {
+    let (chunks_a, _) = tail_a.as_chunks::<8>();
+    let (chunks_b, _) = tail_b.as_chunks::<8>();
+    let (mut ha, mut hb) = (h, h);
+    for (&ca, &cb) in chunks_a.iter().zip(chunks_b) {
+        ha = fx_hash_step(ha, u64::from_le_bytes(ca));
+        hb = fx_hash_step(hb, u64::from_le_bytes(cb));
+    }
+    let done = chunks_a.len().min(chunks_b.len()) * 8;
+    (
+        fx_hash_from_prefix(ha, &tail_a[done..], total_len_a),
+        fx_hash_from_prefix(hb, &tail_b[done..], total_len_b),
+    )
+}
+
 /// Fast, zero-allocation 64-bit FxHash over raw UTF-8 bytes for content fingerprinting.
 #[inline]
 pub(crate) fn fx_hash_bytes(bytes: &[u8]) -> u64 {
@@ -130,6 +155,9 @@ pub(super) struct EditRevision {
     /// True only when `cached_hash` was freshly certified on a detached snapshot that external
     /// callers cannot mutate via `pub TextEdit.text`.
     certified: bool,
+    /// True when this revision came from a direct splice edit (rather than `amend_text`), so
+    /// large `view_snapshot` allocations reserve bounded typing headroom.
+    reserve_slack: bool,
 }
 
 impl EditRevision {
@@ -141,6 +169,11 @@ impl EditRevision {
     #[inline]
     pub(super) fn last_edit(self) -> Option<LastEdit> {
         self.last_edit
+    }
+
+    #[inline]
+    pub(super) fn reserve_slack(self) -> bool {
+        self.reserve_slack
     }
 
     #[inline]
@@ -171,10 +204,11 @@ impl EditRevision {
         self.last_edit = None;
         self.cached_hash = None;
         self.certified = false;
+        self.reserve_slack = false;
     }
 
     #[inline]
-    pub(super) fn bump_splice(
+    fn bump_splice_inner(
         &mut self,
         prev_hash: u64,
         new_hash: u64,
@@ -182,6 +216,7 @@ impl EditRevision {
         removed: usize,
         inserted: usize,
         new_len: usize,
+        reserve_slack: bool,
     ) {
         let prev_rev = self.rev;
         let new_rev = prev_rev.saturating_add(1);
@@ -194,6 +229,33 @@ impl EditRevision {
             }
             _ => None,
         };
+        self.reserve_slack = reserve_slack && self.last_edit.is_some();
+    }
+
+    #[inline]
+    pub(super) fn bump_splice(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        self.bump_splice_inner(prev_hash, new_hash, at, removed, inserted, new_len, true);
+    }
+
+    #[inline]
+    pub(super) fn bump_amend(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        self.bump_splice_inner(prev_hash, new_hash, at, removed, inserted, new_len, false);
     }
 
     #[inline]
@@ -202,6 +264,7 @@ impl EditRevision {
         self.last_edit = None;
         self.cached_hash = None;
         self.certified = false;
+        self.reserve_slack = false;
     }
 }
 
@@ -323,6 +386,7 @@ impl TextEdit {
     pub fn set_secure(&mut self, secure: bool) {
         if self.secure != secure {
             self.content_rev.bump();
+            self.clear_drag_anchor();
         }
         self.secure = secure;
         if secure {
@@ -419,10 +483,11 @@ impl TextEdit {
                 chars * '•'.len_utf8()
             }
             Masking::Plain | Masking::Shown => {
-                if self.has_display_transforms() {
-                    self.transform_model_to_display(byte)
+                let byte = Self::clamp_char_boundary(&self.text, byte);
+                if !self.secure && (self.has_display_transforms() || self.preedit().is_some()) {
+                    self.display_map_cow().model_to_display(byte)
                 } else {
-                    byte.min(self.text.len())
+                    byte
                 }
             }
         }
@@ -441,25 +506,31 @@ impl TextEdit {
                 }
             }
             Masking::Plain | Masking::Shown => {
-                if self.has_display_transforms() {
-                    self.transform_display_to_model(byte)
+                let raw = if !self.secure && (self.has_display_transforms() || self.preedit().is_some()) {
+                    self.display_map_cow().display_to_model(byte)
                 } else {
                     byte.min(self.text.len())
-                }
+                };
+                Self::clamp_char_boundary(&self.text, raw)
             }
         }
     }
 
     #[doc(hidden)]
     pub fn display_selection_range(&self, a: usize, b: usize) -> (usize, usize) {
+        let a = Self::clamp_char_boundary(&self.text, a);
+        let b = Self::clamp_char_boundary(&self.text, b);
         if self.is_hidden_multiline() {
             if a == b || self.text.is_empty() { (0, 0) } else { (0, MULTILINE_SECURE_MASK.len()) }
         } else if a == b || !self.has_replacements() {
             (self.display_index(a), self.display_index(b))
-        } else if a < b {
-            (self.transform_model_to_display(a), self.transform_model_to_display_end(b))
         } else {
-            (self.transform_model_to_display_end(a), self.transform_model_to_display(b))
+            let map = self.display_map_cow();
+            if a < b {
+                (map.model_to_display(a), map.model_to_display_end(b))
+            } else {
+                (map.model_to_display_end(a), map.model_to_display(b))
+            }
         }
     }
 

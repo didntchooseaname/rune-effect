@@ -83,7 +83,8 @@ fn home_end_target_uses_visual_wrapped_lines_and_rtl_layout() {
     let mid_pos = (mid_line.start + mid_line.end) / 2;
     let mut e = TextEdit::new(wrapped).with_line_home_end(true);
     e.set_caret(mid_pos);
-    let flow = Some(TextFlow::Single(&layout));
+    let raw_flow = TextFlow::Single(&layout);
+    let flow = Some(rune_text_types::EditFlowRef(&raw_flow));
     let start = e.home_end_target(flow, false, Mods::default(), true);
     let end = e.home_end_target(flow, true, Mods::default(), true);
     assert!(start > 0 && start < mid_pos, "visual line start {start} should be inside document before {mid_pos}");
@@ -740,11 +741,11 @@ fn wrapped_abcdef_custom_layout() -> rune_text::CustomTextLayout {
 
 #[test]
 fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
-    use parley::Affinity::{Downstream, Upstream};
+    use crate::Affinity::{Downstream, Upstream};
 
     let custom = wrapped_abcdef_custom_layout();
     let flow = TextFlow::Custom(&custom);
-    let some_flow = Some(flow);
+    let some_flow = Some(rune_text_types::EditFlowRef(&flow));
     let shift = Mods { shift: true, ..Mods::default() };
     let cmd = Mods { cmd: true, ..Mods::default() };
     let cmd_shift = Mods { cmd: true, shift: true, ..Mods::default() };
@@ -841,8 +842,8 @@ fn home_end_preserves_soft_wrap_affinity_on_custom_layout() {
 }
 
 #[test]
-fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
-    use parley::Affinity::{Downstream, Upstream};
+fn home_end_preserves_soft_wrap_affinity_on_engine_layout() {
+    use crate::Affinity::{Downstream, Upstream};
 
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
@@ -858,7 +859,7 @@ fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
     assert!(wrap > 1, "first visual line must contain at least 2 bytes: {lines:?}");
 
     let flow = TextFlow::Single(&layout);
-    let some_flow = Some(flow);
+    let some_flow = Some(rune_text_types::EditFlowRef(&flow));
     let shift = Mods { shift: true, ..Mods::default() };
     let cmd = Mods { cmd: true, ..Mods::default() };
     let ctrl = Mods { ctrl: true, ..Mods::default() };
@@ -911,4 +912,55 @@ fn home_end_preserves_soft_wrap_affinity_on_parley_layout() {
     assert_eq!((e.anchor, e.focus, e.affinity), (wrap, wrap, Upstream));
     e.apply_command(EditCmd::MoveToBeginningOfLine { extend: false }, some_flow, false, None, 10);
     assert_eq!((e.anchor, e.focus, e.affinity), (0, 0, Downstream));
+}
+
+#[test]
+fn paragraph_navigation_platform_semantics_selection_multi_caret_and_secure() {
+    let mut ts = TextSystem::default();
+    let text = "alpha bravo charlie delta echo foxtrot\nsecond para\nthird";
+    let (p1, p2) = (text.find('\n').unwrap(), text.rfind('\n').unwrap());
+    let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 1.0, Some(90.0));
+    assert!(layout.lines().count() >= 4, "paragraph 0 must soft-wrap");
+    let raw_flow = TextFlow::Single(&layout);
+    let flow = Some(rune_text_types::EditFlowRef(&raw_flow));
+    let (opt, opt_s) = (Mods { alt: true, ..Mods::default() }, Mods { alt: true, shift: true, ..Mods::default() });
+    let (ctrl_cmd, ctrl_only) = (Mods { ctrl: true, cmd: true, ..Mods::default() }, Mods { ctrl: true, ..Mods::default() });
+    let ctrl_s = Mods { ctrl: true, cmd: true, shift: true, ..Mods::default() };
+
+    let mut e = TextEdit::new(text);
+    e.set_caret(3);
+    e.key_in_on(&plain(Key::Down), flow, KeyPlatform::Mac);
+    assert!(e.focus < p1 && matches!(e.column, Column::Kept(_)));
+    for exp in [p1, p2, text.len()] {
+        e.key_in_on(&key(Key::Down, opt), flow, KeyPlatform::Mac);
+        assert_eq!((e.anchor, e.focus, matches!(e.column, Column::Free)), (exp, exp, true));
+    }
+    e.set_caret(p2 + 2);
+    for exp in [p2 + 1, p1 + 1, 0] { e.key_in_on(&key(Key::Up, opt), flow, KeyPlatform::Mac); assert_eq!(e.focus, exp); }
+    e.key_in_on(&key(Key::Down, opt_s), flow, KeyPlatform::Mac);
+    assert_eq!((e.anchor, e.focus), (0, p1));
+
+    e.set_caret(3);
+    e.key_in_on(&key(Key::Down, opt), flow, KeyPlatform::Linux);
+    assert!(e.focus < p1);
+    e.set_caret(3);
+    for (m, plat, exp) in [(ctrl_cmd, KeyPlatform::Windows, p1 + 1), (ctrl_only, KeyPlatform::Linux, p2 + 1), (ctrl_cmd, KeyPlatform::Linux, text.len())] {
+        e.key_in_on(&key(Key::Down, m), flow, plat);
+        assert_eq!((e.anchor, e.focus, matches!(e.column, Column::Free)), (exp, exp, true));
+    }
+    e.key_in_on(&key(Key::Up, ctrl_s), flow, KeyPlatform::Linux);
+    assert_eq!((e.anchor, e.focus), (text.len(), p2 + 1));
+
+    e.set_caret(2); assert!(e.add_caret(p1 + 3));
+    e.key_in_on(&key(Key::Up, ctrl_cmd), flow, KeyPlatform::Linux);
+    assert_eq!((e.focus, e.secondary_carets().map(|(_, f, _)| f).collect::<Vec<_>>()), (0, vec![p1 + 1]));
+    e.key_in_on(&key(Key::Up, ctrl_cmd), flow, KeyPlatform::Linux);
+    assert_eq!((e.focus, e.has_extra_carets()), (0, false));
+    e.set_caret(2);
+    e.key_in_read_only_on(&key(Key::Down, ctrl_cmd), flow, KeyPlatform::Linux);
+    assert_eq!((e.focus, e.text.as_str()), (p1 + 1, text));
+    let mut sec = TextEdit::new("secret1\nsecret2").secure(); sec.set_single_line(false);
+    assert_eq!((sec.paragraph_jump(3, false, true), sec.paragraph_jump(3, true, false)), (0, sec.text.len()));
+    sec.key_in_on(&key(Key::Up, opt_s), None, KeyPlatform::Mac); assert_eq!((sec.anchor, sec.focus), (0, sec.text.len()));
+    sec.key_in_on(&key(Key::Down, ctrl_cmd), None, KeyPlatform::Linux); assert_eq!((sec.anchor, sec.focus), (sec.text.len(), sec.text.len()));
 }

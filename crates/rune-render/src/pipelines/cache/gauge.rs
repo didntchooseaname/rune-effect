@@ -6,6 +6,51 @@ use std::mem::size_of;
 use super::{BoundedList, BoundedLru, DevicePipelineCache, Store};
 use crate::dxbc;
 
+/// Type-erased cached pipeline entry carrying its GPU handle counts for `rune.gpu.wgpu_cpu`
+/// accounting so [`Store`] stays decoupled from optional effect-pipeline types.
+#[derive(Clone)]
+pub struct ErasedCachedEntry {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub value: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    #[cfg(target_arch = "wasm32")]
+    pub value: std::rc::Rc<dyn std::any::Any>,
+    pub pipelines: usize,
+    pub layouts: usize,
+    pub samplers: usize,
+}
+
+impl ErasedCachedEntry {
+    /// Wraps `value` together with the pipeline, layout, and sampler counts it retains.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn new<T: std::any::Any + Send + Sync>(
+        value: T,
+        pipelines: usize,
+        layouts: usize,
+        samplers: usize,
+    ) -> Self {
+        Self { value: std::sync::Arc::new(value), pipelines, layouts, samplers }
+    }
+
+    /// Wraps `value` together with the pipeline, layout, and sampler counts it retains.
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub fn new<T: std::any::Any>(
+        value: T,
+        pipelines: usize,
+        layouts: usize,
+        samplers: usize,
+    ) -> Self {
+        Self { value: std::rc::Rc::new(value), pipelines, layouts, samplers }
+    }
+
+    /// Downcasts the erased payload to `T` and returns a clone when the type matches.
+    #[inline]
+    pub fn downcast_clone<T: Clone + 'static>(&self) -> Option<T> {
+        self.value.downcast_ref::<T>().cloned()
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self {
@@ -19,6 +64,7 @@ impl Default for Store {
             #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
             pinned: Default::default(),
             layer_blur: Default::default(),
+            blur_atlas: Default::default(),
             backdrop_blur_base: Default::default(),
             backdrop_composite_base: Default::default(),
             backdrop_composite_pipelines: Default::default(),
@@ -40,7 +86,7 @@ impl Default for Store {
             element_shader_failed: Default::default(),
             element_shader_watchers: Vec::new(),
             #[cfg(any(target_os = "android", target_os = "linux"))]
-            disk_cache: None,
+            disk_caches: Default::default(),
             gauge: rune_gpu::wgpu_cpu_lease(),
         }
     }
@@ -79,6 +125,7 @@ impl Store {
             .saturating_add(list_bytes(&self.lcd_atlas_shaders))
             .saturating_add(list_bytes(&self.lcd_pipelines))
             .saturating_add(list_bytes(&self.layer_blur))
+            .saturating_add(list_bytes(&self.blur_atlas))
             .saturating_add(list_bytes(&self.backdrop_blur_base))
             .saturating_add(list_bytes(&self.backdrop_composite_base))
             .saturating_add(list_bytes(&self.backdrop_composite_pipelines))
@@ -107,7 +154,7 @@ impl Store {
             containers = containers.saturating_add(list_bytes(&self.pinned));
             for (_, vec) in &self.pinned.entries {
                 containers = containers.saturating_add(
-                    vec.capacity().saturating_mul(size_of::<Option<wgpu::RenderPipeline>>()),
+                    vec.capacity().saturating_mul(size_of::<Option<rune_gpu::RenderPipeline>>()),
                 );
             }
         }
@@ -124,7 +171,8 @@ impl Store {
                 .iter()
                 .map(|(_, v)| 1 + usize::from(v.atlas.is_some()))
                 .sum::<usize>()
-            + self.layer_blur.entries.len() * 5
+            + self.layer_blur.entries.iter().map(|(_, e)| e.pipelines).sum::<usize>()
+            + self.blur_atlas.entries.iter().map(|(_, e)| e.pipelines).sum::<usize>()
             + self.backdrop_blur_base.entries.len() * 2
             + self.backdrop_composite_pipelines.entries.len() * 3
             + self.backdrop_blit.entries.len()
@@ -185,7 +233,8 @@ impl Store {
         let shader_modules = shader_modules + usize::from(self.csd_corners_shader.is_some());
 
         let layouts = self.ubers.entries.len() * 2
-            + self.layer_blur.entries.len()
+            + self.layer_blur.entries.iter().map(|(_, e)| e.layouts).sum::<usize>()
+            + self.blur_atlas.entries.iter().map(|(_, e)| e.layouts).sum::<usize>()
             + self.backdrop_blur_base.entries.len() * 2
             + self.backdrop_composite_base.entries.len()
             + usize::from(self.backdrop_blit_base.is_some()) * 2
@@ -195,17 +244,24 @@ impl Store {
             + self.compact.layout_count()
             + usize::from(self.element_shader_base.is_some()) * 2;
 
-        let samplers = self.layer_blur.entries.len()
+        let samplers = self.layer_blur.entries.iter().map(|(_, e)| e.samplers).sum::<usize>()
+            + self.blur_atlas.entries.iter().map(|(_, e)| e.samplers).sum::<usize>()
             + self.backdrop_blur_base.entries.len()
             + usize::from(self.element_shader_base.is_some());
 
         #[cfg(any(target_os = "android", target_os = "linux"))]
-        let disk_cache_bytes = match &self.disk_cache {
-            Some(dc) if dc.is_handle_open() => rune_gpu::WGPU_CPU_PIPELINE_CACHE_BYTES
-                .saturating_add(rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES),
-            Some(_) => rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES,
-            None => 0,
-        };
+        let disk_cache_bytes = [self.disk_caches.uber.as_ref(), self.disk_caches.aux.as_ref()]
+            .into_iter()
+            .flatten()
+            .fold(0usize, |acc, dc| {
+                let bytes = if dc.is_handle_open() {
+                    rune_gpu::WGPU_CPU_PIPELINE_CACHE_BYTES
+                        .saturating_add(rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES)
+                } else {
+                    rune_gpu::WGPU_CPU_PIPELINE_CACHE_COORD_BYTES
+                };
+                acc.saturating_add(bytes)
+            });
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
         let disk_cache_bytes = 0usize;
 
@@ -244,4 +300,5 @@ impl DevicePipelineCache {
     pub fn wgpu_cpu_leased_bytes(&self) -> usize {
         self.inspect_store(|s| s.gauge.bytes())
     }
+
 }

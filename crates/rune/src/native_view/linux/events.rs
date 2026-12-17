@@ -2,9 +2,9 @@
 //! X11 connection so polling one host never drops `CreateNotify`, `ReparentNotify`, or
 //! `DestroyNotify` notifications belonging to another window's hosted native views.
 
-#![cfg_attr(not(any(test, x11)), allow(dead_code))]
+#![cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
 
-use rustc_hash::FxHashMap;
+use rune_core::fx::FxHashMap;
 
 /// Upper bound on buffered `ChildAttached` events per sibling host so a hidden or unpolled window
 /// cannot grow unboundedly while another window actively pumps the shared X11 connection.
@@ -55,7 +55,7 @@ impl X11EventRouter {
     }
 
     /// Removes `(clip_win, container_win)` from routing once destroyed.
-    #[cfg_attr(not(x11), allow(dead_code))]
+    #[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), allow(dead_code))]
     pub(crate) fn unregister_slot(&mut self, clip_win: u32, container_win: u32) {
         self.owners.remove(&clip_win);
         self.owners.remove(&container_win);

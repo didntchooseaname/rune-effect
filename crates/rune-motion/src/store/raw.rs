@@ -1,7 +1,5 @@
 //! The untyped track core the scene, keyframes and choreography drive: creating a track's
 //! lanes, writing them outright, and starting motion on them.
-use core::num::NonZeroU32;
-
 use super::{AnimationStore, Meta, MotionEvent, NONE, Pending, TrackId, next_generation};
 use crate::curve::{Anim, Curve, Velocity};
 use crate::layer::Layer;
@@ -58,7 +56,7 @@ impl AnimationStore {
                 t as u32
             }
             None => {
-                self.t_meta.push(Meta::new(node, prop, class, NonZeroU32::MIN, head));
+                self.t_meta.push(Meta::new(node, prop, class, self.min_generation, head));
                 self.t_lane0.push(l0);
                 self.t_n.push(n as u8);
                 self.t_settle_at.push(f64::NEG_INFINITY);
@@ -123,6 +121,46 @@ impl AnimationStore {
         core::array::from_fn(|i| self.final_target(l0 + i))
     }
 
+    /// True when track `t` is actively animating on a [`Curve::Decay`] lane (whose resting
+    /// endpoint is derived from velocity rather than the caller's target).
+    pub(crate) fn is_active_decay(&self, t: usize) -> bool {
+        if self.t_slot[t] == NONE {
+            return false;
+        }
+        let l0 = self.t_lane0[t] as usize;
+        let n = self.t_n[t] as usize;
+        self.l_curve[l0..l0 + n].iter().any(|c| matches!(c, Curve::Decay(_)))
+    }
+
+    /// Active completion token on track `id` (`0` when absent, settled, or untokened).
+    #[inline]
+    pub(crate) fn active_token(&self, id: TrackId) -> u64 {
+        if self.contains(id) && self.t_slot[id.index as usize] != NONE {
+            self.t_meta[id.index as usize].token
+        } else {
+            0
+        }
+    }
+
+    /// Attaches `token` to an active track that does not already carry one.
+    #[inline]
+    pub(crate) fn attach_active_token(&mut self, id: TrackId, token: u64) {
+        if self.contains(id) && self.t_slot[id.index as usize] != NONE {
+            let m = &mut self.t_meta[id.index as usize];
+            if m.token == 0 {
+                m.token = token;
+            }
+        }
+    }
+
+    /// Clears any completion token from an active track without emitting a cancellation event.
+    #[inline]
+    pub(crate) fn clear_active_token(&mut self, id: TrackId) {
+        if self.contains(id) && self.t_slot[id.index as usize] != NONE {
+            self.t_meta[id.index as usize].token = 0;
+        }
+    }
+
     pub(super) fn lane_values(&self, t: usize) -> &[f32] {
         let l0 = self.t_lane0[t] as usize;
         &self.l_value[l0..l0 + self.t_n[t] as usize]
@@ -167,6 +205,7 @@ impl AnimationStore {
         let rest_within = anim.sanitized_rest_within();
         let eps = anim.eps_for(class, self.pixel_scale);
         let blend = anim.resolved_blend();
+        let delay = if anim.delay.is_finite() { anim.delay.max(0.0) } else { 0.0 };
         let l0 = self.t_lane0[t] as usize;
         let mut changed = false;
         let mut max_end = now;
@@ -185,9 +224,9 @@ impl AnimationStore {
             }
             changed = true;
             self.cancel_pending(l);
-            if anim.delay > 0.0 {
+            if delay > 0.0 {
                 self.push_pending(l, Pending {
-                    at: now + anim.delay as f64,
+                    at: now + delay as f64,
                     target,
                     velocity: vel.unwrap_or(f32::NAN),
                     curve: anim.curve,
@@ -195,7 +234,7 @@ impl AnimationStore {
                     rest_within,
                     next: NONE,
                 });
-                max_end = max_end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
+                max_end = max_end.max(now + delay as f64 + anim.curve.logical_duration() as f64);
             } else {
                 let before = (self.retarget_audit.is_some() && class == PropClass::Spatial
                     && matches!(anim.curve, Curve::Spring(_)) && vel.is_none()
@@ -256,10 +295,11 @@ impl AnimationStore {
             let eps = anim.eps_for(class, self.pixel_scale);
             let blend = anim.resolved_blend();
             let l = l0 + i;
+            let delay = if anim.delay.is_finite() { anim.delay.max(0.0) } else { 0.0 };
             self.cancel_pending(l);
-            if anim.delay > 0.0 {
+            if delay > 0.0 {
                 self.push_pending(l, Pending {
-                    at: now + anim.delay as f64,
+                    at: now + delay as f64,
                     target,
                     velocity: vel,
                     curve: anim.curve,
@@ -267,7 +307,7 @@ impl AnimationStore {
                     rest_within,
                     next: NONE,
                 });
-                end = end.max(now + anim.delay as f64 + anim.curve.logical_duration() as f64);
+                end = end.max(now + delay as f64 + anim.curve.logical_duration() as f64);
             } else {
                 let dur = self.start_lane(l, now, target, anim.curve, blend, Some(vel), eps);
                 end = end.max(now + dur as f64);

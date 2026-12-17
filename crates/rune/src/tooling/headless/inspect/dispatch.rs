@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::frame::clock::FrameClock;
 use crate::rewind::capture::{
@@ -14,11 +14,13 @@ use crate::rewind::capture::{
 use crate::time::Instant;
 use crate::tooling::inspect_socket::MAX_PENDING_WAITS;
 use crate::tooling::inspect_socket::protocol::{
-    ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED, ERR_CLOCK,
-    ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT,
-    ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod, TreeDiffMethod,
-    WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod, hello_result_with_meta,
+    A11yAuditMethod, ActionMethod, CaptureSaveMethod, ClockMethod, ClockMode, ERR_ACTION_REJECTED,
+    ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_OVERLOADED, ERR_SHUTDOWN, ERR_STALE_REVISION,
+    ERR_TIMEOUT, ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod,
+    TreeDiffMethod, WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod,
+    hello_result_with_meta,
 };
+use crate::tooling::inspect_socket::query::eval_a11y_audit;
 use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
     CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle, SnapWriter,
@@ -26,17 +28,68 @@ use crate::tooling::inspect_socket::transport::{
 use crate::tooling::tree_json_core;
 
 use super::super::windows::WindowPool;
-use super::input::{dispatch_headless_input, enqueue_headless_snap};
+use super::input::{HeadlessInputError, dispatch_headless_input, enqueue_headless_snap};
 use super::live::{HeadlessRecording, check_headless_batch_input_denied};
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
 pub(super) enum PendingKind {
     Wait,
-    InputAck { dispatched: usize },
+    InputAck { dispatched: usize, touched_keys: Vec<String> },
     ActionAck { action: &'static str, revision: u64 },
     ClockAdvance { advanced: f64 },
     WindowResize { width: f32, height: f32 },
     WindowAppearance,
+}
+
+fn is_runtime_settled(rt: &crate::runtime::RuntimeCore) -> bool {
+    !rt.has_pending_clipboard() && !rt.has_pending_input() && !rt.stale()
+}
+
+impl PendingKind {
+    fn is_settled(&self, pool: &mut WindowPool, idx: usize) -> bool {
+        match self {
+            Self::ActionAck { .. } => {
+                let settled = is_runtime_settled(pool.windows[idx].app.rt());
+                if !settled {
+                    if pool.windows[idx].visible() {
+                        pool.windows[idx].inspect.redraw = true;
+                    } else {
+                        pool.windows[idx].inspect.woken = true;
+                    }
+                }
+                settled
+            }
+            Self::InputAck { touched_keys, .. } => {
+                let mut settled = is_runtime_settled(pool.windows[idx].app.rt());
+                if !settled {
+                    if pool.windows[idx].visible() {
+                        pool.windows[idx].inspect.redraw = true;
+                    } else {
+                        pool.windows[idx].inspect.woken = true;
+                    }
+                }
+                for key in touched_keys {
+                    let Some(t_idx) = find_window_index(pool, key) else { continue };
+                    if t_idx == idx {
+                        continue;
+                    }
+                    if !is_runtime_settled(pool.windows[t_idx].app.rt()) {
+                        if pool.windows[t_idx].visible() {
+                            pool.windows[t_idx].inspect.redraw = true;
+                        } else {
+                            pool.windows[t_idx].inspect.woken = true;
+                        }
+                        settled = false;
+                    }
+                }
+                settled
+            }
+            Self::Wait
+            | Self::ClockAdvance { .. }
+            | Self::WindowResize { .. }
+            | Self::WindowAppearance => true,
+        }
+    }
 }
 
 struct PendingWait {
@@ -57,16 +110,22 @@ pub(super) struct HeadlessInspectBridge {
     pending_snaps: Arc<AtomicUsize>,
     server: Option<InspectServer>,
     pub(super) default_window: Option<String>,
+    pub(super) max_texture_dim: u32,
 }
 
 impl HeadlessInspectBridge {
-    pub(super) fn new(server: InspectServer, default_window: Option<String>) -> Self {
+    pub(super) fn new(
+        server: InspectServer,
+        default_window: Option<String>,
+        max_texture_dim: u32,
+    ) -> Self {
         Self {
             waits: Vec::new(),
             recordings: Vec::new(),
             pending_snaps: Arc::new(AtomicUsize::new(0)),
             server: Some(server),
             default_window,
+            max_texture_dim,
         }
     }
 
@@ -78,6 +137,7 @@ impl HeadlessInspectBridge {
             pending_snaps: Arc::new(AtomicUsize::new(0)),
             server: None,
             default_window,
+            max_texture_dim: crate::window::max_surface_dim(None),
         }
     }
 
@@ -141,15 +201,19 @@ impl HeadlessInspectBridge {
                 );
                 continue;
             };
-            let win = &pool.windows[idx];
-            let frame = win.inspect.presented_frame;
-            let idle = win.is_inspect_idle();
-            if item.condition.matches(win.app.rt(), frame, idle) {
+            let (frame, idle, cond_matched) = {
+                let win = &pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let idle = win.is_inspect_idle();
+                (frame, idle, item.condition.matches(win.app.rt(), frame, idle))
+            };
+            if cond_matched && item.kind.is_settled(pool, idx) {
+                let win = &pool.windows[idx];
                 match item.kind {
                     PendingKind::Wait => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window, "idle": idle, "matched": true,
                     })),
-                    PendingKind::InputAck { dispatched } => item.reply.send_ok(json!({
+                    PendingKind::InputAck { dispatched, .. } => item.reply.send_ok(json!({
                         "frame": frame, "window": item.window,
                         "dispatched": dispatched, "presented": true,
                     })),
@@ -267,6 +331,14 @@ impl HeadlessInspectBridge {
                     win.app.rt(), &key, frame, idle, since_revision, &policy,
                 );
                 reply.send_ok(payload);
+            }
+            Method::A11yAudit(m) => {
+                let A11yAuditMethod { window, options } = *m;
+                let Some((idx, key, reply)) = resolve_window(pool, window.as_deref(), self.default_window.as_deref(), reply) else { return };
+                let win = &pool.windows[idx];
+                let frame = win.inspect.presented_frame;
+                let idle = win.is_inspect_idle();
+                reply.send_ok(eval_a11y_audit(win.app.rt(), &options, &key, frame, idle));
             }
             Method::Find(m) => {
                 let FindMethod { window, query } = *m;
@@ -444,7 +516,10 @@ impl HeadlessInspectBridge {
                                 WaitCondition { frame: Some(final_frame.saturating_add(1)), ..Default::default() },
                                 now,
                                 timeout,
-                                PendingKind::InputAck { dispatched: out.dispatched },
+                                PendingKind::InputAck {
+                                    dispatched: out.dispatched,
+                                    touched_keys: out.touched_keys,
+                                },
                                 reply,
                             );
                         } else {
@@ -454,7 +529,12 @@ impl HeadlessInspectBridge {
                             }));
                         }
                     }
-                    Err(msg) => reply.send_err(
+                    Err(HeadlessInputError::Denied(denied_key)) => reply.send_err(
+                        ERR_INPUT_DENIED,
+                        format!("window {denied_key:?} denies synthetic inspector input"),
+                        Some(json!({ "window": denied_key, "frame": before_frame })),
+                    ),
+                    Err(HeadlessInputError::Input(msg)) => reply.send_err(
                         ERR_INPUT,
                         msg,
                         Some(json!({ "window": key, "frame": before_frame })),
@@ -625,7 +705,7 @@ fn summarize_windows(
             matched_default = Some((key.clone(), frame));
         }
         out.push(json!({
-            "key": key,
+            "key": &key,
             "frame": frame,
             "revision": win.app.rt().commit_generation(),
             "idle": idle,
@@ -646,7 +726,7 @@ fn summarize_windows(
 }
 
 pub(super) fn find_window_index(pool: &WindowPool, key: &str) -> Option<usize> {
-    pool.windows.iter().position(|w| !w.finished() && w.key == key)
+    pool.windows.iter().rposition(|w| !w.finished() && w.key == key)
 }
 
 pub(super) fn resolve_window(

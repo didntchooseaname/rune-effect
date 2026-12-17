@@ -180,13 +180,15 @@ impl Markdown {
         /// paragraph uses greedy justified breaks ([`El::justify`] with [`El::wrap_greedy`]) so
         /// earlier closed lines never reflow on append, upgrading to total-fit once closed.
         [set] justify(on: bool) => justify;
-        /// The source is still arriving: a table's last row, with no newline after it yet, is left
-        /// out of the column widths until it ends, and a diagram brings in each node and edge as
+        /// The source is still arriving. A table sizes its columns to the first body row as it
+        /// arrives and to later rows at their newline. A diagram brings in each node and edge as
         /// its line arrives. The tail draws as what it's about to become: an emphasis, strike or
         /// code span still open draws styled (never its markers), markers at the very end wait for
         /// the next character, and a trailing `| …` line waits until it's a table or isn't. Off,
         /// the text is whole. Pair with [`Self::streaming_motion`]`(false)` to keep this structural
-        /// streaming behaviour without visual motion or transitions.
+        /// streaming behaviour without visual motion or transitions, and pair with
+        /// [`Self::windowed`]`(true)` when streaming long documents inside a vertical scroll viewport
+        /// so only visible blocks plus overscan stay mounted.
         [set] streaming(on: bool) => streaming;
         /// Windows large GFM tables (`> 32` body rows) and long top-level block sequences (`> 32`
         /// blocks) inside an enclosing vertical scroll viewport via [`El::virtual_rows_erased`] so

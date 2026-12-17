@@ -26,6 +26,85 @@ impl Drop for DirCleanupGuard {
 }
 
 impl WindowsPlatform {
+    pub(super) fn verify_staged_channel(&self, staged: &Staged) -> Result<(), String> {
+        let active = self.engine.feed_channel();
+        let in_mem_mismatch = staged
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|ch| ch != active.trim());
+        let store_mismatch =
+            receipt::staged(self.store.as_ref()).is_some_and(|r| !r.matches_channel(&active));
+        #[cfg(feature = "win-install")]
+        let disk_mismatch = crate::win_install::read_stage_receipt(&self.root)
+            .is_some_and(|r| !r.matches_channel(&active));
+        #[cfg(not(feature = "win-install"))]
+        let disk_mismatch = false;
+        if in_mem_mismatch || store_mismatch || disk_mismatch {
+            if let Ok(mut slot) = self.staged.lock() {
+                *slot = None;
+            }
+            receipt::clear_stage(&self.root, self.store.as_ref());
+            #[cfg(feature = "win-install")]
+            crate::win_install::clear_stage_receipt(&self.root, None);
+            plain::retire_retrying(&staged.dir, Some(&self.exe_name)).ok();
+            return Err(format!(
+                "refusing to apply staged update from a different channel (active channel: '{active}')"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn switch_feed_channel_impl(
+        &self,
+        channel: &str,
+        switch: crate::feed::ChannelSwitch,
+        feed: Option<std::sync::Arc<dyn crate::feed::Feed>>,
+    ) -> Result<(), String> {
+        let previous = self.engine.feed_channel();
+        self.engine
+            .set_feed_channel(channel, switch, feed)
+            .map_err(|e| e.to_string())?;
+        let next = self.engine.feed_channel();
+        if let Ok(mut slot) = self.found.lock() {
+            *slot = None;
+        }
+        let switched = previous.trim() != next.trim();
+        let prev = self.staged.lock().ok().and_then(|mut slot| {
+            let drop_it = slot.as_ref().is_some_and(|st| {
+                switched
+                    || st
+                        .channel
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|ch| ch != next.trim())
+            });
+            drop_it.then(|| slot.take()).flatten()
+        });
+        if let Some(st) = prev {
+            plain::retire_retrying(&st.dir, Some(&self.exe_name)).ok();
+        }
+        if let Some(r) = receipt::staged(self.store.as_ref())
+            && (switched || !r.matches_channel(&next))
+        {
+            let path = r.staged_path(&self.root);
+            receipt::clear_stage(&self.root, self.store.as_ref());
+            plain::retire_retrying(&path, Some(&self.exe_name)).ok();
+        }
+        #[cfg(feature = "win-install")]
+        if let Some(disk) = crate::win_install::read_stage_receipt(&self.root)
+            && (switched || !disk.matches_channel(&next))
+        {
+            crate::win_install::clear_stage_receipt(&self.root, Some(&disk.dir));
+            if let Some(parent) = self.root.parent() {
+                plain::retire_retrying(&parent.join(&disk.dir), Some(&self.exe_name)).ok();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn current_delta_base(&self) -> Option<(String, String, PathBuf)> {
         if let Some(st) = self.staged.lock().ok().and_then(|s| s.clone())
             && st.dir.is_dir()
@@ -51,6 +130,8 @@ impl WindowsPlatform {
         delta: Option<(&DeltaPatch, &Path)>,
         report: Report<'_>,
     ) -> Result<Staged, UpdateError> {
+        let cancel_gen = self.engine.cancellation_generation();
+        self.engine.check_cancelled(cancel_gen)?;
         let pid = std::process::id();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let unpack = beside(&self.root, &format!("staging-{pid}-{seq}"));
@@ -105,6 +186,7 @@ impl WindowsPlatform {
         )
         .map_err(UpdateError::verification)?;
 
+        self.engine.check_cancelled(cancel_gen)?;
         let dest = beside(&self.root, &format!("ready-{target_sha}-{pid}-{seq}"));
         if std::fs::symlink_metadata(&dest).is_ok() {
             return Err(UpdateError::io(format!(
@@ -114,13 +196,19 @@ impl WindowsPlatform {
         }
         std::fs::rename(&app, &dest)
             .map_err(|e| UpdateError::io(format!("could not stage the update: {e}")))?;
-        if let Err(e) = receipt::stage(
+        let stage_channel = if cand.channel.trim().is_empty() {
+            self.engine.feed_channel()
+        } else {
+            cand.channel.clone()
+        };
+        if let Err(e) = receipt::stage_with_channel(
             &self.root,
             &dest,
             &self.exe_name,
             self.config.companion_dll.as_deref(),
             &cand.offer.version,
             &target_sha,
+            Some(&stage_channel),
             self.store.as_ref(),
         ) {
             plain::retire_retrying(&dest, Some(&self.exe_name)).ok();
@@ -135,11 +223,13 @@ impl WindowsPlatform {
             sha256: target_sha,
             dir: dest,
             had_companion_dll,
+            channel: Some(stage_channel),
         })
     }
 
     pub(super) fn verify_dir(&self, app: &Path) -> Result<(), String> {
-        if !app.join(&self.exe_name).is_file() {
+        let files = bundle::validate_and_collect_binaries(app)?;
+        if !bundle::has_regular_file(&app.join(&self.exe_name))? {
             return Err(format!("the update has no {}", self.exe_name));
         }
         verify_publisher_policy_supported(&self.config.trust.windows_publisher)
@@ -149,13 +239,13 @@ impl WindowsPlatform {
             self.config.trust.windows_publisher,
             crate::trust::WindowsPublisherPolicy::Disabled
         ) {
-            let mut files = Vec::new();
-            bundle::binaries(app, &mut files);
             for file in &files {
                 crate::authenticode::verify_file(file, &self.config.trust.windows_publisher)
                     .map_err(|e| e.to_string())?;
             }
         }
+        #[cfg(not(feature = "authenticode"))]
+        let _ = files;
         Ok(())
     }
 
@@ -289,6 +379,56 @@ pub(super) fn default_windows_targets() -> Vec<String> {
         _ => &["windows-x64-zst", "windows-x86_64", "windows-x64"],
     };
     keys.iter().map(|s| (*s).to_owned()).collect()
+}
+
+const MAX_BUNDLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+pub(super) fn validate_and_collect_binaries(root: &Path) -> Result<Vec<PathBuf>, String> {
+    bundle::ensure_real_dir(root, "bundle directory")?;
+    let mut stack = vec![root.to_path_buf()];
+    let mut binaries = Vec::new();
+    let mut entries_seen = 0usize;
+    let mut total_bytes = 0u64;
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("could not read bundle dir {}: {e}", dir.display()))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("could not read bundle entry in {}: {e}", dir.display()))?
+                .path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+            if bundle::is_reparse_or_symlink(&meta) {
+                return Err(bundle::reparse_err(&path));
+            }
+            entries_seen = entries_seen
+                .checked_add(1)
+                .ok_or_else(|| "staged bundle entry count overflow".to_string())?;
+            if entries_seen > bundle::MAX_BUNDLE_ENTRIES {
+                return Err(format!(
+                    "bundle exceeds {} entries",
+                    bundle::MAX_BUNDLE_ENTRIES
+                ));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total_bytes = total_bytes
+                    .checked_add(meta.len())
+                    .filter(|&n| n <= MAX_BUNDLE_BYTES)
+                    .ok_or_else(|| format!("bundle exceeds {MAX_BUNDLE_BYTES} bytes"))?;
+                if bundle::has_binary_ext(&path) {
+                    binaries.push(path);
+                }
+            } else {
+                return Err(format!(
+                    "refusing unsupported bundle entry: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(binaries)
 }
 
 #[cfg(all(test, feature = "ed25519-sign"))]

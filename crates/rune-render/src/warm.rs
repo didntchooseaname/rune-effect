@@ -1,8 +1,8 @@
 //! The `Send` state of a [`Renderer`] (`WarmRenderer`) and its attachment/detachment conversions.
 
 use crate::{
-    BatchBind, DeviceKey, Instance, Renderer, RunKind, backdrop_blur, breaker, damaged, dxbc,
-    effect_warm, element_shader, fill, layers, pass::Backdrop, shader_check, upload, variant,
+    BatchBind, DeviceKey, Instance, Renderer, RunKind, breaker, damaged, dxbc, element_shader,
+    fill, layers_core, pass::Backdrop, shader_check, upload, variant,
 };
 
 /// The `Send` state of a [`Renderer`]: every field except `surfaces` / `surface_importer` (the
@@ -12,70 +12,122 @@ use crate::{
 /// [`Renderer::from_warm`].
 #[doc(hidden)]
 pub struct WarmRenderer {
-    pub(crate) effect_warm: effect_warm::EffectWarm,
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    pub(crate) pinned_building: variant::PinnedState,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub effect_warm: layers_core::EffectWarmSlot,
     #[doc(hidden)]
     pub pinned_building: variant::PinnedState,
-    pub(crate) element_shader_worker: element_shader::CompileWorker,
-    pub(crate) lcd: variant::Lcd,
+    #[doc(hidden)]
+    pub element_shader_worker: element_shader::CompileWorker,
+    #[doc(hidden)]
+    pub lcd: variant::Lcd,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) lcd_draining: crate::draw::compact_glyph::WorkerDrain,
-    pub(crate) compact_glyphs: crate::draw::compact_glyph::CompactGlyphState,
+    #[doc(hidden)]
+    pub lcd_draining: crate::draw::compact_glyph::WorkerDrain,
+    #[doc(hidden)]
+    pub compact_glyphs: crate::draw::compact_glyph::CompactGlyphState,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) compact_glyph_draining: crate::draw::compact_glyph::WorkerDrain,
-    pub(crate) first_frame_submitted: std::sync::atomic::AtomicBool,
+    #[doc(hidden)]
+    pub compact_glyph_draining: crate::draw::compact_glyph::WorkerDrain,
+    #[doc(hidden)]
+    pub first_frame_submitted: std::sync::atomic::AtomicBool,
     #[cfg(feature = "media")]
-    pub(crate) surfaces_building: Option<rune_media::native_surface::Building>,
-    pub(crate) pipeline: wgpu::RenderPipeline,
-    pub(crate) format: wgpu::TextureFormat,
-    pub(crate) shader: Option<dxbc::Shaders>,
-    pub(crate) layout: wgpu::PipelineLayout,
-    pub(crate) vertex_entry: &'static str,
-    pub(crate) uber_key: crate::pipelines::cache::UberKey,
+    #[doc(hidden)]
+    pub surfaces_building: Option<Box<dyn crate::surface_hooks::SurfaceBuildingBackend>>,
+    #[doc(hidden)]
+    pub pipeline: rune_gpu::RenderPipeline,
+    #[doc(hidden)]
+    pub format: rune_gpu::TextureFormat,
+    #[doc(hidden)]
+    pub shader: Option<dxbc::Shaders>,
+    #[doc(hidden)]
+    pub layout: rune_gpu::PipelineLayout,
+    #[doc(hidden)]
+    pub vertex_entry: &'static str,
+    #[doc(hidden)]
+    pub uber_key: crate::pipelines::cache::UberKey,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) pipeline_cache: Option<crate::pipelines::cache::WeakCache>,
-    pub(crate) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    pub(crate) bind_group: wgpu::BindGroup,
-    pub(crate) bind_layout: wgpu::BindGroupLayout,
-    pub(crate) globals: rune_staging::OwnedBuffer,
-    pub(crate) atlas: rune_staging::OwnedTexture,
-    pub(crate) uber: variant::Uber,
-    pub(crate) pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
-    pub(crate) pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
-    pub(crate) kinds: Vec<RunKind>,
-    pub(crate) lcd_frame: bool,
-    pub(crate) frame_wake: Option<std::sync::Arc<rune_core::live::Wake>>,
-    pub(crate) stand_in: rune_staging::OwnedTexture,
-    pub(crate) image_sampler: wgpu::Sampler,
-    pub(crate) atlas_pages: Vec<(rune_staging::OwnedTexture, wgpu::BindGroup)>,
-    pub(crate) images: Vec<Option<(upload::ImageSlotTexture, wgpu::BindGroup)>>,
-    pub(crate) image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
-    pub(crate) instances: rune_staging::GrowBuffer,
+    #[doc(hidden)]
+    pub pipeline_cache: Option<crate::pipelines::cache::WeakCache>,
+    #[doc(hidden)]
+    pub extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+    #[doc(hidden)]
+    pub bind_group: rune_gpu::BindGroup,
+    #[doc(hidden)]
+    pub bind_layout: rune_gpu::BindGroupLayout,
+    #[doc(hidden)]
+    pub globals: rune_staging::OwnedBuffer,
+    #[doc(hidden)]
+    pub atlas: rune_staging::OwnedTexture,
+    #[doc(hidden)]
+    pub uber: variant::Uber,
+    #[doc(hidden)]
+    pub pinned: Option<Vec<Option<rune_gpu::RenderPipeline>>>,
+    #[doc(hidden)]
+    pub pinned_extra: Vec<(rune_gpu::TextureFormat, Vec<Option<rune_gpu::RenderPipeline>>)>,
+    #[doc(hidden)]
+    pub kinds: Vec<RunKind>,
+    #[doc(hidden)]
+    pub lcd_frame: bool,
+    #[doc(hidden)]
+    pub frame_wake: Option<std::sync::Arc<rune_core::live::Wake>>,
+    #[doc(hidden)]
+    pub stand_in: rune_staging::OwnedTexture,
+    #[doc(hidden)]
+    pub image_sampler: rune_gpu::Sampler,
+    #[doc(hidden)]
+    pub atlas_pages: Vec<(rune_staging::OwnedTexture, rune_gpu::BindGroup)>,
+    #[doc(hidden)]
+    pub images: Vec<Option<(upload::ImageSlotTexture, rune_gpu::BindGroup)>>,
+    #[doc(hidden)]
+    pub image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
+    #[doc(hidden)]
+    pub instances: rune_staging::GrowBuffer,
     #[cfg(any(test, feature = "test-hooks"))]
-    pub(crate) compact_glyphs_enabled: bool,
-    pub(crate) count: u32,
-    pub(crate) span_run_policy: crate::draw::SpanRunPolicy,
-    pub(crate) layers: layers::Layers,
-    pub(crate) srgb_blend: bool,
-    pub(crate) effects: Vec<(u32, Instance)>,
-    pub(crate) backdrops: Vec<Backdrop>,
-    pub(crate) backdrop_used: bool,
-    pub(crate) backdrop_blur: Option<backdrop_blur::BackdropBlur>,
-    pub(crate) breakers: breaker::Breakers,
-    pub(crate) uber_check: shader_check::UberCheck,
-    pub(crate) uber_check_seq: rune_core::machine::Seq,
+    #[doc(hidden)]
+    pub compact_glyphs_enabled: bool,
+    #[doc(hidden)]
+    pub count: u32,
+    #[doc(hidden)]
+    pub span_run_policy: crate::draw::SpanRunPolicy,
+    #[doc(hidden)]
+    pub layers: layers_core::LayersCore,
+    #[doc(hidden)]
+    pub srgb_blend: bool,
+    #[doc(hidden)]
+    pub effects: Vec<(u32, Instance)>,
+    #[doc(hidden)]
+    pub backdrops: Vec<Backdrop>,
+    #[doc(hidden)]
+    pub backdrop_used: bool,
+    #[doc(hidden)]
+    pub backdrop_blur: Option<Box<dyn layers_core::BackdropBlurBackend>>,
+    #[doc(hidden)]
+    pub breakers: breaker::Breakers,
+    #[doc(hidden)]
+    pub uber_check: shader_check::UberCheck,
+    #[doc(hidden)]
+    pub uber_check_seq: rune_core::machine::Seq,
     #[cfg(target_arch = "wasm32")]
-    pub(crate) uber_check_wake: shader_check::WakeSlot,
-    pub(crate) uploads: upload::Uploads,
-    pub(crate) fills: std::sync::Mutex<Option<fill::PendingFills>>,
+    #[doc(hidden)]
+    pub uber_check_wake: shader_check::WakeSlot,
+    #[doc(hidden)]
+    pub uploads: upload::Uploads,
+    #[doc(hidden)]
+    pub fills: std::sync::Mutex<Option<fill::PendingFills>>,
     #[doc(hidden)]
     pub device_key: DeviceKey,
-    pub(crate) is_software_adapter: bool,
-    pub(crate) max_texture_dim: u32,
-    pub(crate) clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
-    pub(crate) damage: std::sync::Mutex<damaged::DamageState>,
+    #[doc(hidden)]
+    pub is_software_adapter: bool,
+    #[doc(hidden)]
+    pub cpu_atlas_fills: bool,
+    #[doc(hidden)]
+    pub allow_atlas_t2t_copy: bool,
+    #[doc(hidden)]
+    pub max_texture_dim: u32,
+    #[doc(hidden)]
+    pub clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
+    #[doc(hidden)]
+    pub damage: std::sync::Mutex<damaged::DamageState>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,6 +135,55 @@ const _: fn() = || {
     fn assert_send<T: Send>() {}
     assert_send::<WarmRenderer>();
 };
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl WarmRenderer {
+    #[doc(hidden)]
+    #[inline]
+    pub fn layers_fx(&self) -> &crate::layers::Layers {
+        use crate::layers::LayersFxStateExt as _;
+        self.layers
+            .fx_state()
+            .expect("test-hooks initializes Layers FX slot")
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn layers_fx_mut(&mut self) -> &mut crate::layers::Layers {
+        use crate::layers::LayersFxStateExt as _;
+        self.layers.fx_state_or_init()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn backdrop_blur_fx(&self) -> Option<&crate::backdrop_blur::BackdropBlur> {
+        use crate::backdrop_blur::BackdropBlurFxExt as _;
+        self.backdrop_blur.blur_ref()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn backdrop_blur_fx_mut(&mut self) -> Option<&mut crate::backdrop_blur::BackdropBlur> {
+        use crate::backdrop_blur::BackdropBlurFxExt as _;
+        self.backdrop_blur.blur_mut()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn effect_warm_fx(&self) -> &crate::effect_warm::EffectWarm {
+        use crate::effect_warm::EffectWarmSlotFxExt as _;
+        self.effect_warm
+            .state_ref()
+            .expect("test-hooks initializes EffectWarm FX slot")
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn effect_warm_fx_mut(&mut self) -> &mut crate::effect_warm::EffectWarm {
+        use crate::effect_warm::EffectWarmSlotFxExt as _;
+        self.effect_warm.state_or_init()
+    }
+}
 
 impl Renderer {
     /// Attaches a `WarmRenderer` as a `Renderer` with no native surface renderer.
@@ -145,6 +246,8 @@ impl Renderer {
             fills,
             device_key,
             is_software_adapter,
+            cpu_atlas_fills,
+            allow_atlas_t2t_copy,
             max_texture_dim,
             clear_quad,
             damage,
@@ -214,6 +317,8 @@ impl Renderer {
             fills,
             device_key,
             is_software_adapter,
+            cpu_atlas_fills,
+            allow_atlas_t2t_copy,
             prefer_backdrop_blit: cfg!(target_vendor = "apple"),
             supports_first_instance: !cfg!(target_arch = "wasm32"),
             host_hooks: None,
@@ -333,6 +438,8 @@ impl Renderer {
             fills,
             device_key,
             is_software_adapter,
+            cpu_atlas_fills,
+            allow_atlas_t2t_copy,
             prefer_backdrop_blit: _,
             supports_first_instance: _,
             host_hooks: _,
@@ -401,6 +508,8 @@ impl Renderer {
             fills,
             device_key,
             is_software_adapter,
+            cpu_atlas_fills,
+            allow_atlas_t2t_copy,
             max_texture_dim,
             clear_quad,
             damage,

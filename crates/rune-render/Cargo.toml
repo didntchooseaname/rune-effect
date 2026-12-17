@@ -3,81 +3,94 @@ name = "rune-render"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Window-free instanced wgpu renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
+description = "Window-free instanced GPU renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 
 [features]
-default = ["gles", "media", "metal-backend", "metal-wgsl-compiler", "wgpu-metal-fallback", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-text/default"]
+default = ["layer-effects", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "uber-shaders", "wgsl-compiler", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-present/default"]
 # A measuring build's heap dumps (`procwatch`'s `alloc-sites`) also list renderer GPU pool allocations.
-alloc-sites = ["procwatch/alloc-sites", "wgpu/counters"]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
 frame-profile = []
-# Linux: enable `wgpu/gles` fallback for GPUs/VMs without Vulkan; off omits `glow` and `wgpu-hal/gles`.
-gles = ["rune-gpu/gles"]
-# Zero-copy native video/external surfaces (`SurfaceRenderer`, `SurfaceImporter`, `SurfaceDraw`,
-# `Renderer::{build_surfaces,prepare_surfaces,surface_texture}`). On by default; off, `rune-media`
-# is omitted from the dependency graph and native-surface renderer hooks compile out.
-media = ["dep:rune-media"]
-# macOS and iOS: interoperate with Rune's native Metal backend (precompiled native metallibs and raw device checks).
-metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend"]
+# Deprecated no-op alias (Linux uses direct Vulkan).
+gles = []
+# Zero-copy native video/external surface hook seam (`surface_hooks`, `PaintSurfaceDraw`,
+# `Renderer::{build_surfaces,prepare_surfaces,import_surface_erased}`). On by default; off,
+# native-surface renderer hooks and `Vec<PaintSurfaceDraw>` fields compile out. Concrete media
+# backends are registered lazily by `rune` so this crate compiles without a media dependency.
+media = []
+# macOS and iOS: interoperate with Rune's native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
+metal-backend = ["rune-gpu/metal-backend", "uber-shaders"]
+# Apple: opt-in direct native Metal backend (standard `target_vendor = "apple"` + `metal-backend` cfg).
+direct-metal = ["metal-backend"]
+# Windows: opt-in direct static DX12 backend, forwarded to `rune-gpu/direct-dx12`.
+direct-dx12 = ["rune-gpu/direct-dx12"]
+# Linux/Android: opt-in direct static Vulkan backend.
+direct-vulkan = []
+# Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
+# background effect-pipeline prewarming, and `rune-gpu/effects-shaders`. Implies `uber-shaders`
+# because blur and composite passes consume `uber_wgsl` constants/shaders (`uber-shaders` remains
+# independently toggleable without `layer-effects`). On by default (and in unit-test /
+# `test-hooks` builds); disable (`default-features = false`) so lean builds compile thin no-op
+# layer/effect stubs and omit `EFFECTS_ARCHIVE` while keeping the caller-facing surface intact.
+layer-effects = ["uber-shaders", "rune-gpu/effects-shaders"]
+# Cross-frame retained partial-damage tracking, culling, hazard checks, copy-ring planning,
+# GPU scroll-blit, and `RUNE_LOOP_CHECK=2` pixel check (`damaged/**` and `pixel_check`). On by
+# default (and in unit-test / `test-hooks` builds); disable (`default-features = false`) so
+# lean builds compile thin whole-frame stubs (`damaged_stub.rs`) while keeping the caller-facing
+# surface and shared `hash_bits` helpers intact.
+partial-damage = []
+# Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders
+# (`uber_wgsl_gen.rs.inc` plus `rune-gpu/uber-shaders`). On by default (and in unit-test /
+# `test-hooks` builds); disable (`default-features = false`) so `Renderer` boots in
+# `Uber::FlatCore` (`rect_fast` + `glyph_compact_unfaded`) and lowers `Kind::Shadow` to an
+# outset feathered `Kind::Rect`.
+uber-shaders = ["rune-gpu/uber-shaders"]
+# Runtime WGSL shader compiler (`naga`) for custom shaders on direct native backends.
+# Off on lean direct-backend builds (`direct-metal`, `direct-dx12`, `direct-vulkan`),
+# `rune-render` emits `"b3:<64-hex>"` sentinels instead of raw WGSL source strings.
+wgsl-compiler = ["dep:rune-wgsl", "rune-gpu/wgsl-compiler"]
 # macOS and iOS: runtime WGSL->MSL translation via `naga` on Rune's native Metal backend.
-metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
-test-gpu-counters = ["wgpu/counters"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
-test-gpu-noop = ["wgpu/noop"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop"]
 # Exposes internal renderer modules and counters to `rune`'s unit test suite (`[dev-dependencies]` only).
-test-hooks = ["rune-image/test-hooks"]
-# Fall back to WebGL2 on wasm32 when WebGPU is unavailable.
-webgl = ["wgpu/webgl"]
-# macOS and iOS: keep `wgpu/metal` fallback and its precompiled wgpu metallibs alongside `metal-backend`.
-wgpu-metal-fallback = ["wgpu/metal", "metal-wgsl-compiler", "rune-gpu/wgpu-metal-fallback", "rune-media?/wgpu-metal-fallback"]
+test-hooks = ["layer-effects", "partial-damage", "rune-image/test-hooks", "rune-paint/test-hooks", "uber-shaders", "wgsl-compiler"]
+# Deprecated no-op alias (wasm32 uses direct WebGPU).
+webgl = []
+# Deprecated no-op alias (Apple uses direct Metal).
+wgpu-metal-fallback = []
 
 [dependencies]
-blake3 = { workspace = true }
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
 rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
-rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
-rune-present = { workspace = true }
+rune-present = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
-rune-text = { workspace = true }
-rustc-hash = { workspace = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+rune-wgsl = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["console"] }
-wgpu = { workspace = true, features = ["webgpu"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2 = { workspace = true }
+rune-objc = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-wgpu = { workspace = true, features = ["gles"] }
-
-[target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
+rune-win32 = { workspace = true }
 
 [dev-dependencies]
-# WebGL2 GLSL ES 3.00 shader translation check (`webgl_shader_tests.rs`).
-naga = { version = "~30.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-# `metallib::uber_msl` test helper even under `--no-default-features --tests`.
-naga = { version = "~30.0.1", default-features = false, features = ["msl-out"] }
+rune-shape = { workspace = true }
+rune-text = { workspace = true, features = ["embedded-fonts", "icons"] }
 
 [lints]
 workspace = true

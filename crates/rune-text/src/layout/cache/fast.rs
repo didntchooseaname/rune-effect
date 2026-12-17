@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::{Rc, Weak};
 
-use crate::{Ink, Layout};
+use crate::BrokenParagraph;
 
 /// Identity hasher for 64-bit keys already produced by [`crate::layout::hash::KeyHasher`].
 #[derive(Clone, Copy, Default)]
@@ -56,7 +56,7 @@ struct L1Slot {
     key: u64,
     used_gen: u32,
     epoch: u32,
-    weak: Weak<Layout<Ink>>,
+    weak: Weak<BrokenParagraph>,
 }
 
 impl L1Slot {
@@ -71,9 +71,9 @@ impl L1Slot {
     }
 }
 
-/// 64-slot direct-mapped L1 warm-hit table for `Cache<Rc<Layout<Ink>>>`.
+/// 64-slot direct-mapped L1 warm-hit table for `Cache<Rc<BrokenParagraph>>`.
 ///
-/// Stores `Weak<Layout<Ink>>` rather than `Rc` so cached layouts keep `Rc::strong_count == 1`
+/// Stores `Weak<BrokenParagraph>` rather than `Rc` so cached layouts keep `Rc::strong_count == 1`
 /// when unmounted, preserving in-place re-break, SLRU eviction, and `LayoutPool` recycling.
 pub(crate) struct L1Cache {
     epoch: u32,
@@ -88,11 +88,11 @@ impl L1Cache {
         })
     }
 
-    /// Returns a cloned `Rc<Layout<Ink>>` on an exact `(key, used_gen, epoch)` match in O(1).
+    /// Returns a cloned `Rc<BrokenParagraph>` on an exact `(key, used_gen, epoch)` match in O(1).
     /// Only matches hits within the same commit generation `g` so cross-commit hits still run
     /// `Entry::touch(g)` for SLRU promotion.
     #[inline(always)]
-    pub(crate) fn get(&self, key: u64, g: u32) -> Option<Rc<Layout<Ink>>> {
+    pub(crate) fn get(&self, key: u64, g: u32) -> Option<Rc<BrokenParagraph>> {
         let slot = &self.slots[(key as usize) & L1_MASK];
         if slot.key == key && slot.used_gen == g && slot.epoch == self.epoch {
             return slot.weak.upgrade();
@@ -101,7 +101,7 @@ impl L1Cache {
     }
 
     #[inline(always)]
-    pub(crate) fn put(&mut self, key: u64, g: u32, rc: &Rc<Layout<Ink>>) {
+    pub(crate) fn put(&mut self, key: u64, g: u32, rc: &Rc<BrokenParagraph>) {
         let slot = &mut self.slots[(key as usize) & L1_MASK];
         slot.key = key;
         slot.used_gen = g;
@@ -135,6 +135,21 @@ impl L1Cache {
         }
     }
 }
+/// Deferred-touch state machine for [`TextSystem::touch_kept_layouts`], amortizing steady-state
+/// O(N) cache scans while guaranteeing an immediate flush before eviction or trimming.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KeptTouchState {
+    #[default]
+    Untouched,
+    Fresh {
+        last_gen: u32,
+    },
+    Deferred {
+        last_gen: u32,
+        pending_gen: u32,
+    },
+}
+
 /// `shape_key -> layout_key` index for width-only re-breaks, attributing its hashbrown bucket
 /// capacity to `rune.text.caches` (`CACHES_GAUGE`).
 #[derive(Default)]
@@ -146,6 +161,7 @@ pub(crate) struct ShapeIndex {
     /// `layouts.retain(...)` during `rest()`), forcing the next `retain_shapes` or superseded pass
     /// to run a full retain+repoint sweep even if `map.len() == layouts.len()`.
     pub(super) untracked: bool,
+    kept_touch: KeptTouchState,
 }
 
 pub(crate) struct ShapeEntry<'a> {
@@ -243,13 +259,61 @@ impl ShapeIndex {
         self.map.clear();
         self.evict_debt = 0;
         self.untracked = false;
+        self.kept_touch = KeptTouchState::Untouched;
         self.sync_gauge();
+    }
+
+    #[inline]
+    pub(super) fn try_defer_kept_touch(&mut self, g: u32, max_commits: u32) -> bool {
+        match self.kept_touch {
+            KeptTouchState::Fresh { last_gen } | KeptTouchState::Deferred { last_gen, .. }
+                if g.wrapping_sub(last_gen) < max_commits =>
+            {
+                self.kept_touch = KeptTouchState::Deferred {
+                    last_gen,
+                    pending_gen: g,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_kept_touch_fresh(&mut self, g: u32) {
+        self.kept_touch = KeptTouchState::Fresh { last_gen: g };
+    }
+
+    #[inline]
+    pub(super) fn has_pending_kept_touch(&self) -> bool {
+        matches!(self.kept_touch, KeptTouchState::Deferred { .. })
+    }
+
+    #[inline]
+    pub(super) fn take_pending_kept_touch(&mut self) -> Option<(u32, u32)> {
+        match self.kept_touch {
+            KeptTouchState::Deferred {
+                last_gen,
+                pending_gen,
+            } => {
+                self.kept_touch = KeptTouchState::Fresh {
+                    last_gen: pending_gen,
+                };
+                Some((last_gen, pending_gen))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset_kept_touch(&mut self) {
+        self.kept_touch = KeptTouchState::Untouched;
     }
 
     #[inline]
     pub(crate) fn shrink_to_floor(&mut self, floor: usize) {
         let cap = self.map.len().saturating_mul(2).max(floor);
-        if self.map.capacity() > cap {
+        if self.map.capacity() > crate::hash_usable_cap(cap) {
             self.map.shrink_to(cap);
             self.sync_gauge();
         }
@@ -374,32 +438,158 @@ impl<T> super::Cache<T> {
     }
 
     #[inline]
-    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T) -> bool) {
+    pub(super) fn touch_where(&mut self, g: u32, mut pred: impl FnMut(&T, u32) -> bool) {
         if self.map.is_empty() {
             return;
         }
+        let target_gen = if self.used_gen.wrapping_sub(g) < (1u32 << 31) {
+            self.used_gen
+        } else {
+            g
+        };
         let mut used_g = 0u64;
         let mut has_prob = false;
         let mut oldest_prob = 0u32;
         let mut prob_bytes = 0u64;
         for e in self.map.values_mut() {
-            if pred(&e.value) {
+            let advance = g.wrapping_sub(e.used);
+            if advance != 0 && advance < (1u32 << 31) && pred(&e.value, e.used) {
                 e.touch(g);
             }
-            if e.used == g {
+            if e.used == target_gen {
                 used_g = used_g.saturating_add(e.cost as u64);
             }
             if !e.is_promoted() {
-                if !has_prob || g.wrapping_sub(e.used) > g.wrapping_sub(oldest_prob) {
+                if !has_prob
+                    || target_gen.wrapping_sub(e.used) > target_gen.wrapping_sub(oldest_prob)
+                {
                     has_prob = true;
                     oldest_prob = e.used;
                 }
                 prob_bytes = prob_bytes.saturating_add(e.cost as u64);
             }
         }
-        self.used_gen = g;
+        self.used_gen = target_gen;
         self.used_gen_bytes = used_g;
         self.sync_prob_scan(has_prob, oldest_prob, prob_bytes);
+    }
+}
+
+/// ABA-safe 64-byte inline L0 front-cache for repeated short plain `TextSystem::layout_rich`
+/// lookups (such as measure -> paint). Stores exact key fields and an inline byte copy (never raw
+/// pointers) plus precomputed `(raw_sk, shape_key, layout_key)` so hits skip `plain_layout_keys`
+/// hashing while retrieving the `Rc<BrokenParagraph>` through `Cache::get_hit_rc` (preserving
+/// `L1Cache` weak-ref invariants, `Rc::strong_count == 1` for in-place re-break/recycling, and
+/// cross-generation SLRU touch tracking).
+pub(crate) struct PlainHitL0 {
+    text_buf: [u8; 64],
+    text_len: u8,
+    style: rune_core::tok::TextStyle,
+    scale_bits: u32,
+    max_width_bits: Option<u32>,
+    family_features_hash: u64,
+    pub(crate) raw_sk: u64,
+    pub(crate) shape_key: u64,
+    pub(crate) layout_key: u64,
+}
+
+impl PlainHitL0 {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_keys(
+        text: &str,
+        style: rune_core::tok::TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+        family_features_hash: u64,
+        raw_sk: u64,
+        shape_key: u64,
+        layout_key: u64,
+    ) -> Self {
+        let mut text_buf = [0u8; 64];
+        let bytes = text.as_bytes();
+        text_buf[..bytes.len()].copy_from_slice(bytes);
+        Self {
+            text_buf,
+            text_len: bytes.len() as u8,
+            style,
+            scale_bits: scale.to_bits(),
+            max_width_bits: max_width.map(f32::to_bits),
+            family_features_hash,
+            raw_sk,
+            shape_key,
+            layout_key,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update(
+        &mut self,
+        text: &str,
+        style: rune_core::tok::TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+        family_features_hash: u64,
+        raw_sk: u64,
+        shape_key: u64,
+        layout_key: u64,
+    ) {
+        let bytes = text.as_bytes();
+        self.text_buf[..bytes.len()].copy_from_slice(bytes);
+        self.text_len = bytes.len() as u8;
+        self.style = style;
+        self.scale_bits = scale.to_bits();
+        self.max_width_bits = max_width.map(f32::to_bits);
+        self.family_features_hash = family_features_hash;
+        self.raw_sk = raw_sk;
+        self.shape_key = shape_key;
+        self.layout_key = layout_key;
+    }
+
+    #[inline]
+    pub(crate) fn matches(
+        &self,
+        text: &str,
+        style: rune_core::tok::TextStyle,
+        scale: f32,
+        max_width: Option<f32>,
+        family_features_hash: u64,
+    ) -> bool {
+        let bytes = text.as_bytes();
+        usize::from(self.text_len) == bytes.len()
+            && self.scale_bits == scale.to_bits()
+            && self.max_width_bits == max_width.map(f32::to_bits)
+            && self.family_features_hash == family_features_hash
+            && style_bits_eq(self.style, style)
+            && &self.text_buf[..bytes.len()] == bytes
+    }
+}
+
+#[inline]
+fn style_bits_eq(a: rune_core::tok::TextStyle, b: rune_core::tok::TextStyle) -> bool {
+    a.size.to_bits() == b.size.to_bits()
+        && a.weight.to_bits() == b.weight.to_bits()
+        && a.line_height.to_bits() == b.line_height.to_bits()
+        && a.tracking.to_bits() == b.tracking.to_bits()
+        && a.italic == b.italic
+        && a.family == b.family
+        && optical_size_bits_eq(a.optical_size, b.optical_size)
+        && a.variations == b.variations
+        && a.features == b.features
+}
+
+#[inline]
+fn optical_size_bits_eq(
+    a: rune_core::tok::OpticalSize,
+    b: rune_core::tok::OpticalSize,
+) -> bool {
+    use rune_core::tok::OpticalSize;
+    match (a, b) {
+        (OpticalSize::Auto, OpticalSize::Auto)
+        | (OpticalSize::FontDefault, OpticalSize::FontDefault) => true,
+        (OpticalSize::Fixed(x), OpticalSize::Fixed(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
     }
 }
 

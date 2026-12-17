@@ -19,6 +19,8 @@
 mod auto_doc;
 mod compact;
 mod edit;
+#[cfg(test)]
+mod edit_tests;
 mod query;
 mod step;
 mod types;
@@ -49,7 +51,7 @@ pub use types::StepBudget;
 pub use types::StepResult;
 pub use types::Utf16Pos;
 
-/// `liveStats` slot indices defined by `@pierre/highlights` 0.2.0.
+/// `liveStats` slot indices defined by `@pierre/highlights` 0.7.0.
 const STAT_LINES_TOKENIZED: i32 = 0;
 const STAT_PENDING: i32 = 9;
 const STAT_NEXT_LINE: i32 = 10;
@@ -374,10 +376,7 @@ impl HighlightSession {
         };
         let current = self.text();
         let fresh = init_engine(self.lang, &current);
-        let shrunk = match &fresh {
-            Engine::Live { wasm, .. } => wasm.memory_bytes() < before_cap,
-            _ => true,
-        };
+        let shrunk = can_replace_compacted_live(&fresh, before_cap);
         if shrunk {
             self.engine = fresh;
             self.revision = self.revision.saturating_add(1);
@@ -605,6 +604,12 @@ fn should_compact(
             cap > hysteresis.max(floor_cap.saturating_mul(2))
         }
     }
+}
+
+/// Returns `true` only when compaction produced a live engine strictly smaller than `before_cap`,
+/// rejecting faulted, fallback, and non-shrinking rebuilds so a working live session is retained.
+fn can_replace_compacted_live(fresh: &Engine, before_cap: usize) -> bool {
+    matches!(fresh, Engine::Live { wasm, .. } if wasm.memory_bytes() < before_cap)
 }
 
 fn init_engine(lang: Lang, src: &str) -> Engine {

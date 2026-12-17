@@ -1,6 +1,6 @@
 //! Offscreen frame acquisition, rendering, presentation and capture.
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
@@ -38,7 +38,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             let rt = self.app.rt_mut();
             rt.host.window_resting = s.frame_anim.is_none() && rt.host.window_frame.is_none();
         }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(g) = s.gate.as_mut() { self.app.gate_before(g); }
     }
 
@@ -78,10 +78,19 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
                 animating = settled;
             }
-            if let Some(timeout) = self.app.settle_ready_timeout() {
-                let outcome = self.wait_settle_ready(timeout, &mut animating);
-                self.state.settle_outcome = Some(outcome);
-                self.state.settle_summary.record(outcome);
+            if !s.has_comp && let Some(timeout) = self.app.settle_ready_timeout() {
+                let outcome = super::settle::wait_settle_ready_app(
+                    self.app,
+                    self.shortcuts,
+                    self.menus,
+                    &s.wake,
+                    self.k,
+                    self.real_t,
+                    timeout,
+                    &mut animating,
+                );
+                s.settle_outcome = Some(outcome);
+                s.settle_summary.record(outcome);
             }
         }
         StepInfo {
@@ -116,6 +125,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             ReacquireReason::ContentResize => true,
             #[cfg(any(all(test, not(target_arch = "wasm32")), target_vendor = "apple"))]
             ReacquireReason::SurfaceUsage => true,
+            #[allow(unreachable_patterns)]
+            _ => true,
         }
     }
 
@@ -182,7 +193,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
         }
         if self.state.gpu.is_none() && self.state.cpu.is_none() {
-            let res = if self.state.has_comp {
+            let res = if self.state.has_comp && !self.app.compositor_supports_cpu() {
                 self.state
                     .ensure_gpu_with_policy(self.app, None, None, true)
                     .map_err(super::HeadlessGpuInitError::into_message)
@@ -208,6 +219,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             self.first_pixels = false;
             return RenderPrep::Ready(PreparedHeadlessFrame::NoGpu);
         }
+        if self.state.args.settle && self.state.is_settle_frame(self.k) && self.state.has_comp {
+            return self.prepare_settled_compositor_frame(shot, want_pixels, first_pixels, info);
+        }
         if self.state.cpu.is_some() {
             let s = &*self.state;
             let chrome = (want_pixels && s.args.chrome_overlay).then(|| self.app.rt().headless_chrome_current());
@@ -215,6 +229,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             self.first_pixels = first_pixels;
             return RenderPrep::Ready(PreparedHeadlessFrame::Cpu(PreparedCpuFrame {
                 shot: FrameShot { shot, chrome, size: s.size, wp: s.wp, hp: s.hp, time_s: self.real_t },
+                prerendered_comp_animating: None,
             }));
         }
         let _upload = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Upload);
@@ -235,6 +250,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             capture: None,
             gpu_frame,
             copy_for_implicit_snap,
+            prerendered_comp_animating: None,
         }))
     }
 
@@ -259,17 +275,19 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 return false;
             }
             PreparedHeadlessFrame::Cpu(prepared) => {
-                let res = {
-                    let c = s.cpu.as_mut().unwrap();
-                    c.paint_runtime(self.app.rt_mut())
+                let comp_animating = match prepared.prerendered_comp_animating {
+                    Some(anim) => anim,
+                    None => match s.cpu.as_mut().unwrap().paint_app(self.app, info.dt, info.update_ms) {
+                        Ok(anim) => anim,
+                        Err(hard) => {
+                            s.record_error(format!(
+                                "headless CPU renderer could not paint frame ({})",
+                                hard.name()
+                            ));
+                            return false;
+                        }
+                    },
                 };
-                if let Err(hard) = res {
-                    s.record_error(format!(
-                        "headless CPU renderer could not paint frame ({})",
-                        hard.name()
-                    ));
-                    return false;
-                }
                 #[cfg(test)]
                 super::super::run_pool::note_headless_raster_frame();
                 s.target_rendered_frame = Some(self.k);
@@ -293,7 +311,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                         Err(err) => s.record_error(err),
                     }
                 }
-                return false;
+                return comp_animating;
             }
             PreparedHeadlessFrame::Gpu(prepared) => prepared,
         };
@@ -307,7 +325,9 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 _ => (g.target.texture(), &g.target.view),
             };
             let view = g.alpha.as_ref().map_or(out_view, |a| &a.view);
-            let comp_animating = if has_comp {
+            let comp_animating = if let Some(anim) = prepared.prerendered_comp_animating {
+                anim
+            } else if has_comp {
                 self.app.render_compositor(HeadlessRenderArgs {
                     device: &g.gpu.device,
                     queue: &g.gpu.queue,
@@ -323,13 +343,13 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 let opacity = self.app.overlay_opacity();
                 let rt = self.app.rt_mut();
                 let clear = rt.clear_color_for([wp as f32, hp as f32]);
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 if opacity < 1.0 - 1e-4 {
                     crate::overlay::headless::draw_ui_faded(&mut g.renderer, &g.gpu, &mut prepared.encoder, view, rt, (wp, hp), clear, opacity);
                 } else {
                     draw_ui(&mut g.renderer, &g.gpu, &mut prepared.encoder, view, rt, (wp, hp), clear);
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 {
                     let _ = opacity;
                     draw_ui(&mut g.renderer, &g.gpu, &mut prepared.encoder, view, rt, (wp, hp), clear);
@@ -347,6 +367,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                     ui.set_layer_motion_blurs(ort.layer_motion_blurs());
                     ui.set_layer_drop_shadows(ort.layer_drop_shadows());
                     ui.set_backdrop_filters(ort.backdrop_filters());
+                    ui.set_effect_backdrops(ort.effect_backdrops());
                     ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                     ui.draw_over(&mut prepared.encoder, view);
                 }
@@ -354,7 +375,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             let captures = self.app.rt_mut().take_frame_captures();
             if !captures.is_empty() {
                 let src_texture = g.alpha.as_ref().map_or(out_texture, |a| a.texture());
-                let can_copy = src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
+                let can_copy = src_texture.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
                 prepared.capture = crate::frame::capture::encode_gpu_captures(
                     &g.gpu.device,
                     &mut prepared.encoder,
@@ -375,7 +396,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                 prepared.encoder.copy_texture_to_texture(
                     out_texture.as_image_copy(),
                     g.target.texture().as_image_copy(),
-                    wgpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
+                    rune_gpu::Extent3d { width: wp, height: hp, depth_or_array_layers: 1 },
                 );
             }
             comp_animating
@@ -440,11 +461,14 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                     self.pending_cpu_frame = Some((prepared.shot, frame));
                 }
             }
-            PreparedHeadlessFrame::Gpu(prepared) => {
+            PreparedHeadlessFrame::Gpu(mut prepared) => {
                 {
                     let g = s.gpu.as_mut().unwrap();
                     let submission = {
                         let _submit = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Submit);
+                        if let Some((_, ui)) = g.overlay.as_ref() {
+                            ui.before_submit(&mut prepared.encoder);
+                        }
                         g.renderer.submit(&g.gpu.queue, prepared.encoder)
                     };
                     if let Some((_, ui)) = g.overlay.as_ref() {
@@ -472,7 +496,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         for id in rt.take_after_presented() {
             rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         if let Some(ov) = self.app.overlay_mut() {
             ov.deliver_committed_headless();
         }
@@ -521,7 +545,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
         }
         if s.has_comp && let Some(g) = s.gpu.as_mut() {
             // Pace like a display link so a compositor's async readbacks (GPU timers) land between frames.
-            rune_gpu::health::poll(&g.gpu.device, wgpu::PollType::wait_indefinitely()).ok();
+            rune_gpu::health::poll(&g.gpu.device, rune_gpu::PollType::wait_indefinitely()).ok();
             g.in_flight.clear();
         }
         // Cropped traces begin with the captured range so their header has the locked crop.
@@ -529,7 +553,7 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             self.app.rt_mut().paint.add_video_decode_ms(decode_ms);
             tr.frame_timed_core(self.app.rt_mut(), self.real_t * 1000.0, ms, FrameTiming::default());
         }
-        #[cfg(any(feature = "devtools", debug_assertions, test))]
+        #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
         if let Some(g) = s.gate.as_mut() { self.app.gate_frame(g, info.animating); }
         if s.error.is_some() {
             return;
@@ -577,7 +601,8 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
                     tree["settle"] = outcome.to_json();
                 }
                 crate::tooling::apply_tree_hook(&mut tree);
-                let text = serde_json::to_string_pretty(&tree).unwrap();
+                crate::tooling::sanitize_non_finite(&mut tree);
+                let text = rune_json::to_string_pretty(&tree).unwrap();
                 if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
                     s.record_error(err);
                 }

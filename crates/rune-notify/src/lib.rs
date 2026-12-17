@@ -77,7 +77,10 @@ pub use model::{Click, DeliveredNotification, Identity, Notification, Urgency};
 // Shared with the platform backends and tests, each of which uses a subset.
 #[allow(unused_imports)]
 pub(crate) use model::{ACTION, Action, INPUT, TOKEN};
-pub use permission::{Permission, on_permission_change, permission, request_permission};
+pub use permission::{
+    Permission, PermissionOptions, on_permission_change, permission, request_permission,
+    request_permission_with_options,
+};
 pub use settings::{
     MEMORY_ENV, OpenSettingsError, is_headless, open_settings_supported, set_headless,
     take_open_settings_requests,
@@ -280,7 +283,7 @@ pub fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     web::delivered(cb);
     #[cfg(target_os = "windows")]
-    cb(windows::delivered());
+    windows::delivered(cb);
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
     cb(Vec::new());
 }

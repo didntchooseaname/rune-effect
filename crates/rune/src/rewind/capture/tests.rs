@@ -133,17 +133,17 @@ fn privacy_by_default_excludes_text_dynamic_keys_secure_and_ime_at_ingestion() {
     let mut recorder = CaptureRecorder::default();
 
     // Feed sensitive pre-routing IME and keyboard events: both must be dropped immediately.
-    let key_ev = WindowEvent::Key(RawKeyEvent {
-        physical_key: PhysicalKey::Code(PhysicalKeyCode::KeyA),
-        logical_key: LogicalKey::Character("TOP_SECRET_CHAR_KEY".into()),
-        key_without_modifiers: Some(LogicalKey::Character("a".into())),
-        location: KeyLocation::Standard,
-        pressed: true,
-        repeat: false,
-        text: Some("TOP_SECRET_TYPED_TEXT".into()),
-        mods: Mods::default(),
-        consumed_mods: Mods::default(),
-    });
+    let key_ev = WindowEvent::Key(RawKeyEvent::from_parts(
+        PhysicalKey::Code(PhysicalKeyCode::KeyA),
+        LogicalKey::Character("TOP_SECRET_CHAR_KEY".into()),
+        Some(LogicalKey::Character("a".into())),
+        KeyLocation::Standard,
+        true,
+        false,
+        Some("TOP_SECRET_TYPED_TEXT".into()),
+        Mods::default(),
+        Mods::default(),
+    ));
     let ime_ev = WindowEvent::Ime(Ime::Commit("TOP_SECRET_IME_COMMIT".into()));
     let ptr_secure = WindowEvent::PointerButton {
         button: PointerButton::Primary,
@@ -391,7 +391,7 @@ fn decoder_rejects_malformed_and_oversized_headers_before_allocating() {
     // 9. Re-signed header with mismatched count rejected after decode.
     let mut bad_count = valid.clone();
     bad_count[16..20].copy_from_slice(&0u32.to_le_bytes());
-    let mut h = blake3::Hasher::new();
+    let mut h = rune_core::blake3::Hasher::new();
     h.update(&bad_count[0..36]);
     h.update(&bad_count[RUNECAP_HEADER_LEN..]);
     bad_count[36..68].copy_from_slice(h.finalize().as_bytes());
@@ -508,7 +508,7 @@ fn unified_capture_ids_strict_window_label_flag_crosscheck_and_idle_gap_filterin
     let mut forged = allow_bytes.clone();
     let bad_flags = allow_hdr.flags | HEADER_FLAG_PRIVACY_STRICT;
     forged[10..12].copy_from_slice(&bad_flags.to_le_bytes());
-    let mut h = blake3::Hasher::new();
+    let mut h = rune_core::blake3::Hasher::new();
     h.update(&forged[0..36]);
     h.update(&forged[RUNECAP_HEADER_LEN..]);
     forged[36..68].copy_from_slice(h.finalize().as_bytes());

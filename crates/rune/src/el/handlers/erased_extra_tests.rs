@@ -16,7 +16,7 @@ use crate::{
     LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyEvent, MagnifyHandler, Mods,
     PhysicalInput, PhysicalInputHandler, PhysicalKeyCode, PointerEvent, PointerHandler,
     PointerPress, Runtime, StateAccess, TextEdit, TextStyle, Tx, WheelEvent, WheelHandler,
-    accesskit, col, el, text, text_input,
+    col, el, text, text_input,
 };
 
 fn key_input(key: PhysicalKeyCode) -> PhysicalInput {
@@ -32,15 +32,7 @@ fn key_input(key: PhysicalKeyCode) -> PhysicalInput {
 
 fn sample_input_press() -> InputPress {
     let point = PointerPress { x: 24.0, y: 12.0 };
-    let pointer = PointerEvent {
-        x: 14.0,
-        y: 6.0,
-        w: 120.0,
-        h: 24.0,
-        window_x: 24.0,
-        window_y: 12.0,
-        ..PointerEvent::default()
-    };
+    let pointer = { let mut _v = PointerEvent::default(); _v.x = 14.0; _v.y = 6.0; _v.w = 120.0; _v.h = 24.0; _v.window_x = 24.0; _v.window_y = 12.0; _v };
     InputPress::new(point, pointer, Some(3), Some(3), Mods::default(), 1)
 }
 
@@ -375,13 +367,7 @@ fn chain_on_pointer_move_local_order_flag_meet_and_runtime() {
         }
     }
 
-    let ev = PointerEvent {
-        x: 5.0,
-        y: 8.0,
-        window_x: 15.0,
-        window_y: 18.0,
-        ..PointerEvent::default()
-    };
+    let ev = { let mut _v = PointerEvent::default(); _v.x = 5.0; _v.y = 8.0; _v.window_x = 15.0; _v.window_y = 18.0; _v };
 
     for (first, second, want_live, want_local) in [
         (0, 0, true, false),
@@ -519,7 +505,7 @@ fn chain_on_bool_handlers_short_circuit_and_tx_took_semantics() {
         .chain_on_a11y_action_handler(A11yActionHandler::any(|_, _, _| true));
     let af = a11y_node.handlers.on_a11y_action.as_ref().unwrap();
     let mut tx = Tx::default();
-    assert!(af(States::one(&mut s), "k", accesskit::Action::Click, &mut tx));
+    assert!(af(States::one(&mut s), "k", rune_a11y::Action::Click, &mut tx));
     assert!(!tx.live_only && !tx.local_only);
 }
 
@@ -593,7 +579,7 @@ fn chain_on_bool_handlers_runtime_dispatch() {
     );
     rt.wheel_event(WheelEvent::new(0.0, 12.0).at(40.0, 40.0));
     rt.magnify_event(MagnifyEvent::new(0.1).at(40.0, 40.0));
-    assert!(rt.accessibility_action("item", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(
         rt.state.log,
@@ -610,7 +596,7 @@ fn chain_on_bool_handlers_runtime_dispatch() {
     );
     rt.wheel_event(WheelEvent::new(0.0, 12.0).at(40.0, 40.0));
     rt.magnify_event(MagnifyEvent::new(0.1).at(40.0, 40.0));
-    assert!(rt.accessibility_action("item", accesskit::Action::Click, None));
+    assert!(rt.accessibility_action("item", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(rt.state.log, ["phys1", "w1", "mag1", "a1"]);
 }

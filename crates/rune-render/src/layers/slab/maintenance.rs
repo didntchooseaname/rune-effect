@@ -39,7 +39,7 @@ impl LayerSlabs {
     /// `capacity > INITIAL_CAPACITY`) down to `next_slab_capacity(needed * 2)` (2× headroom) when
     /// a live `device` is supplied. Returns `true` when GPU slabs were reallocated (bumping
     /// `generation` so surviving targets rebind and upload their surviving CPU mirror bytes).
-    pub fn shrink_scratch(&mut self, device: Option<&wgpu::Device>) -> bool {
+    pub fn shrink_scratch(&mut self, device: Option<&rune_gpu::Device>) -> bool {
         let SlabStorage::Allocated(alloc) = &mut self.storage else {
             return false;
         };
@@ -53,7 +53,7 @@ impl LayerSlabs {
         let (needed, new_cap, free_sorted) = {
             let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut free_sorted: Vec<u32> = st.free.iter().map(|r| r.0).collect();
-            free_sorted.sort_unstable();
+            rune_core::sort::sort_u32(&mut free_sorted);
             let mut hi = st.next;
             while hi > 0 && free_sorted.last() == Some(&(hi - 1)) {
                 free_sorted.pop();

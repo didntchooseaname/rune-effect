@@ -12,59 +12,101 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(feature = "macos-backdrop")]
+mod backdrop;
 mod live;
 mod mask;
 mod sync;
 mod views;
 
 use super::{
-    cpu_material_update, material_sync_flag, materials_require_sync, slots_match_draws_by,
-    CpuMaterialUpdate, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode, PresentFlag,
-    SystemMaterial,
+    BackdropConfig, CpuMaterialUpdate, DeferredTxFlush, DeferredTxFlushEffect,
+    DeferredTxFlushEvent, FadeMaskKey, MaterialDraw, MaterialSlotState, Mode, PresentFlag,
+    SystemMaterial, cpu_material_update, material_sync_flag, materials_require_quiet_sync,
+    materials_require_sync, slots_match_draws_by,
 };
+use crate::system_material::MaterialModeExt as _;
 use live::Transaction;
 pub(super) use live::{unwatch_live_end, watch_live_end};
 #[cfg(test)]
 pub(super) use mask::MaskCache;
 use rune_motion::NodeId;
-use objc2_core_foundation::CGPoint;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{msg_send, sel};
-use std::{cell::Cell, rc::Rc};
+use rune_objc::{
+    AnyObject, BOOL, CGPoint, Class, Imp, NO, Retained, Sel, YES, lookup_class, msg_send,
+    objc_bool, register_once, sel,
+};
+use std::ffi::CStr;
+use std::sync::OnceLock;
+use std::{cell::Cell, mem, ptr, rc::Rc};
 #[cfg(test)]
-pub(super) use views::make_view;
-use views::{glass_effect_class, metal_layer, retain_content_view};
+pub(super) use views::MacosMaterialModeExt;
+use views::{backdrop_availability_runtime, glass_effect_class, metal_layer, retain_content_view};
+
+#[cfg(target_arch = "aarch64")]
+const BOOL_GETTER_TYPES: &CStr = c"B@:";
+#[cfg(not(target_arch = "aarch64"))]
+const BOOL_GETTER_TYPES: &CStr = c"c@:";
+
+#[cfg(test)]
+pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
+    views::make_view(material, host)
+}
 
 /// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
 /// pointer events, and hidden from AppKit accessibility so backdrop effect views neither appear
 /// in VoiceOver nor capture accessibility hit tests.
-pub(super) fn host_class() -> Option<&'static AnyClass> {
-    const NAME: &std::ffi::CStr = c"RuneMaterialHost";
-    if let Some(class) = AnyClass::get(NAME) { return Some(class); }
-    let mut builder = ClassBuilder::new(NAME, AnyClass::get(c"NSView")?)?;
-    unsafe extern "C-unwind" fn flipped(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
-    unsafe extern "C-unwind" fn hit_test(_: &AnyObject, _: Sel, _: CGPoint) -> *mut AnyObject { std::ptr::null_mut() }
-    unsafe extern "C-unwind" fn is_a11y_element(_: &AnyObject, _: Sel) -> Bool { Bool::NO }
-    unsafe extern "C-unwind" fn is_a11y_ignored(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
-    unsafe extern "C-unwind" fn a11y_children(_: &AnyObject, _: Sel) -> *mut AnyObject {
-        let Some(array) = AnyClass::get(c"NSArray") else { return std::ptr::null_mut() };
+pub(super) fn host_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    const NAME: &CStr = c"RuneMaterialHost";
+    let ns_view = lookup_class(c"NSView")?;
+    unsafe extern "C-unwind" fn flipped(_: *mut AnyObject, _: Sel) -> BOOL { YES }
+    unsafe extern "C-unwind" fn hit_test(_: *mut AnyObject, _: Sel, _: CGPoint) -> *mut AnyObject {
+        ptr::null_mut()
+    }
+    unsafe extern "C-unwind" fn is_a11y_element(_: *mut AnyObject, _: Sel) -> BOOL { NO }
+    unsafe extern "C-unwind" fn is_a11y_ignored(_: *mut AnyObject, _: Sel) -> BOOL { YES }
+    unsafe extern "C-unwind" fn a11y_children(_: *mut AnyObject, _: Sel) -> *mut AnyObject {
+        let Some(array) = lookup_class(c"NSArray") else { return ptr::null_mut() };
         // SAFETY: `+[NSArray array]` returns an autoreleased empty NSArray.
         unsafe { msg_send![array, array] }
     }
-    // SAFETY: the signatures match NSView's `isFlipped`, `hitTest:`, and NSAccessibility's
-    // `isAccessibilityElement`, `accessibilityIsIgnored`, `accessibilityChildren`,
-    // `accessibilityChildrenInNavigationOrder`, and `accessibilityHitTest:`.
-    unsafe {
-        builder.add_method(sel!(isFlipped), flipped as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(hitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
-        builder.add_method(sel!(isAccessibilityElement), is_a11y_element as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityIsIgnored), is_a11y_ignored as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityChildren), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityChildrenInNavigationOrder), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityHitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
-    }
-    Some(builder.register())
+    Some(register_once(&CLASS, ns_view, NAME, |builder| {
+        // SAFETY: the signatures match NSView's `isFlipped`, `hitTest:`, and NSAccessibility's
+        // `isAccessibilityElement`, `accessibilityIsIgnored`, `accessibilityChildren`,
+        // `accessibilityChildrenInNavigationOrder`, and `accessibilityHitTest:`.
+        unsafe {
+            let bool_imp = |f: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL| {
+                mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL, Imp>(f)
+            };
+            let hit_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject,
+                Imp,
+            >(hit_test);
+            let children_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject,
+                Imp,
+            >(a11y_children);
+            let _ = builder.add_method(sel!(isFlipped), bool_imp(flipped), BOOL_GETTER_TYPES);
+            let _ = builder.add_method(sel!(hitTest:), hit_imp, c"@@:{CGPoint=dd}");
+            let _ = builder.add_method(
+                sel!(isAccessibilityElement),
+                bool_imp(is_a11y_element),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(accessibilityIsIgnored),
+                bool_imp(is_a11y_ignored),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(sel!(accessibilityChildren), children_imp, c"@@:");
+            let _ = builder.add_method(
+                sel!(accessibilityChildrenInNavigationOrder),
+                children_imp,
+                c"@@:",
+            );
+            let _ = builder.add_method(sel!(accessibilityHitTest:), hit_imp, c"@@:{CGPoint=dd}");
+        }
+    }))
 }
 
 pub(super) struct Slot {
@@ -77,10 +119,21 @@ pub(super) struct Slot {
     /// Frame, corner radius and curve last set, and the alpha (`None` once hidden).
     shape: Option<([f64; 4], f64, bool)>,
     shown: Option<f64>,
-    /// Last applied `(material, blendingMode, state)` on `NSVisualEffectView` (`None` for glass).
+    /// Last applied `(material, blendingMode, state)` on `NSVisualEffectView` (`None` for glass/backdrop).
     pub(super) ve_config: Option<(isize, isize, isize)>,
-    /// Last applied fade mask key on `NSVisualEffectView` (`None` for glass or unmasked).
+    /// Last applied fade mask key on `NSVisualEffectView` (`None` for glass/backdrop or unmasked).
     pub(super) fade: Option<FadeMaskKey>,
+    /// Last applied filter config on `SystemMaterial::Backdrop` (`None` for glass/visual-effect).
+    pub(super) backdrop: Option<BackdropConfig>,
+    /// Digest of last applied upper-backdrop overlap cutouts (`0` when unmasked or non-backdrop).
+    pub(super) backdrop_cutout_digest: u64,
+}
+
+#[cfg(test)]
+impl Slot {
+    pub(in crate::system_material) fn view(&self) -> &AnyObject {
+        &self.view
+    }
 }
 
 
@@ -105,6 +158,11 @@ pub(crate) struct Materials {
     /// Consecutive frames where every shown native material kept the exact same geometry, corner
     /// radius/curve, alpha, visual-effect config, fade mask, and owner.
     static_frames: u8,
+    /// Latched true if runtime `CABackdropLayer` / `CAFilter` setup ever fails so subsequent
+    /// frames fall back cleanly to `SystemMaterial::Popover` without retrying a broken backdrop.
+    backdrop_failed: bool,
+    /// Tracks whether a non-resize transactional present needs an end-of-turn `CATransaction::flush`.
+    tx_flush: DeferredTxFlush,
 }
 
 impl Materials {
@@ -125,6 +183,8 @@ impl Materials {
             slots: Vec::new(),
             masks: mask::MaskCache::new(),
             static_frames: 0,
+            backdrop_failed: false,
+            tx_flush: DeferredTxFlush::Idle,
         }
     }
 
@@ -142,6 +202,11 @@ impl Materials {
         }
         let mode = self.mode;
         let has_glass = glass_effect_class().is_some();
+        let (has_backdrop, has_backdrop_tone) = if self.backdrop_failed {
+            (false, false)
+        } else {
+            backdrop_availability_runtime()
+        };
         slots_match_draws_by(
             self.slots.len(),
             |i| {
@@ -153,11 +218,13 @@ impl Materials {
                     shown: s.shown,
                     ve_config: s.ve_config,
                     fade: s.fade,
+                    backdrop: s.backdrop,
+                    backdrop_cutout_digest: s.backdrop_cutout_digest,
                 }
             },
             draws,
             scale,
-            |m| mode.resolve_with(m, has_glass),
+            |m, p| mode.resolve_draw_with(m, p, has_glass, has_backdrop, has_backdrop_tone),
         )
     }
 
@@ -176,6 +243,55 @@ impl Materials {
             self.static_frames,
             self.flag.get(),
         )
+    }
+
+    /// Quiet-path companion to [`Self::requires_sync`]: when `ignore_live_resize` is `true`,
+    /// ignores `PresentFlag::live` alone so unchanged mid-drag ticks can skip `nextDrawable()`
+    /// while still forcing a synchronous frame when any non-live transaction or material change
+    /// requires one.
+    pub(crate) fn requires_quiet_sync(
+        &self,
+        draws: &[MaterialDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        if !ignore_live_resize {
+            return self.requires_sync();
+        }
+        materials_require_quiet_sync(
+            self.mode,
+            self.active,
+            self.host.is_some(),
+            self.slots.iter().any(|s| s.shown.is_some()),
+            self.static_frames,
+            self.flag.get(),
+            self.active && self.matches(draws, scale),
+            true,
+        )
+    }
+
+    pub(crate) fn note_frame_presented(
+        &mut self,
+        transactional: bool,
+        resizing: bool,
+        launch_waiting: bool,
+    ) {
+        let _ = self.tx_flush.step(DeferredTxFlushEvent::Presented {
+            transactional,
+            resizing,
+            launch_waiting,
+        });
+    }
+
+    pub(crate) fn reset_tx_flush(&mut self) {
+        let _ = self.tx_flush.step(DeferredTxFlushEvent::Reset);
+    }
+
+    pub(crate) fn flush_pending_turn_transaction(&mut self) {
+        if self.tx_flush.step(DeferredTxFlushEvent::TurnEnding) == Some(DeferredTxFlushEffect::Flush)
+        {
+            crate::platform::macos::flush_present_transaction();
+        }
     }
 
     /// Whether the Metal layer currently presents inside Core Animation transactions
@@ -197,25 +313,25 @@ impl Materials {
 
     /// A window frame animation started or stopped: it presents with transactions while it
     /// moves, and native materials keep them on after it lands.
-    pub(crate) fn set_moving(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_moving(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
         if let Some(on) = self.update_flag(|f| f.moving(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
     /// A newly created window's first frame presents inside the order-in Core Animation
     /// transaction so the window comes on screen with its first drawable; turning it off right
     /// after restores async presentation unless materials, a move, or live resize need it.
-    pub(crate) fn set_launch(&mut self, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_launch(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
         if let Some(on) = self.update_flag(|f| f.launch(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
 
     /// The user started or stopped dragging the window's edge: each frame of the drag presents
     /// in the transaction that resizes the window, and `NSWindowDidEndLiveResizeNotification`
     /// turns it off as soon as they let go even if the window is idle afterwards.
-    pub(crate) fn set_live(&mut self, window: &winit::window::Window, surface: &wgpu::Surface<'_>, on: bool) {
+    pub(crate) fn set_live(&mut self, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>, on: bool) {
         if on && self.live_end.is_none()
             && let (Some(win), Some(metal)) = (crate::platform::macos::ns_window(window), metal_layer(surface))
         {
-            self.live_end = watch_live_end(&win, &metal, self.flag.clone());
+            self.live_end = watch_live_end(win.as_any_object(), &metal, self.flag.clone());
         }
         if let Some(on) = self.update_flag(|f| f.live(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
@@ -228,7 +344,7 @@ impl Materials {
     /// Clearing (`on == false`) updates `PresentFlag::sync_resize` unconditionally even when
     /// `surface` disappeared mid-draw (such as failed surface recovery), preventing a permanently
     /// latched transaction flag.
-    pub(crate) fn set_sync_resize(&mut self, surface: Option<&wgpu::Surface<'_>>, on: bool) {
+    pub(crate) fn set_sync_resize(&mut self, surface: Option<&rune_gpu::Surface<'_>>, on: bool) {
         let Some(write) = self.update_flag(|f| f.apply_sync_resize(surface.is_some(), on)) else {
             return;
         };
@@ -236,7 +352,7 @@ impl Materials {
             crate::platform::macos::present_with_transaction(surface, write);
         } else if let Some(metal) = self.metal.as_deref() {
             // SAFETY: a live CAMetalLayer on the main thread.
-            unsafe { let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(write)]; }
+            unsafe { let (): () = msg_send![metal, setPresentsWithTransaction: objc_bool(write)]; }
         }
     }
 
@@ -321,7 +437,7 @@ impl Materials {
     fn attach_metal(
         &mut self,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> Option<bool> {
         let metal = metal_layer(surface)?;
         let view = match self.view.clone() {
@@ -371,7 +487,7 @@ impl Materials {
     /// elements, and off when it found none (or lost transparency). True when it switched them on,
     /// handed over from CPU to Metal with transactions armed, or needs a fallback rebuild: wgpu
     /// reads `presentsWithTransaction` when it acquires a drawable, and this one is already out.
-    pub(crate) fn update(&mut self, transparent: bool, found: bool, window: &winit::window::Window, surface: &wgpu::Surface<'_>) -> bool {
+    pub(crate) fn update(&mut self, transparent: bool, found: bool, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>) -> bool {
         if self.active && (!found || !transparent || self.mode == Mode::Off) {
             let _attached = self.attach_metal(window, surface);
             // `present` hides the views in this frame's transaction; they stay for the next activation.
@@ -410,7 +526,7 @@ impl Materials {
         draws: &[MaterialDraw],
         scale: f32,
         window: &winit::window::Window,
-        surface: &wgpu::Surface<'_>,
+        surface: &rune_gpu::Surface<'_>,
     ) -> bool {
         if !self.active {
             return self.update(transparent, !draws.is_empty(), window, surface);
@@ -469,7 +585,7 @@ impl Materials {
         if self.matches(draws, scale) {
             return present();
         }
-        let transaction = AnyClass::get(c"CATransaction");
+        let transaction = lookup_class(c"CATransaction");
         let synced = self.mode != Mode::Unsynced && transaction.is_some();
         let mut open = Transaction::begin(transaction);
         self.sync(draws, scale);
@@ -484,7 +600,7 @@ impl Materials {
             && let Some(metal) = self.metal.as_deref()
         {
             // SAFETY: a live CAMetalLayer on the main thread.
-            unsafe { let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(on)]; }
+            unsafe { let (): () = msg_send![metal, setPresentsWithTransaction: objc_bool(on)]; }
         }
         out
     }
@@ -525,6 +641,11 @@ impl Materials {
     }
 
     #[cfg(test)]
+    pub(super) fn slot_material(&self, index: usize) -> Option<SystemMaterial> {
+        self.slots.get(index).map(|s| s.material)
+    }
+
+    #[cfg(test)]
     pub(super) fn matches_for_test(&self, draws: &[MaterialDraw], scale: f32) -> bool {
         self.matches(draws, scale)
     }
@@ -537,7 +658,7 @@ impl Drop for Materials {
         }
         if let Some(host) = &self.host {
             // SAFETY: removes the host this struct added; drop runs on the main thread with the window.
-            unsafe { let _: () = msg_send![&**host, removeFromSuperview]; }
+            unsafe { let (): () = msg_send![host, removeFromSuperview]; }
         }
     }
 }

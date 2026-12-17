@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::super::keying::{common_end, common_start, count_newlines};
+use super::super::keying::{common_end, common_start};
+#[cfg(test)]
+use super::super::keying::count_newlines;
 
 /// Maximum inserted slice size eligible for piece-backed splicing before compacting to a single
 /// contiguous `Rc<str>`.
@@ -65,6 +67,17 @@ impl LazyContent {
         self.len
     }
 
+    /// Returns the underlying whole-document `Rc<str>` when backed by a single unsliced piece
+    /// covering the entire buffer (`start == 0` and `end == src.len()`), never exposing sliced
+    /// or multi-piece backing buffers.
+    #[inline]
+    pub(in crate::paragraphs) fn as_whole_rc(&self) -> Option<&Rc<str>> {
+        match self.pieces.as_ref() {
+            [p] if p.start == 0 && p.end as usize == p.src.len() => Some(&p.src),
+            _ => None,
+        }
+    }
+
     /// Slices document byte range `range`: returns `Cow::Borrowed` in O(log P) when contained in a
     /// single piece, or concatenates across piece boundaries into `Cow::Owned`.
     pub(in crate::paragraphs) fn slice(&self, range: Range<usize>) -> Cow<'_, str> {
@@ -96,6 +109,7 @@ impl LazyContent {
     }
 
     /// Counts `b'\n'` bytes within document byte range `range` without allocating.
+    #[cfg(test)]
     pub(in crate::paragraphs) fn count_newlines_in(&self, range: Range<usize>) -> usize {
         if range.start >= range.end || self.pieces.is_empty() {
             return 0;
@@ -203,7 +217,7 @@ impl LazyContent {
             let p_doc_start = p.doc_end as usize - p.len();
             let local_start = p.start as usize + (cursor - p_doc_start);
             let take = (range.end - cursor).min(p.doc_end as usize - cursor);
-            if &p.src.as_bytes()[local_start..local_start + take] != &expected[off..off + take] {
+            if p.src.as_bytes()[local_start..local_start + take] != expected[off..off + take] {
                 return false;
             }
             cursor += take;
@@ -245,9 +259,10 @@ impl LazyContent {
 
     /// Produces the updated [`LazyContent`] after replacing `at..t_old` with `mid` inside
     /// `full_new`, returning `None` on ANY structural, boundary, or retained-region mismatch.
-    /// When `certified` is `true` (same-commit `certified_shape_key` match), verifies the four
-    /// O(1) 64-byte prefix/suffix boundary windows; when `!certified`, verifies every retained
-    /// byte (`0..at` and `t_old..old_len`). On valid input, coalesces adjacent small pieces
+    /// When `certified` is `true` (a same-commit `certified_shape_key` match or a direct
+    /// `LazyContent` byte comparison in `reuse_bounds`), verifies the four O(1) 64-byte
+    /// prefix/suffix boundary windows; when `!certified`, verifies every retained byte (`0..at`
+    /// and `t_old..old_len`). On valid input, coalesces adjacent small pieces
     /// (`<= 4096` bytes) and compacts to `Some(Self::whole(Rc::from(full_new)))` when inserts
     /// exceed 64 KiB, pieces exceed 32, or retained bytes fall below 50% of backing capacity.
     pub(in crate::paragraphs) fn splice_checked(

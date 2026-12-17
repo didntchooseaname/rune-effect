@@ -418,7 +418,8 @@ impl SceneIndex {
     pub(super) fn reserve(&mut self, additional: usize) {
         let need = self.len().saturating_add(additional).min(MAX_DENSE_CAP);
         if self.dense.capacity() < need {
-            self.dense.reserve(need.saturating_sub(self.dense.len()));
+            let extra = need.saturating_sub(self.dense.len());
+            resting::arena::reserve_quarter_octave(&mut self.dense, extra);
         }
     }
 
@@ -460,8 +461,10 @@ impl SceneIndex {
             if idx < dense_cap {
                 if self.sparse.is_empty() || key < self.sparse_min_key {
                     if idx == dense_len {
+                        resting::arena::reserve_quarter_octave(&mut self.dense, 1);
                         self.dense.push(value);
                     } else {
+                        resting::arena::reserve_quarter_octave(&mut self.dense, (idx + 1) - dense_len);
                         self.dense.resize(idx + 1, EMPTY);
                         self.dense[idx] = value;
                     }
@@ -595,6 +598,8 @@ impl SceneIndex {
         if target_len < doubled {
             return false;
         }
+        let extra = target_len.saturating_sub(self.dense.len());
+        resting::arena::reserve_quarter_octave(&mut self.dense, extra);
         self.dense.resize(target_len, EMPTY);
         if !self.sparse.is_empty() && (target_len as u64) > self.sparse_min_key {
             self.promote_sparse_below(target_len);
@@ -634,6 +639,7 @@ pub struct Scene {
     store: AnimationStore,
     nodes: Vec<Node>,
     rests: Vec<Rest>,
+    node_births: Vec<u64>,
     free: Vec<u32>,
     index: SceneIndex,
     root_head: u32,
@@ -641,6 +647,8 @@ pub struct Scene {
     order: Vec<u32>,
     order_pos: Vec<u32>,
     order_dirty: bool,
+    active_order_unsorted: bool,
+    next_birth: u64,
     dirty_slots: Vec<u32>,
     dirty_all: bool,
     #[cfg(test)]
@@ -712,6 +720,7 @@ impl Scene {
             store: AnimationStore::new(),
             nodes: Vec::new(),
             rests: Vec::new(),
+            node_births: Vec::new(),
             free: Vec::new(),
             index: SceneIndex::new(),
             root_head: NONE,
@@ -719,6 +728,8 @@ impl Scene {
             order: Vec::new(),
             order_pos: Vec::new(),
             order_dirty: false,
+            active_order_unsorted: false,
+            next_birth: 1,
             dirty_slots: Vec::new(),
             dirty_all: false,
             #[cfg(test)]

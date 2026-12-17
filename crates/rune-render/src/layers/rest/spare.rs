@@ -1,6 +1,8 @@
 //! Active soft-trim expiration, warm-cap policy, high-slot compaction for [`Layers::spare`],
 //! and per-renderer CPU-heap breakdown leases for [`Layers`] and [`rune_staging::Staging`].
 
+use super::LayersRestSuperFxExt as _;
+use super::super::fx_ext::LayersBindingsRebindFxExt as _;
 use super::super::*;
 
 /// Warm spare layer target byte cap during periodic active soft trims (`Renderer::trim_unused`)
@@ -15,18 +17,7 @@ pub const WARM_SPARE_TARGETS: usize = 4;
 /// explicit post-close cold trims (`Renderer::trim_spare_to_warm`).
 pub const IGPU_WARM_SPARE_TARGETS: usize = 2;
 
-/// Drawn frames an unused spare layer target stays warm before frame-cadence expiry or a periodic
-/// active soft trim (`Renderer::trim_unused`) evicts it (`120` frames ≈ `0.73 s` at `165 Hz`,
-/// `2.0 s` at `60 Hz`; frame-cadence sweep on `(stamp & 15) == 0` reclaims within `120–135` frames).
-pub const SPARE_TRIM_GRACE_FRAMES: u64 = 120;
-
-/// Rust-heap breakdown gauge tracking CPU-side [`Layers`] plan/target/bind-group/hazard vectors
-/// (strictly separate from `GpuLogical` texture/slab residency).
-pub static LAYERS_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.layers_cpu");
-
-/// Rust-heap breakdown gauge tracking CPU-side [`rune_staging::Staging`] ring bookkeeping
-/// containers (strictly separate from `GpuLogical` staging buffer residency).
-pub static STAGING_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.staging_cpu");
+pub use crate::layers_core::{LAYERS_CPU_GAUGE, SPARE_TRIM_GRACE_FRAMES, STAGING_CPU_GAUGE};
 
 /// Scales [`WARM_SPARE_BYTES`] proportionally to `bpp` (`1 MiB` at 4 B/px SDR, `2 MiB` at 8 B/px HDR).
 #[inline]
@@ -184,16 +175,6 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.pipelines))
             .saturating_add(vec_cap_bytes(&self.blend_pipelines))
             .saturating_add(vec_cap_bytes(&self.inline_cutouts))
-            .saturating_add(vec_cap_bytes(&self.pending_shaders))
-            .saturating_add(vec_cap_bytes(&self.pending_masks))
-            .saturating_add(vec_cap_bytes(&self.pending_motion_blurs))
-            .saturating_add(vec_cap_bytes(&self.pending_scroll_fade_blurs))
-            .saturating_add(vec_cap_bytes(&self.pending_drop_shadows))
-            .saturating_add(vec_cap_bytes(&self.pending_backdrop_filters))
-            .saturating_add(vec_cap_bytes(&self.explicit_formats))
-            .saturating_add(vec_cap_bytes(&self.top_scopes))
-            .saturating_add(vec_cap_bytes(&self.hazards.entries))
-            .saturating_add(vec_cap_bytes(&self.hazards.scopes))
             .saturating_add(vec_cap_bytes(&self.tiled.active))
             .saturating_add(vec_cap_bytes(&self.tiled.retained))
             .saturating_add(vec_cap_bytes(&self.tiled.by_layer))
@@ -219,50 +200,59 @@ impl Layers {
 
     /// Syncs this renderer's per-owner `rune.render.layers_cpu` lease.
     #[inline]
-    pub fn sync_cpu_gauge(&mut self) {
+    pub fn sync_cpu_gauge(&mut self, core_bytes: usize) {
+        if let Some(h) = super::super::hooks::get() {
+            (h.sync_layers_cpu_gauge)(self, core_bytes);
+        }
+    }
+
+    pub(crate) fn sync_cpu_gauge_impl(&mut self, core_bytes: usize) {
         if procwatch::gauges_enabled() {
-            let bytes = self.cpu_heap_bytes();
+            let bytes = self.cpu_heap_bytes().saturating_add(core_bytes);
             self.layers_cpu_gauge.set(bytes);
         }
     }
 }
 
-impl Renderer {
+impl LayersRestSpareFxExt for crate::Renderer {
     /// Sweeps aged spares (`>= SPARE_TRIM_GRACE_FRAMES`) on `(stamp & 15) == 0` cadence, trims
     /// integrated-GPU spares exceeding `WARM_SPARE_TARGETS` once they pass
     /// `excess_trim_grace_frames`, compacts any surviving high-slot spares, and clears empty
     /// `LayerSlabs`. Returns `true` when at least one spare was evicted.
-    pub(crate) fn maybe_expire_aged_spares(&mut self, device: &wgpu::Device) -> bool {
-        let stamp = self.layers.frame_stamp;
-        if self.layers.spare.is_empty() {
+    fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
+        let policy = self.layers.spare_policy;
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return false;
+        };
+        let stamp = fx.frame_stamp;
+        if fx.spare.is_empty() {
             return false;
         }
         let sweep_due = (stamp & 15) == 0;
         let mut evicted = if sweep_due {
-            self.layers
-                .expire_aged_spares(stamp, self.layers.spare_policy.trim_grace_frames)
+            fx.expire_aged_spares(stamp, policy.trim_grace_frames)
         } else {
             0
         };
-        if let Some(excess_grace) = self.layers.spare_policy.excess_trim_grace_frames
-            && self.layers.spare.len() > WARM_SPARE_TARGETS
+        if let Some(excess_grace) = policy.excess_trim_grace_frames
+            && fx.spare.len() > WARM_SPARE_TARGETS
         {
-            evicted += self
-                .layers
-                .expire_excess_spares(stamp, excess_grace, WARM_SPARE_TARGETS);
+            evicted += fx.expire_excess_spares(stamp, excess_grace, WARM_SPARE_TARGETS);
         }
-        if (sweep_due || evicted > 0) && self.layers.compact_spare_slots() {
+        if (sweep_due || evicted > 0) && fx.compact_spare_slots() {
             self.rebind_stale_slab_targets(device);
         }
-        if evicted > 0 && !self.layers.has_any_targets() {
-            self.layers.slabs.clear();
+        if evicted > 0 && !self.layers.has_any_targets()
+            && let Some(fx) = self.layers.fx.layers_mut()
+        {
+            fx.slabs.clear();
         }
         evicted > 0
     }
 
     /// Advances retained/spare age on kept-layer and pose-only frames, running the same
     /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
-    pub(crate) fn tick_retained_age_and_expire_spares(&mut self, device: &wgpu::Device) {
+    fn tick_retained_age_and_expire_spares(&mut self, device: &rune_gpu::Device) {
         self.layers.tick_retained_age();
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();
@@ -273,7 +263,14 @@ impl Renderer {
     /// targets down to the warm floor (`<= 1 MiB` SDR / `<= 2 MiB` HDR, `<= 4` targets on discrete
     /// GPUs or `<= 2` targets on integrated GPUs) without waiting for `SPARE_TRIM_GRACE_FRAMES` or
     /// `REST_AFTER`, compacts surviving slab slots, and updates layer/staging CPU gauges.
-    pub fn trim_spare_to_warm(&mut self) {
+    #[inline]
+    fn trim_spare_to_warm(&mut self) {
+        if let Some(h) = super::super::hooks::get() {
+            (h.trim_spare_to_warm)(self);
+        }
+    }
+
+    fn trim_spare_to_warm_impl(&mut self) {
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         let max_targets = if self.layers.spare_policy == SparePolicy::INTEGRATED_GPU {
             IGPU_WARM_SPARE_TARGETS
@@ -281,15 +278,19 @@ impl Renderer {
             WARM_SPARE_TARGETS
         };
         let max_bytes = warm_spare_bytes(bpp);
-        self.layers.trim_spare_to(max_targets, max_bytes);
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.trim_spare_to(max_targets, max_bytes);
+        }
         self.trim_layer_slabs();
-        self.layers.forget_descriptors();
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.forget_descriptors();
+        }
         self.sync_layers_and_staging_gauges();
     }
 
     /// Syncs this renderer's per-owner `rune.render.staging_cpu` lease from `&self`.
     #[inline]
-    pub fn sync_staging_cpu_gauge(&self) {
+    fn sync_staging_cpu_gauge(&self) {
         if !procwatch::gauges_enabled() {
             return;
         }
@@ -314,13 +315,195 @@ impl Renderer {
     /// Syncs per-renderer `rune.render.layers_cpu` and `rune.render.staging_cpu` CPU-heap
     /// breakdown leases (no-op when `procwatch::gauges_enabled()` is false).
     #[inline]
-    pub fn sync_layers_and_staging_gauges(&mut self) {
+    fn sync_layers_and_staging_gauges(&mut self) {
         if !procwatch::gauges_enabled() {
             return;
         }
         self.layers.sync_cpu_gauge();
         self.sync_staging_cpu_gauge();
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersRestSpareFxExt {
+    fn maybe_expire_aged_spares(&mut self, p0: &rune_gpu::Device) -> bool;
+    fn tick_retained_age_and_expire_spares(&mut self, p0: &rune_gpu::Device);
+    fn trim_spare_to_warm(&mut self);
+    fn trim_spare_to_warm_impl(&mut self);
+    fn sync_staging_cpu_gauge(&self);
+    fn sync_layers_and_staging_gauges(&mut self);
+}
+
+impl LayersRestSpare2FxExt for crate::Renderer {
+    fn invalidate_layer_format_layers_impl(&mut self) {
+        self.layers.plan.clear();
+        self.layers.target_binds.clear();
+        self.layers.hazards.clear();
+        self.layers.top_scopes = Vec::new();
+        self.layers.additive = None;
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.plan.clear();
+            fx.inline_cutouts.clear();
+            fx.planner.dispositions.clear();
+            fx.targets.clear();
+            fx.retained.clear();
+            fx.tiled.clear();
+            fx.scroll_fade_blur.clear_all();
+            fx.drop_shadow.clear_all();
+            fx.blur_atlas.clear_all();
+            fx.spare.clear();
+            fx.slabs.clear();
+            fx.plan_guard = None;
+            fx.pipelines.clear();
+            fx.blend_pipelines.clear();
+            fx.blur = None;
+            fx.release_blur_pool();
+            fx.mask = None;
+            fx.cutout = None;
+            fx.motion_blur = None;
+            fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn give_back_layers_pre_impl(
+        &mut self,
+        all: bool,
+        evict_active_caches: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+    ) {
+        if all && evict_active_caches {
+            self.layers.plan.clear();
+            self.layers.target_binds.clear();
+            self.layers.hazards.clear();
+            self.layers.top_scopes = Vec::new();
+        }
+        let max_targets = self.layers.spare_policy.max_targets;
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        for t in fx.retained.drain(..) {
+            if let Some((node, _)) = t.cache {
+                resident.remove(&node);
+            }
+        }
+        for rt in fx.tiled.retained.drain(..) {
+            resident.remove(&rt.key.node);
+        }
+        fx.trim_spare_impl(0, max_targets);
+        if all {
+            if evict_active_caches {
+                for slot in fx.targets.drain(..) {
+                    if let Some((node, _)) = slot.and_then(|t| t.cache) {
+                        resident.remove(&node);
+                    }
+                }
+                for al in fx.tiled.active.drain(..) {
+                    resident.remove(&al.node);
+                }
+                fx.tiled.by_layer.clear();
+                fx.plan.clear();
+                fx.inline_cutouts.clear();
+                fx.planner.dispositions.clear();
+                fx.plan_guard = None;
+                fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                for slot in &mut fx.targets {
+                    if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
+                        *slot = None;
+                    } else if let Some(t) = slot.as_mut() {
+                        if !t.cached_images.is_empty() {
+                            if let Some((node, _)) = t.cache.take() {
+                                resident.remove(&node);
+                            }
+                            *slot = None;
+                        } else {
+                            t.blur = None;
+                        }
+                    }
+                }
+                let _ = fx.tiled.evict_image_backed_active(Some(resident));
+            }
+            fx.scroll_fade_blur.release_targets();
+            fx.drop_shadow.release_targets();
+            fx.blur_atlas.release_targets();
+            fx.release_blur_pool();
+        }
+    }
+
+    fn give_back_layers_post_impl(&mut self, all: bool) {
+        if !all && let Some(fx) = self.layers.fx.layers_mut() {
+            fx.blur_atlas.scratch.clear_and_shrink();
+        }
+        self.trim_layer_slabs_impl();
+        self.drop_cached_hit_scratches();
+        if let Some(fx) = self.layers.fx.layers_mut()
+            && !fx.has_active_render_blur()
+        {
+            fx.release_blur_pool();
+        }
+    }
+
+    fn trim_unused_layers_pre_impl(
+        &mut self,
+        resident: &mut std::collections::HashMap<u64, u64>,
+    ) {
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        let stamp = fx.frame_stamp;
+        fx.retained.retain(|t| {
+            let keep = stamp.saturating_sub(t.last_used) < super::RETAINED_TRIM_GRACE_FRAMES;
+            if !keep && let Some((node, _)) = t.cache {
+                resident.remove(&node);
+            }
+            keep
+        });
+        fx.tiled.retained.retain(|rt| {
+            let keep = stamp.saturating_sub(rt.target.last_used) < super::RETAINED_TRIM_GRACE_FRAMES;
+            if !keep {
+                resident.remove(&rt.key.node);
+            }
+            keep
+        });
+        for t in fx.retained.iter_mut().chain(&mut fx.spare) {
+            t.blur = None;
+            t.shader = None;
+        }
+        self.drop_cached_hit_scratches();
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            if !fx.blur_atlas.has_active() {
+                fx.blur_atlas.release_targets();
+            }
+            if !fx.has_active_render_blur() {
+                fx.release_blur_pool();
+            }
+        }
+    }
+
+    fn trim_unused_layers_post_impl(&mut self, bpp: u64, trimmed_unfocused: bool) {
+        let grace = self.layers.spare_policy.trim_grace_frames;
+        if !trimmed_unfocused
+            && let Some(fx) = self.layers.fx.layers_mut()
+        {
+            let stamp = fx.frame_stamp;
+            fx.trim_spare_aged(
+                stamp,
+                grace,
+                WARM_SPARE_TARGETS,
+                warm_spare_bytes(bpp),
+            );
+        }
+        self.trim_layer_slabs_impl();
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersRestSpare2FxExt {
+    fn invalidate_layer_format_layers_impl(&mut self);
+    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: bool, p2: &mut std::collections::HashMap<u64, u64>);
+    fn give_back_layers_post_impl(&mut self, p0: bool);
+    fn trim_unused_layers_pre_impl(&mut self, p0: &mut std::collections::HashMap<u64, u64>);
+    fn trim_unused_layers_post_impl(&mut self, p0: u64, p1: bool);
 }
 
 #[cfg(test)]
