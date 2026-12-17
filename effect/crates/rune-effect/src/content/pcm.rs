@@ -1,4 +1,4 @@
-//! PCM audio streams for `RuneContent`, by handle: rune-media's `AudioOutput` (samples the app
+//! PCM audio streams for `RuneContent`, by handle: Rune's `media::AudioOutput` (samples the app
 //! pushes, played on the system's output) and `AudioInputStream` (the microphone's samples, which
 //! the app reads). Opening and closing may wait on the system's audio service, so they run off the
 //! UI thread; pushing, reading, the controls and the status don't block.
@@ -23,7 +23,7 @@ const MAX_STREAMS: usize = 16;
 /// The most samples one read answers: a second of 48 kHz stereo.
 pub(super) const MAX_READ: usize = 96_000;
 
-/// The longest buffer a stream asks for; rune-media holds at most 10 s.
+/// The longest buffer a stream asks for; Rune's media layer holds at most 10 s.
 const MAX_BUFFER_MS: f64 = 10_000.0;
 
 /// A handle's stream: still opening on a worker, or open.
@@ -101,7 +101,7 @@ enum Want {
     Input(AudioInputConfig),
     /// The `audioClipOpen` arguments.
     Clip(Data),
-    Voice(rune_media::VoiceSpec),
+    Voice(rune::media::VoiceSpec),
 }
 
 pub(crate) fn run(pcm: &mut Pcm, op: &str, args: &Data, done: Completer) {

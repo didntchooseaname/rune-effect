@@ -1,5 +1,5 @@
 //! Sound clips for `RuneContent`: a whole sound (WAV, MP3, AAC, Ogg, FLAC, AIFF) decoded into
-//! memory and played by rune-media's `AudioClipPlayer`, which seeks to the frame and loops
+//! memory and played by Rune's `media::AudioClipPlayer`, which seeks to the frame and loops
 //! without a gap.
 
 use std::time::Duration;

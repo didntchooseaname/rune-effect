@@ -39,7 +39,7 @@ const columns = [
 const crates = [
   { key: "kit", cells: ["rune-kit", "412"] },
   { key: "edit", cells: ["rune-edit", "48"] },
-  { key: "media", cells: ["rune-media", "95"] },
+  { key: "media", cells: ["rune-media-av", "95"] },
   { key: "mermaid", cells: ["rune-mermaid", "130"] }
 ]
 
