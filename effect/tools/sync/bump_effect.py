@@ -13,8 +13,8 @@ pkg.pr.new snapshot. This script:
    package (snapshots appear after Effect's CI, and not every commit gets one);
 2. diffs the **host contract** between the two snapshots: the `.d.ts` of `effect/ui`'s
    Renderer, View, Component, Command, Subscription, Mount and testing modules, which
-   `@effect/ui-rune` implements; and lists the upstream commits touching `packages/effect/src/ui`
-   and `packages/ui` (the reference hosts) into `target/sync/effect-changes.md`;
+   `@effect/ui-rune` implements; and lists the upstream commits between the two pins (from
+   GitHub's compare API) into `target/sync/effect-changes.md`;
 3. rewrites the SHA in every package.json, then `bun install`.
 
 Run the checks after (CI does): `bunx tsc -p packages/ui-rune`, `bunx vitest run`,
@@ -76,16 +76,20 @@ def has_snapshot(sha, packages):
         return False
     return True
 
-def recent_commits():
+def github(path):
+    """GET a GitHub REST path, authenticated when GH_TOKEN or GITHUB_TOKEN is set."""
     req = urllib.request.Request(
-        "https://api.github.com/repos/Effect-TS/effect/commits?sha=main&per_page=50",
+        f"https://api.github.com/{path}",
         headers={"User-Agent": "rune-effect-sync", "Accept": "application/vnd.github+json"},
     )
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=120) as r:
-        return [c["sha"] for c in json.load(r)]
+        return json.load(r)
+
+def recent_commits():
+    return [c["sha"] for c in github("repos/Effect-TS/effect/commits?sha=main&per_page=50")]
 
 def newest_snapshot(old, packages):
     """The newest commit on main, past `old`, with a snapshot of every pinned package."""
@@ -115,14 +119,10 @@ def declarations(text):
 
 def upstream_log(old, new):
     try:
-        out = subprocess.run(
-            ["gh", "api", f"repos/Effect-TS/effect/compare/{old}...{new}", "--jq",
-             '.commits[] | select(.commit.message) | "\\(.sha[0:9]) \\(.commit.message | split("\\n")[0])"'],
-            capture_output=True, text=True, timeout=120,
-        )
-        return out.stdout.strip() if out.returncode == 0 else "(gh not available: see the compare view)"
-    except FileNotFoundError:
-        return "(gh not available: see the compare view)"
+        commits = github(f"repos/Effect-TS/effect/compare/{old}...{new}")["commits"]
+    except (urllib.error.URLError, KeyError, ValueError) as e:
+        return f"(GitHub API unavailable: {e}; see the compare view)"
+    return "\n".join(f"{c['sha'][:9]} {c['commit']['message'].splitlines()[0]}" for c in commits if c["commit"]["message"])
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
