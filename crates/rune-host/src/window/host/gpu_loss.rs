@@ -274,7 +274,7 @@ impl Host {
         if !self.app.rt().has_pending_present_confirmations()
             && let Some(log) = w.native.present_log.as_ref()
         {
-            log.set_after_presented_active(false);
+            log.clear_callbacks();
         }
         #[cfg(target_os = "windows")]
         let visual_res: Result<Option<*mut std::ffi::c_void>, String> = if let Some(topmost) = lost_topmost {
@@ -322,6 +322,7 @@ impl Host {
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             present_mode: self.present_mode,
+            retain_large_damage: self.retain_large_damage,
             frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
             prewarm_shaders: &prewarm_shaders,

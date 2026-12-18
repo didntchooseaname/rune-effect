@@ -8,12 +8,10 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vulkan_stubs {
-    use std::time::Duration;
-
     use crate::vulkan::vk_ffi as vk;
 
     use crate::noop::command::NoopCommandEncoder;
-    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
     use crate::noop::exports::{Texture, TextureDescriptor};
 
     impl NoopInstance {
@@ -88,11 +86,24 @@ mod vulkan_stubs {
             None
         }
     }
+}
+
+// Shared across non-Apple Unix (Linux, Android, FreeBSD, etc.); uses no Vulkan FFI types and
+// stays disjoint from dx12_stubs::set_present_rects(&[RECT]) on Windows.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod unix_surface_stubs {
+    use std::time::Duration;
+
+    use crate::noop::NoopSurface;
 
     impl NoopSurface<'_> {
         #[must_use] pub const fn presents_rects(&self) -> bool { false }
         pub fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
         #[must_use] pub const fn set_next_acquire_timeout(&self, _timeout: Option<Duration>) -> bool { false }
+        #[must_use] pub const fn supports_display_timing(&self) -> bool { false }
+        pub fn set_next_present_id(&self, _id: u32) {}
+        #[must_use] pub const fn refresh_cycle_duration_ns(&self) -> Option<u64> { None }
+        pub fn take_past_presentation_timings(&self, _out: &mut Vec<crate::types::PastPresentationTiming>) {}
     }
 }
 
@@ -173,6 +184,10 @@ mod dx12_stubs {
     }
 
     impl NoopTexture {
+        #[must_use]
+        pub const fn raw_dx12(&self) -> Option<&crate::dx12::upload::Dx12Texture> {
+            None
+        }
         #[must_use] pub const fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool { false }
     }
 }

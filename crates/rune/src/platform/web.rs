@@ -11,6 +11,7 @@ use app::{PendingApp, WebApp};
 use gpu::Draw;
 
 mod app;
+mod canvas;
 mod cpu_canvas;
 #[cfg(debug_assertions)]
 mod dev_state;
@@ -42,6 +43,7 @@ mod present;
 mod readback;
 mod ready;
 mod recovery;
+pub(crate) mod service_worker;
 mod setup;
 mod static_snapshot;
 mod surface;
@@ -53,7 +55,7 @@ pub(crate) use memory::{sample_island_memory, sample_primary_memory};
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
-pub use islands::mount_island;
+pub use islands::{mount_canvas, mount_island};
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
@@ -161,6 +163,11 @@ pub fn replace_url(url: &str) -> Result<(), String> {
     replace_url_resolved(url).map(|_| ())
 }
 
+/// Steps back one entry in browser history via `history.back()` (no-op when unavailable).
+pub fn history_back() {
+    platform::history_back();
+}
+
 /// Tears down all active Rune web apps, sibling islands, DOM/viewport/font/lifecycle/network
 /// listeners, winit `ResizeObserver` / `IntersectionObserver` / input listeners, pending timers,
 /// WebGPU watches, and surfaces on this page.
@@ -251,24 +258,16 @@ fn run_erased(app: crate::platform::target_hooks::ErasedWebApp) -> Result<(), St
     ensure_target_host_hooks();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
-    if app.web_inline && !app.document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
-        let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
-        let window_key = app.explicit_window_key.clone().unwrap_or_else(|| canvas_id.clone());
-        let control = crate::app::IslandControl::new(canvas_id.clone());
-        let pending = islands::pending_from_erased(canvas_id, window_key, app, control, true)?;
-        if let Ok(res) = page::try_attach_island(pending) {
-            return res;
+    match canvas::prepare_or_attach_inline(app)? {
+        None => Ok(()),
+        Some((app, primary_key, primary_canvas)) => {
+            run_pending(PendingApp::from_erased(app, primary_key, primary_canvas)?)
         }
-        return Err("failed to attach inline island to active web event loop".into());
     }
-    run_pending(PendingApp::from_erased(app)?)
 }
 
 fn report_island_error(canvas_id: &str, msg: &str) {
-    let target_canvas = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(canvas_id))
-        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+    let target_canvas = canvas::find_canvas_best_effort(canvas_id);
     error(msg, target_canvas.as_ref(), true, false);
 }
 
@@ -279,14 +278,14 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     ensure_target_host_hooks();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
-    #[cfg(feature = "web-video")]
+    #[cfg(any(feature = "web-audio", feature = "web-video"))]
     crate::render::runtime_hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let shared = Arc::new(SharedCore::default());
     let app_woken = crate::window::WakeGate::new();
-    let islands = islands::IslandManager::new(None, false, true);
+    let islands = islands::IslandManager::new(None, None, false, true);
     islands.enqueue(first)?;
     islands.install_page_host(&proxy);
     page::set_url_wake(proxy.clone());
@@ -317,7 +316,7 @@ fn quitting(shared: &Arc<SharedCore>) -> Box<dyn Fn() -> bool> {
 
 fn spawn(mut app: PendingApp) -> Result<(), String> {
     if app.shared.quitting.load(Ordering::Acquire) { return Ok(()); }
-    #[cfg(feature = "web-video")]
+    #[cfg(any(feature = "web-audio", feature = "web-video"))]
     crate::render::runtime_hooks::enable_video_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -326,7 +325,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let app_woken = crate::window::WakeGate::new();
     let wake = proxy.clone();
     shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
-    let islands = islands::IslandManager::new(app.canvas_id.clone(), true, app.embedded);
+    let islands = islands::IslandManager::new(app.primary_registry_key.clone(), app.canvas.clone(), true, app.embedded);
     for extra in std::mem::take(&mut app.initial_windows) {
         islands.enqueue(extra)?;
     }
@@ -424,6 +423,7 @@ struct Running {
     rest: crate::window::Rest,
     rest_after: std::time::Duration,
     idle_surface_after: Option<std::time::Duration>,
+    whole_frames: bool,
     idle_surface_config: web_math::idle_surface::WebIdleSurfaceConfig,
     idle_surface: web_math::idle_surface::IdleSurfaceState,
     suspended: bool,
@@ -478,6 +478,7 @@ struct Running {
     _dev_state: Option<dev_state::Guard>,
     _font_watch: page_fonts::FontWatch,
     _location_watch: location::LocationWatch,
+    _service_worker_watch: Option<service_worker::ServiceWorkerWatch>,
     panic_target: panic_hook::TargetRef,
     _gpu_panic_cleanup: Option<panic_hook::CleanupGuard>,
     _menus: crate::native_menu::MenuGuard,
@@ -637,7 +638,7 @@ impl Browser {
             canvas.remove();
         }
         std::mem::take(&mut self.borrowed).give_back();
-        self.islands.registry.borrow_mut().retire_primary();
+        self.islands.retire_primary();
         if self.islands.should_exit_loop() {
             self.end(event_loop);
         }

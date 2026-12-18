@@ -86,11 +86,11 @@ impl<S: 'static> App<S> {
         /// - **Android:** `ConnectivityManager.registerDefaultNetworkCallback` (`NetworkCapabilities`).
         /// - **Web:** `navigator.onLine`, `online`/`offline` window events, and `navigator.connection`.
         ///
-        /// Fires strictly on real sanitized [`crate::NetworkStatus`] transitions; identical
-        /// consecutive OS notifications are deduplicated. Views can also read the latest snapshot
-        /// reactively with [`Cx::network_status`](crate::Cx::network_status), and headless tests
-        /// drive transitions deterministically via
-        /// [`Runtime::set_network_status`](crate::Runtime::set_network_status).
+        /// Fires on sanitized [`crate::NetworkStatus`] transitions and same-kind online path
+        /// changes (identical events dedupe). Linux/Windows fingerprints cannot detect AP roaming
+        /// when interface, gateway, and IP stay unchanged; WebAssembly remains status-only.
+        /// Read reactively via [`Cx::network_status`](crate::Cx::network_status); drive tests via
+        /// `Runtime::set_network_status` and `Runtime::notify_network_path_change`.
         ///
         /// ```
         /// use rune::{App, AppSpec, NetworkStatus, el};
@@ -354,6 +354,14 @@ impl<S: 'static> App<S> {
         /// - **Web:** `visibilitychange` foreground resume with `Date.getTimezoneOffset()` and
         ///   coarse wall-clock drift detection.
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => runtime.on_clock_change;
+        /// macOS: runs on the UI thread when the active Space changes
+        /// (`NSWorkspaceActiveSpaceDidChangeNotification`), including fullscreen Space transitions.
+        ///
+        /// Strictly opt-in: no `NSWorkspace` observer is registered unless at least one live window
+        /// or overlay installs `on_active_space`. Runs inside a normal update transaction on every
+        /// live subscriber (including hidden overlays and windowless apps). No-op on other
+        /// platforms.
+        on_active_space(f: fn(&mut S, &mut Tx)) => on_active_space;
     }
     /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
     /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
@@ -572,16 +580,16 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_share(f: impl Fn(&mut S, SharedContent, &mut Tx) + 'static) => on_share;
-        /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
-        /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
+        /// iOS and macOS: runs on the UI thread with the result of registering for remote (APNs)
+        /// notifications via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
         ///
-        /// Wired to `UIApplicationDelegate`'s `application:didRegisterForRemoteNotificationsWithDeviceToken:`
+        /// Wired to `UIApplicationDelegate` / `NSApplicationDelegate`'s `application:didRegisterForRemoteNotificationsWithDeviceToken:`
         /// (`Ok(raw_token_bytes)`) and `application:didFailToRegisterForRemoteNotificationsWithError:`
         /// (`Err(localized_description)`). Callbacks arriving before the first frame are buffered in
         /// arrival order and delivered before the first frame; callbacks arriving while running
         /// (including while backgrounded) wake the app and run in a normal update transaction.
         /// `UNUserNotificationCenter.delegate` is left untouched for the app to own. Never called on
-        /// non-iOS platforms.
+        /// other platforms.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -592,19 +600,19 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_remote_notification_token(f: impl Fn(&mut S, Result<Vec<u8>, String>, &mut Tx) + 'static) => on_remote_notification_token;
-        /// iOS: runs on the UI thread when UIKit delivers a background or silent remote notification
-        /// (`application:didReceiveRemoteNotification:fetchCompletionHandler:`).
+        /// iOS and macOS: runs on the UI thread when UIKit or AppKit delivers a remote
+        /// notification (`application:didReceiveRemoteNotification:fetchCompletionHandler:` on iOS,
+        /// `application:didReceiveRemoteNotification:` on macOS).
         ///
         /// Receives the `userInfo` dictionary serialized as a JSON string alongside a `Send + Sync`
-        /// [`crate::RemoteNotificationCompletion`] token. Call
+        /// [`crate::RemoteNotificationCompletion`] token. On iOS, call
         /// [`crate::RemoteNotificationCompletion::finish`] with a
         /// [`crate::RemoteNotificationFetchResult`] (on the UI thread or from a background worker)
-        /// once refresh work finishes. Dropping the token without calling `finish` (including on early
-        /// return or panic unwind), or leaving this hook unregistered, completes automatically with
-        /// [`crate::RemoteNotificationFetchResult::NoData`] so UIKit's completion block always runs
-        /// once. Deliveries arriving while backgrounded run on CPU without touching Metal or starting
-        /// `CADisplayLink`. `UNUserNotificationCenter.delegate` is left untouched. Never called on
-        /// non-iOS platforms.
+        /// once refresh work finishes; dropping it without calling `finish` completes automatically
+        /// with [`crate::RemoteNotificationFetchResult::NoData`]. On macOS, AppKit provides no
+        /// fetch-completion handler so the token is a no-op. `UNUserNotificationCenter.delegate` is
+        /// left untouched for the app to own.
+        /// Never called on other platforms.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, RemoteNotificationFetchResult, el};
@@ -685,8 +693,9 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         on_display_close(f: impl FnOnce() + 'static) => on_display_close;
-        /// Runs on the UI thread whenever a display is added, removed, or changes geometry, scale,
-        /// name, or primary status, with the [`DisplayEvent`](crate::DisplayEvent) and the updated
+        /// Runs on the UI thread whenever a display is added, removed, or changes geometry
+        /// (including work area and macOS safe-area/auxiliary notch rects), scale, name, or primary
+        /// status, with the [`DisplayEvent`](crate::DisplayEvent) and the updated
         /// list of connected displays.
         ///
         /// Multiple changes observed together are delivered in order: removals first, then changes,

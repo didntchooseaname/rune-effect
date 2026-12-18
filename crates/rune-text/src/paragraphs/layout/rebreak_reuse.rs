@@ -83,8 +83,27 @@ struct FreshRowSlot {
     epoch: u64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FRESH_ROW_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with pass-level [`FreshRowReuse`] disabled so test oracles never share adjacent rows.
+#[cfg(test)]
+pub(in crate::paragraphs) fn without_fresh_row_reuse<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FRESH_ROW_REUSE_DISABLED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FRESH_ROW_REUSE_DISABLED.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Single-slot pass-local reuse of the immediately preceding identical plain nonempty paragraph
-/// during a fresh layout pass (`source.prev().is_none() && other.is_none() && !pretty_active`).
+/// during a fresh layout pass or an eligible multi-row incremental `input` pass.
 ///
 /// Stores the preceding output index in `paragraphs` rather than an `Rc` clone so unique rows keep
 /// `Rc::strong_count == 1` (preserving in-place rebreak and avoiding `has_shaped_blank` when no
@@ -99,6 +118,23 @@ impl FreshRowReuse {
     #[inline]
     pub(in crate::paragraphs) const fn new(enabled: bool, epoch: u64) -> Self {
         Self { enabled, epoch, slot: None }
+    }
+
+    /// Creates a [`FreshRowReuse`] for a `lay_out_paragraphs` pass. Enables reuse on fresh passes
+    /// (`!has_prev`) and on eligible incremental passes (`incremental_ok`) replacing at least two
+    /// contiguous rows (`replaced_len >= 2`), while honoring [`without_fresh_row_reuse`] in tests.
+    #[inline]
+    pub(in crate::paragraphs) fn for_pass(
+        can_enable: bool,
+        has_prev: bool,
+        incremental_ok: bool,
+        replaced_len: usize,
+        epoch: u64,
+    ) -> Self {
+        let enabled = can_enable && (!has_prev || (incremental_ok && replaced_len >= 2));
+        #[cfg(test)]
+        let enabled = enabled && !FRESH_ROW_REUSE_DISABLED.with(std::cell::Cell::get);
+        Self::new(enabled, epoch)
     }
 
     #[inline]
@@ -326,6 +362,7 @@ pub(super) enum RebreakSource<'a> {
     Owned {
         header: Box<ParagraphLayout>,
         old_vec: Vec<Paragraph>,
+        shaped_hint: usize,
         empty: Option<Rc<BrokenParagraph>>,
     },
 }
@@ -337,8 +374,12 @@ impl<'a> RebreakSource<'a> {
     }
 
     #[inline]
-    pub(super) fn owned(header: Box<ParagraphLayout>, old_vec: Vec<Paragraph>) -> Self {
-        Self::Owned { header, old_vec, empty: None }
+    pub(super) fn owned(
+        header: Box<ParagraphLayout>,
+        old_vec: Vec<Paragraph>,
+        shaped_hint: usize,
+    ) -> Self {
+        Self::Owned { header, old_vec, shaped_hint, empty: None }
     }
 
     #[inline]
@@ -354,6 +395,18 @@ impl<'a> RebreakSource<'a> {
         match self {
             Self::Borrowed { prev } => prev.map_or(&[][..], |p| p.paragraphs.as_slice()),
             Self::Owned { old_vec, .. } => old_vec.as_slice(),
+        }
+    }
+
+    /// Pre-transfer O(1) estimate of shaped records in the prior layout.
+    ///
+    /// [`Self::Owned`] replaces `header.paragraphs` with an empty `Vec`, so callers must read the
+    /// hint here rather than calling [`ParagraphLayout::shaped_record_hint`] on [`Self::prev`].
+    #[inline]
+    pub(super) fn shaped_record_hint(&self) -> usize {
+        match self {
+            Self::Borrowed { prev } => prev.map_or(0, ParagraphLayout::shaped_record_hint),
+            Self::Owned { shaped_hint, .. } => *shaped_hint,
         }
     }
 
@@ -419,7 +472,7 @@ impl<'a> RebreakSource<'a> {
         self,
         layouts: &mut Cache<Rc<BrokenParagraph>>,
     ) {
-        if let Self::Owned { header, mut old_vec, empty } = self {
+        if let Self::Owned { header, mut old_vec, empty, .. } = self {
             drop(empty);
             drop(header);
             if old_vec.len() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP {
@@ -524,9 +577,10 @@ pub(super) fn take_rebreak_source<'a>(
         }
         match Rc::try_unwrap(p_rc) {
             Ok(mut pl) => {
+                let shaped_hint = pl.shaped_record_hint();
                 let old_paragraphs = std::mem::replace(&mut pl.paragraphs, Rc::new(Vec::new()));
                 match Rc::try_unwrap(old_paragraphs) {
-                    Ok(old_vec) => return (RebreakSource::owned(Box::new(pl), old_vec), was_promoted),
+                    Ok(old_vec) => return (RebreakSource::owned(Box::new(pl), old_vec, shaped_hint), was_promoted),
                     Err(rc) => {
                         pl.paragraphs = rc;
                         *prev_rc = Some(Rc::new(pl));
@@ -574,7 +628,7 @@ pub(super) struct LayoutLazyCtx<'a, 'b> {
 
 /// Snaps a verified byte-level edit `raw_lo..raw_hi` (inside `at..old_t`) outward to enclosing line
 /// boundaries so `FixedWrapCache` preserves unaffected cached rows when a whole packed run rekeys.
-fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
+pub(in crate::paragraphs) fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
     const MAX_SCAN: usize = 16 * 1024;
     let Some(raw_new_hi) = raw_hi.checked_add_signed(delta) else { return (at, old_t, new_t); };
     if raw_lo < at || raw_hi > old_t || raw_lo > raw_hi || raw_new_hi > new_t || (raw_lo == raw_hi && delta == 0) {
@@ -678,7 +732,7 @@ pub(super) fn finish_layout_lazy(
         disjoint_spans: ctx.layout_disjoint,
         style: ctx.spec.style, scale: ctx.scale, wrap_anywhere: ctx.spec.wrap_anywhere, cache_key: ctx.cache_key, style_key: ctx.style_key,
         forced: ctx.forced, start_flow: ctx.start_flow, element_features: Box::from(ctx.spec.element_features),
-        mono_tab_columns: ctx.spec.mono_tab_columns, byte_order: ctx.spec.is_byte_order(), has_fixed_wrap_runs: ctx.has_fixed_wrap_runs, ascii,
+        mono_tab_columns: ctx.spec.mono_tab_columns, byte_order: ctx.spec.is_byte_order(), redacted: ctx.spec.redacted, has_fixed_wrap_runs: ctx.has_fixed_wrap_runs, ascii,
         cost_stats: if ctx.has_shaped_blank { (ParagraphLayoutId::next(), 0, 0) } else { (ctx.id, ctx.shaped_bytes, ctx.shaped_count) },
         waiting_stats: (ctx.id, ctx.waiting),
         wrap_cache,

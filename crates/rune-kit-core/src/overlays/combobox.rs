@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Color, Direction, El, Icon, Tx, col, el, icon, row};
+use rune::{Color, Direction, El, HasPopup, Icon, Tx, col, el, icon, row};
 pub use rune_headless::{
     ComboboxChipRemove, ComboboxChipState, ComboboxEffect, ComboboxEvent, ComboboxLabels,
     ComboboxOption, ComboboxPhase, ComboboxState,
@@ -27,7 +27,7 @@ mod macros;
 use self::bind::{ComboboxBind, ComboboxHandlers};
 use self::chips::{MultiTriggerSpec, build_multi_trigger};
 pub(crate) use self::macros::{builder_setters, menu_width_setters, popup_surface_setters};
-use super::overlay::{anchor_trigger, trigger_key};
+use super::overlay::{anchor_trigger, content_key, trigger_key};
 use super::popover::{MenuWidth, PopupSurface};
 use super::popup_list::{PopupListCore, PopupRowRef, PopupRows, SlotEl};
 use crate::list_nav::page_size;
@@ -163,6 +163,8 @@ struct ComboboxCore {
     disabled: bool,
     invalid: bool,
     read_only: bool,
+    plain: bool,
+    chip_tab_stops: bool,
     animate_filtering: bool,
     label: Option<String>,
     surface: PopupSurface,
@@ -181,7 +183,7 @@ impl ComboboxCore {
             fill: false, menu_width: MenuWidth::default(), max_height: 192.0,
             placement: Placement::BottomStart, trigger: None, footer: None, show_check: true,
             leading: None, trailing: None, render_option: None, disabled: false, invalid: false,
-            read_only: false, animate_filtering: false, label: None, surface: PopupSurface::default(),
+            read_only: false, plain: false, chip_tab_stops: false, animate_filtering: false, label: None, surface: PopupSurface::default(),
             modal_wheel_outside: false,
         }
     }
@@ -215,6 +217,8 @@ impl ComboboxCore {
                 disabled: self.disabled,
                 invalid: self.invalid,
                 read_only: self.read_only,
+                plain: self.plain,
+                chip_tab_stops: self.chip_tab_stops,
                 fill: self.fills_trigger(k),
                 width: self.resolved_width(),
                 label: self.label.as_deref(),
@@ -314,6 +318,7 @@ impl ComboboxCore {
         };
         let mut popover = Popover::new(&self.key)
             .label(name.clone())
+            .has_popup(Some(HasPopup::Dialog))
             .placement(self.placement)
             .padding(0.0)
             .width(menu_w)
@@ -340,7 +345,8 @@ impl ComboboxCore {
             .placeholder(search_placeholder)
             .label(search_label)
             .auto_complete(rune::AutoComplete::List)
-            .active_descendant(active.map(|i| combobox_option_key(&self.key, &self.options[i].id)));
+            .active_descendant(active.map(|i| combobox_option_key(&self.key, &self.options[i].id)))
+            .combobox_popup(true, "viewport".into());
         // Without it, an edit's commit is instant: the filtered rows and the height land with the text.
         let multiple = self.multiple;
         let has_chips = multiple && !has_custom_trigger && !self.selected.is_empty();
@@ -433,8 +439,11 @@ impl ComboboxCore {
     fn build_trigger(mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let open = self.state.is_open() && !self.disabled && !self.read_only;
         let fill = self.fills_trigger(k);
-        let trigger = self.make_trigger(k, bind);
-        let anchor = anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(open)));
+        let mut trigger = self.make_trigger(k, bind).expanded(open).has_popup(HasPopup::Dialog);
+        if open {
+            trigger = trigger.controls(content_key(&self.key));
+        }
+        let anchor = anchor_trigger(trigger_key(&self.key), Some(trigger));
         if fill { anchor.w_full().shrink() } else { anchor }
     }
 
@@ -451,7 +460,10 @@ impl ComboboxCore {
         let fill = self.fills_trigger(k);
         let trigger = self.make_trigger(k, bind);
         let anchor = if !self.state.is_open() || self.disabled || self.read_only {
-            anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false)))
+            anchor_trigger(
+                trigger_key(&self.key),
+                Some(trigger.expanded(false).has_popup(HasPopup::Dialog)),
+            )
         } else {
             self.build_open_popover(k, Some(trigger), has_custom_trigger, bind).build(k, layer)
         };
@@ -559,6 +571,15 @@ impl<S: 'static> Combobox<S> {
         /// default chip remove buttons, suppresses chip deletion, and prevents opening the
         /// popover. Overridden by [`Self::disabled`].
         [set] read_only(read_only: bool) => core.read_only;
+        /// Removes the default multi-select trigger's field shell (fill, hover tint, elevation,
+        /// border, and danger/focus outline) so an app can draw its own field edge, while keeping
+        /// disabled dimming, the forced-colours focus ring, and `aria-invalid` / `aria-readonly`
+        /// semantics (default `false`; ignored when a custom [`Self::trigger`] is set).
+        [set] plain(plain: bool) => core.plain;
+        /// When `true`, each non-disabled multi-select chip participates in `Tab` order
+        /// (`tab_index(0)` + `tab_always(true)`) instead of using roving arrow-key navigation
+        /// alone (`tab_index(-1)`). Default `false`.
+        [set] chip_tab_stops(enabled: bool) => core.chip_tab_stops;
         /// Animate each keystroke's filtering: the popover springs to its new height and the
         /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default.
         [set] animate_filtering(animate: bool) => core.animate_filtering;

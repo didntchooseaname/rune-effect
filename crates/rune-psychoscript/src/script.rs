@@ -190,7 +190,17 @@ impl Script {
     }
 
     /// Fires host signal `name` with `args`.
+    ///
+    /// Returns `false` without entering the VM or converting `args` when the script is not
+    /// running, `name` is unregistered, or `name` currently has no listeners.
     pub fn fire(&self, name: &str, args: impl IntoIterator<Item = Data>) -> bool {
+        if !self
+            .inner
+            .vm()
+            .is_some_and(|vm| vm.has_signal_listeners(name))
+        {
+            return false;
+        }
         let args: Vec<Data> = args.into_iter().collect();
         let fired = self
             .inner
@@ -602,8 +612,8 @@ impl Inner {
                 errors,
                 deadline,
                 s.wait_for(deadline),
-                s.has_defers(),
-                s.has_live_defers(),
+                s.has_defers() || s.has_ready_completions(),
+                s.has_live_defers() || s.has_ready_completions(),
                 s.take_changed(),
             )
         });
@@ -738,7 +748,7 @@ impl Inner {
             self.deliver_scroll(&vm, pending_scroll, tx)
         };
         let resumed = if task_due {
-            let resumed = self.timed(&vm, |_, session| task::poll(session, now));
+            let resumed = self.timed(&vm, |_, session| task::poll(session, now, self.options.poll_budget));
             self.settle(&vm, Some(tx), resumed > 0);
             resumed
         } else {

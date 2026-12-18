@@ -12,6 +12,8 @@ pub(crate) mod hooks;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
 pub(crate) mod objc;
+pub(crate) mod occlusion;
+pub(crate) mod quit_key;
 pub(crate) mod view;
 pub(crate) mod view_ime;
 pub(crate) mod window;

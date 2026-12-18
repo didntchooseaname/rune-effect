@@ -4,13 +4,28 @@ use super::*;
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn cancel_pointer(&mut self) {
-        let _ = self.cancel_pointer_unended();
+        let _ = self.cancel_pointer_unended_with(false);
+    }
+
+    /// Like [`Self::cancel_pointer`], omitting [`Self::pointer_leave`] so pointer position and
+    /// hover state remain intact (used when a Wayland layer-shell overlay loses keyboard focus
+    /// without a pointer leave event).
+    #[doc(hidden)] pub fn cancel_pointer_keep_hover(&mut self) {
+        let _ = self.cancel_pointer_unended_with(true);
     }
 
     /// Like [`Self::cancel_pointer`], returning any phased gesture owners left `Owned` after
     /// `cancel_touch_contacts(false)` (no `Ended` was synthesized because the touch contacts had
     /// already lifted or the gesture came from a trackpad).
     #[doc(hidden)] pub fn cancel_pointer_unended(&mut self) -> Option<Box<capture::GestureOwners>> {
+        self.cancel_pointer_unended_with(false)
+    }
+
+    fn cancel_pointer_unended_with(&mut self, keep_hover: bool) -> Option<Box<capture::GestureOwners>> {
+        // Snapshot whether a real `pointer_leave()` already arrived during capture before
+        // cancellation drops `held.left` / secondary / long-press / app-drag preview state;
+        // otherwise keeping stale coordinates would resurrect hover on the next frame.
+        let was_left = keep_hover && (self.pointer.left() || self.pointer.app_drag.preview.pointer_left());
         self.cancel_touch_contacts(false);
         self.cancel_raw_touches();
         self.cancel_gesture_arena();
@@ -19,18 +34,25 @@ impl RuntimeCore {
             || matches!(owners.rotate, capture::GestureOwner::Owned(_))
             || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
         let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
-        self.cancel_pointer_keep_raw_touches();
+        self.clear_observed_pointer_down();
+        self.cancel_pointer_keep_raw_touches_with(keep_hover && !was_left);
         unended
     }
 
     /// Cancels single-pointer / gesture capture without disturbing unrelated per-finger
     /// [`El::on_touch`](crate::El::on_touch) contacts (used by `TouchEffect::CancelPointer`).
     #[doc(hidden)] pub fn cancel_pointer_keep_raw_touches(&mut self) {
+        self.cancel_pointer_keep_raw_touches_with(false);
+    }
+
+    fn cancel_pointer_keep_raw_touches_with(&mut self, keep_hover: bool) {
         self.release_pointer_lock();
         self.cancel_pointer_gestures();
         self.pointer.clear_buttons_down();
         self.pointer.gesture_owners.clear();
-        self.pointer_leave();
+        if !keep_hover {
+            self.pointer_leave();
+        }
         self.drag_files_leave();
     }
 
@@ -41,6 +63,7 @@ impl RuntimeCore {
         // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.cancel_touch_hold();
         self.cancel_long_press();
+        let _ = self.cancel_mouse_scroll_drag();
         self.host.titlebar.clear();
         self.pointer.autoscroll_cancel();
         self.cancel_drag();
@@ -93,6 +116,7 @@ impl RuntimeCore {
         if self.cancel_app_drag_with(escaped) { return true; }
         if self.cancel_edge_drag_with(escaped) { return true; }
         if self.cancel_long_press_drag_with(escaped) { return true; }
+        if self.cancel_mouse_scroll_drag().is_some() { return true; }
         if self.edit.text_drag.cancel() {
             self.edit.input_click.clear();
             self.drop_press();

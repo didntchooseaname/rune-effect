@@ -266,6 +266,22 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 *own_round = None;
             } else if rounded_contains(outer, inner) {
                 *rounded = None;
+            } else if self.tree.nodes[i].vis.alpha_cast == 0
+                && self.tree.nodes[i].vis.border_width() == 0.0
+                && !self.motion.has_retreating_shadows(self.tree.nodes[i].id)
+            {
+                let mut trimmed_clip = cut;
+                let mut trimmed_outer = Some(outer);
+                trim_round_mask(&mut trimmed_clip, &mut trimmed_outer, true);
+                let inner_covers = match trimmed_outer {
+                    Some(t) => rounded_contains(inner, t),
+                    None => rounded_contains(inner, (trimmed_clip, [0.0; 4])),
+                };
+                if inner_covers {
+                    *clip = intersect(*clip, trimmed_clip);
+                    *rounded = None;
+                    *own_round = trimmed_outer;
+                }
             }
         }
         if let Some((mask, _)) = rounded.or(*own_round) {
@@ -467,10 +483,12 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         fade_origin: [f32; 4],
     ) -> (bool, bool) {
         let n = &self.tree.nodes[i];
-        // Keep horizontal soft fades on ancestors of stuck columns inside their own `below_sticky`
-        // horizontal viewport so `fade_beside_sticky` can inset the band clip/fade and exempt them.
-        let defers_to_sticky_x = self.defers_soft_fade_to_sticky_x(i, fade);
-        let soft_fade_isolate = !defers_to_sticky_x
+        // Keep soft fades on ancestors of stuck elements inside their own `below_sticky`
+        // viewport so sticky fade exemption and `fade_beside_sticky` / `fade_below_header` run
+        // instead of wrapping the stuck element in an isolated `marker.fade` layer.
+        let defers_to_sticky =
+            self.defers_soft_fade_to_sticky_x(i, fade) || self.defers_soft_fade_to_sticky_y(i, fade);
+        let soft_fade_isolate = !defers_to_sticky
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], clip, fade, fade_origin)
             && {
                 let paints = self.live_own_paints(i, pmod_group)

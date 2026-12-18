@@ -38,6 +38,7 @@ open class RuneActivity : Activity() {
         val hostToken: Long,
         val pendingPickRequestId: Long?,
         val pendingCredentialId: Long?,
+        val colorScheme: Int,
     )
 
     private var lastDark: Boolean = false
@@ -135,6 +136,14 @@ open class RuneActivity : Activity() {
         } else {
             setContentView(RuneSplash.wrapWithSplash(this, runeView, splashView))
         }
+        // Apply system bar appearance after setContentView so PhoneWindow.mDecor is installed on
+        // API 30+, keeping any explicit scheme already synced during RuneView initialization.
+        val initialColorScheme = if (runeView.colorScheme != RuneView.COLOR_SCHEME_SYSTEM) {
+            runeView.colorScheme
+        } else {
+            retained?.colorScheme ?: RuneView.COLOR_SCHEME_SYSTEM
+        }
+        RuneView.applySystemBarAppearance(window, initialColorScheme, lastDark)
         runeView.requestFocus()
         actionBar?.hide()
         if (savedInstanceState == null) {
@@ -419,6 +428,11 @@ open class RuneActivity : Activity() {
     @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Android framework; used to keep dev.rune free of AndroidX dependencies.")
     override fun onRetainNonConfigurationInstance(): Any? {
+        val retainedScheme = if (::runeView.isInitialized) {
+            runeView.colorScheme
+        } else {
+            RuneView.COLOR_SCHEME_SYSTEM
+        }
         val hostToken = if (::runeView.isInitialized) {
             runeView.detachForConfigChange()
         } else {
@@ -439,6 +453,7 @@ open class RuneActivity : Activity() {
             hostToken = hostToken,
             pendingPickRequestId = pickId,
             pendingCredentialId = credId,
+            colorScheme = retainedScheme,
         )
     }
 

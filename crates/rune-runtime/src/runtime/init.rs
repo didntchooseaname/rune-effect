@@ -24,6 +24,7 @@ impl RuntimeCore {
         }
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);
+        scene.store_mut().set_touch_log_filter(crate::runtime::motion::props::is_spatial_prop);
         let host = window_requests::HostState::new(viewport, &env);
         let mut edit = caret::TextInputState::new();
         if scratch {
@@ -99,6 +100,7 @@ impl RuntimeCore {
             family_features,
             lazy_pua_fonts,
             max_native_materials,
+            virtual_row_cold_budget,
             wheel_glide,
             wheel_curve,
             wheel_line,
@@ -109,6 +111,7 @@ impl RuntimeCore {
             recover_panics,
             capture_panic_location,
             strict_keys,
+            on_window_pointer,
         } = core;
         self.commit.panic.set_enabled(recover_panics);
         self.commit.panic.set_capture_location(capture_panic_location);
@@ -134,6 +137,7 @@ impl RuntimeCore {
             crate::text::register_lazy_pua_fonts(batch);
         }
         self.set_max_native_materials(max_native_materials);
+        self.set_virtual_row_cold_budget(virtual_row_cold_budget.0, virtual_row_cold_budget.1);
         self.set_wheel_glide(wheel_glide);
         self.set_wheel_curve(wheel_curve);
         self.set_wheel_line(wheel_line);
@@ -145,6 +149,7 @@ impl RuntimeCore {
         if let Some(setup) = scene_setup {
             self.frame.merge_scene_setup(setup);
         }
+        self.set_window_pointer_hook(on_window_pointer);
     }
 
     /// Effective HTML attribute name for `El::test_id` (`App::test_id_attribute`, default `"data-testid"`).

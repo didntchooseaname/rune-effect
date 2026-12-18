@@ -238,6 +238,8 @@ impl RuntimeCore {
 
         /// Queues a `Tx::open_url_then` callback with what came of its open.
         #[doc(hidden)] pub fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
+        /// Queues a `Tx::open_paths_with_then` or `Tx::open_with` callback with its launch outcome.
+        #[doc(hidden)] pub fn open_with_done(f: crate::open_path::OpenWithFn, result: Result<(), crate::open_path::OpenPathError>) => Action::OpenWithDone(f, result);
     }
 
     /// Queues a `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
@@ -453,6 +455,27 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn window_ime_area(&self) -> Option<[f32; 4]> {
         self.ime_area().map(|a| self.to_window(a))
+    }
+
+    /// Whether the active [`El::ime_cursor`](crate::El::ime_cursor) treats Option/Alt as Alt
+    /// (`OptionAsAlt::None` when none is active or focused IME is secure).
+    #[inline]
+    #[doc(hidden)] pub fn ime_option_as_alt(&self) -> crate::OptionAsAlt {
+        if self.focused_ime_is_secure() {
+            return crate::OptionAsAlt::None;
+        }
+        self.edit.ime_option_as_alt
+    }
+
+    /// The content purpose hint advertised by the active
+    /// [`El::ime_cursor`](crate::El::ime_cursor) (`ImePurpose::Normal` when none is active or
+    /// focused IME is secure).
+    #[inline]
+    #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose {
+        if self.focused_ime_is_secure() {
+            return crate::ImePurpose::Normal;
+        }
+        self.edit.ime_purpose
     }
 
     /// The focused field's text around its selection, for the platform's input method.

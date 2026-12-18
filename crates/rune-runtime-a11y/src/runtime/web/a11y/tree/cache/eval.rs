@@ -13,7 +13,7 @@ use super::super::pose::MirrorPose;
 use super::buf::MirrorWalkStats;
 use super::buf::{
     CachedBuf, CachedWebNode, F_CARET_BROWSABLE, F_CARET_MAYBE, F_DESC_CARET, F_DESC_DYNAMIC,
-    F_DESC_FORCE_DRAWN, F_DESC_GROWTH_OR_SCALE, F_DESC_REL, F_DESC_RETAINED, F_DESC_SCROLLER,
+    F_DESC_FORCE_DRAWN, F_DESC_GROWTH, F_DESC_GROWTH_OR_SCALE, F_DESC_REL, F_DESC_RETAINED, F_DESC_SCROLLER,
     F_DESC_STICKY, F_DESC_VIRTUAL, F_DYNAMIC, F_FLOW_WORD, F_HAS_RELATION, F_ID_COLLIDES,
     F_POSITIONED_TEXT,
     F_SCROLLER, F_SUBTREE_GONE, F_VIRTUAL, F_VIRTUAL_LIST, GlobalStamp, INH_A11Y_DISABLED,
@@ -214,7 +214,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
             own_flags |= F_CARET_BROWSABLE;
         }
         let in_scene = self.scene.contains(n.id);
-        let is_resting = in_scene && (self.scene.is_all_resting() || self.scene.is_resting(n.id));
+        let is_resting = in_scene && (self.scene.is_all_resting() || self.scene.is_pose_settled(n.id));
         let geom_hash = if env.same_topology && !env.layout_changed && (own_flags & F_POSITIONED_TEXT) == 0
             && let Some(pr) = prev_r
             && (pr.flags & F_SUBTREE_GONE) == 0
@@ -245,7 +245,8 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         if (own_flags & F_CARET_MAYBE) != 0 { own_desc_flags |= F_DESC_CARET; }
         if (own_flags & F_VIRTUAL) != 0 { own_desc_flags |= F_DESC_VIRTUAL; }
         if is_retained { own_desc_flags |= F_DESC_RETAINED; }
-        if n.growth.is_some()
+        if n.growth.is_some() { own_desc_flags |= F_DESC_GROWTH; }
+        if (env.has_virtuals && ((n.virtual_list() && n.growth.is_some()) || self.virtual_child_sub_err(i) != 0.0))
             || n.ride_bottom.is_some()
             || n.static_scale != 1.0
             || (env.has_scale && self.paint.drawn_scale_at(i) != 1.0)

@@ -156,9 +156,9 @@ impl OverlayCore {
             }
             Input::Focus(focused) => {
                 let was_focused = app.rt().window_has_focus();
-                app.window_focus(focused);
+                app.driver(|rt, app| rt.window_focus_keep_hover(app, focused));
                 if !focused {
-                    self.finish_blur(app, was_focused);
+                    self.finish_blur(app, was_focused, true);
                     if self.options.keys.takes_keys() {
                         self.ime.clear();
                         if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut()
@@ -352,6 +352,9 @@ impl OverlayCore {
                 self.clipboard.flush_core(app.rt_mut());
             }
             crate::haptics::flush_live(app.rt_mut(), false);
+            if !prewarm {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
+            }
             self.surface_refused(app, "its GPU surface refused a new configuration".into());
             return;
         }
@@ -359,6 +362,7 @@ impl OverlayCore {
             #[cfg(target_os = "macos")]
             if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
             self.missed(app, missed, paced, built);
+            self.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
             if self.after_committed.has_waiting_commit()
                 && (missed == crate::window::Missed::Occluded
                     || (self.awaiting_layer_frame() && missed == crate::window::Missed::Timeout))

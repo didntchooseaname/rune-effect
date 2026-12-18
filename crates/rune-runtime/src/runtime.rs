@@ -95,7 +95,7 @@ pub use input::arena as gesture_arena;
 pub use input::LargeContentItem;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use input::paste::MAX_PENDING_PASTES;
-pub use input::paste::PasteRequest;
+pub use input::paste::{PasteCompletion, PasteRequest};
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use input::PointerTarget;
@@ -186,7 +186,7 @@ pub use input::help_look::HelpLook;
 #[doc(hidden)] pub use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
-#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy};
+#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy, TouchPanPose};
 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
 use input::primary_selection;
 use input::{
@@ -291,11 +291,11 @@ pub use cx::provided::{Provided, provided};
 #[doc(hidden)] pub use cx::provided::with_provided;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};
-pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
+pub use input::focus::access_keys::{focus_target_key_matches, has_native_menubar, keyboard_cues_visible};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use frame::scene_setup::push_scene_window_any;
 #[doc(hidden)] pub use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
+pub use elements::{ClickError, ElementDetails, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, LayoutNode, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]

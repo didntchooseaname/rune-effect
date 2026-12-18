@@ -28,6 +28,16 @@ impl AsciiLine {
     pub fn exact_char_advance(&self, b: u8, _next: Option<u8>) -> f32 {
         if (32..=126).contains(&b) { self.advance[(b - 32) as usize] } else { 0.0 }
     }
+
+    #[doc(hidden)]
+    pub fn for_each_waiting_char_advance(
+        &self,
+        _words: &str,
+        _after: Option<&str>,
+        _f: impl FnMut(usize, usize, f32) -> bool,
+    ) -> bool {
+        false
+    }
 }
 
 #[doc(hidden)]
@@ -176,6 +186,16 @@ impl ParagraphLayout {
         rune_text_types::edit::hints::note_preedit_hint(
             ptr, len, model_id, rev, text_hash, preedit, last_edit,
         );
+    }
+
+    pub fn note_prev_edit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        prev_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        rune_text_types::edit::hints::note_prev_edit_hint(ptr, len, model_id, rev, prev_edit);
     }
 
     pub fn certify_edit_hint_shape(ptr: usize, len: usize, content_hash: u64, shape_key: u64) {

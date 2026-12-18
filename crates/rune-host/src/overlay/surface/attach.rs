@@ -140,6 +140,7 @@ impl OverlayCore {
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             present_mode: self.present_mode,
+            retain_large_damage: self.retain_large_damage,
             frame_latency: backing.window().map_or_else(
                 || crate::window::frame_latency(self.frame_latency),
                 |w| crate::window::window_frame_latency(self.frame_latency, w),
@@ -431,6 +432,8 @@ impl OverlayCore {
             present: None,
             #[cfg(target_os = "macos")]
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            #[cfg(target_os = "macos")]
+            hidden_drawable_drain: Default::default(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             materials: crate::window::shell_hooks::WindowsMaterials::new(),
             #[cfg(target_os = "windows")]

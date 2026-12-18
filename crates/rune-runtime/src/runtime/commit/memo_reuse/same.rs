@@ -62,6 +62,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         surface,
         surface_place,
         border_bottom,
+        border_linear,
         border_sides,
         border_layout,
         border_dash,
@@ -81,6 +82,8 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         shape,
         shape_builder,
         grid,
+        grid_caret_color,
+        grid_color,
         dot_cycle,
         pixels,
         pixels_fit,
@@ -164,6 +167,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         paint_order,
         screen_units,
         screen_box,
+        no_occlude,
     } = b;
     ({
         #[cfg(feature = "media")]
@@ -174,7 +178,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         }
         #[cfg(not(feature = "media"))]
         { true }
-    }) && a.surface_place == *surface_place && a.border_bottom == *border_bottom && a.border_sides == *border_sides && a.border_layout == *border_layout && a.border_dash == *border_dash
+    }) && a.surface_place == *surface_place && a.border_bottom == *border_bottom && opt_box_eq(&a.border_linear, border_linear) && a.border_sides == *border_sides && a.border_layout == *border_layout && a.border_dash == *border_dash
         && a.border_dash_phase == *border_dash_phase && a.shadows == *shadows && a.alpha_cast == *alpha_cast && a.shadow_outside == *shadow_outside
         && opt_box_eq(&a.blur_motion, blur_motion) && a.clip_corners == *clip_corners && a.cutouts == *cutouts
         && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
@@ -191,6 +195,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || (x.cols == y.cols && x.cell == y.cell && x.caret == y.caret && x.rows.len() == y.rows.len() && x.rows.iter().zip(&y.rows).all(|(p, q)| Rc::ptr_eq(p, q))),
             _ => false,
         }
+        && a.grid_caret_color == *grid_caret_color && a.grid_color == *grid_color
         && match (&a.pixels, pixels) {
             (None, None) => true,
             (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),
@@ -240,7 +245,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         && a.paint_contain == *paint_contain && a.motion_snaps == *motion_snaps && a.reflow_motion == *reflow_motion && opt_box_eq(&a.reflow_turn, reflow_turn) && a.glide_wrap == *glide_wrap && a.hairline == *hairline && a.no_offset_snap == *no_offset_snap && a.growth_card == *growth_card
         && a.offset == *offset && a.paint_alpha == *paint_alpha && a.layer_opacity == *layer_opacity
         && (opt_rc_eq(&a.shader, shader) || a.shader == *shader)
-        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && a.mark == *mark && a.paint_order == *paint_order && a.screen_units == *screen_units && a.screen_box == *screen_box
+        && a.blur == *blur && a.rotate == *rotate && a.rotate_y == *rotate_y && a.rotate_x == *rotate_x && a.perspective == *perspective && a.slant == *slant && opt_box_eq(&a.affine, affine) && opt_box_eq(&a.transform_3d, transform_3d) && opt_box_eq(&a.mask, mask) && opt_box_eq(&a.motion_blur, motion_blur) && a.mark == *mark && a.paint_order == *paint_order && a.screen_units == *screen_units && a.screen_box == *screen_box && a.no_occlude == *no_occlude
 }
 
 #[doc(hidden)] pub fn same_visual(a: &Visual, b: &Visual) -> bool {
@@ -344,6 +349,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
+        virtual_keep_mounted_up_to,
         virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
@@ -428,6 +434,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
+        && a.virtual_keep_mounted_up_to == *virtual_keep_mounted_up_to
         && a.virtual_fill == *virtual_fill
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),
@@ -475,11 +482,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.stick_bottom_stop == *stick_bottom_stop
         && a.scroll_snap == *scroll_snap
         && opt_rc_eq(&a.on_path, on_path)
-        && a.data.len() == data.len()
-        && a.data
-            .iter()
-            .zip(data)
-            .all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+        && crate::el::data::same_el_data(&a.data, data)
 }
 
 fn same_gesture_arena(

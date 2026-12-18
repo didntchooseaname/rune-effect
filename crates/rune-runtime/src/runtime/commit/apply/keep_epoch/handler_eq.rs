@@ -21,6 +21,7 @@ use super::*;
         tab_always,
         order,
         group,
+        group_opt_out,
         group_axis,
         group_wrap,
         on_group_move,
@@ -56,6 +57,7 @@ use super::*;
         key,
         key_preview,
         caret_browsing,
+        caret_on_pointer_focus,
         caret_row_stops,
     } = &**b;
     a.physical.is_some() == physical.is_some()
@@ -69,6 +71,7 @@ use super::*;
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_opt_out == *group_opt_out
         && a.group_axis == *group_axis
         && a.group_wrap == *group_wrap
         && a.on_group_move.is_some() == on_group_move.is_some()
@@ -104,6 +107,7 @@ use super::*;
         && a.key.is_some() == key.is_some()
         && a.key_preview.is_some() == key_preview.is_some()
         && a.caret_browsing == *caret_browsing
+        && a.caret_on_pointer_focus == *caret_on_pointer_focus
         && a.caret_row_stops == *caret_row_stops
 }
 
@@ -360,8 +364,10 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_mount,
         on_unmount,
         drawn_rect,
+        drawn_layout_width,
         reveal_caret,
         on_scroll_offset,
+        on_scroll_offset_tx,
         selection_copy,
         selection_copy_html,
         virtual_document_copy,
@@ -468,12 +474,18 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
         }
+        && match (&a.drawn_layout_width, drawn_layout_width) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
         && match (&a.reveal_caret, reveal_caret) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
         }
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
+        && a.on_scroll_offset_tx.is_some() == on_scroll_offset_tx.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
         && a.virtual_document_copy.as_ref().map(|v| v.revision)

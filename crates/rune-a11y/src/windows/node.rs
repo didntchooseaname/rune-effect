@@ -1,5 +1,5 @@
 //! COM [`PlatformNodeCom`] implementing UI Automation element, fragment, fragment-root, and
-//! control-pattern provider interfaces over 18 contiguous vtable slots (19 UIA interfaces,
+//! control-pattern provider interfaces over 19 contiguous vtable slots (20 UIA interfaces,
 //! with `ITextProvider2` serving both `ITextProvider` and `ITextProvider2` from slot 11).
 
 #![allow(non_upper_case_globals)]
@@ -29,13 +29,14 @@ use super::context::Context;
 use super::patterns;
 use super::util::{
     StrWrapper, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
-    not_implemented, safe_array_from_i32_slice, toolkit_description, window_title,
+    chrome_document_framework_enabled, framework_id_for, not_implemented,
+    safe_array_from_i32_slice, toolkit_description, window_title,
 };
 use super::wrapper::NodeWrapper;
 
-const RUNTIME_ID_SIZE: usize = 4;
+pub(crate) const RUNTIME_ID_SIZE: usize = 4;
 
-fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
+pub(crate) fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
     [
         UiaAppendRuntimeId as i32,
         tree_id.0.cast_signed(),
@@ -54,8 +55,8 @@ const _: () = {
     assert_send_sync::<PlatformNode>();
 };
 
-/// Multi-interface COM server for a UI Automation node (18 contiguous vtable pointers serving
-/// all 19 UIA interfaces; slot 0 is canonical `IUnknown` and `IRawElementProviderSimple`).
+/// Multi-interface COM server for a UI Automation node (19 contiguous vtable pointers serving
+/// all 20 UIA interfaces; slot 0 is canonical `IUnknown` and `IRawElementProviderSimple`).
 #[repr(C)]
 pub(crate) struct PlatformNodeCom {
     pub(crate) vtbl_simple: *const IRawElementProviderSimpleVtbl, // SLOT 0 (canonical IUnknown)
@@ -76,15 +77,16 @@ pub(crate) struct PlatformNodeCom {
     pub(crate) vtbl_grid: *const IGridProviderVtbl,               // SLOT 15
     pub(crate) vtbl_table_item: *const ITableItemProviderVtbl,    // SLOT 16
     pub(crate) vtbl_table: *const ITableProviderVtbl,             // SLOT 17
+    pub(crate) vtbl_text_child: *const ITextChildProviderVtbl,    // SLOT 18
     pub(crate) refs: AtomicU32,
     pub(crate) ftm: AtomicPtr<c_void>,
     pub(crate) inner: PlatformNode,
 }
 
-const _: () = assert!(offset_of!(PlatformNodeCom, vtbl_table) == 17 * size_of::<usize>());
+const _: () = assert!(offset_of!(PlatformNodeCom, vtbl_text_child) == 18 * size_of::<usize>());
 
-// SAFETY: `PlatformNodeCom` is `#[repr(C)]` with 18 contiguous vtable pointer fields at offsets
-// `0..18 * size_of::<usize>()`, allocated via `Box::into_raw` with initial refcount 1.
+// SAFETY: `PlatformNodeCom` is `#[repr(C)]` with 19 contiguous vtable pointer fields at offsets
+// `0..19 * size_of::<usize>()`, allocated via `Box::into_raw` with initial refcount 1.
 unsafe impl ComServer for PlatformNodeCom {
     #[inline]
     fn ref_count(&self) -> &AtomicU32 {
@@ -116,6 +118,7 @@ unsafe impl ComServer for PlatformNodeCom {
                 IGridProvider::IID => (&raw mut (*this).vtbl_grid).cast(),
                 ITableItemProvider::IID => (&raw mut (*this).vtbl_table_item).cast(),
                 ITableProvider::IID => (&raw mut (*this).vtbl_table).cast(),
+                ITextChildProvider::IID => (&raw mut (*this).vtbl_text_child).cast(),
                 _ => return None,
             }
         };
@@ -170,6 +173,7 @@ impl PlatformNodeHandle {
             vtbl_grid: &patterns::VTBL_GRID,
             vtbl_table_item: &patterns::VTBL_TABLE_ITEM,
             vtbl_table: &patterns::VTBL_TABLE,
+            vtbl_text_child: &super::document::VTBL_TEXT_CHILD,
             refs: AtomicU32::new(1),
             ftm: AtomicPtr::new(ptr::null_mut()),
             inner,
@@ -475,7 +479,7 @@ pub(crate) unsafe fn com_out_ptr<T: Copy>(
 // Slot 0: IRawElementProviderSimple
 // ---------------------------------------------------------------------------
 
-static VTBL_SIMPLE: IRawElementProviderSimpleVtbl = IRawElementProviderSimpleVtbl {
+pub(super) static VTBL_SIMPLE: IRawElementProviderSimpleVtbl = IRawElementProviderSimpleVtbl {
     base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 0>(),
     ProviderOptions: simple_provider_options,
     GetPatternProvider: simple_get_pattern_provider,
@@ -541,10 +545,20 @@ unsafe extern "system" fn simple_get_property_value(
                 match property_id {
                     UIA_FrameworkIdPropertyId => {
                         let toolkit = tree.tree_info().toolkit_name.unwrap_or("");
-                        result = StrWrapper::new(toolkit, &mut buffer).into();
+                        let fw =
+                            framework_id_for(&node, toolkit, chrome_document_framework_enabled());
+                        result = StrWrapper::new(fw, &mut buffer).into();
                     }
                     UIA_ProviderDescriptionPropertyId => {
                         result = toolkit_description(tree, &mut buffer).into();
+                    }
+                    UIA_LabeledByPropertyId => {
+                        if let Some(target_id) = super::wrapper::labeled_by_id(&node) {
+                            result = context
+                                .get_or_create_platform_node(target_id)?
+                                .into_unknown()
+                                .into();
+                        }
                     }
                     UIA_ControllerForPropertyId => {
                         let mut controlled = Vec::new();

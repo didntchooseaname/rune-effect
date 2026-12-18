@@ -37,6 +37,8 @@
 //!   `Notification.requestPermission()`, `post` constructs `new Notification(title, options)` when
 //!   permission is `"granted"` with `body`, `tag` (`Notification::id`), and `silent`, `onclick`
 //!   focuses the window and dispatches to `on_click`, and `remove` closes tracked notifications.
+//!   Opt-in Web Push (`push_supported`, `subscribe_push`, `current_push_subscription`,
+//!   `unsubscribe_push`) uses `navigator.serviceWorker` and `PushManager` with VAPID keys.
 //! - **Elsewhere:** `available` is false and every call does nothing.
 //!
 //! Notifications are silent by default; call `Notification::sound(true)` to opt into the
@@ -61,6 +63,8 @@ mod linux_format;
 #[cfg(target_os = "macos")]
 mod mac;
 mod model;
+mod protocol;
+mod push;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
@@ -80,6 +84,10 @@ pub(crate) use model::{ACTION, Action, INPUT, TOKEN};
 pub use permission::{
     Permission, PermissionOptions, on_permission_change, permission, request_permission,
     request_permission_with_options,
+};
+pub use push::{
+    PushError, PushSubscription, current_push_subscription, push_supported, subscribe_push,
+    unsubscribe_push,
 };
 pub use settings::{
     MEMORY_ENV, OpenSettingsError, is_headless, open_settings_supported, set_headless,
@@ -320,8 +328,9 @@ pub fn remove_group(group: &str) {
 }
 
 /// The click a notification link stands for, when `url` is one of this app's
-/// (`Identity::activation`); None for any other link. Windows only: elsewhere a click never
-/// arrives as a link.
+/// (`Identity::activation`); `None` for any other link. Delegates to
+/// [`click_from_url_with_scheme`] using the process's adopted scheme on Windows; elsewhere a
+/// click never arrives as a link and this returns `None`.
 pub fn click_from_url(url: &str) -> Option<Click> {
     #[cfg(target_os = "windows")]
     {
@@ -332,6 +341,27 @@ pub fn click_from_url(url: &str) -> Option<Click> {
         let _ = url;
         None
     }
+}
+
+/// Parses a Windows toast protocol-activation link (`<scheme>://notification/<id>?<info>`)
+/// against an explicit `scheme`, without reading the process's adopted scheme ([`register`] or
+/// [`adopt`]).
+///
+/// Use this when handling a deep link before identity adoption completes (or when a secondary
+/// copy should not mutate process identity). Matches `scheme` and the `notification` host ASCII
+/// case-insensitively, allows at most one trailing `/` after the ID, and returns `None` for
+/// empty, whitespace, malformed, or standard disallowed schemes (`about`, `blob`, `data`, `file`,
+/// `ftp`, `http`, `https`, `javascript`, `mailto`, `vbscript`, `ws`, `wss`), as well as empty
+/// IDs, extra path segments, raw or percent-encoded `/` or `\`, `#` fragments, `.` / `..`
+/// traversal components (including `%2e` / `%2e%2e`), or control characters (including NUL /
+/// `%00`).
+///
+/// Unlike [`click_from_url`], this helper is a pure, deterministic parser on all targets so
+/// callers can share cross-platform tests; on non-Windows platforms where notification clicks
+/// never arrive as URLs, gate runtime deep-link dispatch on `#[cfg(target_os = "windows")]` or
+/// call [`click_from_url`].
+pub fn click_from_url_with_scheme(url: &str, scheme: &str) -> Option<Click> {
+    protocol::parse_protocol_click(url, scheme)
 }
 
 /// Installs the platform notification delegate early, before a click handler is available.
@@ -479,6 +509,10 @@ pub fn serve_activations(clsid: &str) -> Result<(), String> {
 /// Windows: for a process COM started to take a toast's activation (`-ToastActivated` or
 /// `-Embedding` on its command line, from the registered `LocalServer32`): serves `clsid` and
 /// waits up to `timeout` for the activation, which it returns. Elsewhere None.
+///
+/// Apps using protocol-activated toasts ([`Identity::activation`]) should call [`adopt`] or
+/// [`register`] before calling `wait_activation`; protocol URLs arriving before a scheme is
+/// adopted (or with a mismatched/disallowed scheme) are rejected.
 pub fn wait_activation(clsid: &str, timeout: std::time::Duration) -> Option<Click> {
     #[cfg(target_os = "windows")]
     {
@@ -583,6 +617,8 @@ mod android_tests;
 mod image_tests;
 #[cfg(test)]
 mod ios_tests;
+#[cfg(test)]
+mod push_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]

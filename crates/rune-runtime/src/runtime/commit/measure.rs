@@ -306,7 +306,10 @@ impl Measurement<'_> {
     /// playground around its stage).
     fn root_view(&self, cx: cx::CxCore) -> (El, cx::CxCore) {
         let cues = self.keyboard_cues;
-        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || self.app.view(cx, self.viewport));
+        let menubar = self.has_native_menubar;
+        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || {
+            input::focus::access_keys::with_native_menubar(menubar, || self.app.view(cx, self.viewport))
+        });
         self.wrap_root_chrome(root, cx)
     }
 
@@ -355,7 +358,7 @@ impl Measurement<'_> {
             cache, self.env, self.system_accent, self.system_reduced_motion,
             self.system_reduced_transparency, self.system_increased_contrast, self.languages_gen,
             crate::theme::blends_srgb(), self.memo_chrome_bits(), self.window_size,
-            self.viewport_metrics, self.window_focused, cx.caret.clone(), cx.layout.clone(),
+            self.viewport_metrics, self.window_focused, self.a11y_active, cx.caret.clone(), cx.layout.clone(),
         )
     }
 
@@ -616,7 +619,7 @@ impl Measurement<'_> {
             drop(view_time);
             self.restore_memo(memo);
             if let Some(read) = &mut self.a11y_view
-                && (read.is_some() || cx.a11y_read.get())
+                && (read.is_some() || cx.a11y_read.get() || replayed.a11y_active)
             {
                 **read = Some(cx.a11y_active);
             }

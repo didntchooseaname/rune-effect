@@ -153,7 +153,10 @@ pub use threaded::SubmitError;
 pub use threaded::ThreadedPacing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use threaded::ThreadedPresenter;
-pub use timing::build::{LayerTargetAllocEvent, PipelineBuildEvent};
+pub use timing::build::{
+    FrameAcquireTiming, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
+    PresentWorkerTiming,
+};
 pub use timing::encoded::{
     CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
     FramePacingCode, FrameSkip,
@@ -174,8 +177,8 @@ pub use timing::gpu::{
 };
 pub use timing::presented::{FramePresented, PresentedOutcome};
 pub use timing::stage::{
-    FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
-    WindowKeyEvent,
+    FrameGate, FrameObservation, FrameStage, FrameStageEvent, PointerHandled, StageBoundary,
+    WindowFocusEvent, WindowKeyEvent, WindowPointerEvent, WindowPointerKind,
 };
 pub use timing::stall::ArmSummary;
 pub use timing::stall::EncodedAttempt;

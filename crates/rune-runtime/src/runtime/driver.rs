@@ -15,7 +15,7 @@ use rune_core::time::SystemTime;
 use rune_el::QuitReason;
 use rune_el::playground::Request;
 use rune_el::runtime_pods::app::CloseResponse;
-use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitResponse};
+use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitResponse};
 
 use super::{Cx, El, Ime, KeyEvent, Runtime, Tx, cx, handler_state, handler_state_ref};
 #[cfg(any(feature = "devtools", any(test, feature = "test-helpers")))]
@@ -98,6 +98,7 @@ use crate::states::{States, StatesRef};
     fn sync_primary_focus(self: Box<Self>, rt: &mut Runtime<S>, focused: bool);
     fn drain_shared_windows(self: Box<Self>, rt: &mut Runtime<S>);
     fn set_network_status_all(self: Box<Self>, rt: &mut Runtime<S>, status: NetworkStatus) -> bool;
+    fn notify_network_path_change_all(self: Box<Self>, rt: &mut Runtime<S>);
     fn notify_clock_change_all(self: Box<Self>, rt: &mut Runtime<S>, kind: ClockChangeKind);
     fn set_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, at: SystemTime);
     fn advance_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, by: Duration);
@@ -116,6 +117,7 @@ use crate::states::{States, StatesRef};
     fn quit_cleanup_deadline(&self) -> Option<f64>;
     fn request_close(self: Box<Self>, rt: &mut Runtime<S>) -> CloseResponse;
     fn request_quit(self: Box<Self>, rt: &mut Runtime<S>, reason: QuitReason) -> QuitResponse;
+    fn quit_key(self: Box<Self>, rt: &mut Runtime<S>, event: QuitKeyEvent) -> QuitKeyResponse;
     fn poll_quit_cleanup(self: Box<Self>, rt: &mut Runtime<S>);
     fn run_on_ready(self: Box<Self>, rt: &mut Runtime<S>);
 }
@@ -152,6 +154,8 @@ use crate::states::{States, StatesRef};
     fn on_visibility(&mut self, visible: bool, tx: &mut Tx);
     fn has_on_url_change(&self) -> bool;
     fn on_url_change(&mut self, url: &str, tx: &mut Tx);
+    fn has_on_service_worker_update(&self) -> bool;
+    fn on_service_worker_update(&mut self, tx: &mut Tx);
     fn has_on_network_change(&self) -> bool;
     fn on_network_change(&mut self, status: crate::NetworkStatus, tx: &mut Tx);
     fn has_on_clock_change(&self) -> bool;
@@ -217,6 +221,7 @@ type OnFileDrag<S> = std::rc::Rc<dyn Fn(&mut S, bool, &mut Tx)>;
     #[doc(hidden)] pub on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     #[doc(hidden)] pub on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     #[doc(hidden)] pub on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    #[doc(hidden)] pub on_service_worker_update: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<crate::clock::OnClockChange<S>>,
     #[doc(hidden)] pub on_file_drag: Option<OnFileDrag<S>>,
@@ -253,6 +258,7 @@ impl<S: 'static> RuntimeHooks<S> {
             on_mods: None,
             on_visibility: None,
             on_url_change: None,
+            on_service_worker_update: None,
             on_network_change: None,
             on_clock_change: None,
             on_file_drag: None,
@@ -536,6 +542,16 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
     fn on_url_change(&mut self, url: &str, tx: &mut Tx) {
         if let Some(f) = self.hooks.on_url_change {
             app_call!(f, self.state, url, tx);
+        }
+    }
+
+    fn has_on_service_worker_update(&self) -> bool {
+        self.hooks.on_service_worker_update.is_some()
+    }
+
+    fn on_service_worker_update(&mut self, tx: &mut Tx) {
+        if let Some(f) = self.hooks.on_service_worker_update {
+            app_call!(f, self.state, tx);
         }
     }
 

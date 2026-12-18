@@ -19,6 +19,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         tab_always,
         order,
         group,
+        group_opt_out,
         group_axis,
         group_wrap,
         on_group_move,
@@ -54,6 +55,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         key,
         key_preview,
         caret_browsing,
+        caret_on_pointer_focus,
         caret_row_stops,
     } = b;
     a.physical.is_some() == physical.is_some()
@@ -67,6 +69,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_opt_out == *group_opt_out
         && a.group_axis == *group_axis
         && a.group_wrap == *group_wrap
         && a.on_group_move.is_some() == on_group_move.is_some()
@@ -102,6 +105,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         && a.key.is_some() == key.is_some()
         && a.key_preview.is_some() == key_preview.is_some()
         && a.caret_browsing == *caret_browsing
+        && a.caret_on_pointer_focus == *caret_on_pointer_focus
         && a.caret_row_stops == *caret_row_stops
 }
 
@@ -186,6 +190,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
         || ia.accepts_text_drop != ib.accepts_text_drop
+        || ia.coalesce_edits != ib.coalesce_edits
         || ia.multi_caret_click != ib.multi_caret_click
         || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only
@@ -277,6 +282,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         virtual_rows_append_only,
         virtual_selection_skip_eager,
         virtual_overscan,
+        virtual_keep_mounted_up_to,
         virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
@@ -304,7 +310,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         stick_bottom_stop,
         scroll_snap,
         on_path,
-        data: _,
+        data,
         expanded_memo: _,
         memo_identity: _,
         virtual_flat: _,
@@ -350,6 +356,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_rows_append_only == *virtual_rows_append_only
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
+        && a.virtual_keep_mounted_up_to == *virtual_keep_mounted_up_to
         && a.virtual_fill == *virtual_fill
         && a.virtual_row_heights.is_some() == virtual_row_heights.is_some()
         && a.virtual_row_heights_version == *virtual_row_heights_version
@@ -376,6 +383,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.stick_bottom_stop == *stick_bottom_stop
         && a.scroll_snap == *scroll_snap
         && a.on_path.is_some() == on_path.is_some()
+        && crate::el::data::same_internal_el_data(&a.data, data)
 }
 
 #[doc(hidden)] pub fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
@@ -523,8 +531,10 @@ fn diff_handlers_rare(
         on_mount,
         on_unmount,
         drawn_rect,
+        drawn_layout_width,
         reveal_caret,
         on_scroll_offset,
+        on_scroll_offset_tx,
         selection_copy,
         selection_copy_html,
         virtual_document_copy,
@@ -580,6 +590,11 @@ fn diff_handlers_rare(
         && a.virtual_document_copy.as_ref().map(|v| v.revision)
             == virtual_document_copy.as_ref().map(|v| v.revision)
         && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.drawn_layout_width, drawn_layout_width) {
             (None, None) => true,
             (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
             _ => false,
@@ -641,6 +656,7 @@ fn diff_handlers_rare(
         && a.on_mount.is_some() == on_mount.is_some()
         && a.on_unmount.is_some() == on_unmount.is_some()
         && a.on_scroll_offset.is_some() == on_scroll_offset.is_some()
+        && a.on_scroll_offset_tx.is_some() == on_scroll_offset_tx.is_some()
         && a.selection_copy.is_some() == selection_copy.is_some()
         && a.selection_copy_html.is_some() == selection_copy_html.is_some()
         && a.on_selection_change.is_some() == on_selection_change.is_some();

@@ -212,6 +212,9 @@ use super::*;
     /// Cached `(build_gen, nodes_gen, node_len, max_backdrop_blur_pt)` for O(1) repeated
     /// `backdrop_blur_crop_pad` checks in `paint_rect_at_scale`.
     #[doc(hidden)] pub isolated_backdrop_blur: Option<(u64, u64, usize, f32)>,
+    /// Reusable [`ScaledPaint`] buffer pooled across `Frame::draw_ui_at_scale` /
+    /// `Frame::draw_ui_rect_at_scale` and `PaintFrame` counterparts, released on `rest()`.
+    #[doc(hidden)] pub isolated_scaled_paint: Option<Box<ScaledPaint>>,
     /// Cached `TextSystem::atlas.page_gens()` snapshot keyed by
     /// `(clock, resets, page_count, page0_epoch)` so warm `TextQuads` probes borrow
     /// `&[u64; MAX_OVERFLOW_PAGES]` without per-piece array copies or cross-atlas aliasing.
@@ -279,6 +282,31 @@ use super::*;
 #[doc(hidden)] pub const MAX_UNRESOLVED_ANCHOR_WARNINGS: usize = 256;
 
 impl PaintState {
+    /// Clears every vector in `sp` in place (retaining heap capacities) and parks it on
+    /// `self.isolated_scaled_paint` for reuse by later `draw_ui_*_at_scale` calls.
+    #[inline]
+    #[doc(hidden)]
+    pub fn park_scaled_paint(&mut self, mut sp: Box<ScaledPaint>) {
+        sp.instances.clear();
+        sp.marks.clear();
+        #[cfg(feature = "media")]
+        sp.surfaces.clear();
+        sp.element_shaders.clear();
+        sp.layer_masks.clear();
+        sp.layer_motion_blurs.clear();
+        sp.layer_scroll_fade_blurs.clear();
+        sp.layer_drop_shadows.clear();
+        sp.backdrop_filters.clear();
+        sp.effect_backdrops.clear();
+        if self
+            .isolated_scaled_paint
+            .as_deref()
+            .is_none_or(|cur| sp.instances.capacity() > cur.instances.capacity())
+        {
+            self.isolated_scaled_paint = Some(sp);
+        }
+    }
+
     // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
     // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
     #[inline]
@@ -376,6 +404,7 @@ impl PaintState {
             isolated_layers_scratch: Vec::new(),
             isolated_instance_cap: 0,
             isolated_backdrop_blur: None,
+            isolated_scaled_paint: None,
             cached_page_gens_stamp: (u64::MAX, u64::MAX, usize::MAX, u64::MAX),
             cached_page_gens: [0; crate::text::MAX_OVERFLOW_PAGES],
             gradient_glyphs: GradientGlyphsSlot::new(),
@@ -499,7 +528,7 @@ impl PaintState {
     #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))] #[inline]
     #[doc(hidden)] pub fn set_windows_acrylic_materials(&mut self, on: bool) { self.windows_acrylic_materials = on; }
     #[inline] #[doc(hidden)] pub fn suppress_under_punch(&self) -> bool { self.suppress_under_punch }
-    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows"))] #[inline]
+    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(target_arch = "wasm32", target_os = "unknown")))] #[inline]
     #[doc(hidden)] pub fn set_suppress_under_punch(&mut self, suppress: bool) { self.suppress_under_punch = suppress; }
 
     #[inline]
@@ -576,6 +605,19 @@ impl PaintState {
     #[doc(hidden)] pub fn effect_backdrops(&self) -> &[crate::render::EffectBackdropDraw] { &self.effect_backdrops }
     #[inline]
     #[doc(hidden)] pub fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] { &self.presence_blur_cohort }
+
+    /// Whether the last painted frame emitted any custom shader, layer-effect, or backdrop draw
+    /// requiring `has_dynamic_or_unowned_element_shader` or `custom_layer_draw_bounds` scans.
+    #[inline]
+    #[doc(hidden)] pub fn has_custom_layer_draws(&self) -> bool {
+        !self.element_shaders.is_empty()
+            || !self.layer_masks.is_empty()
+            || !self.layer_motion_blurs.is_empty()
+            || !self.layer_scroll_fade_blurs.is_empty()
+            || !self.layer_drop_shadows.is_empty()
+            || !self.backdrop_filters.is_empty()
+            || !self.effect_backdrops.is_empty()
+    }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[inline]

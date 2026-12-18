@@ -127,7 +127,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
-            self.window_focused,
+            self.window_focused, self.a11y_active,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -139,6 +139,7 @@ impl Measurement<'_> {
         let base_defaults = self.defaults.clone();
         let base_titlebar = self.titlebar;
         let cues = self.keyboard_cues;
+        let menubar = self.has_native_menubar;
         let template_cx = self.fresh_cx();
         let state = self.app.states_ref();
         let mut fallback: Option<RetainedFallbackReason> = None;
@@ -172,7 +173,9 @@ impl Measurement<'_> {
                         crate::memo::in_retained_region_reads(plan.id, || {
                             crate::runtime::with_provided(plan.provided.as_ref(), || {
                                 input::focus::access_keys::with_keyboard_cues(cues, || {
-                                    (plan.builder)(state, sub_cx)
+                                    input::focus::access_keys::with_native_menubar(menubar, || {
+                                        (plan.builder)(state, sub_cx)
+                                    })
                                 })
                             })
                         });
@@ -224,7 +227,9 @@ impl Measurement<'_> {
                     #[cfg(debug_assertions)]
                     {
                         plan.snapshot.clear();
-                        crate::memo::print_el(&child, "", &mut plan.snapshot);
+                        if crate::memo::verify::region_verify_enabled() {
+                            crate::memo::print_el(&child, "", &mut plan.snapshot);
+                        }
                     }
                     plan.child = Some(child);
                 }
@@ -314,6 +319,7 @@ impl Measurement<'_> {
         let (memo, replayed) = memo_guard.finish();
         drop(view_time);
         self.restore_memo(memo);
+        extra_a11y_read |= replayed.a11y_active;
         self.caret_read |= extra_caret_read || replayed.caret;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
         for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {

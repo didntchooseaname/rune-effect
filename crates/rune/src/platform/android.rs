@@ -25,6 +25,8 @@ mod bridge_tests;
 pub(crate) mod credentials_jni;
 #[cfg(test)]
 mod capture_exclusion_tests;
+#[cfg(test)]
+mod color_scheme_tests;
 pub(crate) mod commit_content;
 #[cfg(test)]
 mod commit_content_tests;
@@ -40,6 +42,9 @@ mod editor_tests;
 #[cfg(all(test, not(target_os = "android")))]
 #[path = "android/host/first_frame.rs"]
 mod host_first_frame;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/host/ime.rs"]
+mod host_ime;
 #[cfg(test)]
 mod first_frame_tests;
 #[cfg(test)]
@@ -48,6 +53,8 @@ pub(crate) mod haptics;
 #[cfg(target_os = "android")]
 mod host;
 pub(crate) mod ime_window;
+#[cfg(test)]
+mod ime_sync_tests;
 #[cfg(test)]
 mod ime_window_tests;
 pub(crate) mod input;

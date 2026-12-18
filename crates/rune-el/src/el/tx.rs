@@ -12,6 +12,7 @@ use rune_motion::{Anim, Spring};
 
 use crate::el::*;
 
+mod app_hide;
 mod appearance;
 mod capture;
 mod cold;
@@ -33,6 +34,7 @@ mod window;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use appearance::PreparedRequest;
+pub use app_hide::AppHideRequest;
 pub use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;
@@ -163,6 +165,8 @@ pub struct Tx {
     #[doc(hidden)] pub assistive: bool,
     /// Not `Tx::window_visible`, so a `Tx` no runtime made reads as visible.
     #[doc(hidden)] pub window_hidden: bool,
+    /// True when the owning runtime dispatches OS URL/path actions natively (false in headless runs).
+    #[doc(hidden)] pub open_urls_natively: bool,
     /// Key of the host window (`Tx::window_key`).
     #[doc(hidden)] pub window_key: Option<Rc<str>>,
     /// Confirmed maximized state of the host window (`Tx::window_maximized`).
@@ -248,6 +252,43 @@ impl Tx {
 
     /// Whether this runtime has an attached motion or tooling trace.
     pub fn tracing(&self) -> bool { self.cold().is_some_and(|cold| cold.trace.is_some()) }
+
+    /// Whether `self` carries only read-only input context and baseline text-edit bookkeeping
+    /// (`Commit::Animate` or `Commit::Instant`, `local_only`, `by_keys`, and no pending requests
+    /// in `TxCold`). Destructures `Tx` exhaustively so adding any field requires auditing it here.
+    #[doc(hidden)] pub fn is_clean_for_text_coalesce(&self) -> bool {
+        let Self {
+            key_repeat: _, key_inferred: _, key_fallback: _, key_rtl: _, key_on_focused: _,
+            drag_repeat: _, input_time: _, input_waiting: _, input_cause: _, physical_key: _,
+            key_base: _, focused: _, text_focused: _, focused_path: _, focused_link: _,
+            hover: _, unprompted: _, drag_id: _, drop_point: _, drag_paths: _, drag_mods: _,
+            drag_operations: _, drop_operation: _, button: _, pressing: _, touch_tap: _,
+            press_activation: _, press_point: _, mods: _, key_modifier_state: _,
+            key_platform: _, focus_visible: _, keyboard_focus_only: _,
+            keyboard_cues_latched: _, assistive: _, window_hidden: _, open_urls_natively: _, window_key: _,
+            window_maximized: _, pointer_mode: _, raw_pointer: _, by_keys: _, selection: _,
+            local_only: _, frame_id: _, clock: _, wall_time_ns: _, t: _, scale: _,
+            press_clicks: _, double_click_interval: _,
+            commit, motion, follow_edge, asked_motion, polled_change, color_motion,
+            relayout, preserve_scroll_slack, window_step, wakes, request_poll, blur,
+            pointer_mode_set, live_only, cold,
+        } = self;
+        matches!(*commit, Commit::Animate | Commit::Instant)
+            && motion.is_none()
+            && !*follow_edge
+            && !*asked_motion
+            && !*polled_change
+            && color_motion.is_none()
+            && !*relayout
+            && !*preserve_scroll_slack
+            && !*window_step
+            && wakes.is_empty()
+            && !*request_poll
+            && !*blur
+            && pointer_mode_set.is_none()
+            && !*live_only
+            && cold.as_deref().is_none_or(TxCold::is_clean_for_text_coalesce)
+    }
 
     /// Work only a frame carries out that changes its pixels without a model change: a scroll
     /// or a text flight. A `wake_after` only schedules.

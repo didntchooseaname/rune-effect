@@ -284,17 +284,17 @@ impl RuntimeCore {
 
     /// Capture a secondary gesture without activating primary actions or text selection.
     pub fn secondary_down(&mut self, x: f32, y: f32) {
-        self.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, false);
+        self.observe_pointer_down(x, y, false, None, |rt| rt.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, false));
     }
 
     /// Touch long-press secondary capture: carries no mouse press-activation classification.
     #[doc(hidden)] pub fn secondary_down_touch(&mut self, x: f32, y: f32) {
-        self.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, true);
+        self.observe_pointer_down(x, y, false, None, |rt| rt.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, true));
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn secondary_down_for(&mut self, x: f32, y: f32, platform: SecondaryPlatform) {
-        self.secondary_down_inner(x, y, platform, false);
+        self.observe_pointer_down(x, y, false, None, |rt| rt.secondary_down_inner(x, y, platform, false));
     }
 
     fn secondary_down_inner(&mut self, x: f32, y: f32, platform: SecondaryPlatform, touch: bool) {
@@ -459,6 +459,13 @@ impl RuntimeCore {
     /// a text field, `"text"` on selectable text alone, `""` on nothing of Rune's.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn secondary_claim(&self) -> &'static str {
+        match self.secondary_claim_web() { "app_field" => "app", claim => claim }
+    }
+
+    /// Like [`Self::secondary_claim`], returning `"app_field"` when an app-owned menu claims the
+    /// currently focused text field so `Shift+Right-click` on web arms only that field.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[doc(hidden)] pub fn secondary_claim_web(&self) -> &'static str {
         if self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary) {
             return "app";
         }
@@ -471,10 +478,14 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let disabled = self.node_disabled(i);
         if n.input.is_some() && disabled { return ""; }
-        if !disabled && (matches!(link, Some(capture::SecondaryLink::Explicit(_))) || n.handlers.on_secondary_press.is_some() || self.has_image_menu(i))
+        let focused_field = !disabled && self.kbd.focus.path() == Some(path)
+            && n.input.as_deref().is_some_and(|input| input.access.is_some());
+        let explicit_link = matches!(link, Some(capture::SecondaryLink::Explicit(_)));
+        let image_menu = self.has_image_menu(i);
+        if !disabled && (explicit_link || n.handlers.on_secondary_press.is_some() || image_menu)
             || self.selection_menu_provider(i).is_some()
         {
-            return "app";
+            return if focused_field && n.handlers.on_secondary_press.is_some() && !explicit_link && !image_menu { "app_field" } else { "app" };
         }
         if matches!(link, Some(capture::SecondaryLink::Default(_))) {
             return if self.is_selectable(i) { "text" } else { "" };
@@ -486,7 +497,10 @@ impl RuntimeCore {
         {
             let on_pill = input.on_pill_secondary.is_some()
                 && self.pointer.pos.and_then(|(x, y)| self.input_pill_at(i, x, y)).is_some();
-            return if on_pill || input.field_menu.is_some() || input.field_menu_disabled || self.on_misspelled_word(path) { "app" } else { "field" };
+            if on_pill || input.field_menu.is_some() || input.field_menu_disabled || self.on_misspelled_word(path) {
+                return if focused_field { "app_field" } else { "app" };
+            }
+            return "field";
         }
         "text"
     }
@@ -500,7 +514,7 @@ impl RuntimeCore {
         if !input.spellcheck || input.edit.is_secure() || self.tree.node_is_secure(i) || self.is_node_read_only(i) { return false; }
         let Some(caret) = self.input_hit_at(i, &input.edit, x, y, input.single_line).map(|h| h.caret) else { return false };
         hooks::spell_misspelled_at(&input.edit.text, caret)
-            .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b))
+            .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b) && self.field_point_in_range(i, &input.edit, x, y, (a, b)))
     }
 
     /// The secondary press went to the browser's own menu: its release opens none of Rune's.
@@ -510,7 +524,8 @@ impl RuntimeCore {
         self.pointer.abandon_secondary();
     }
 
-    #[doc(hidden)] pub fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
+    #[doc(hidden)] pub fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.observe_pointer_up(x, y, false, None, false, |rt| rt.secondary_up_inner(app, x, y)); }
+    fn secondary_up_inner(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         if self.record_raw_pointer_button(crate::PointerButton::Secondary, false) {
             return;
         }

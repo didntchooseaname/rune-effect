@@ -14,6 +14,7 @@ pub mod buffer;
 pub mod command;
 pub(crate) mod copy_check;
 pub mod descriptors;
+pub(crate) mod display_timing;
 pub mod device;
 pub mod instance;
 pub mod exports;
@@ -401,6 +402,7 @@ pub fn texture_usage_to_vk(usage: TextureUsages, format: TextureFormat) -> vk::I
             vk::ImageUsageFlags::COLOR_ATTACHMENT
         };
     }
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) { flags |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT; }
     flags
 }
 

@@ -418,12 +418,16 @@ impl RuntimeCore {
     /// link, a `focus_highlight` row, an element opted in with [`El::press_on_return`], a manual-
     /// activation `tab` item (opted out via [`El::no_focus_follows`]), or an item of a menu,
     /// list, tree or grid group. Under [`Cx::press_on_return`] or [`Cx::web_focus`], any focused
-    /// focusable control with `on_press` activates on Return too.
+    /// focusable control with `on_press` activates on Return too, unless opted out via
+    /// [`El::no_press_on_return`].
     #[doc(hidden)] pub fn takes_return(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
+        if n.focus.press_on_return == Some(false) {
+            return false;
+        }
         self.edit.link_focused(n)
             || n.focus.highlight.is_some()
-            || ((n.focus.press_on_return
+            || ((n.focus.press_on_return == Some(true)
                 || self.commit.defaults.press_on_return
                 || self.commit.defaults.web_focus)
                 && n.handlers.on_press.is_some()
@@ -448,6 +452,9 @@ impl RuntimeCore {
         if node.focus.order < 0 {
             return false;
         }
+        if node.focus.group_opt_out {
+            return true;
+        }
         for i in ancestor_indices(nodes, node.parent()) {
             if nodes[i].focus.group {
                 return false;
@@ -462,7 +469,11 @@ impl RuntimeCore {
     /// In `nodes`, the focus group `j` is an item of, as [`Self::focus_group`] finds it in the
     /// committed tree.
     #[doc(hidden)] pub fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        for i in ancestor_indices(nodes, nodes.get(j)?.parent()) {
+        let node = nodes.get(j)?;
+        if node.focus.group_opt_out {
+            return None;
+        }
+        for i in ancestor_indices(nodes, node.parent()) {
             #[cfg(any(test, feature = "test-helpers"))]
             FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
             if nodes[i].focus.group {

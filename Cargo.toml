@@ -14,6 +14,7 @@ members = [
     "crates/rune-cpu-boot",
     "crates/rune-dbus",
     "crates/rune-deflate",
+    "crates/rune-devtools",
     "crates/rune-edit",
     "crates/rune-el",
     "crates/rune-embed",
@@ -44,6 +45,7 @@ members = [
     "crates/rune-runtime-paint",
     "crates/rune-sha",
     "crates/rune-shape",
+    "crates/rune-shell",
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
@@ -152,6 +154,7 @@ default-members = [
     "crates/rune-core",
     "crates/rune-cpu-boot",
     "crates/rune-dbus",
+    "crates/rune-devtools",
     "crates/rune-edit",
     "crates/rune-el",
     "crates/rune-gpu",
@@ -168,6 +171,7 @@ default-members = [
     "crates/rune-runtime-a11y",
     "crates/rune-runtime-paint",
     "crates/rune-shape",
+    "crates/rune-shell",
     "crates/rune-spell",
     "crates/rune-svg",
     "crates/rune-text",
@@ -220,6 +224,7 @@ rune-core = { path = "crates/rune-core", default-features = false }
 rune-cpu-boot = { path = "crates/rune-cpu-boot" }
 rune-dbus = { path = "crates/rune-dbus" }
 rune-deflate = { path = "crates/rune-deflate" }
+rune-devtools = { path = "crates/rune-devtools", default-features = false }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-el = { path = "crates/rune-el", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
@@ -268,6 +273,7 @@ rune-runtime-a11y = { path = "crates/rune-runtime-a11y", default-features = fals
 rune-runtime-paint = { path = "crates/rune-runtime-paint", default-features = false }
 rune-sha = { path = "crates/rune-sha" }
 rune-shape = { path = "crates/rune-shape" }
+rune-shell = { path = "crates/rune-shell", default-features = false }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
@@ -301,7 +307,7 @@ rune-theme-opencode = { path = "themes/opencode" }
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 js-sys = "0.3"
 libc = "0.2.191"
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "8e22e3f360341c831c7483b6fa3589da310fd180", default-features = false }
 raw-window-handle = "0.6"
 serde = "1"
 serde_json = "1"
@@ -378,6 +384,12 @@ opt-level = 0
 [profile.test.package.rune-host]
 opt-level = 0
 
+[profile.test.package.rune-shell]
+opt-level = 0
+
+[profile.test.package.rune-devtools]
+opt-level = 0
+
 [profile.test.package.rune-kit-core]
 opt-level = 0
 
@@ -431,6 +443,12 @@ opt-level = 0
 [profile.test-quick.package.rune-host]
 opt-level = 0
 
+[profile.test-quick.package.rune-shell]
+opt-level = 0
+
+[profile.test-quick.package.rune-devtools]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -459,6 +477,12 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.release.package.rune-host]
+codegen-units = 16
+
+[profile.release.package.rune-shell]
+codegen-units = 16
+
+[profile.release.package.rune-devtools]
 codegen-units = 16
 
 [profile.release.package.rune-el]
@@ -555,6 +579,10 @@ codegen-units = 1
 [profile.release-lean.package.rune-runtime-paint]
 codegen-units = 1
 [profile.release-lean.package.rune-host]
+codegen-units = 1
+[profile.release-lean.package.rune-shell]
+codegen-units = 1
+[profile.release-lean.package.rune-devtools]
 codegen-units = 1
 [profile.release-lean.package.rune-el]
 codegen-units = 1

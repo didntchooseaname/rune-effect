@@ -121,7 +121,8 @@ impl Host {
             WindowEvent::Focused(true)
             | WindowEvent::Moved(_)
             | WindowEvent::Resized(_)
-            | WindowEvent::ScaleFactorChanged { .. } => self.look_stale(),
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::ScreenChanged => self.look_stale(),
             _ => {}
         }
         #[cfg(target_os = "macos")]
@@ -146,7 +147,7 @@ impl Host {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     w.invalidate_display_hz_if_monitor_changed()
                 }
-                WindowEvent::ScaleFactorChanged { .. } => {
+                WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ScreenChanged => {
                     w.invalidate_display_hz();
                     true
                 }
@@ -161,6 +162,7 @@ impl Host {
             WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
                 | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::ScreenChanged
         ) && let Some(w) = &mut self.win
         {
             w.invalidate_display_hz();
@@ -181,7 +183,7 @@ impl Host {
             && (cfg!(target_os = "windows")
                 || matches!(
                     event,
-                    WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+                    WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ScreenChanged
                 ))
             && let Some(w) = &mut self.win
         {
@@ -207,6 +209,7 @@ impl Host {
             WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
                 | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::ScreenChanged
                 | WindowEvent::Occluded(true)
         ) && let Some(w) = &mut self.win
         {
@@ -294,6 +297,10 @@ impl Host {
             });
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
+            #[cfg(target_os = "macos")]
+            let was_shrunk = !occluded
+                && self.life.shown()
+                && self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk);
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
                 let was_covered = self.life.covered();
                 let rest_before = self.rest;
@@ -334,7 +341,7 @@ impl Host {
             }
             #[cfg(target_os = "macos")]
             if !occluded && !self.macos_window.launcher {
-                self.on_macos_window_uncovered(event_loop);
+                self.on_macos_window_uncovered_internal(event_loop, was_shrunk);
             }
             return;
         }
@@ -343,12 +350,13 @@ impl Host {
             WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
                 | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::ScreenChanged
         ) {
             self.placement_watch.mark_dirty();
         }
         if matches!(
             event,
-            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ScreenChanged
         ) {
             self.sync_origin();
         }

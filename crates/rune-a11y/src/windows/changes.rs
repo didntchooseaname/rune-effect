@@ -19,7 +19,9 @@ use crate::{
 use super::adapter::init_uia;
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
+use super::document::{VisibleClip, is_text_boundary, visible_clip_rect};
 use super::node::PlatformNode;
+use super::structure::StructureTracker;
 use super::util::{QueuedEvent, StringBuffer, WideString, trim_notification_wide};
 use super::wrapper::NodeWrapper;
 
@@ -146,6 +148,8 @@ pub(crate) fn is_bounds_or_transform_only(
         || old_node.live() != Live::Off
         || new_node.live() != Live::Off
         || dirty_text_ancestors.contains(&new_node.id())
+        || matches!(visible_clip_rect(old_node), VisibleClip::Hidden)
+            != matches!(visible_clip_rect(new_node), VisibleClip::Hidden)
     {
         return false;
     }
@@ -204,6 +208,7 @@ pub(crate) struct AdapterChangeHandler<'a> {
     /// all callbacks complete, and suppressed from `pending_text_changed` so removing a child
     /// `TextRun` never recreates a cached `PlatformNode` for an evicted parent text field.
     removed_ids: FxHashSet<NodeId>,
+    structure: StructureTracker,
     /// Ancestors of any `TextRun` / `Label` added, removed, or modified outside pure geometry in
     /// this update, populated before non-`TextRun` updates run so `is_bounds_or_transform_only`
     /// detects descendant text edits (including grandchildren) in O(1).
@@ -219,6 +224,7 @@ impl<'a> AdapterChangeHandler<'a> {
             text_changed: FxHashSet::default(),
             pending_text_changed: Vec::new(),
             removed_ids: FxHashSet::default(),
+            structure: StructureTracker::default(),
             dirty_text_ancestors: FxHashSet::default(),
             selection_changed: FxHashMap::default(),
         }
@@ -279,9 +285,30 @@ impl<'a> AdapterChangeHandler<'a> {
         });
     }
 
+    fn bubble_text_change_to_document(&mut self, start: NodeRef<'_>) {
+        // Stop at text-range boundaries (`is_text_input()`, `Role::Document`, `Role::Terminal`) so
+        // nested inputs or inner documents never leak `TextChanged` into an outer `Role::Document`.
+        if is_text_boundary(&start) {
+            return;
+        }
+        let mut cur = start.parent();
+        while let Some(ancestor) = cur {
+            if matches!(ancestor.role(), Role::Document | Role::RootWebArea) {
+                self.insert_text_change_if_needed_parent(ancestor);
+                return;
+            }
+            if is_text_boundary(&ancestor) {
+                return;
+            }
+            cur = ancestor.parent();
+        }
+    }
+
     fn insert_text_change_if_needed(&mut self, node: &NodeRef<'_>) {
         if long_text(node).is_some() {
-            return self.insert_text_change_if_needed_parent(*node);
+            self.insert_text_change_if_needed_parent(*node);
+            self.bubble_text_change_to_document(*node);
+            return;
         }
         if node.role() != Role::TextRun {
             return;
@@ -289,6 +316,9 @@ impl<'a> AdapterChangeHandler<'a> {
         if let Some(parent) = node.filtered_parent(&filter) {
             self.insert_text_change_if_needed_parent(parent);
         }
+        // Walk raw ancestors independently of `filtered_parent` so an excluded (e.g. offscreen or
+        // hidden) intermediate paragraph cannot suppress bubbling to an enclosing `Role::Document`.
+        self.bubble_text_change_to_document(*node);
     }
 
     fn element_for_possibly_removed_node(
@@ -322,6 +352,13 @@ impl<'a> AdapterChangeHandler<'a> {
                     event_id: UIA_Text_TextChangedEventId,
                 });
             }
+        }
+        let mut struct_events =
+            self.structure
+                .take_events(self.context, tree, &self.removed_ids);
+        if !struct_events.is_empty() {
+            struct_events.append(&mut self.queue);
+            self.queue = struct_events;
         }
         if !text_events.is_empty() {
             text_events.append(&mut self.queue);
@@ -457,6 +494,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         if filter(node) != FilterResult::Include {
             return;
         }
+        self.structure.record_child_added(node);
         let mut buffer = StringBuffer::acquire();
         let mut wrapper = NodeWrapper {
             node,
@@ -487,9 +525,12 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         if old_node.raw_value() != new_node.raw_value() {
             self.insert_text_change_if_needed(new_node);
         }
-        let old_node_was_filtered_out = filter(old_node) != FilterResult::Include;
-        if filter(new_node) != FilterResult::Include {
+        let old_filter = filter(old_node);
+        let new_filter = filter(new_node);
+        let old_node_was_filtered_out = old_filter != FilterResult::Include;
+        if new_filter != FilterResult::Include {
             if !old_node_was_filtered_out {
+                self.structure.record_became_excluded(old_node, new_filter);
                 if old_node.is_dialog()
                     && let Ok(platform_node) = self.context.get_or_create_platform_node(old_node.id())
                 {
@@ -506,6 +547,15 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
                 if old_wrapper.is_selection_item_pattern_supported() && old_wrapper.is_selected() {
                     self.handle_selection_state_change(old_node, false);
                 }
+            } else if old_filter == FilterResult::ExcludeNode
+                && new_filter == FilterResult::ExcludeNode
+                && flags.contains(ChangeFlags::CHILDREN)
+            {
+                self.structure
+                    .record_excluded_children_diff(old_node, new_node);
+            } else {
+                self.structure
+                    .record_wrapper_visibility(old_node, new_node, old_filter, new_filter);
             }
             return;
         }
@@ -515,6 +565,17 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
             && is_bounds_or_transform_only(old_node, new_node, flags, &self.dirty_text_ancestors)
         {
             return;
+        }
+        if old_node_was_filtered_out {
+            self.structure.record_became_included(old_filter, new_node);
+        } else {
+            if old_node.parent_id() != new_node.parent_id() {
+                self.structure.record_reparented(old_node, new_node);
+            }
+            if flags.contains(ChangeFlags::CHILDREN) {
+                self.structure
+                    .record_children_diff(old_node, new_node, new_node.id());
+            }
         }
         let Ok(platform_node) = self.context.get_or_create_platform_node(new_node.id()) else {
             return;
@@ -583,6 +644,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         if filter(node) != FilterResult::Include {
             return;
         }
+        self.structure.record_child_removed(node);
         if node.is_dialog() {
             let platform_node = PlatformNode::new(self.context, node.id());
             self.queue.push(QueuedEvent::Simple {

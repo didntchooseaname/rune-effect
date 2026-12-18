@@ -12,6 +12,7 @@ use crate::{Key, KeyEvent, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Cod
 
 thread_local! {
     static KEYBOARD_CUES: Cell<bool> = const { Cell::new(false) };
+    static HAS_NATIVE_MENUBAR: Cell<bool> = const { Cell::new(false) };
     static FOCUS_TARGET_KEYS: std::cell::RefCell<(Option<String>, Option<String>)> =
         const { std::cell::RefCell::new((None, None)) };
 }
@@ -58,6 +59,27 @@ pub fn keyboard_cues_visible() -> bool {
         }
     }
     let _restore = Restore(KEYBOARD_CUES.replace(show));
+    f()
+}
+
+/// Whether the active window currently serves a live native menu bar during the active view build.
+///
+/// Mirrors [`Cx::has_native_menubar`](crate::Cx::has_native_menubar) without threading `Cx`
+/// through helper constructors (matching [`keyboard_cues_visible`]). Returns `false` outside a
+/// view build.
+pub fn has_native_menubar() -> bool {
+    HAS_NATIVE_MENUBAR.get()
+}
+
+/// Runs `f` with [`has_native_menubar`] reporting `has`.
+#[doc(hidden)] pub fn with_native_menubar<T>(has: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HAS_NATIVE_MENUBAR.set(self.0);
+        }
+    }
+    let _restore = Restore(HAS_NATIVE_MENUBAR.replace(has));
     f()
 }
 
@@ -270,7 +292,7 @@ impl RuntimeCore {
     /// The active reachable element with [`El::on_menu_shortcut`] (`fallback == false`) or
     /// [`El::on_menu_shortcut_fallback`] (`fallback == true`), preferring one that contains
     /// keyboard focus, else the last in tree order. Blocked behind active modals or `El::inert`.
-    fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
+    pub(crate) fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
         let mut found = None;
         for i in (0..self.tree.nodes.len()).rev() {
             let has = self.tree.nodes[i].handlers.get().is_some_and(|h| {

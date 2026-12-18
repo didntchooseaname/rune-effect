@@ -255,6 +255,8 @@ mod drop_text_tests;
 #[cfg(test)]
 mod elements_tests;
 #[cfg(test)]
+mod grid_gaps_tests;
+#[cfg(test)]
 mod grid_tests;
 #[cfg(test)]
 mod grid_tracks_tests;
@@ -615,6 +617,8 @@ pub mod commit {
         use super::*;
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::commit::live_size::*;
+        #[path = "commit/animated_size_tests.rs"]
+        mod animated_size_tests;
         #[path = "commit/live_size/reflow_edge_tests.rs"]
         mod live_text_reflow_edge_tests;
         #[path = "commit/live_text_reflow_tests.rs"]
@@ -1207,7 +1211,7 @@ pub mod elements {
     #[doc(hidden)]
     #[path = "."]
     pub mod inspect {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         #[allow(unused_imports)]
         use super::super::HashMap;
         #[allow(unused_imports)]
@@ -1299,6 +1303,9 @@ pub mod frame {
     pub use rune_runtime::runtime::frame::*;
     #[path = "frame/cold_outline_guard_tests.rs"]
     mod cold_outline_guard_tests;
+    #[cfg(feature = "text-edit")]
+    #[path = "frame/drain_text_coalesce_tests.rs"]
+    mod drain_text_coalesce_tests;
     #[doc(hidden)]
     #[path = "."]
     pub mod hidden {
@@ -1744,6 +1751,8 @@ pub mod input {
             pub use rune_runtime::runtime::input::gesture::wheel::*;
             #[path = "input/gesture/wheel_tests.rs"]
             mod tests;
+            #[path = "input/gesture/wheel_forward_tests.rs"]
+            mod forward_tests;
         }
     }
     #[doc(hidden)]
@@ -1948,7 +1957,7 @@ pub mod input {
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::input::paste::MAX_PENDING_PASTES;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::input::paste::PasteRequest;
+        pub use rune_runtime::runtime::input::paste::{PasteCompletion, PasteRequest};
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::input::paste::*;
         #[allow(unused_imports)]
@@ -2235,8 +2244,13 @@ pub mod layout_read {
     #[allow(unused_imports)]
     pub use rune_runtime::runtime::layout_read::*;
     #[cfg(all(feature = "text-edit", feature = "text-full"))]
+    #[path = "layout_read/field_selection_bounds_tests.rs"]
+    mod field_selection_bounds_tests;
+    #[cfg(all(feature = "text-edit", feature = "text-full"))]
     #[path = "layout_read/field_selection_cache_tests.rs"]
     mod field_selection_cache_tests;
+    #[path = "layout_read/sticky_tests.rs"]
+    mod sticky_tests;
     #[path = "layout_read/tests.rs"]
     mod tests;
     #[doc(hidden)]
@@ -2579,7 +2593,7 @@ pub mod paint {
             };
             #[allow(unused_imports)]
             use super::*;
-            #[cfg(not(feature = "media"))]
+            #[cfg(not(feature = "native-surface"))]
             #[allow(unused_imports)]
             pub use rune_runtime_paint::runtime::paint::build::scaled::ScaledPaint;
             #[allow(unused_imports)]
@@ -3376,6 +3390,8 @@ pub mod scroll {
     mod end_padding_tests;
     #[path = "scroll/overscroll_tests.rs"]
     mod overscroll_tests;
+    #[path = "scroll/mouse_drag_tests.rs"]
+    mod mouse_drag_tests;
     #[path = "scroll/touch_bounce_tests.rs"]
     mod touch_bounce_tests;
     #[path = "scroll/touch_coast_tests.rs"]
@@ -4443,6 +4459,8 @@ pub mod web {
         mod ime_tests;
         #[path = "web/mobile_input_tests.rs"]
         mod mobile_input_tests;
+        #[path = "web/runtime_mirror_tests.rs"]
+        mod mirror_tests;
         #[path = "web/runtime_tests.rs"]
         mod tests;
     }

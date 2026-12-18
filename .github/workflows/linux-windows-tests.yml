@@ -130,6 +130,10 @@ jobs:
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
             --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.opt-level="s"' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.opt-level="s"' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run unified rune unit, integration, and motion stability tests (lavapipe)
@@ -147,7 +151,11 @@ jobs:
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
             --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
-            -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune \
+            --config 'profile.test.package.rune-shell.opt-level="s"' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.opt-level="s"' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   linux-kit-and-web-apps:
@@ -258,7 +266,8 @@ jobs:
             cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
           done
           cargo check -p rune-kit --no-default-features --tests
-          cargo check -p rune --no-default-features --lib --tests
+          cargo check -p rune --no-default-features --features full-runtime --lib --tests
+          cargo check -p rune --no-default-features --features flat-core --lib
           cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
           cargo check --no-default-features --features desktop-shell -p rune-el -p rune --lib
           cargo check --locked -p rune-update --no-default-features --lib
@@ -351,6 +360,10 @@ jobs:
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
             --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
+            --config 'profile.test.package.rune-shell.opt-level="s"' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.opt-level="s"' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune --test heap_trim_custom_alloc \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run unified rune unit, integration, and motion stability tests (WARP)
@@ -368,7 +381,11 @@ jobs:
             --config 'profile.test.package.rune-runtime-paint.codegen-units=32' \
             --config 'profile.test.package.rune-host.opt-level="s"' \
             --config 'profile.test.package.rune-host.codegen-units=32' \
-            -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune \
+            --config 'profile.test.package.rune-shell.opt-level="s"' \
+            --config 'profile.test.package.rune-shell.codegen-units=32' \
+            --config 'profile.test.package.rune-devtools.opt-level="s"' \
+            --config 'profile.test.package.rune-devtools.codegen-units=32' \
+            -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune-devtools -p rune \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   windows-kit-and-web-apps:

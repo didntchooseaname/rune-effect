@@ -10,10 +10,13 @@ use super::super::{Kind, MediaSource, Meta, Shared};
 use super::abi::{GstApi, GstState, GstStateChange};
 use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
-use super::gpu::prefers_custom_decoder_order;
+use super::gpu::prefers_playbin;
 use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
 use super::pool::PlaneBufferPool;
-use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time};
+use super::state::{
+    DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time,
+    should_drop_queued_frame_on_pause,
+};
 use crate::lock::lock;
 use crate::native_surface::linux as ns_linux;
 use rune_core::time::Instant;
@@ -202,10 +205,12 @@ impl GstPipeline {
         allow_dmabuf_hint: bool,
     ) -> Result<Self, String> {
         let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
+        let skip_audio = kind == Kind::Video && video_only;
         // Prefer `playbin` (`uridecodebin` / `decodebin`, which exposes per-pipeline
-        // `autoplug-sort` across all GStreamer 1.x versions) on recognized NVIDIA/Intel/AMD GPUs
-        // so decoder preference stays scoped strictly to this pipeline with zero global rank edits.
-        let playbin = if prefers_custom_decoder_order(gpu.as_ref()) {
+        // `autoplug-sort` and `autoplug-continue` across all GStreamer 1.x versions) on recognized
+        // NVIDIA/Intel/AMD GPUs and for `video_only` playback so decoder preference and audio
+        // autoplug suppression stay scoped strictly to this pipeline with zero global rank edits.
+        let playbin = if prefers_playbin(gpu.as_ref(), skip_audio) {
             GstElementRef::make(api, c"playbin")
                 .or_else(|_| GstElementRef::make(api, c"playbin3"))?
         } else {
@@ -214,6 +219,9 @@ impl GstPipeline {
         };
         if let Some(gpu) = gpu {
             playbin.connect_gpu_decoder_sort(gpu);
+        }
+        if skip_audio {
+            playbin.connect_skip_audio_autoplug();
         }
 
         let stream_slot = match source {
@@ -473,6 +481,7 @@ impl WorkerHandle {
 
     pub(super) fn set_rate(&self, rate: f32) {
         let now = rune_core::time::now();
+        let mut stale = None;
         self.channel.edit(|s| {
             if rate > 0.0 {
                 if !s.want_playing {
@@ -483,10 +492,22 @@ impl WorkerHandle {
                 s.want_playing = true;
                 s.want_rate = rate;
             } else {
+                let was_playing = s.want_playing;
                 s.want_playing = false;
                 s.position_at = None;
+                if was_playing
+                    && should_drop_queued_frame_on_pause(
+                        s.seeking,
+                        s.pending_seek.is_some(),
+                        s.first_frame_hold.is_holding(),
+                        s.eos,
+                    )
+                {
+                    stale = s.latest_frame.take();
+                }
             }
         });
+        drop(stale);
     }
 
     pub(super) fn seek_to(&self, at: f64, exact: bool, rate: f32) {

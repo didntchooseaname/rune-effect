@@ -106,6 +106,10 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     try_patch_quiet_loops: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::try_patch_quiet_loops,
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    try_patch_direct_live_fills: <RuntimeCore as paint_mod::content::live_fill::PaintContentLiveFillCoreExt>::try_patch_direct_live_fills_impl,
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    try_patch_direct_live_fills: |_| false,
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     sync_quiet_idle_upload_prefix: <RuntimeCore as paint_mod::keep::scan::upload_prefix::PaintBuildUploadPrefixCoreExt>::sync_quiet_idle_upload_prefix,
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     sync_quiet_idle_upload_prefix: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::sync_quiet_idle_upload_prefix,
@@ -150,7 +154,9 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     init_app_drag_preview: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::init_app_drag_preview,
     sync_app_drag_preview: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::sync_app_drag_preview,
     paint_at_scale: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_at_scale,
+    paint_at_scale_into: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_at_scale_into,
     paint_rect_at_scale: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_rect_at_scale,
+    paint_rect_at_scale_into: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_rect_at_scale_into,
     paint_subtree_at_scale: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_subtree_at_scale,
     prepare_subtree_capture: <RuntimeCore as paint_mod::build::subtree::PaintBuildSubtreeCoreExt>::prepare_subtree_capture,
     check_resting_raster: <RuntimeCore as paint_mod::raster_check::PaintRasterCheckCoreExt>::check_resting_raster,

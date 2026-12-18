@@ -147,6 +147,9 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
             crate::platform::wayland::primary_selection::wire::needs_wake_on_read,
         #[cfg(target_os = "ios")]
         ios_register_remote_notifications: crate::platform::ios::register_remote_notifications,
+        #[cfg(target_os = "macos")]
+        ios_register_remote_notifications:
+            crate::platform::macos::remote_notification::register_remote_notifications,
         take_foreground_requests: crate::platform::foreground::take_requests,
         live_page_url_gen: crate::platform::web_history::live_page_url_gen,
         live_page_url: crate::platform::web_history::live_page_url,
@@ -157,6 +160,8 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         web_push_url_resolved: crate::platform::web::push_url_resolved,
         #[cfg(target_arch = "wasm32")]
         web_replace_url_resolved: crate::platform::web::replace_url_resolved,
+        #[cfg(target_arch = "wasm32")]
+        web_history_back: crate::platform::web::history_back,
 
         ensure_el_hooks: crate::ensure_el_hooks,
         clipboard_flush_memory: crate::clipboard::flush_memory,
@@ -179,6 +184,10 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         open_path_native: crate::open_path::dispatch_path_native,
         #[cfg(feature = "desktop-shell")]
         open_with_path_native: crate::open_path::dispatch_open_with_path_native,
+        #[cfg(feature = "desktop-shell")]
+        trash_paths_native: crate::open_path::dispatch_trash_paths_native,
+        #[cfg(feature = "desktop-shell")]
+        quick_look_path_native: crate::open_path::dispatch_quick_look_native,
     })
 }
 

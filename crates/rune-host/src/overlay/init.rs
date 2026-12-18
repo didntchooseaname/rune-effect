@@ -124,6 +124,7 @@ impl OverlayCore {
             #[cfg(target_os = "windows")]
             slot_wake: None,
             meter,
+            frame_reports: crate::frame::encoded::FrameReports::new(None, Some(name)),
             refollow_away: None,
             #[cfg(not(target_os = "macos"))]
             pinned_monitor: None,
@@ -143,6 +144,7 @@ impl OverlayCore {
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             present_mode: None,
+            retain_large_damage: false,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
             frame_hold: Default::default(),

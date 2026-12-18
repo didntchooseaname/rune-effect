@@ -203,7 +203,7 @@ pub(crate) use app::{
     App, AppHandle, AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, CloseResponse,
     FnFrameSink, FocusExit, FrameSink, GpuFallback, GpuFallbackStage, GpuFrameRequest,
     GpuFrameSink, IslandHandle, IslandMemory, IslandMemorySharing, MAX_SAVED_STATE_BYTES,
-    QuitResponse, RELAUNCH_DROPS, RemoteNotificationCompletion, RemoteNotificationFetchResult,
+    QuitKeyEvent, QuitKeyResponse, QuitResponse, RELAUNCH_DROPS, RemoteNotificationCompletion, RemoteNotificationFetchResult,
     RuntimeMemory, SavedState, SavedStateRuntime, ServiceInput, SharedIslandMemory,
     SurfaceConfigSummary, WebIsland, capture_color_info, extra_args, frame_sink_fn, is_headless,
     run, run_windows, run_windows_with, run_windows_with_args, run_windows_with_cpu_first,
@@ -227,10 +227,11 @@ pub(crate) use frame::presented::FramePresented;
 #[allow(unused_imports)]
 pub(crate) use frame::stage::{
     CompletedGpuTime, CrossBoundaryCounts, DamageFastPathSnapshot, DamageWholeReasons,
-    FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage, FrameStageEvent,
-    GpuMeta, LayerTargetAllocEvent, PipelineBuildEvent, RemountBlockerCounts,
-    RemountFastPathSnapshot, StageBoundary, UploadFastPathSnapshot, UploadRejectCounts,
-    WindowFocusEvent, WindowKeyEvent, damage_area_pct,
+    FrameAcquireTiming, FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage,
+    FrameStageEvent, GpuMeta, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
+    PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
+    PointerHandled, UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
+    WindowPointerEvent, WindowPointerKind, damage_area_pct,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]

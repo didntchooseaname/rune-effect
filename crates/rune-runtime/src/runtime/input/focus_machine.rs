@@ -516,6 +516,8 @@ impl ArmedSpace {
     /// Monotonic counter bumped on every focus transition (`FocusEffect::Moved`), scoping
     /// platform soft-keyboard sessions to one focus instance even when the same path re-focuses.
     #[doc(hidden)] pub focus_gen: u64,
+    /// Last focused descendant path per `El::focus_group_memory(true)` container path.
+    #[doc(hidden)] pub group_memory: rune_core::fx::FxHashMap<String, String>,
     /// Type-select's typed prefix and when its last key arrived (`now_clock`).
     #[doc(hidden)] pub type_select: TypeSelect,
     /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
@@ -537,6 +539,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub space_arm_suppressed: bool,
     /// Whether an app/window `on_key_up_capture` hook is installed on the matching `RuntimeHooks`.
     #[doc(hidden)] pub has_on_key_up_capture: bool,
+    /// Set while the active action ran only a built-in focused-field edit with no callbacks, blur, submit, copy, or IME transition.
+    #[doc(hidden)] pub pure_focused_edit: bool,
     /// The open modals and where focus returns as each closes (`modal_focus`).
     #[doc(hidden)] pub modal_focus: crate::runtime::modal_focus::ModalFocus,
     /// Focus when the running commit began, before a new view's focus request applied: what a
@@ -610,6 +614,7 @@ impl KeyboardState {
         Self {
             focus: Default::default(),
             focus_gen: 0,
+            group_memory: Default::default(),
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),
@@ -622,6 +627,7 @@ impl KeyboardState {
             armed_space: ArmedSpace::Idle,
             space_arm_suppressed: false,
             has_on_key_up_capture: false,
+            pure_focused_edit: false,
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,

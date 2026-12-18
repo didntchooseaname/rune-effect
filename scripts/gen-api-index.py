@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 TARGET_TYPES = ("El", "Cx", "Tx", "App", "AppSpec")
-FULL_RUNTIME_CFG = 'not(all(feature = "flat-core", not(feature = "full-runtime")))'
+FULL_RUNTIME_CFG = 'feature = "full-runtime"'
 TARGET_SET = frozenset(TARGET_TYPES)
 KNOWN_MACROS = frozenset({
     "app_setters", "canvas_handlers", "cx_core_forwarders",
@@ -534,6 +534,12 @@ def generate_index(repo_root: Path) -> tuple[str, list[str]]:
     rune_host_src = repo_root / "crates" / "rune-host" / "src"
     if rune_host_src.is_dir():
         src_roots.append(rune_host_src)
+    rune_shell_src = repo_root / "crates" / "rune-shell" / "src"
+    if rune_shell_src.is_dir():
+        src_roots.append(rune_shell_src)
+    rune_devtools_src = repo_root / "crates" / "rune-devtools" / "src"
+    if rune_devtools_src.is_dir():
+        src_roots.append(rune_devtools_src)
     entries, warnings = [], []
     for src_root in src_roots:
         mod_cfgs = collect_mod_cfgs(src_root, repo_root)

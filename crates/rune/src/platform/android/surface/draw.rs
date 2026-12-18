@@ -24,8 +24,10 @@ use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
 use super::telemetry::{
-    AndroidGpuTelemetry, can_record_android_presented, can_time_android_gpu,
-    compositor_state_blocks_unchanged_skip, compute_report_started, use_encoder_gpu_timer,
+    AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord,
+    can_record_android_presented, can_time_android_gpu, capture_worker_origin,
+    compositor_state_blocks_unchanged_skip, compute_report_started, deliver_acquire_timing,
+    record_offloaded_present_timing, store_submit_nanos, use_encoder_gpu_timer,
 };
 use super::{
     AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
@@ -41,7 +43,7 @@ struct PreparedPageFrame {
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     armed_timer_seq: Option<u64>,
     obs_seq: Option<u64>,
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     pre_surface_revs: Vec<u64>,
 }
 
@@ -101,22 +103,23 @@ impl AndroidSurface {
         summary.into()
     }
 
-    fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
-        self.wait_present();
+    fn acquire(&mut self, measure_image: bool) -> AcquireSample {
+        let worker_wait = self.wait_present();
         if self.gpu.is_lost() {
-            return Acquire::Missed(Missed::Unconfigured);
+            return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
         }
         let Some(attached) = &self.surface else {
-            return Acquire::Missed(Missed::Unconfigured);
+            return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
         };
         if attached.config.width == 0 || attached.config.height == 0 {
-            return Acquire::Missed(Missed::Occluded);
+            return (Acquire::Missed(Missed::Occluded), worker_wait, None);
         }
+        let mut image_timer = ImageAcquireTimer::new(measure_image, worker_wait);
         let gpu = &self.gpu;
-        acquire_guarded(
+        let got = acquire_guarded(
             || gpu.is_lost(),
             true,
-            || match attached.surface.get_current_texture() {
+            || match image_timer.record(|| attached.surface.get_current_texture()) {
                 rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
                     AcquireOutcome::Ready(f)
                 }
@@ -126,13 +129,18 @@ impl AndroidSurface {
                 _ => AcquireOutcome::Other,
             },
             || crate::window::configure(&attached.surface, gpu, &attached.config),
-        )
+        );
+        (got, worker_wait, image_timer.finish())
     }
 
-    fn reblend(&mut self, renderer: &mut Renderer, rt: &mut RuntimeCore) -> bool {
-        self.wait_present();
+    fn reblend(
+        &mut self,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+    ) -> (bool, Option<PresentWaitRecord>) {
+        let worker_wait = self.wait_present();
         let Some(attached) = &mut self.surface else {
-            return false;
+            return (false, worker_wait);
         };
         let mut depth = rt.wide_color_depth();
         let ok = crate::window::reblend_core(
@@ -149,7 +157,7 @@ impl AndroidSurface {
             self.surface_srgb_blend = rt.srgb_blend();
             Presented::invalidate(&mut self.presented);
         }
-        ok
+        (ok, worker_wait)
     }
 
     /// Drains queued runtime `Tx::prewarm_shader` / `Tx::prewarm_shaders` requests from `rt`,
@@ -218,6 +226,7 @@ impl AndroidSurface {
         frame: rune_gpu::SurfaceTexture,
         has_compositor: bool,
         obs_seq: Option<u64>,
+        obs_target: Option<Instant>,
         gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
     ) -> PreparedPageFrame {
         let (target_format, target, size, dmg_target) = {
@@ -236,12 +245,16 @@ impl AndroidSurface {
             );
             (target_format, target, size, dmg_target)
         };
-        if obs_seq.is_some() {
+        if let Some(frame_seq) = obs_seq {
             renderer.reset_frame_draw_stats();
+            if self.is_vulkan && !self.gpu.is_lost() && let Some(attached) = &self.surface && attached.surface.supports_display_timing() {
+                let swap_gen = crate::window::surface_generation(&attached.surface);
+                gpu_telemetry.get_or_insert_with(|| Box::new(AndroidGpuTelemetry::new())).arm_display_timing(&attached.surface, swap_gen, frame_seq, obs_target);
+            }
         }
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let mut pre_surface_revs = Vec::new();
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         Presented::capture_surface_revisions(rt, &mut pre_surface_revs);
         self.apply_prewarm_shaders(renderer, rt, None);
         damage.prepare(renderer, &self.gpu, rt, dmg_target);
@@ -271,7 +284,7 @@ impl AndroidSurface {
         }
         PreparedPageFrame {
             frame, target, encoder, size, format: target_format, capture: None, armed_timer_seq, obs_seq,
-            #[cfg(feature = "media")] pre_surface_revs,
+            #[cfg(feature = "native-surface")] pre_surface_revs,
         }
     }
 
@@ -305,16 +318,17 @@ impl AndroidSurface {
                 let queue = self.gpu.queue.clone();
                 let frame = prepared.frame;
                 let submit_nanos = Arc::clone(&self.last_submit_nanos);
+                let worker_origin = capture_worker_origin(worker.is_inline(), frame_reports);
                 worker.run(move || {
                     let t0 = crate::time::now();
                     encoder.submit_on(&queue);
                     drop(submit_pins);
-                    submit_nanos.store(
-                        t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                        Ordering::Release,
-                    );
+                    let t1 = crate::time::now();
+                    store_submit_nanos(&submit_nanos, t0, t1);
                     queue.present(frame);
+                    record_offloaded_present_timing(worker_origin, t0, t1);
                 });
+                self.in_flight_present = worker_origin.filter(|_| worker.is_busy()).map(|o| o.0);
             }
             // `queue.present(frame)` runs asynchronously on `PresentWorker`, so only `encoded`
             // is stamped on handoff; `present_returned` stays `None` rather than fabricating a
@@ -322,6 +336,7 @@ impl AndroidSurface {
             *encoded = frame_reports.stamp();
             *present_returned = None;
         } else {
+            self.in_flight_present = None;
             self.last_submit_nanos.store(0, Ordering::Release);
             {
                 let _submit = StageGuard::enter(FrameStage::Submit);
@@ -468,6 +483,12 @@ impl FrameHost for PageDraw<'_> {
             || rt.text.async_fallbacks_ready();
         self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
+        if self.frame_reports.obs_fast_path_target().is_some() && self.surface.is_vulkan && !self.surface.gpu.is_lost()
+            && let Some(attached) = &self.surface.surface && let Some(telemetry) = self.gpu_telemetry.as_deref_mut()
+        {
+            telemetry.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
+            telemetry.deliver_pending_present_times(self.frame_reports);
+        }
         self.frame_reports.unchanged(self.target);
     }
 
@@ -478,7 +499,10 @@ impl FrameHost for PageDraw<'_> {
 
     #[inline]
     fn reblend(&mut self) -> bool {
-        let ok = self.surface.reblend(self.renderer, self.page.core_mut());
+        let (ok, worker_wait) = self.surface.reblend(self.renderer, self.page.core_mut());
+        if worker_wait.is_some() {
+            deliver_acquire_timing(self.frame_reports, worker_wait, None);
+        }
         if ok {
             self.damage.reset();
         }
@@ -487,15 +511,20 @@ impl FrameHost for PageDraw<'_> {
 
     #[inline]
     fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
-        let _acquire = StageGuard::enter(FrameStage::Acquire);
-        if self.t0.is_some() {
-            let acquire_start = crate::time::now();
-            let got = self.surface.acquire();
-            self.acquire_dur = self.acquire_dur.saturating_add(acquire_start.elapsed());
-            got
-        } else {
-            self.surface.acquire()
+        let observe = self.frame_reports.obs_session().is_some();
+        let (got, worker_wait, image_wait) = {
+            let _acquire = StageGuard::enter(FrameStage::Acquire);
+            let start = self.t0.map(|_| crate::time::now());
+            let res = self.surface.acquire(observe);
+            if let Some(start) = start {
+                self.acquire_dur = self.acquire_dur.saturating_add(start.elapsed());
+            }
+            res
+        };
+        if observe {
+            deliver_acquire_timing(self.frame_reports, worker_wait, image_wait);
         }
+        got
     }
 
     #[inline]
@@ -576,13 +605,13 @@ impl FrameHost for PageDraw<'_> {
     fn prepare_render(
         &mut self,
         drawable: rune_gpu::SurfaceTexture,
-        _info: &mut StepInfo,
+        info: &mut StepInfo,
     ) -> RenderPrep<PreparedPageFrame> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         let obs_seq = self.frame_reports.obs_fast_path_target().map(|(_, seq)| seq);
         let has_compositor = self.page.has_compositor();
         RenderPrep::Ready(self.surface.prepare_draw(
-            self.renderer, self.damage, self.page.core_mut(), drawable, has_compositor, obs_seq, self.gpu_telemetry,
+            self.renderer, self.damage, self.page.core_mut(), drawable, has_compositor, obs_seq, info.presents_at, self.gpu_telemetry,
         ))
     }
 
@@ -660,7 +689,7 @@ impl FrameHost for PageDraw<'_> {
     }
 
     fn submit_and_present(&mut self, prepared: PreparedPageFrame, _info: &StepInfo) -> Instant {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let (prepared, pre_surface_revs) = {
             let mut prepared = prepared;
             let revs = std::mem::take(&mut prepared.pre_surface_revs);
@@ -675,9 +704,9 @@ impl FrameHost for PageDraw<'_> {
             &mut self.present_returned,
         );
         self.offloaded_present = offloaded;
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let revs_advanced = Presented::surface_revisions_advanced(self.page.core(), &pre_surface_revs);
-        #[cfg(not(feature = "media"))]
+        #[cfg(not(feature = "native-surface"))]
         let revs_advanced = false;
         let compositor_active = self.compositor_active();
         if can_record_android_presented(self.surface.surface_presented, self.surface.gpu.is_lost(), compositor_active, revs_advanced) {
@@ -724,6 +753,9 @@ impl FrameHost for PageDraw<'_> {
                 };
                 self.surface
                     .harvest_completed_gpu_times(self.renderer, self.gpu_telemetry, mode);
+                if self.surface.is_vulkan && let Some(attached) = &self.surface.surface && let Some(telemetry) = self.gpu_telemetry.as_deref_mut() {
+                    telemetry.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
+                }
             }
             AndroidGpuTelemetry::deliver_observed_frame(
                 self.gpu_telemetry,

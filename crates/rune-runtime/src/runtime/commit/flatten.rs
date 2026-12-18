@@ -39,6 +39,13 @@ use super::path::push_usize;
     iter::flatten_owned(el, at, t)
 }
 
+struct MemoRecord {
+    built: Option<(u64, bool)>,
+    list: Option<u64>,
+    inherited: memo_reuse::InheritedFlatten,
+    hover_within: Option<(Anim, Anim)>,
+}
+
 struct NodeExit {
     #[doc(hidden)] pub id: NodeId,
     old_taffy: Option<SlotId>,
@@ -46,22 +53,20 @@ struct NodeExit {
     #[doc(hidden)] pub style: CompactStyle,
     measure: Option<u64>,
     secure_measure: bool,
+    has_memo_record: bool,
+    children_dirty: bool,
     child_mark: usize,
     saved_path: Option<String>,
     prev_len: usize,
     frozen_before: usize,
-    record_built: Option<(u64, bool, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
-    record_list: Option<(u64, memo_reuse::InheritedFlatten, Option<(Anim, Anim)>)>,
-    children_dirty: bool,
     #[doc(hidden)] pub env: ChildEnv,
     child_count: usize,
     extra_children: Vec<El>,
-    extra_idx: usize,
 }
 
 enum NodeOutcome<K> {
     Done((SlotId, bool)),
-    Continue(Box<NodeExit>, K, Option<crate::memo::BuiltRc>),
+    Continue(NodeExit, Option<MemoRecord>, K, Option<crate::memo::BuiltRc>),
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -72,8 +77,8 @@ enum NodeOutcome<K> {
 ) -> (SlotId, bool) {
     match enter_node(el, at, t) {
         NodeOutcome::Done(res) => res,
-        NodeOutcome::Continue(exit, children, retained) => {
-            E::drive_children(exit, children, retained, t)
+        NodeOutcome::Continue(exit, memo_record, children, retained) => {
+            E::drive_children(exit, memo_record, children, retained, t)
         }
     }
 }
@@ -147,7 +152,7 @@ fn enter_node<E: FlattenEl>(
     if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.cold.has_memo() {
         t.memo_ctx.missed_virtual_memo = true;
     }
-    let (record_built, record_list) = if can_memo_sx {
+    let memo_record = if can_memo_sx {
         let built_pair = el_ref
             .memo_built()
             .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, false))
@@ -164,7 +169,7 @@ fn enter_node<E: FlattenEl>(
             crate::el::VirtualFlat::Record(id) => Some(id.get()),
             _ => None,
         };
-        if built_pair.is_some() || list_id.is_some() {
+        (built_pair.is_some() || list_id.is_some()).then(|| {
             let (inherited, hover_within) = memo_reuse::inherited_for(
                 parent,
                 t.nodes,
@@ -174,15 +179,10 @@ fn enter_node<E: FlattenEl>(
                 scale,
                 t.memo_ctx.foreground,
             );
-            (
-                built_pair.map(|(id, expanded)| (id, expanded, inherited, hover_within)),
-                list_id.map(|id| (id, inherited, hover_within)),
-            )
-        } else {
-            (None, None)
-        }
+            MemoRecord { built: built_pair, list: list_id, inherited, hover_within }
+        })
     } else {
-        (None, None)
+        None
     };
     let portal_meta = el_ref
         .cold
@@ -467,24 +467,41 @@ fn enter_node<E: FlattenEl>(
     {
         let mut live_w: Option<Dimension> = None;
         let mut live_h: Option<Dimension> = None;
-        let prev_old = (t.memo_ctx.committing && !t.memo_ctx.lands)
+        let old_node = t
+            .memo_ctx
+            .committing
             .then(|| old_idx.map(|oi| &t.memo_ctx.old_nodes[oi]))
             .flatten();
+        let prev_old = (!t.memo_ctx.lands).then_some(old_node).flatten();
         for b in &c.live {
             let is_height = match b.property {
                 crate::live::Property::Width => false,
                 crate::live::Property::Height => true,
                 _ => continue,
             };
+            let has_prev = |old: &Node| {
+                old.cold
+                    .get()
+                    .is_some_and(|oc| oc.live.iter().any(|pb| pb.same_identity(b)))
+            };
             // Keep an in-flight smoothed spring's last laid-out Taffy length across unrelated commits
             // (and debug live_only checks) instead of jumping to its resting target.
-            let dim = if b.enter.is_some()
-                && let Some(old) = prev_old
-                && old.cold.get().is_some_and(|oc| {
-                    oc.live.iter().any(|pb| {
-                        pb.property == b.property && std::sync::Arc::ptr_eq(&pb.source, &b.source)
-                    })
-                }) {
+            let dim = if b.is_auto_open() {
+                Some(Dimension::auto())
+            } else if b.enter.is_some_and(|a| !a.is_instant())
+                && let Some(old) = prev_old.filter(|o| has_prev(o))
+            {
+                let sz = t.taffy.style(old.taffy).size();
+                let cur = if is_height { sz.height } else { sz.width };
+                if b.mode() == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
+                    super::live_size::sanitize_live_size(old.local.h).map(length)
+                } else {
+                    Some(cur)
+                }
+            } else if b.is_declarative()
+                && b.peek_f32().is_some_and(f32::is_nan)
+                && let Some(old) = old_node.filter(|o| has_prev(o))
+            {
                 let sz = t.taffy.style(old.taffy).size();
                 Some(if is_height { sz.height } else { sz.width })
             } else {
@@ -526,7 +543,7 @@ fn enter_node<E: FlattenEl>(
     if selection_off {
         crate::el::apply_selection_off(&mut text, &mut handlers);
     }
-    let (extra_children, scroll_chrome) = if let Some(bind) = on_path {
+    let (mut extra_children, scroll_chrome) = if let Some(bind) = on_path {
         let mut patch = crate::el::PathBind::default();
         bind(&path, &mut patch);
         merge_path_handlers(&mut handlers, &mut patch);
@@ -534,6 +551,9 @@ fn enter_node<E: FlattenEl>(
     } else {
         (Vec::new(), None)
     };
+    if extra_children.len() > 1 {
+        extra_children.reverse();
+    }
     let in_flow = {
         let st = style.as_ref();
         !matches!(st.position(), Position::Absolute | Position::Fixed)
@@ -687,27 +707,29 @@ fn enter_node<E: FlattenEl>(
         style: style.into_owned(),
         measure,
         secure_measure,
+        has_memo_record: false,
+        children_dirty: false,
         child_mark,
         saved_path,
         prev_len,
         frozen_before,
-        record_built,
-        record_list,
-        children_dirty: false,
         env,
         child_count,
         extra_children,
-        extra_idx: 0,
     };
     if E::children_is_empty(&children) && exit.extra_children.is_empty() {
         E::recycle_empty_children(children);
-        return NodeOutcome::Done(finish_node(exit, t));
+        return NodeOutcome::Done(finish_node(exit, memo_record, t));
     }
-    NodeOutcome::Continue(Box::new(exit), children, retained_siblings_built)
+    NodeOutcome::Continue(exit, memo_record, children, retained_siblings_built)
 }
 
 #[inline(never)]
-fn finish_node(exit: NodeExit, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+fn finish_node(
+    exit: NodeExit,
+    memo_record: Option<MemoRecord>,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (SlotId, bool) {
     let NodeExit {
         id,
         old_taffy,
@@ -719,8 +741,6 @@ fn finish_node(exit: NodeExit, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) 
         saved_path,
         prev_len,
         frozen_before,
-        record_built,
-        record_list,
         children_dirty,
         ..
     } = exit;
@@ -744,29 +764,29 @@ fn finish_node(exit: NodeExit, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) 
         children_dirty,
     );
     t.nodes[me].taffy = slot;
-    let needs_row_check = record_list.is_some()
-        || record_built
-            .as_ref()
-            .is_some_and(|(_, expanded, ..)| *expanded);
-    let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&t.nodes[me..]);
-    if rows_reusable && t.memo_ctx.frozen_applied == frozen_before {
-        if let Some((built_id, _, inherited, hover_within)) = record_built {
-            t.memo_ctx.pending.push(memo_reuse::PendingFlat {
-                target: memo_reuse::FlatTarget::Memo(built_id),
-                start: me,
-                len: t.nodes.len() - me,
-                inherited,
-                hover_within,
-            });
-        }
-        if let Some((list_id, inherited, hover_within)) = record_list {
-            t.memo_ctx.pending.push(memo_reuse::PendingFlat {
-                target: memo_reuse::FlatTarget::List(list_id),
-                start: me,
-                len: t.nodes.len() - me,
-                inherited,
-                hover_within,
-            });
+    if let Some(rec) = memo_record {
+        let needs_row_check =
+            rec.list.is_some() || rec.built.is_some_and(|(_, expanded)| expanded);
+        let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&t.nodes[me..]);
+        if rows_reusable && t.memo_ctx.frozen_applied == frozen_before {
+            if let Some((built_id, _)) = rec.built {
+                t.memo_ctx.pending.push(memo_reuse::PendingFlat {
+                    target: memo_reuse::FlatTarget::Memo(built_id),
+                    start: me,
+                    len: t.nodes.len() - me,
+                    inherited: rec.inherited,
+                    hover_within: rec.hover_within,
+                });
+            }
+            if let Some(list_id) = rec.list {
+                t.memo_ctx.pending.push(memo_reuse::PendingFlat {
+                    target: memo_reuse::FlatTarget::List(list_id),
+                    start: me,
+                    len: t.nodes.len() - me,
+                    inherited: rec.inherited,
+                    hover_within: rec.hover_within,
+                });
+            }
         }
     }
     (slot, dirty)

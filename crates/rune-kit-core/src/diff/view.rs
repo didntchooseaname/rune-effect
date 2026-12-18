@@ -11,7 +11,7 @@ use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, Tex
 
 use super::state::{Annotation, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
-use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
+use crate::{FindHighlightColors, FocusRingMetrics, Kit, ScrollBar, ScrollBarStyle};
 
 mod actions;
 mod chrome;
@@ -279,6 +279,7 @@ pub struct DiffView<S> {
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
+    caret_browsing: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
     scroll_bar: DiffScrollBar,
@@ -300,6 +301,7 @@ impl<S: 'static> DiffView<S> {
             header_height: None,
             trailing_space_on_double_click: false,
             touch_select_code: false,
+            caret_browsing: false,
             look: look::LookSpec::default(),
             labels: None,
             scroll_bar: DiffScrollBar::None,
@@ -328,6 +330,12 @@ impl<S: 'static> DiffView<S> {
     /// restore Windows' prose default. Comment annotations are unaffected.
     pub fn trailing_space_on_double_click(mut self, on: bool) -> Self {
         self.trailing_space_on_double_click = on;
+        self
+    }
+
+    /// Enables keyboard caret browsing across the diff's selectable rows (`false` by default).
+    pub fn caret_browsing(mut self, on: bool) -> Self {
+        self.caret_browsing = on;
         self
     }
 
@@ -382,6 +390,7 @@ impl<S: 'static> DiffView<S> {
             header_height: self.header_height,
             trailing_space_on_double_click: self.trailing_space_on_double_click,
             touch_select_code: self.touch_select_code,
+            caret_browsing: self.caret_browsing,
             labels: self.labels,
             labels_version,
             scroll_bar,
@@ -389,7 +398,7 @@ impl<S: 'static> DiffView<S> {
             find_colors,
             bind: Box::new(self.handlers),
         });
-        view.build_root(st, self.key, s)
+        view.build_root(st, self.key, s, k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0)))
     }
 }
 
@@ -434,6 +443,7 @@ struct View {
     header_height: Option<f32>,
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
+    caret_browsing: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
@@ -456,7 +466,7 @@ impl View {
         self.label(DiffLabel::Line { kind: c.kind, number, text: c.text })
     }
 
-    fn build_root(self: &Rc<Self>, st: &DiffState, key: String, s: &dyn Any) -> El {
+    fn build_root(self: &Rc<Self>, st: &DiffState, key: String, s: &dyn Any, focus_ring: FocusRingMetrics) -> El {
         let wrap = st.wraps();
         let split_unwrapped = !wrap && st.mode() == DiffMode::Split;
         let rows_parent = if self.whole {
@@ -482,6 +492,9 @@ impl View {
         let count = st.rows.len();
         let root_key = key.clone();
         let mut list = col().key("rows").w_full().selection_group(true).role("list").label(self.label(DiffLabel::List));
+        if self.caret_browsing {
+            list = list.caret_browsing(true);
+        }
         if st.instant_edit_rows() {
             list = list.instant_changes();
         }
@@ -527,7 +540,7 @@ impl View {
             root.grow(1.0).min_h(0.0).child(scroll)
         };
         if self.focusable {
-            root = self.bind.bind_root_key(root.focusable(true).focus_ring(2.0, -2.0, self.look.focus), root_key);
+            root = self.bind.bind_root_key(root.focusable(true).focus_ring(focus_ring.width, focus_ring.offset, self.look.focus), root_key);
         }
         if let Some(ck) = st.cursor_key() {
             root = root.active_descendant(ck);

@@ -33,10 +33,14 @@ impl OverlayCore {
     /// Releases host-side pointer and drag-position ownership on blur. When already unfocused,
     /// cancels any stale pointer interaction or held button and calls `keys_lost` before flushing
     /// deferred input and cursor state.
-    #[doc(hidden)] pub fn finish_blur(&mut self, app: &mut dyn OverlayApp, was_focused: bool) {
+    #[doc(hidden)] pub fn finish_blur(&mut self, app: &mut dyn OverlayApp, was_focused: bool, keep_hover: bool) {
         if !was_focused {
             if app.rt().has_active_pointer_interaction() || app.rt().any_button_down() {
-                app.rt_mut().cancel_pointer();
+                if keep_hover {
+                    app.rt_mut().cancel_pointer_keep_hover();
+                } else {
+                    app.rt_mut().cancel_pointer();
+                }
             }
             app.keys_lost();
         }
@@ -50,7 +54,7 @@ impl OverlayCore {
         let was_focused = app.rt().window_has_focus();
         app.window_focus(focused);
         if !focused {
-            self.finish_blur(app, was_focused);
+            self.finish_blur(app, was_focused, false);
             self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
                 | winit::keyboard::ModifiersState::NUM_LOCK
                 | winit::keyboard::ModifiersState::SCROLL_LOCK;
@@ -80,6 +84,17 @@ impl OverlayCore {
     }
 }
 
+fn finish_overlay_notify(core: &mut OverlayCore, app: &mut dyn OverlayApp) {
+    core.clipboard.flush_core(app.rt_mut());
+    app.rt_mut().schedule_pending_wakes();
+    core.dirty = true;
+    if core.presence.shown()
+        && let Some(w) = core.live_window()
+    {
+        w.request_redraw();
+    }
+}
+
 impl AnyHost for OverlayHost {
     fn finished(&self) -> bool {
         self.core.closed
@@ -103,6 +118,37 @@ impl AnyHost for OverlayHost {
 
     fn wake_deadline(&self) -> Option<Instant> {
         self.core.wake_deadline(self.app.rt())
+    }
+
+    fn wants_display_watch(&self) -> bool {
+        !self.core.closed && !self.core.shared.is_closed() && self.app.has_on_displays()
+    }
+
+    fn displays_changed(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        event: &crate::DisplayEvent,
+        displays: &[crate::Display],
+    ) {
+        if self.core.closed || self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
+            return;
+        }
+        if self.app.notify_displays(event, displays) {
+            finish_overlay_notify(&mut self.core, &mut *self.app);
+        }
+    }
+
+    fn wants_active_space_watch(&self) -> bool {
+        !self.core.closed && !self.core.shared.is_closed() && self.app.has_on_active_space()
+    }
+
+    fn active_space_changed(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.core.closed || self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
+            return;
+        }
+        if self.app.notify_active_space() {
+            finish_overlay_notify(&mut self.core, &mut *self.app);
+        }
     }
 
     fn wants_clock_watch(&self) -> bool {
@@ -317,7 +363,7 @@ impl AnyHost for OverlayHost {
             }
         }
         #[cfg(target_os = "macos")]
-        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(true))
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ScreenChanged | WindowEvent::Occluded(true))
             && let Some(live) = core.surface.live_mut()
         {
             let Backing::Window(window) = &live.backing;

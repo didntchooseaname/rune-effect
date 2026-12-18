@@ -64,6 +64,10 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     core.set_in_window_popup_menus(p.defaults.in_window_popup_menus);
     core.set_tab_visits_controls(p.defaults.tab_visits_controls);
     core.set_max_native_materials(p.defaults.max_native_materials);
+    core.set_virtual_row_cold_budget(
+        p.defaults.virtual_row_cold_budget.0,
+        p.defaults.virtual_row_cold_budget.1,
+    );
     core.set_reveal_fps(p.defaults.reveal_fps);
     core.commit.panic.set_enabled(p.defaults.recover_panics);
     core.commit
@@ -118,6 +122,9 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     hooks.on_ime = spec.on_ime;
     hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
+    if let Some(hook) = spec.options.window_pointer_hook() {
+        core.set_window_pointer_hook(Some(hook.to_shared()));
+    }
 
     (core, hooks)
 }

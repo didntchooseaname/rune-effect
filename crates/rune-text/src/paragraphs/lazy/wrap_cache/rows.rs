@@ -22,7 +22,7 @@ use super::{FixedWrapRow, WrapShiftSpan};
 #[cfg(test)]
 thread_local! { static ROW_CHUNK_ALLOCS: Cell<usize> = const { Cell::new(0) }; }
 #[cfg(test)]
-pub(super) fn take_row_chunk_allocs() -> usize { ROW_CHUNK_ALLOCS.with(|c| c.replace(0)) }
+pub(in crate::paragraphs) fn take_row_chunk_allocs() -> usize { ROW_CHUNK_ALLOCS.with(|c| c.replace(0)) }
 
 pub(super) const CHUNK_ROWS: usize = 16;
 const CHUNK_MIN_ROWS: usize = 512;
@@ -384,6 +384,51 @@ impl RowStorage {
         }
     }
 
+    /// Returns `true` when normalized `staged` is a non-empty, strictly disjoint prefix before
+    /// `first_old_start` whose length is not a multiple of [`CHUNK_ROWS`], `merge_sorted` would stay
+    /// on the chunked path without entering its pre-build trim/strip branch, and the minimum new
+    /// chunk-pointer + [`RowChunk`] storage needed to keep `self.len()` rows exceeds the remaining
+    /// scratch budget `row_budget - self.allocated_bytes()`.
+    pub(super) fn misaligned_prefix_cannot_fit(
+        &self,
+        first_old_start: usize,
+        staged: &StagedRows,
+        row_budget: usize,
+        max_bytes: usize,
+    ) -> bool {
+        let Self::Chunked(old) = self else { return false };
+        let (old_len, staged_len) = (old.len, staged.len());
+        if old_len == 0 || staged_len == 0 || staged_len.is_multiple_of(CHUNK_ROWS) {
+            return false;
+        }
+        let last = staged.get(staged_len - 1);
+        let last_start = last.raw_start as usize;
+        let last_end = last_start.saturating_add(last.byte_len());
+        if !(last_start < first_old_start && last_end <= first_old_start) {
+            return false;
+        }
+        let max_chunked = if max_bytes >= CHUNK_MIN_BUDGET { max_chunked_rows(row_budget) } else { 0 };
+        let raw_sum = old_len.saturating_add(staged_len);
+        if max_chunked <= CHUNK_MIN_ROWS || raw_sum <= CHUNK_MIN_ROWS {
+            return false;
+        }
+        let old_live = self.allocated_bytes();
+        let target = raw_sum.min(max_chunked);
+        if target < old_len {
+            return false;
+        }
+        let ptr_bytes = target.div_ceil(CHUNK_ROWS).saturating_mul(size_of::<Rc<RowChunk>>());
+        let est_req = ptr_bytes.saturating_add(PER_CHUNK_BYTES);
+        // Exclude cases where `merge_sorted` could truncate or strip either input (releasing
+        // group bytes into scratch or trimming `staged` to a multiple of `CHUNK_ROWS`).
+        if old_live.saturating_add(staged.allocated_bytes()).saturating_add(est_req) > row_budget {
+            return false;
+        }
+        let min_chunks = old_len.div_ceil(CHUNK_ROWS);
+        let min_replacement = ptr_bytes.saturating_add(min_chunks.saturating_mul(row_chunk_box_bytes()));
+        min_replacement > row_budget.saturating_sub(old_live)
+    }
+
     pub(super) fn merge_sorted(&mut self, mut staged: StagedRows, row_budget: usize, max_bytes: usize) {
         let fixed = max_bytes.saturating_sub(row_budget);
         note_merge_peak(fixed.saturating_add(self.allocated_bytes()).saturating_add(staged.allocated_bytes()));
@@ -425,7 +470,13 @@ impl RowStorage {
                     note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
                     return;
                 }
-                target = self.merged_row_count(&staged, max_rows.min(avail_rows));
+                let full_target = self.merged_row_count(&staged, max_rows);
+                target = full_target.min(avail_rows);
+                if target == 0 || (target < full_target && target < self.len()) {
+                    drop(staged);
+                    note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
+                    return;
+                }
             }
             let old_live = self.allocated_bytes();
             let mut merged = Vec::new();
@@ -482,8 +533,13 @@ impl RowStorage {
                 note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
                 return;
             }
-            target = self.merged_row_count(&staged, max_chunked).min(max_ptr_chunks.saturating_mul(CHUNK_ROWS));
-            if target == 0 { drop(staged); note_merge_peak(fixed.saturating_add(self.allocated_bytes())); return; }
+            let full_target = self.merged_row_count(&staged, max_chunked);
+            target = full_target.min(max_ptr_chunks.saturating_mul(CHUNK_ROWS));
+            if target == 0 || (target < full_target && target < self.len()) {
+                drop(staged);
+                note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
+                return;
+            }
         }
         let old_live = self.allocated_bytes();
         let base_limit = row_budget.saturating_sub(old_live);
@@ -539,7 +595,7 @@ impl RowStorage {
         let end = j + (target - b.len).min(staged.len() - j);
         if !b.full && end > j { b.push_staged_range(&mut staged, j, end, true, base_limit); }
         let res = b.finish(base_limit.saturating_sub(staged.allocated_bytes()));
-        if !res.is_empty() { *self = res; }
+        if !res.is_empty() && (res.len() == target || res.len() >= self.len()) { *self = res; }
     }
 
     pub(super) fn plan_splice_budget(&self, kept_rows: usize, ins_len: usize, row_data_budget: usize, max_bytes: usize) -> (usize, usize) {
