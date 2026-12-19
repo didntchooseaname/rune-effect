@@ -100,8 +100,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
             | Action::DoublePress(path, ..)
             | Action::MiddlePress(path, ..)
             | Action::ModifiedPress(path, ..)
-            | Action::SecondaryPress(path, ..)
-            | Action::LongPress(path, ..)
+            | Action::SecondaryPress(path, ..) => {
+                let target = self.tree.index_of_path(path)?;
+                Some(TextFillScope::Subtrees([Some(target), None]))
+            }
+            Action::LongPress(path, ..)
             | Action::LongPressDrag(path, ..)
             | Action::Drag(path, ..)
             | Action::DragStart(path) => {
@@ -196,33 +199,55 @@ impl PaintTextFillCoreExt for RuntimeCore {
         }
         let s = self.env.scale;
         let mut sh = shown;
-        if is_input {
-            if let Some(cap) = self
-                .paint
-                .present
-                .as_deref()
-                .and_then(|pr| pr.open_capture.as_ref())
-                .filter(|c| c.children_active)
-            {
+        let open_cap = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|pr| pr.open_capture.as_ref())
+            .filter(|c| c.children_active);
+        // Clamp read-only `by_line` blocks during a stationary scrollable retained capture
+        // (`fixed_viewport_box`) to the visible viewport so `±8 vp` overscan stays deferred for
+        // incremental `fill_text` instead of shaping synchronously with `Duration::MAX`.
+        // `fixed_viewport_box` guarantees `early_fallback.is_none() && spec.scroll.is_some()` and
+        // an identity box pose (including `IDENTITY_FALLBACK_POSE` on late close-time fallback), so
+        // `record_captured_text_coverage_impl` narrows `proven_interval` around every unshaped
+        // row and non-scroll, translated, `early_fallback`, cached, turned, and non-capture
+        // subtrees stay unclamped.
+        let clamp_to_capture = open_cap.is_some_and(|cap| {
+            is_input
+                || (cap.fixed_viewport_box
+                    && !(n.vis_flags.cache()
+                        || n.vis.has_layer_affine()
+                        || n.vis.slant != 0.0
+                        || has_presented_3d(&self.scene, n)
+                        || presented_press_scale_xy(&self.scene, n).is_some()
+                        || self.scene.presented(node_id).is_some_and(|pr| {
+                            pr.transform.rotate.is_finite() && pr.transform.rotate.abs() > 1e-6
+                        })
+                        || n.parent()
+                            .and_then(|pi| self.paint.inh_scratch.get(pi))
+                            .is_some_and(|h| h.in_cache() || self.paint.inh_mod_of(h).turn != 0)))
+        });
+        if let Some(cap) = open_cap.filter(|_| clamp_to_capture) {
+            sh = [
+                sh[0].max(cap.outer_clip_px[1]),
+                sh[1].min(cap.outer_clip_px[3]),
+            ];
+            if cap.spec.scroll.is_some() {
                 sh = [
-                    sh[0].max(cap.outer_clip_px[1]),
-                    sh[1].min(cap.outer_clip_px[3]),
+                    sh[0].max((cap.base_bounds.y * s).floor()),
+                    sh[1].min((cap.base_bounds.bottom() * s).ceil()),
                 ];
-                if cap.spec.scroll.is_some() {
-                    sh = [
-                        sh[0].max((cap.base_bounds.y * s).floor()),
-                        sh[1].min((cap.base_bounds.bottom() * s).ceil()),
-                    ];
-                }
             }
-            if !(sh[0].is_finite()
+        }
+        if (is_input || clamp_to_capture)
+            && !(sh[0].is_finite()
                 && sh[1].is_finite()
                 && sh[1] > sh[0]
                 && sh[0] > NO_CLIP[1] * 0.5
                 && sh[1] < NO_CLIP[3] * 0.5)
-            {
-                return;
-            }
+        {
+            return;
         }
         let tk = if cover.is_some() { 1.0 } else { sc };
         let zk = match cover {
@@ -245,11 +270,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
         let (zr1, zr3) = match cover {
             Some((k, c)) => (
                 r[1] + c[1] * s,
-                r[1] + (c[1] + n.local.h * k) * s,
+                r[1] + (c[1] + self.node_h(n) * k) * s,
             ),
             None => (r[1] + exact_dy, r[3] + exact_dy),
         };
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (y0, y1) = (zr1 + ins[1] * zk * s, zr3 - ins[3] * zk * s);
         let y_top = text_y(
             spec,
@@ -463,26 +488,40 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 .text
                 .fill_paragraphs_in_place(&mut p, rem_budget, rows, eff_reach)
             else {
+                let node_id = self.tree.nodes[i].id;
+                let stale = p.waiting() && self.tree.nodes[i].text_epoch() != self.text.text_epoch();
                 self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+                if stale {
+                    let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+                    if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                        commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                    }
+                    self.commit.relayout = true;
+                }
+                self.paint.text_rows.remove(&node_id);
                 continue;
             };
             shaped_any = true;
             let width_moved = self.tree.nodes[i].text().is_some_and(|spec| !spec.wrap)
                 && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
             more |= has_waiting_in_reach(&p, rows, eff_reach);
-            let n = &mut self.tree.nodes[i];
-            n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
-            n.set_text_epoch(self.text.text_epoch());
-            n.epoch = paint_state::next_epoch();
+            let node_id = {
+                let n = &mut self.tree.nodes[i];
+                n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+                n.set_text_epoch(self.text.text_epoch());
+                n.epoch = paint_state::next_epoch();
+                n.id
+            };
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
-            // A waiting height is exact; should one not be, the field lays out again.
+            // Waiting heights are certified exact; if one still shifts on fill, invalidate and relayout.
             if moved {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "rune: text fill: a waiting paragraph of {} wasn't the height it waited at",
-                    self.tree.nodes[i].path
-                );
+                let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+                if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                    commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                }
+                self.commit.relayout = true;
                 self.commit.dirty = true;
+                more = true;
             } else if width_moved {
                 self.commit.dirty = true;
             }

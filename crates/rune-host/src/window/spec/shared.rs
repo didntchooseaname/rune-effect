@@ -71,6 +71,8 @@ pub struct SharedWindowSpec<S: 'static> {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub retain_large_damage: Option<bool>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub unfocused_period: Option<Option<std::time::Duration>>,
@@ -188,7 +190,7 @@ impl<S: 'static> SharedWindowSpec<S> {
             resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: crate::app::Chrome::DEFAULT, titlebar: None,
             color_scheme: ColorScheme::System, inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
-            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
+            srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, retain_large_damage: None, ambient_period: None,
             unfocused_period: None, rest_after: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false,
             on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
@@ -249,6 +251,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         titlebar(titlebar: Titlebar) => titlebar;
         /// Overrides sRGB vs linear blending for this window (defaults to the primary app's setting).
         srgb_blend(enabled: bool) => srgb_blend;
+        /// Overrides [`App::retain_large_damage`](crate::App::retain_large_damage) for this window (defaults to the primary app's setting).
+        retain_large_damage(enabled: bool) => retain_large_damage;
         /// Overrides font smoothing for this window (defaults to the primary app's setting).
         font_smoothing(mode: FontSmoothing) => font_smoothing;
         /// How long this shared window stays idle after presenting a frame before giving back
@@ -496,6 +500,15 @@ impl<S: 'static> SharedWindowSpec<S> {
         self.on_frame_observation = Some((gate, Box::new(f)));
         self
     }
+
+    /// Runs on the UI thread after Rune dispatches a pointer or scroll interaction on this shared
+    /// window, like [`App::on_window_pointer`](crate::App::on_window_pointer).
+    pub fn on_window_pointer(mut self, f: impl FnMut(&crate::WindowPointerEvent) + Send + 'static) -> Self {
+        self.options.extra_mut().on_window_pointer = Some(super::options::WindowPointerHook::new(f));
+        self
+    }
+
+    #[doc(hidden)] pub fn has_window_pointer_hook(&self) -> bool { self.options.window_pointer_hook().is_some() }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn take_compositor(&mut self) -> Option<Box<dyn crate::compose::Compositor<S>>> {

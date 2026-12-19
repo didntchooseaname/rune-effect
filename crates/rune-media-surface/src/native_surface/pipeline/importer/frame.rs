@@ -58,26 +58,17 @@ impl SurfaceImporter {
         }
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        feature = "web-video"
-    ))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     pub(in crate::native_surface::pipeline) fn current_frame_gen(&self) -> u64 {
         self.frame_gen.load(Ordering::Acquire)
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        feature = "web-video"
-    ))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     pub(in crate::native_surface::pipeline) fn has_cached_key(&self, key: usize) -> bool {
         self.cache.contains_key(&key)
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        feature = "web-video"
-    ))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     pub(in crate::native_surface::pipeline) fn is_cached_texture(
         &self,
         tex: &rune_gpu::Texture,
@@ -88,10 +79,7 @@ impl SurfaceImporter {
     /// Imports `frame` for an internal `SurfaceRenderer` draw, returning `(imported, actual_rev,
     /// retired_texture)` where `actual_rev` is the revision of the frame **actually imported**
     /// (preserving a cached fallback's earlier revision while a newer fenced GPU frame is deferred).
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        feature = "web-video"
-    ))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::native_surface::pipeline) fn import_for_draw_with_pool(
         &mut self,
@@ -261,10 +249,7 @@ impl SurfaceImporter {
         }
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        feature = "web-video"
-    ))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     pub(in crate::native_surface::pipeline) fn import_with_pool(
         &mut self,
         queue: &rune_gpu::Queue,
@@ -552,9 +537,10 @@ impl SurfaceImporter {
                     // Standalone `SurfaceImporter::import` exports `ImportedSurface` directly to
                     // callers who may retain cloned `rune_gpu::Texture` handles after dropping
                     // `ImportedSurface`: allocate a fresh texture per new frame.
-                    let (formats, biplanar, swizzle_bgra) = byte_plane_formats(b.format);
-                    let (textures, _) =
-                        create_byte_textures(device, b.width, b.height, formats, biplanar);
+                    let layout = byte_plane_formats(b.format);
+                    let (textures, _) = create_byte_textures(
+                        device, b.width, b.height, layout.formats, layout.biplanar,
+                    );
                     let mut scratch = Vec::new();
                     write_byte_frame_rect(
                         queue,
@@ -562,7 +548,8 @@ impl SurfaceImporter {
                         &mut scratch,
                         &textures,
                         b,
-                        swizzle_bgra,
+                        frame.plane0_stride_bytes(),
+                        layout.transform,
                         [0, 0, b.width, b.height],
                     );
                     #[cfg(target_arch = "wasm32")]

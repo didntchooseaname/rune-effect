@@ -49,14 +49,19 @@ use rune_win32::Win32::System::Com::{
 use rune_win32::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
-use rune_win32::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
+use rune_win32::Win32::UI::Shell::{
+    QUERY_USER_NOTIFICATION_STATE, QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState,
+    SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
+};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
-    GetWindowLongW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    GetWindowLongW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
+    IsWindowVisible, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use rune_win32::core::{BOOL, PCWSTR, w};
 
+use super::interruptions;
 use super::windows_format::{self, ApartmentGuard, MtaDispatcher, MtaTask};
 use super::{Click, Identity, Permission};
 use com::{ActivatorFactory, NotificationSetting as Setting, NotificationUserInputData, parse_guid, pcwstr_to_string, wide_nul};
@@ -66,15 +71,18 @@ const _: () = assert!(HResult::from_win32(ERROR_NOT_FOUND).0 == windows_format::
 const _: () = assert!(RPC_E_CHANGED_MODE == windows_format::HRESULT_RPC_E_CHANGED_MODE);
 const _: () = assert!(S_OK == windows_format::HRESULT_S_OK);
 const _: () = assert!(S_FALSE == windows_format::HRESULT_S_FALSE);
+const _: () = assert!(QUNS_ACCEPTS_NOTIFICATIONS == interruptions::QUNS_ACCEPTS_NOTIFICATIONS);
 
 static APP_ID: Mutex<Option<String>> = Mutex::new(None);
 /// `Identity::activation`'s scheme, lowercased.
 static SCHEME: Mutex<Option<String>> = Mutex::new(None);
-/// The user-info key a button's arguments carry the notification's id under.
-const ID: &str = windows_format::ARG_ID;
 
 fn app_id() -> Option<String> {
     APP_ID.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(super) fn scheme() -> Option<String> {
+    SCHEME.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub(super) fn registered() -> bool {
@@ -237,10 +245,7 @@ fn check_id(id: &str) -> Result<(), String> {
 
 /// `scheme` lowercased, when it's a URL scheme.
 fn valid_scheme(scheme: &str) -> Result<String, String> {
-    let valid = scheme.len() >= 2
-        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    if !valid {
+    if !crate::protocol::is_valid_scheme(scheme) {
         return Err(format!("not a URL scheme: {scheme:?}"));
     }
     Ok(scheme.to_ascii_lowercase())
@@ -316,10 +321,12 @@ fn handle_activate(
             };
             (args, inputs)
         };
-        let mut info = decode(&args);
-        info.extend(inputs);
-        let id = info.iter().find(|(k, _)| k == ID).map(|(_, v)| v.clone()).unwrap_or_default();
-        let click = Click { id, info };
+        let expected_scheme = scheme();
+        let Some(click) =
+            windows_format::parse_activation_args(&args, expected_scheme.as_deref(), inputs)
+        else {
+            return;
+        };
         match once.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(tx) => {
                 tx.send(click).ok();
@@ -409,6 +416,14 @@ pub(super) fn open_settings() -> Result<(), super::OpenSettingsError> {
     super::settings::windows_shell_execute_result(result as usize)
 }
 
+pub(super) fn interruptions_allowed() -> Option<bool> {
+    let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+    // SAFETY: `state` is a valid, writable `QUERY_USER_NOTIFICATION_STATE` for the duration of
+    // the synchronous `SHQueryUserNotificationState` call.
+    let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+    interruptions::from_windows_notification_state(hr, state)
+}
+
 pub(super) fn app_focused() -> bool {
     // SAFETY: plain reads of the foreground window and its owner.
     unsafe {
@@ -422,24 +437,69 @@ pub(super) fn app_focused() -> bool {
     }
 }
 
-pub(super) fn bring_to_front() {
-    let Some(hwnd) = main_window() else { return };
-    // SAFETY: `hwnd` is one of this process's top-level windows, read just now.
-    unsafe {
-        let _ = ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
-        if SetForegroundWindow(hwnd) != 0 {
-            return;
-        }
-        // Windows keeps the foreground from a process that doesn't hold it; joining the
-        // foreground window's input queue for the call lets a clicked toast's app come forward.
-        let them = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
-        let us = GetCurrentThreadId();
-        if them != 0 && them != us && AttachThreadInput(us, them, 1) != 0 {
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = AttachThreadInput(us, them, 0);
+struct WinForeground(HWND);
+
+impl windows_format::ForegroundOps for WinForeground {
+    fn restore_or_show(&mut self) {
+        // SAFETY: `self.0` is a top-level window owned by this process; `SW_SHOW` preserves
+        // maximized state while `SW_RESTORE` unminimizes an iconic window.
+        unsafe {
+            let _ = ShowWindow(self.0, if IsIconic(self.0) != 0 { SW_RESTORE } else { SW_SHOW });
         }
     }
+
+    fn set_foreground(&mut self) -> bool {
+        // SAFETY: `self.0` is a top-level window handle; Win32 validates it and returns nonzero
+        // only when it succeeds.
+        unsafe { SetForegroundWindow(self.0) != 0 }
+    }
+
+    fn bring_to_top(&mut self) {
+        // SAFETY: `self.0` is a top-level window handle owned by this process.
+        unsafe {
+            let _ = BringWindowToTop(self.0);
+        }
+    }
+
+    fn pulse_topmost(&mut self) {
+        const FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        // SAFETY: `self.0` is a top-level window handle; preserve `WS_EX_TOPMOST` if already pinned.
+        unsafe {
+            let was_topmost = GetWindowLongW(self.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            let _ = SetWindowPos(self.0, HWND_TOPMOST, 0, 0, 0, 0, FLAGS);
+            if !was_topmost {
+                let _ = SetWindowPos(self.0, HWND_NOTOPMOST, 0, 0, 0, 0, FLAGS);
+            }
+        }
+    }
+
+    fn current_thread(&self) -> u32 {
+        // SAFETY: plain read of the calling thread's Win32 identifier.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    fn owner_thread(&self) -> u32 {
+        // SAFETY: `self.0` is a top-level window handle; null PID pointer is allowed.
+        unsafe { GetWindowThreadProcessId(self.0, std::ptr::null_mut()) }
+    }
+
+    fn foreground_thread(&self) -> u32 {
+        // SAFETY: plain read of the foreground window's owning thread (`0` if none).
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) }
+        }
+    }
+
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
+        // SAFETY: `from` and `to` are distinct nonzero thread IDs checked by `raise_window`.
+        unsafe { AttachThreadInput(from, to, i32::from(attach)) != 0 }
+    }
+}
+
+pub(super) fn bring_to_front() {
+    let Some(hwnd) = main_window() else { return };
+    let _ = windows_format::raise_window(&mut WinForeground(hwnd));
 }
 
 /// This process's frontmost visible, unowned app window (not a tool window).

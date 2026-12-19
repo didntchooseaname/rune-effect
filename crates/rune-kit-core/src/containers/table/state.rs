@@ -3,16 +3,20 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 use rune::{KeyEvent, Tx};
 use rune_headless::table::{self as htable, SortDir};
 
 #[cfg(test)]
 pub(super) use super::resize::clamp_pair_resize;
-use super::resize::ResizeDrag;
+use super::resize::{KeyResizeSession, ResizeDrag};
 use super::{TableColumn, Width, order, window};
 use crate::grip::Grip;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
+pub(super) type FxHashSet<V> = HashSet<V, BuildHasherDefault<rune_motion::Fx>>;
 
 /// Names row `i`.
 type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
@@ -48,7 +52,7 @@ pub(super) enum KeyPlan {
 /// rows using `visible_columns` + `TableColumn::size_el` resolve identically.
 pub(super) fn normalize_visible_flex_weights(
     columns: &mut [TableColumn],
-    widths: &HashMap<String, f32>,
+    widths: &FxHashMap<String, f32>,
     container_w: f32,
 ) {
     for col in columns.iter_mut() {
@@ -200,7 +204,7 @@ struct FlexItem {
 /// that would violate its `[min, max]` bounds in the un-overridden layout.
 fn solve_flex_scale(
     columns: &[TableColumn],
-    widths: &HashMap<String, f32>,
+    widths: &FxHashMap<String, f32>,
     free_now: f32,
     full_fill_scale: impl Fn() -> Option<f32>,
 ) -> Option<f32> {
@@ -283,8 +287,8 @@ pub struct TableState {
     pub(super) viewport_bar_key: String,
     pub(super) multi: bool,
     pub(super) sort: Option<(String, SortDir)>,
-    pub(super) widths: HashMap<String, f32>,
-    pub(super) hidden: HashSet<String>,
+    pub(super) widths: FxHashMap<String, f32>,
+    pub(super) hidden: FxHashSet<String>,
     /// Column ids in the order the user dragged them into (empty: declared order).
     pub(super) order: Vec<String>,
     /// A header pressed or dragged sideways to move its column.
@@ -294,11 +298,13 @@ pub struct TableState {
     /// Non-zero identity of the `Layout::declared` snapshot matching `drag_declared`, or `0`.
     pub(super) drag_declared_id: u64,
     /// Each column's laid-out width, for starting a drag.
-    pub(super) laid_out: HashMap<String, f32>,
+    pub(super) laid_out: FxHashMap<String, f32>,
     /// The header row's last laid-out width, used to preserve fractional-flex free-space ratios
     /// when a sibling flex column becomes fixed (including max-capped flex columns).
     pub(super) header_width: f32,
     pub(super) resize: Grip<ResizeDrag>,
+    pub(super) key_resize: Option<KeyResizeSession>,
+    pub(super) focused_divider: Option<String>,
     pub(super) selected: HashSet<String>,
     pub(super) cursor: Option<String>,
     /// Where the cursor's row was last seen, to find it again without a scan.
@@ -330,15 +336,17 @@ impl TableState {
             viewport_bar_key: "table/viewport-scroll-area/viewport".into(),
             multi: false,
             sort: None,
-            widths: HashMap::new(),
-            hidden: HashSet::new(),
+            widths: FxHashMap::default(),
+            hidden: FxHashSet::default(),
             order: Vec::new(),
             reorder: Grip::Idle,
             drag_declared: Vec::new(),
             drag_declared_id: 0,
-            laid_out: HashMap::new(),
+            laid_out: FxHashMap::default(),
             header_width: 0.0,
             resize: Grip::Idle,
+            key_resize: None,
+            focused_divider: None,
             selected: HashSet::new(),
             cursor: None,
             cursor_hint: std::cell::Cell::new(0),
@@ -753,3 +761,7 @@ impl TableState {
         (first <= last).then_some((first, last))
     }
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;

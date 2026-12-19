@@ -151,8 +151,11 @@ impl OverlayCore {
         let a11y = if crate::a11y::env_a11y_disabled() {
             None
         } else {
-            wake.and_then(|w| crate::a11y_host::Adapter::new(&window, w))
+            wake.and_then(|w| crate::a11y_host::Adapter::new(&window, self.wrap_a11y_wake(w)))
         };
+        if a11y.is_none() {
+            self.a11y_woken = None;
+        }
         let scale = crate::window::backing_scale(&window);
         let size = layered::bounded_layered_size(self.at.size, scale);
         let mut engine = CpuPaintEngine::new(RealLayeredSeam, cpu_overlay_threads());
@@ -282,16 +285,24 @@ impl OverlayCore {
             let size = cpu.size;
             cpu.engine.paint_and_present(self.name, hwnd as isize, origin, size, 255, app.rt_mut())
         };
+        let mut presented = false;
         match outcome {
-            CpuPaintOutcome::Presented { degraded, .. } | CpuPaintOutcome::Unchanged { degraded } => {
+            CpuPaintOutcome::Presented { degraded, .. } => {
+                presented = true;
                 *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
+            }
+            CpuPaintOutcome::Unchanged { degraded } => {
+                *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
+                self.frame_reports.unchanged(None);
             }
             CpuPaintOutcome::HeldPreviousFrame { .. } => {}
             CpuPaintOutcome::FrameOneUnavailable { message, .. } => {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
                 self.fail(app, message);
                 return true;
             }
             CpuPaintOutcome::SeamFailed { error, .. } => {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
                 self.fallback_from_cpu_layered(app, event_loop, true, error);
                 return false;
             }
@@ -311,6 +322,10 @@ impl OverlayCore {
         let submitted = crate::time::now();
         self.meter.presented();
         self.note_presented(submitted);
+        if presented {
+            let _seq = self.frame_reports.drawn(Some(submitted), None, now, 0.0);
+            app.run_on_frame_drawn();
+        }
         self.dirty = false;
         self.idle = frame::idle_after(app.rt(), animating, None);
         self.runtime_idle = self.idle;
@@ -493,12 +508,15 @@ impl OverlayCore {
                 if degraded != prev_degraded {
                     *crate::sync::lock_unpoisoned(&self.shared.surface) = Some(format_surface_description(degraded));
                 }
+                self.frame_reports.unchanged(None);
             }
             CpuPaintOutcome::HeldPreviousFrame { .. } => {}
             CpuPaintOutcome::FrameOneUnavailable { message, .. } => {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
                 self.fail(app, message);
             }
             CpuPaintOutcome::SeamFailed { error, .. } => {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
                 let msg = format!("overlay {} CPU layered present failed: {error}", self.name);
                 eprintln!("rune: {msg}");
                 rune_core::diagnostic::emit(
@@ -518,19 +536,19 @@ impl OverlayCore {
             self.record_overlay_presented(app, after_ids, Some(crate::frame::after_presented::WaitKind::NextTurn { ready: false }));
             self.meter.presented();
             self.note_presented(submitted);
+            let _seq = self.frame_reports.drawn(Some(submitted), None, frame_now, 0.0);
+            app.run_on_frame_drawn();
             if app.rt().has_pending_subtree_captures() {
                 let rt = app.rt_mut();
                 let requests = rt.take_subtree_captures();
-                if let Some(cpu) = self.cpu.as_mut() {
-                    for (id, key) in requests {
-                        let res = cpu.engine.painter.capture_subtree_core(rt, &key);
-                        rt.resolve_subtree_capture(id, res);
-                    }
-                } else {
-                    for (id, key) in requests {
-                        let res = rt.capture_subtree_pixels_core(&key);
-                        rt.resolve_subtree_capture(id, res);
-                    }
+                for (id, key, options) in requests {
+                    let res = match (self.cpu.as_mut(), options) {
+                        (Some(cpu), Some(o)) => cpu.engine.painter.capture_subtree_with_core(rt, &key, o),
+                        (Some(cpu), None) => cpu.engine.painter.capture_subtree_core(rt, &key),
+                        (None, Some(o)) => rt.capture_subtree_pixels_with_core(&key, o),
+                        (None, None) => rt.capture_subtree_pixels_core(&key),
+                    };
+                    rt.resolve_subtree_capture(id, res);
                 }
                 self.dirty = true;
             }

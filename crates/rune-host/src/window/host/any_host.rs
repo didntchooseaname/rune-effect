@@ -214,11 +214,14 @@ impl AnyHost for Host {
         #[cfg(not(target_os = "windows"))]
         let under_opaque = None;
         #[cfg(target_os = "macos")]
-        let gesturing = self.app.rt().wheel_gesture_active();
+        let unphased_scroll_due = win.and_then(|w| w.native.pacing.as_ref()).and_then(|p| p.unphased_scroll_hold_deadline(now));
+        #[cfg(target_os = "macos")]
+        let gesturing = self.app.rt().wheel_gesture_active() || unphased_scroll_due.is_some();
         #[cfg(not(target_os = "macos"))]
-        let gesturing = false;
+        let (unphased_scroll_due, gesturing): (Option<Instant>, bool) = (None, false);
         let settled_idle = self.idle && !gesturing && !self.has_trace_frames();
         runtime.into_iter()
+            .chain(unphased_scroll_due.filter(|_| !paced))
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)
@@ -236,6 +239,7 @@ impl AnyHost for Host {
             .chain(self.rest.wake_deadline(paced, settled_idle, now))
             .chain(self.minimized_gpu.deadline())
             .chain(self.retire.deadline())
+            .chain(self.hidden_drawable_drain_deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
@@ -252,6 +256,10 @@ impl AnyHost for Host {
     fn has_quit_request(&self) -> bool { !self.life.finished() && self.app.has_quit_request() }
     fn quit_request_hook(&mut self, event_loop: &ActiveEventLoop, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
         self.in_turn(|h| h.quit_request_in_turn(event_loop, reason))
+    }
+    fn has_quit_key(&self) -> bool { !self.life.finished() && self.app.has_quit_key() }
+    fn quit_key_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::QuitKeyEvent) -> Option<crate::QuitKeyResponse> {
+        self.in_turn(|h| h.quit_key_in_turn(event_loop, event))
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
     fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { self.app.quit_cleanup_timeout() }
@@ -300,9 +308,17 @@ impl AnyHost for Host {
     fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::app::shell_hooks::PowerEvent) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_power(event))) }
     fn has_clipboard_change_hook(&self) -> bool { !self.life.finished() && self.app.has_clipboard_change() }
     fn clipboard_change_hook(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_clipboard_change())) }
+    fn wants_display_watch(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        { !self.life.finished() && self.app.watches_placement() }
+        #[cfg(not(target_os = "macos"))]
+        { false }
+    }
+    fn wants_active_space_watch(&self) -> bool { !self.life.finished() && self.app.has_active_space() }
+    fn active_space_changed(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.run_app_hook_in_turn(event_loop, |a| a.queue_on_active_space())) }
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.memory_warning_in_turn(event_loop)) }
     fn wants_network_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_network_watch() }
-    fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status)) }
+    fn network_status_changed(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) { self.in_turn(|h| h.network_status_changed_in_turn(event_loop, status, watch_gen)) }
     fn wants_clock_watch(&self) -> bool { !self.life.finished() && self.app.rt().wants_clock_watch() }
     fn invalidate_dormant_clock_memos(&mut self) { if !self.life.finished() { self.app.rt_mut().invalidate_dormant_clock_memos(); } }
     fn clock_change(&mut self, event_loop: &ActiveEventLoop, kind: crate::ClockChangeKind) { self.in_turn(|h| h.clock_change_in_turn(event_loop, kind)) }

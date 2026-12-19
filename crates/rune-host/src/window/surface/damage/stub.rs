@@ -91,7 +91,7 @@ impl GlyphAtlas {
 }
 
 impl InlinePlan {
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn into_plan(self) -> Plan {
         match self {
             Self::All(why) => Plan::All(why),
@@ -274,7 +274,7 @@ impl Damage {
         MOST_PCT
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_and_scroll_hint_inline(
         &mut self,
         _prev: Option<&[Instance]>,
@@ -294,7 +294,7 @@ impl Damage {
         self.inline_all(size)
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_scroll_hint_and_most_inline(
         &mut self,
         _prev: Option<&[Instance]>,
@@ -420,7 +420,7 @@ impl Damage {
         self.inline_all(size)
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_and_whole_prefix_scroll_inline(
         &mut self,
         _prev: Option<&[Instance]>,
@@ -563,6 +563,20 @@ impl PresentDamage {
 /// Always fails closed to [`crate::render::CopyRingTarget::NonPreserving`].
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
+#[doc(hidden)] pub const fn copy_ring_target_with_image(
+    _image_info: Option<(u8, bool)>,
+    _swap_generation: u64,
+    _present_mode: rune_gpu::PresentMode,
+    _eligible: bool,
+    _wayland: bool,
+    _surface_presents_rects: bool,
+) -> crate::render::CopyRingTarget {
+    crate::render::CopyRingTarget::NonPreserving
+}
+
+/// Always fails closed to [`crate::render::CopyRingTarget::NonPreserving`].
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 #[doc(hidden)] pub fn copy_ring_target_with_pacing(
     _surface: Option<&rune_gpu::Surface<'_>>,
     _swap_generation: u64,
@@ -589,4 +603,15 @@ impl PresentDamage {
 #[inline(always)]
 #[doc(hidden)] pub fn whole_frames() -> bool {
     true
+}
+
+#[inline(always)]
+#[doc(hidden)] pub const fn resolve_whole_frames(_js_override: Option<bool>, _configured: bool) -> bool {
+    true
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+#[doc(hidden)] pub fn web_whole_frames_override() -> Option<bool> {
+    None
 }

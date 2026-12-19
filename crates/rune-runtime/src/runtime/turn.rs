@@ -40,7 +40,7 @@ use perspective::resolve_perspective_turn;
 /// is still settling back to `1.0`).
 #[inline]
 #[doc(hidden)] pub fn press_scale_is_non_uniform(scene: &Scene, n: &Node) -> bool {
-    let Some([sx, sy]) = n.handlers.get().and_then(crate::el::Handlers::press_scale_opt) else {
+    let Some([sx, sy]) = n.press_scale_opt() else {
         return false;
     };
     if sx != sy {
@@ -56,7 +56,7 @@ use perspective::resolve_perspective_turn;
 /// `interaction_scale` fast path (not non-uniform `El::press_scale_xy`).
 #[inline]
 #[doc(hidden)] pub fn has_uniform_press_scale(scene: &Scene, n: &Node) -> bool {
-    n.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
+    n.has_press_scale()
         && !press_scale_is_non_uniform(scene, n)
 }
 
@@ -327,6 +327,8 @@ fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: u
         || n.vis.has_layer_affine()
         || !n.vis.cutouts.is_empty()
         || !n.vis.blend_mode().is_normal()
+        || !n.vis.layer_filter().is_linear()
+        || n.vis.layer_mips()
         || n.vis.cold.get().is_some_and(|c| c.mask.is_some() || c.motion_blur.is_some())
         || n.vis.resolve_screen_units(pcold.screen_units).any()
         || subtree_blocks_gpu_presence_scale(nodes, present_len, i)

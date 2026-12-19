@@ -66,8 +66,10 @@ impl OverlayCore {
                     let surface_destroyed = self.hide_window(app, fade);
                     if !self.presence.drawing() {
                         #[cfg(target_os = "macos")]
-                        if crate::window::HiddenDrawable::should_shrink_overlay(false, self.release == Release::Now) {
-                            self.shrink_hidden_drawable();
+                        if crate::window::HiddenDrawable::should_shrink_overlay(false, self.release == Release::Now)
+                            && self.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide)
+                        {
+                            self.arm_hidden_drawable_retire(crate::time::now());
                         }
                         self.after_hidden_did_hide(app, surface_destroyed);
                     }
@@ -134,13 +136,15 @@ impl OverlayCore {
 
     fn trim_unused(&mut self, app: &mut dyn OverlayApp) {
         app.rt_mut().trim_unused();
+        let comp_dropped = app.trim_compositor_caches(crate::compose::CacheTrim::Active);
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
             // An overlay has no window handle, so it publishes owner totals only.
-            self.retire.trim_unused(
+            self.retire.trim_unused_with_drop(
                 gpu,
                 renderer,
                 app.rt_mut(),
                 crate::render::residency::ResidencyDetail::Owners,
+                comp_dropped,
             );
         }
         crate::window::rest::maybe_trim_heap();
@@ -157,14 +161,16 @@ impl OverlayCore {
         } else {
             app.rt_mut().rest();
         }
+        let comp_dropped = app.trim_compositor_caches(crate::compose::CacheTrim::Rest { all });
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-            self.retire.give_back(
+            self.retire.give_back_with_drop(
                 gpu,
                 renderer,
                 app.rt_mut(),
                 all,
                 now,
                 crate::render::residency::ResidencyDetail::Owners,
+                comp_dropped,
             );
         }
         crate::window::rest::maybe_trim_heap();

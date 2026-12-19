@@ -6,15 +6,30 @@
 
 use super::*;
 
-fn retained_node_flags(present_nodes: &[Node]) -> crate::memo::retained::RetainedNodeFlags {
-    let mut flags = crate::memo::retained::RetainedNodeFlags::default();
-    for n in present_nodes {
-        flags.has_non_reusable_global |= n.has_aspect_or_above_fit();
-        flags.has_redacted |= n.text().is_some_and(|t| t.redacted);
-        if flags.has_non_reusable_global && flags.has_redacted {
-            break;
+fn retained_node_flags(
+    present_nodes: &[Node],
+    flag_bits: u64,
+) -> crate::memo::retained::RetainedNodeFlags {
+    use super::super::prune::flags::{F_ASPECT_OR_ABOVE_FIT, F_REDACTED_TEXT};
+    let flags = crate::memo::retained::RetainedNodeFlags {
+        has_non_reusable_global: (flag_bits & F_ASPECT_OR_ABOVE_FIT) != 0,
+        has_redacted: (flag_bits & F_REDACTED_TEXT) != 0,
+    };
+    #[cfg(debug_assertions)]
+    {
+        let mut expected = crate::memo::retained::RetainedNodeFlags::default();
+        for n in present_nodes {
+            expected.has_non_reusable_global |= n.has_aspect_or_above_fit();
+            expected.has_redacted |= n.text().is_some_and(|t| t.redacted);
+            if expected.has_non_reusable_global && expected.has_redacted {
+                break;
+            }
         }
+        debug_assert_eq!(flags.has_non_reusable_global, expected.has_non_reusable_global);
+        debug_assert_eq!(flags.has_redacted, expected.has_redacted);
     }
+    #[cfg(not(debug_assertions))]
+    let _ = present_nodes;
     flags
 }
 
@@ -22,6 +37,7 @@ fn retained_node_flags(present_nodes: &[Node]) -> crate::memo::retained::Retaine
     #[doc(hidden)] pub kind: relayout::CommitKind,
     #[doc(hidden)] pub taffy: LayoutEngine,
     #[doc(hidden)] pub nodes: Vec<Node>,
+    #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub titlebar: crate::titlebar::TitlebarSet,
     #[doc(hidden)] pub memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
     #[doc(hidden)] pub memo_reused: Vec<memo_reuse::ReusedSpan>,
@@ -48,6 +64,7 @@ fn retained_node_flags(present_nodes: &[Node]) -> crate::memo::retained::Retaine
     #[doc(hidden)] pub skip_spans: Vec<memo_reuse::CleanApplySpan>,
     #[doc(hidden)] pub landed: bool,
     #[doc(hidden)] pub flying_idx: flying::FlyingIndex,
+    #[doc(hidden)] pub in_place: Option<retained::InPlaceApplyInfo>,
 }
 
 impl RuntimeCore {
@@ -61,6 +78,7 @@ impl RuntimeCore {
             kind,
             mut taffy,
             mut nodes,
+            mut next_overrides,
             titlebar,
             memo_flattened,
             memo_reused,
@@ -87,6 +105,7 @@ impl RuntimeCore {
             mut skip_spans,
             landed,
             flying_idx,
+            in_place,
         } = fin;
 
         scratch.old_finder.reset();
@@ -94,78 +113,172 @@ impl RuntimeCore {
         // `retire_removed_nodes` starts new exit transitions.
         if !self.commit.memo_reuse.park_staging.is_empty() {
             let scene = &self.scene;
-            self.commit
-                .memo_reuse
-                .park_staging
-                .retain(|p| !matches!(scene.phase(p.root_id), Some(PresencePhase::Exiting { .. })));
+            self.commit.memo_reuse.park_staging.retain(|p| {
+                let keep = !matches!(scene.phase(p.root_id), Some(PresencePhase::Exiting { .. }));
+                if !keep {
+                    taffy.release_staged_park_slots(p.id_slot_pairs());
+                }
+                keep
+            });
         }
         // Removed nodes stay mounted in `Scene` until their exit transition settles at opacity 0.
         let present_len = nodes.len();
         let mut old_nodes = std::mem::take(&mut self.tree.nodes);
         let prev_nodes_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
-        exits::carry_live_bindings(
-            &self.tree.node_index,
-            &mut self.scene,
-            &mut nodes,
-            &old_nodes,
-            &memo_reused,
-            &mut scratch.moved_spans,
-            tx,
-        );
-        let old_present_len = self.commit.memo.present_len.min(old_nodes.len());
+        let old_present_len = if in_place.is_some() {
+            old_nodes.len()
+        } else {
+            self.commit.memo.present_len.min(old_nodes.len())
+        };
+        let old_geom = self.tree.prev_geom(&taffy);
+        let new_geom = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]);
+        if in_place.is_some() {
+            exits::carry_live_bindings(
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut nodes,
+                &old_nodes,
+                old_geom,
+                new_geom,
+                &[],
+                &mut scratch.moved_spans,
+                tx,
+                None,
+                Some(next_summary.node_lists.live.as_slice()),
+            );
+        } else {
+            exits::carry_live_bindings(
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut nodes,
+                &old_nodes,
+                old_geom,
+                new_geom,
+                &memo_reused,
+                &mut scratch.moved_spans,
+                tx,
+                prev_summary_valid.then_some((scratch.prev_summary.node_lists.live.as_slice(), old_present_len)),
+                Some(next_summary.node_lists.live.as_slice()),
+            );
+        }
         if !first
             && self.commit.reuse.scale == self.env.scale
             && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
         {
-            keep_epoch::preserve_unchanged_epochs(
-                &old_nodes[..old_present_len],
-                &mut nodes[..present_len],
-                &memo_reused,
-                &mut scratch.moved_spans,
-                &self.tree.node_index,
-                &scratch.released_layouts,
-                &self.text,
-            );
+            if let Some(ip) = in_place {
+                debug_assert!(scratch.released_layouts.is_empty());
+                keep_epoch::preserve_unchanged_epochs_slice(
+                    &old_nodes,
+                    ip.start,
+                    &mut nodes[..present_len],
+                    old_geom,
+                    new_geom,
+                    &self.text,
+                );
+            } else {
+                keep_epoch::preserve_unchanged_epochs(
+                    &old_nodes[..old_present_len],
+                    &mut nodes[..present_len],
+                    old_geom,
+                    new_geom,
+                    &memo_reused,
+                    &mut scratch.moved_spans,
+                    &self.tree.node_index,
+                    &scratch.released_layouts,
+                    &self.text,
+                );
+            }
         }
         if cfg!(any(target_arch = "wasm32", any(test, feature = "test-helpers"))) || self.a11y_active() {
-            self.commit.a11y_reused.record_commit(
-                prev_nodes_gen,
-                self.tree.nodes_gen(),
-                &old_nodes,
-                old_present_len,
-                &nodes,
-                present_len,
-                &memo_reused,
-                &taffy,
-                self.commit.text_epoch == self.text.text_epoch(),
-                self.motion.reflow_widths.is_empty(),
-            );
+            if let Some(ip) = in_place {
+                let exterior_box_clean = !self.tree.tables.needs_compact()
+                    && next_summary.node_lists.live.is_empty();
+                self.commit.a11y_reused.record_in_place_commit(
+                    prev_nodes_gen,
+                    self.tree.nodes_gen(),
+                    &old_nodes,
+                    ip.container_idx,
+                    ip.start,
+                    ip.end,
+                    &nodes,
+                    present_len,
+                    &memo_reused[ip.inner_reused_start..ip.inner_reused_end],
+                    &taffy,
+                    old_geom,
+                    new_geom,
+                    self.commit.text_epoch == self.text.text_epoch(),
+                    self.motion.reflow_widths.is_empty(),
+                    exterior_box_clean,
+                );
+            } else {
+                self.commit.a11y_reused.record_commit(
+                    prev_nodes_gen,
+                    self.tree.nodes_gen(),
+                    &old_nodes,
+                    old_present_len,
+                    &nodes,
+                    present_len,
+                    &memo_reused,
+                    &taffy,
+                    old_geom,
+                    new_geom,
+                    self.commit.text_epoch == self.text.text_epoch(),
+                    self.motion.reflow_widths.is_empty(),
+                );
+            }
         } else {
             self.commit.a11y_reused.clear();
         }
-        taffy.clear_box_written();
-        scan::carry_versioned_shapes(
-            &self.tree.versioned_shape_nodes,
-            &old_nodes,
-            &nodes,
-            &self.tree.node_index,
-            &mut self.scene,
-            &mut self.paint,
-        );
-        let layer_order_structurally_same = scan::layer_order_unchanged(
-            &old_nodes,
-            &nodes,
-            &memo_reused,
-            scratch.layer_order_guard,
-            self.paint.layer_order_gen(),
-            prev_summary_valid,
-            any_gone,
-            !self.motion.flying.is_empty(),
-            landed,
-            self.scroll.requests.has_keeps(),
-            !self.scene.exiting().is_empty(),
-        );
+        if let Some(ip) = in_place {
+            scan::carry_versioned_shapes_slice(
+                &self.tree.versioned_shape_nodes,
+                &old_nodes,
+                ip.start,
+                ip.end,
+                &nodes,
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut self.paint,
+            );
+        } else {
+            scan::carry_versioned_shapes(
+                &self.tree.versioned_shape_nodes,
+                &old_nodes,
+                &nodes,
+                &self.tree.node_index,
+                &mut self.scene,
+                &mut self.paint,
+            );
+        }
+        let layer_order_structurally_same = if let Some(ip) = in_place {
+            scan::layer_order_unchanged_slice(
+                &old_nodes,
+                &nodes[ip.start..ip.end],
+                scratch.layer_order_guard,
+                self.paint.layer_order_gen(),
+                prev_summary_valid,
+                any_gone,
+                !self.motion.flying.is_empty(),
+                landed,
+                self.scroll.requests.keeps().any(|k| k.hold.is_some()),
+                !self.scene.exiting().is_empty(),
+            )
+        } else {
+            scan::layer_order_unchanged(
+                &old_nodes,
+                &nodes,
+                &memo_reused,
+                scratch.layer_order_guard,
+                self.paint.layer_order_gen(),
+                prev_summary_valid,
+                any_gone,
+                !self.motion.flying.is_empty(),
+                landed,
+                self.scroll.requests.keeps().any(|k| k.hold.is_some()),
+                !self.scene.exiting().is_empty(),
+            )
+        };
         scratch.released_layouts.clear();
         recycle_replaced_inputs(
             &mut old_nodes,
@@ -176,22 +289,29 @@ impl RuntimeCore {
             &scratch.prev_summary.flags.inputs,
             &next_summary.flags.inputs,
             prev_summary_valid,
+            in_place.map(|ip| ip.start),
         );
-        let same_id_topo = !first
-            && !any_gone
-            && old_present_len == present_len
-            && old_nodes.len() == present_len
-            && nodes.len() == present_len
-            && is_same_id_topo(&old_nodes, &nodes, &memo_reused);
+        let same_id_topo = if in_place.is_some() {
+            true
+        } else {
+            !first
+                && !any_gone
+                && old_present_len == present_len
+                && old_nodes.len() == present_len
+                && nodes.len() == present_len
+                && is_same_id_topo(&old_nodes, &nodes, &memo_reused)
+        };
         if same_id_topo {
             let base_clean_epochs = matches!(
                 kind,
-                relayout::CommitKind::Rebuild | relayout::CommitKind::Relayout
+                relayout::CommitKind::Rebuild
+                    | relayout::CommitKind::Relayout
+                    | relayout::CommitKind::Retained
             ) && !self.tree.node_index.last_solve_bumped_reused_epoch()
                 && prev_summary_valid
-                && scratch.prev_summary.node_lists.live.is_empty()
-                && next_summary.node_lists.live.is_empty()
-                && self.motion.reflow_widths.is_empty();
+                && self.motion.reflow_widths.is_empty()
+                && (kind != relayout::CommitKind::Retained
+                    || self.commit.text_epoch == self.text.text_epoch());
             crate::runtime::hooks::paint::note_same_id_topo(
                 &mut self.paint,
                 prev_nodes_gen,
@@ -201,20 +321,53 @@ impl RuntimeCore {
                 &skip_spans,
                 &memo_reused,
                 &next_summary.virtual_list,
+                &next_summary.node_lists.live,
                 self.tree.text_fill_gen,
             );
         } else {
             crate::runtime::hooks::paint::clear_same_id_topo(&mut self.paint);
         }
-        if !any_gone {
+        let clean_prefix = if same_id_topo || kind == relayout::CommitKind::Retained {
+            let mut prefix = 0usize;
+            for span in &memo_reused {
+                if span.same_path && span.old_start == prefix && span.new_start == prefix {
+                    prefix += span.len;
+                } else if span.new_start > prefix {
+                    break;
+                }
+            }
+            prefix
+        } else {
+            0
+        };
+        self.tree.report_gates.note_commit(
+            self.commit.commit_gen,
+            self.tree.nodes_gen(),
+            same_id_topo,
+            kind == relayout::CommitKind::Rebuild,
+            kind == relayout::CommitKind::Retained,
+            clean_prefix,
+        );
+        if in_place.is_some() {
             self.tree.exit_slots.clear();
+            self.tree.exiting_boxes.clear();
+            old_nodes.clear();
+            self.commit.memo_reuse.retained_scratch = old_nodes;
+        } else if !any_gone {
+            self.tree.exit_slots.clear();
+            self.tree.exiting_boxes.clear();
             old_nodes =
                 apply_scratch::clear_old_nodes(old_nodes, &memo_reused, &mut scratch.moved_spans);
+            self.tree.spare_nodes = old_nodes;
         } else {
             let mut pruned = apply_scratch::take_cleared(&mut scratch.pruned);
             exits::retire_removed_nodes(
                 &mut self.tree.node_index,
                 &mut self.tree.exit_slots,
+                &mut self.tree.exiting_boxes,
+                &self.tree.local_overrides,
+                &next_overrides,
+                &self.tree.hidden_boxes,
                 &self.tree.tables,
                 &mut self.scene,
                 &taffy,
@@ -248,11 +401,11 @@ impl RuntimeCore {
                 pruned.clear();
             }
             scratch.pruned = pruned;
+            self.tree.spare_nodes = old_nodes;
         }
         drew_nothing.clear();
         scratch.drew_nothing = drew_nothing;
         scratch.culled.clear();
-        self.tree.spare_nodes = old_nodes;
 
         if time_scaled {
             // Exits keep following their present ancestors' scale, so one under a frozen subtree
@@ -265,9 +418,19 @@ impl RuntimeCore {
         exit_parents.clear();
         scratch.time_scales = time_scales;
         scratch.exit_parents = exit_parents;
+        if !next_overrides.is_empty() && nodes.len() > present_len {
+            for ex in &nodes[present_len..] {
+                next_overrides.remove(&ex.id);
+            }
+        }
+        self.tree.local_overrides = next_overrides;
+        if !self.tree.hidden_boxes.is_empty() {
+            self.tree.hidden_boxes = Vec::new();
+        }
         self.tree.nodes = nodes;
         self.tree.node_index.mark_synced(self.tree.nodes.len());
         self.tree.node_index.clear_solve_meta();
+        let final_geom = self.tree.geom(&taffy);
         if !self.motion.reflow_widths.is_empty() {
             let (tree, scene) = (&self.tree, &self.scene);
             self.motion.reflow_widths.retain(|&id, last| {
@@ -280,14 +443,14 @@ impl RuntimeCore {
                 }
                 let live = n.text_spec().is_some_and(|s| s.cold.live.is_some())
                     && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
-                *last = tracks::ReflowState { width: n.local.w, live };
+                *last = tracks::ReflowState { width: final_geom.w(n), live };
                 true
             });
         }
         let motion = &mut self.motion;
         motion.wrap_glides.retain(|id, g| {
             self.scene.store().is_animating(*id, prop::FRAME)
-                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i]))
+                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i], final_geom.size(&self.tree.nodes[i])))
         });
         self.scroll.sticky_nodes.update(self.tree.nodes_gen(), &self.tree.nodes, &next_summary.sticky, present_len);
         next_summary.mark_valid(
@@ -302,8 +465,13 @@ impl RuntimeCore {
         }
         scratch.prev_summary = next_summary;
         scratch.departing_glides.clear();
-        scratch.last_apply_scene_gen = Some(self.scene.mutation_gen());
+        scratch.last_apply_scene_gen = Some(self.scene.presence_gen());
         self.commit.apply_scratch = scratch;
+        #[cfg(any(test, feature = "test-helpers"))]
+        if in_place.is_some() {
+            self.commit.memo_reuse.in_place_retained_splices =
+                self.commit.memo_reuse.in_place_retained_splices.saturating_add(1);
+        }
         let had_reused = !memo_reused.is_empty();
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
             .then_some(&self.edit.selectable.frozen_texts);
@@ -316,13 +484,17 @@ impl RuntimeCore {
             frozen_texts,
         );
         let park_now_s = self.memo_cold_clock();
-        self.commit
-            .memo_reuse
-            .commit_parked(kind == relayout::CommitKind::Rebuild, park_now_s);
+        self.commit.memo_reuse.commit_parked(
+            kind == relayout::CommitKind::Rebuild,
+            park_now_s,
+            &mut taffy,
+        );
+        taffy.clear_box_written();
         if retained::retained_region_active() && (self.commit.retained.is_active() || kind == relayout::CommitKind::Retained) {
             let env_stamp = self.retained_env_stamp();
             let present_nodes = &self.tree.nodes[..present_len];
-            let node_flags = || retained_node_flags(present_nodes);
+            let flag_bits = self.commit.apply_scratch.prev_summary.flags.flag_bits;
+            let node_flags = || retained_node_flags(present_nodes, flag_bits);
             match kind {
                 relayout::CommitKind::Rebuild => self.commit.retained.commit_staged(
                     node_flags,
@@ -373,6 +545,13 @@ impl RuntimeCore {
                 present_len,
             ),
         }
+        // Reinstall `self.commit.layout` before `scroll_layout_overflow` and `sync_modals`/`sync_follows`
+        // so geometry reads see the committed store and callbacks release evicted `PARKED` slots.
+        taffy.compact_if_sparse_with_parked(
+            |me, slot| self.tree.nodes[me as usize].taffy = slot,
+            |table| self.commit.memo_reuse.remap_parked_slots(table),
+        );
+        self.commit.layout = taffy;
         self.sync_virtual_scroll_owners(present_len);
         let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
         for &si in &scroll_indices {
@@ -400,8 +579,23 @@ impl RuntimeCore {
         let mut modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
+        let summary = &self.commit.apply_scratch.prev_summary;
+        let (matched_or_loop, loop_present_len) = if summary.matches(
+            self.tree.nodes_gen(),
+            present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        ) {
+            (summary.matched_or_loop.as_slice(), present_len)
+        } else {
+            (&[][..], 0)
+        };
         self.motion.sync_loops(
             &self.tree.nodes,
+            self.tree.geom(&self.commit.layout),
+            &self.tree.node_index,
+            matched_or_loop,
+            loop_present_len,
             &self.scene,
             self.t,
             self.clock,
@@ -412,11 +606,9 @@ impl RuntimeCore {
             instant,
             self.reduced_motion,
         );
-        taffy.compact_if_sparse(|me, slot| self.tree.nodes[me as usize].taffy = slot);
         #[cfg(debug_assertions)]
         let viewport_resized =
             !first && self.commit.reuse.window_size != self.cx_window_size();
-        self.commit.layout = taffy;
         self.commit.reuse.built(
             self.env.scale,
             self.cx_window_size(),
@@ -424,7 +616,9 @@ impl RuntimeCore {
             above_fit_styles,
             root_authored_height,
         );
-        if (had_reused && self.stats.layout_commit_kind != Some("remount_bounded"))
+        if (had_reused
+            && self.stats.layout_commit_kind != Some("remount_bounded")
+            && kind != relayout::CommitKind::Retained)
             || carried_non_reused
             || matches!(kind, relayout::CommitKind::Relayout)
         {
@@ -467,9 +661,26 @@ impl RuntimeCore {
 
     fn sync_settle_announcements(&mut self, present_len: usize, initial_commit: bool) {
         self.host.announcement.begin_region_settle_pass();
-        let has_any = self.tree.nodes[..present_len]
-            .iter()
-            .any(|n| n.a11y.more.as_deref().is_some_and(|m| m.settle_announce.is_some()));
+        let summary = &self.commit.apply_scratch.prev_summary;
+        let has_any = if summary.matches(
+            self.tree.nodes_gen(),
+            present_len,
+            self.tree.nodes.len(),
+            self.tree.nodes.as_ptr() as usize,
+        ) {
+            let flag = (summary.flags.flag_bits & super::super::prune::flags::F_SETTLE_ANNOUNCE) != 0;
+            debug_assert_eq!(
+                flag,
+                self.tree.nodes[..present_len]
+                    .iter()
+                    .any(|n| n.a11y.more.as_deref().is_some_and(|m| m.settle_announce.is_some())),
+            );
+            flag
+        } else {
+            self.tree.nodes[..present_len]
+                .iter()
+                .any(|n| n.a11y.more.as_deref().is_some_and(|m| m.settle_announce.is_some()))
+        };
         if !has_any {
             self.host.announcement.prune_settled_regions();
             return;
@@ -498,7 +709,7 @@ impl RuntimeCore {
                 candidates.push((node.id, Some((ann.attempt, i))));
             }
         }
-        let a11y_active = self.host.a11y_slot().is_some();
+        let a11y_active = self.host.a11y_slot().is_some() || cfg!(target_arch = "wasm32");
         for (id, visible) in candidates {
             match visible {
                 None => self.host.announcement.touch_settled_region(id),
@@ -607,6 +818,7 @@ fn recycle_replaced_inputs(
     prev_inputs: &[usize],
     next_inputs: &[usize],
     prev_summary_valid: bool,
+    slice_offset: Option<usize>,
 ) {
     let old_present_len = old_present_len.min(old_nodes.len());
     let has_exiting = old_present_len < old_nodes.len();
@@ -672,6 +884,7 @@ fn recycle_replaced_inputs(
             .cold
             .extra()
             .is_some_and(|e| e.cold.strong_count() == 1 && e.cold.rare.strong_count() == 1)
+            || !old_inp.is_edit_unique()
         {
             return;
         }
@@ -684,6 +897,16 @@ fn recycle_replaced_inputs(
             crate::el::InputSpec::recycle_box(model_id, boxed);
         }
     };
+    if let Some(start) = slice_offset {
+        for &oi in prev_inputs {
+            if let Some(local) = oi.checked_sub(start)
+                && let Some(old) = old_nodes.get_mut(local)
+            {
+                handle(old, true);
+            }
+        }
+        return;
+    }
     for old in &mut old_nodes[old_present_len..] {
         handle(old, false);
     }

@@ -276,16 +276,20 @@ impl TextSpec {
             self.set_input_plain_content(true);
             self.clear_shape();
             if !self.redacted && !edit.text.is_empty() {
-                let text_hash = edit.certify_text_hash();
-                let last = edit_last_tuple(edit);
-                crate::text::edit::hints::note_edit_hint(
+                let text_hash = edit
+                    .certified_text_hash()
+                    .unwrap_or_else(|| edit.certify_text_hash());
+                let (ptr, len, model_id, rev) = (
                     edit.text.as_ptr().addr(),
                     edit.text.len(),
                     edit.model_id(),
                     edit.content_revision(),
-                    text_hash,
-                    last,
                 );
+                let last = edit_last_tuple(edit);
+                crate::text::edit::hints::note_edit_hint(ptr, len, model_id, rev, text_hash, last);
+                if let Some(prev) = edit_prev_tuple(edit) {
+                    crate::text::edit::hints::note_prev_edit_hint(ptr, len, model_id, rev, Some(prev));
+                }
             }
         } else if !self.redacted && let Some(pre) = edit.certified_preedit_display() {
             let last = edit_last_tuple(edit);
@@ -293,15 +297,19 @@ impl TextSpec {
             let rev = edit.content_revision();
             self.replace_content(TextStr::from(pre.text));
             if !self.content.is_empty() {
+                let (ptr, len) = (self.content.as_ptr().addr(), self.content.len());
                 crate::text::edit::hints::note_preedit_hint(
-                    self.content.as_ptr().addr(),
-                    self.content.len(),
+                    ptr,
+                    len,
                     model_id,
                     rev,
                     pre.base_hash,
                     (pre.display_hash, pre.at, pre.removed, pre.inserted),
                     last,
                 );
+                if let Some(prev) = edit_prev_tuple(edit) {
+                    crate::text::edit::hints::note_prev_edit_hint(ptr, len, model_id, rev, Some(prev));
+                }
             }
         } else {
             self.replace_content(edit.display().0.into());
@@ -539,7 +547,6 @@ impl TextSpec {
         (input || self.by_line) && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none() && self.cold.text_path.is_none()
             && self.cold.inline_boxes.is_empty()
-            && self.cold.trailing_last_line.is_none()
             && !self.cold.text_columns.is_active()
             && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
@@ -615,7 +622,16 @@ impl std::fmt::Debug for TextSpec {
 }
 
 #[inline]
+fn last_edit_tuple(le: crate::edit::LastEdit) -> (u64, u64, u64, u64, u32, u32, u32) {
+    (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted)
+}
+
+#[inline]
 fn edit_last_tuple(edit: &crate::edit::TextEdit) -> Option<(u64, u64, u64, u64, u32, u32, u32)> {
-    edit.last_edit()
-        .map(|le| (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted))
+    edit.last_edit().map(last_edit_tuple)
+}
+
+#[inline]
+fn edit_prev_tuple(edit: &crate::edit::TextEdit) -> Option<(u64, u64, u64, u64, u32, u32, u32)> {
+    edit.prev_edit().map(last_edit_tuple)
 }

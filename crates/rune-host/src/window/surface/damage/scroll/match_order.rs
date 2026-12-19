@@ -14,7 +14,7 @@ use super::geom::{
     backdrop_blur_expanded_bounds, clamp_blit_dst, edge_disjoint_layer_pad, expand_rect_clamped,
     hash_noclip, hazard_expanded_bounds, is_scroll_safe_layer,
     is_stationary_enclosing_scroll_layer, moved_by, shift_rect_clamped, stationary_invariant,
-    visit_layer_scope_bounds,
+    trim_dst_to_enclosing_stationary, visit_layer_scope_bounds,
 };
 use super::occlude::{ScrollOccluder, subtract_later_occluders};
 use super::{MatchKind, Pair, ScrollScratch, Tag};
@@ -87,6 +87,9 @@ fn keep_monotonic_pairs(s: &mut ScrollScratch) {
 const RESYNC_INITIAL: usize = 512;
 const RESYNC_MID: usize = 64;
 const RESYNC_DIAG: usize = 64;
+/// Cumulative lookahead probe cap across `match_middle_instances` (mirroring `hint::MAX_HINT_RESYNC_PROBES`)
+/// so degenerate interleaved mismatches stop probing instead of scanning `192` pairs per mismatch.
+const MAX_MATCH_RESYNC_PROBES: usize = 1024;
 
 #[inline]
 fn try_monotonic_pair(
@@ -235,6 +238,7 @@ fn match_gap_sorted(
         }
     };
     let mut full_fallback = false;
+    let mut remaining_probes = MAX_MATCH_RESYNC_PROBES;
     while oi < old_end && nj < new_end {
         if old[oi].kind() == Some(Kind::LayerEnd) {
             oi += 1;
@@ -253,25 +257,36 @@ fn match_gap_sorted(
         let win = if s.pairs.is_empty() { RESYNC_INITIAL } else { RESYNC_MID };
         let mut resync = None;
         for d in 1..=win {
-            if d <= RESYNC_DIAG
-                && oi + d < old_end
-                && nj + d < new_end
-                && try_monotonic_pair(&old[oi + d], &new[nj + d], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi + d, nj + d));
+            if remaining_probes == 0 {
                 break;
             }
-            if oi + d < old_end
-                && try_monotonic_pair(&old[oi + d], &new[nj], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi + d, nj));
-                break;
+            if d <= RESYNC_DIAG && oi + d < old_end && nj + d < new_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi + d], &new[nj + d], dx, dy, init_dst, size).is_some()
+                {
+                    resync = Some((oi + d, nj + d));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
             }
-            if nj + d < new_end
-                && try_monotonic_pair(&old[oi], &new[nj + d], dx, dy, init_dst, size).is_some()
-            {
-                resync = Some((oi, nj + d));
-                break;
+            if oi + d < old_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi + d], &new[nj], dx, dy, init_dst, size).is_some() {
+                    resync = Some((oi + d, nj));
+                    break;
+                }
+                if remaining_probes == 0 {
+                    break;
+                }
+            }
+            if nj + d < new_end {
+                remaining_probes -= 1;
+                if try_monotonic_pair(&old[oi], &new[nj + d], dx, dy, init_dst, size).is_some() {
+                    resync = Some((oi, nj + d));
+                    break;
+                }
             }
         }
         if let Some((next_oi, next_nj)) = resync {
@@ -758,11 +773,14 @@ fn try_trim_obstacle(
                         || intersect_rect(b, src_rect).is_some())
                     && !stationary_invariant(inst, both, dx, dy)
                 {
+                    let mut untrimmed = false;
                     if occluders.is_empty() {
                         let next = try_trim_obstacle(dst_rect, src_rect, b, false, dx, dy, size)?;
                         if next != dst_rect {
                             dst_rect = next;
                             src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                        } else {
+                            untrimmed = true;
                         }
                     } else if let Some(b_near) = intersect_rect(b, both) {
                         let rem = subtract_later_occluders(b_near, i, occluders);
@@ -772,8 +790,18 @@ fn try_trim_obstacle(
                             if next != dst_rect {
                                 dst_rect = next;
                                 src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                            } else {
+                                untrimmed |= intersect_rect(piece, dst_rect).is_some()
+                                    || intersect_rect(piece, src_rect).is_some();
                             }
                         }
+                    }
+                    if untrimmed
+                        && let Some(next) =
+                            trim_dst_to_enclosing_stationary(inst, b, dst_rect, dx, dy, size)
+                    {
+                        dst_rect = next;
+                        src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
                     }
                 }
                 i += 1;

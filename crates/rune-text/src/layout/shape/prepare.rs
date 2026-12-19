@@ -10,6 +10,8 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(crate) struct TextScanFlags {
     pub(crate) is_ascii: bool,
+    pub(crate) is_ascii_or_ui_punct: bool,
+    pub(crate) ui_punct_mask: u16,
     pub(crate) has_ctrl: bool,
     pub(crate) first_tab: Option<usize>,
     pub(crate) has_newline: bool,
@@ -25,30 +27,48 @@ impl TextScanFlags {
         let (mut non_ascii, mut has_ctrl, mut first_tab) = (0u8, false, None);
         let (mut has_newline, mut has_para_sep) = (false, false);
         let (mut may_have_cjk_lang, mut may_have_guarded_symbol) = (false, false);
-        for (i, &b) in bytes.iter().enumerate() {
-            non_ascii |= b & 0x80;
-            if b < 0x20 || b == 0x7F {
-                match b {
-                    b'\t' => { let _ = first_tab.get_or_insert(i); }
-                    b'\n' | b'\r' => has_newline = true,
-                    _ => has_ctrl = true,
-                }
-            } else if b >= 0xE1 {
-                if b == 0xE2 {
-                    if let Some(&b1) = bytes.get(i + 1) {
-                        if b1 == 0x83 || (0x86..=0xAB).contains(&b1) {
-                            may_have_guarded_symbol = true;
-                        } else if b1 == 0x80 && bytes.get(i + 2) == Some(&0xA9) {
-                            has_para_sep = true;
-                        }
+        let (mut non_punct_non_ascii, mut ui_punct_mask) = (false, 0u16);
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                if b < 0x20 || b == 0x7F {
+                    match b {
+                        b'\t' => { let _ = first_tab.get_or_insert(i); }
+                        b'\n' | b'\r' => has_newline = true,
+                        _ => has_ctrl = true,
                     }
-                } else if b <= 0xEF || (b == 0xF0 && bytes.get(i + 1).is_some_and(|&b1| b1 >= 0xA0)) {
-                    may_have_cjk_lang = true;
                 }
+                i += 1;
+            } else {
+                non_ascii = 0x80;
+                if let Some((slot, len)) = crate::engine::ascii_table::decode_ui_punct_at(bytes, i) {
+                    ui_punct_mask |= 1u16 << slot;
+                    i += len;
+                    continue;
+                }
+                non_punct_non_ascii = true;
+                if b >= 0xE1 {
+                    if b == 0xE2 {
+                        if let Some(&b1) = bytes.get(i + 1) {
+                            if b1 == 0x83 || (0x86..=0xAB).contains(&b1) {
+                                may_have_guarded_symbol = true;
+                            } else if b1 == 0x80 && bytes.get(i + 2) == Some(&0xA9) {
+                                has_para_sep = true;
+                            }
+                        }
+                    } else if b <= 0xEF || (b == 0xF0 && bytes.get(i + 1).is_some_and(|&b1| b1 >= 0xA0)) {
+                        may_have_cjk_lang = true;
+                    }
+                }
+                i += 1;
             }
         }
         Self {
-            is_ascii: non_ascii == 0, has_ctrl, first_tab, has_newline,
+            is_ascii: non_ascii == 0,
+            is_ascii_or_ui_punct: !non_punct_non_ascii,
+            ui_punct_mask,
+            has_ctrl, first_tab, has_newline,
             has_para_break: has_newline || has_para_sep, may_have_cjk_lang, may_have_guarded_symbol,
         }
     }
@@ -284,7 +304,9 @@ impl TextSystem {
         scratch: &mut ShapeScratch,
         mono_spans: &SpanMap<()>,
         sans: &[FontFamilyName<'static>],
+        sans_tail_len: usize,
         mono: &[FontFamilyName<'static>],
+        mono_tail_len: usize,
         preferred_emoji: &[String],
         selected_emoji_mono: &[String],
         selected_emoji_sans: &[String],
@@ -303,6 +325,7 @@ impl TextSystem {
         for s in &mut scratch.stacks {
             s.clear();
         }
+        scratch.stack_primary_lens = [0; 6];
         scratch.routed.clear();
         for (range, route) in &scratch.routes {
             let mono_span = mono_spans.overlaps(range.clone());
@@ -313,7 +336,7 @@ impl TextSystem {
                     }
                     let stack = mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             scratch
                                 .resolved_styles
@@ -325,6 +348,7 @@ impl TextSystem {
                                 }))
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
@@ -339,7 +363,7 @@ impl TextSystem {
                     }
                     let stack = 2 + mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             preferred_emoji
                                 .iter()
@@ -366,6 +390,7 @@ impl TextSystem {
                                 )
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
@@ -375,13 +400,14 @@ impl TextSystem {
                     }
                     let stack = 4 + mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             keyboard_families
                                 .iter()
                                 .map(|n| FontFamilyName::Named(std::borrow::Cow::Owned(n.clone())))
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }

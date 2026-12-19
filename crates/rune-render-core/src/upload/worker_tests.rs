@@ -7,7 +7,8 @@ use crate::upload::tail_pool::{
 };
 
 use super::encode::{
-    checked_rgba_half_split, expected_mip_dims, plan_block_levels, plan_rgba_levels,
+    checked_rgba_half_split, expected_mip_dims, plan_block_levels, plan_per_mip_block_levels,
+    plan_rgba_levels, should_use_per_mip_block,
     run_validated_head_before_tail, validate_block_mip_level, validate_rgba_mip_chain_header,
     validate_rgba_mip_level,
 };
@@ -382,4 +383,325 @@ fn budgeted_upload_validates_head_before_allocating_tail() {
     )
     .is_some());
     assert_eq!(*trace.borrow(), vec!["validate_head"]);
+}
+
+#[test]
+fn plan_per_mip_block_levels_handles_diverging_oversized_astc_and_compression_override() {
+    use crate::upload::compressed::all_mip_block_grids_match;
+    use crate::upload::head_control::checked_block_phys_dims;
+
+    let astc4 = BlockFormat::Astc { w: 4, h: 4 };
+    assert!(!all_mip_block_grids_match([512, 369], [512, 372], 3, 4, 4));
+    assert!(should_use_per_mip_block(true, false, 512, 372, 8192));
+    assert!(!should_use_per_mip_block(false, false, 512, 372, 8192));
+    assert!(!should_use_per_mip_block(true, true, 512, 372, 8192));
+
+    let l0 = vec![1u8; (512 / 4) * (372 / 4) * 16];
+    let l1 = vec![2u8; (256 / 4) * (184 / 4) * 16];
+    let l2 = vec![3u8; (128 / 4) * (92 / 4) * 16];
+    let get = |lv: u32| match lv {
+        0 => Some((512, 369, l0.as_slice())),
+        1 => Some((256, 184, l1.as_slice())),
+        2 => Some((128, 92, l2.as_slice())),
+        _ => None,
+    };
+    assert!(plan_block_levels(astc4, 512, 372, 3, 8192, get).is_none());
+    for fmt in [astc4, BlockFormat::Bc7] {
+        let levels = plan_per_mip_block_levels(fmt, 512, 369, 3, 8192, get)
+            .expect("per-mip planner accepts diverging non-aligned mip chains");
+        assert_eq!(levels.len(), 3);
+        assert_eq!((levels[0].0, levels[0].1, levels[0].2, levels[0].3, levels[0].4), (0, 512, 372, 2048, 93));
+        assert_eq!((levels[1].0, levels[1].1, levels[1].2, levels[1].3, levels[1].4), (1, 256, 184, 1024, 46));
+        assert_eq!((levels[2].0, levels[2].1, levels[2].2, levels[2].3, levels[2].4), (2, 128, 92, 512, 23));
+    }
+
+    // 8192x120 ASTC 6x6 rounds to 8196x120 (> 8192): both single-mip and multi-mip must decline
+    // per-mip native upload (falling back to RGBA8) instead of skipping mip 0 or cancelling.
+    let astc6 = BlockFormat::Astc { w: 6, h: 6 };
+    assert_eq!(checked_block_phys_dims(astc6, 8192, 120, u32::MAX), Some((8196, 120)));
+    assert_eq!(checked_block_phys_dims(astc6, 8192, 120, 8192), None);
+    assert!(!should_use_per_mip_block(true, false, 8196, 120, 8192));
+    assert!(plan_per_mip_block_levels(astc6, 8192, 120, 1, 8192, |_| Some((8192, 120, &[]))).is_none());
+    assert!(plan_per_mip_block_levels(astc6, 8192, 120, 3, 8192, |_| Some((8192, 120, &[]))).is_none());
+
+    // Rejects truncated slices, mismatched virtual mip dims, and avoids publishing orphaned tails.
+    let short_l1 = vec![0u8; l1.len() - 1];
+    assert!(plan_per_mip_block_levels(astc4, 512, 369, 3, 8192, |lv| match lv {
+        0 => Some((512, 369, l0.as_slice())),
+        1 => Some((256, 184, short_l1.as_slice())),
+        2 => Some((128, 92, l2.as_slice())),
+        _ => None,
+    })
+    .is_none());
+    assert!(plan_per_mip_block_levels(astc4, 512, 369, 3, 8192, |lv| match lv {
+        0 => Some((512, 369, l0.as_slice())),
+        1 => Some((256, 186, l1.as_slice())),
+        2 => Some((128, 92, l2.as_slice())),
+        _ => None,
+    })
+    .is_none());
+    let mut tail_called = false;
+    assert!(run_validated_head_before_tail(
+        true,
+        || plan_per_mip_block_levels(astc6, 8192, 120, 3, 8192, |_| Some((8192, 120, &[]))),
+        || tail_called = true,
+    )
+    .is_none());
+    assert!(!tail_called);
+
+    // Per-device disabled compression override isolates device keys and clears cleanly.
+    let (k1, k2) = (0xfeed_0001_u64, 0xfeed_0002_u64);
+    super::set_disabled_compression_features(k1, rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
+    assert_eq!(super::worker_disabled_compression_features(k1), rune_gpu::Features::TEXTURE_COMPRESSION_ASTC);
+    assert_eq!(super::worker_disabled_compression_features(k2), rune_gpu::Features::empty());
+    super::set_disabled_compression_features(k1, rune_gpu::Features::empty());
+    assert_eq!(super::worker_disabled_compression_features(k1), rune_gpu::Features::empty());
+}
+
+#[test]
+fn lifo_queue_separates_tail_levels_shrinks_after_burst_and_clears_on_take_all() {
+    let mut q = UploadJobQueue::default();
+    q.push(FakeJob::head("head_g1", 7, 1));
+    q.push(FakeJob { tail_level: Some(1), ..FakeJob::head("tail1_g1", 7, 1) });
+    q.push(FakeJob { tail_level: Some(1), ..FakeJob::head("tail1_g2", 7, 2) });
+    q.push(FakeJob { tail_level: Some(2), ..FakeJob::head("tail2_g1", 7, 1) });
+    assert_eq!(q.tracked_len(), 3);
+
+    let mut batch = Vec::new();
+    let mut skipped = Vec::new();
+    q.pop_lifo_batch(0, 16, &mut batch, &mut skipped);
+    assert_eq!(batch.iter().map(|j| j.label).collect::<Vec<_>>(), vec!["tail2_g1", "tail1_g2", "head_g1"]);
+    assert_eq!(skipped.iter().map(|j| j.label).collect::<Vec<_>>(), vec!["tail1_g1"]);
+    assert_eq!(q.tracked_len(), 3);
+
+    // Releasing one key leaves sibling `(source_id, tail_level)` entries tracked.
+    q.finish_keys([(7, Some(1))]);
+    assert_eq!(q.tracked_len(), 2);
+    q.finish_keys([(7, None), (7, Some(2))]);
+    assert_eq!(q.tracked_len(), 0);
+
+    // Exceed the 64-entry hysteresis threshold, finish all keys, then confirm `take_all` clears.
+    for id in 0..200u64 {
+        q.push(FakeJob::head("burst", id, 1));
+    }
+    assert_eq!(q.tracked_len(), 200);
+    batch.clear();
+    skipped.clear();
+    q.pop_lifo_batch(0, 200, &mut batch, &mut skipped);
+    assert_eq!(batch.len(), 200);
+    q.finish_keys(batch.iter().map(UploadJob::dedup_key));
+    assert_eq!(q.tracked_len(), 0);
+
+    q.push(FakeJob::head("pending", 99, 1));
+    q.push(FakeJob { tail_level: Some(0), ..FakeJob::head("pending_tail", 99, 1) });
+    assert_eq!(q.take_all().len(), 2);
+    assert!(q.is_empty());
+    assert_eq!(q.tracked_len(), 0);
+}
+
+#[test]
+fn touch_active_and_evict_stale_retain_active_and_drop_expired_with_empty_keep_set() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, Weak};
+    use std::time::Duration;
+
+    use rune_image::{
+        GpuImageUploader, GpuUploadPayload, ImageCache, ImageId, register_gpu_uploader_no_flush,
+        unregister_gpu_uploader,
+    };
+
+    const DEV_KEY: u64 = 0xfeed_0059_u64;
+
+    struct CaptureUploader {
+        wanted: [ImageId; 2],
+        alive: Arc<AtomicBool>,
+        enqueued: Mutex<Vec<GpuUploadPayload>>,
+    }
+
+    impl GpuImageUploader for CaptureUploader {
+        fn device_key(&self) -> u64 {
+            DEV_KEY
+        }
+
+        fn max_texture_dim(&self) -> u32 {
+            4096
+        }
+
+        fn is_live(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+
+        fn enqueue(&self, payload: GpuUploadPayload) -> bool {
+            if !self.is_live()
+                || payload.target_tail_level.is_some()
+                || !self.wanted.contains(&payload.id)
+            {
+                return false;
+            }
+            self.enqueued
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(payload);
+            true
+        }
+    }
+
+    struct UploaderGuard(Arc<CaptureUploader>);
+    impl Drop for UploaderGuard {
+        fn drop(&mut self) {
+            self.0.alive.store(false, Ordering::Release);
+            unregister_gpu_uploader(DEV_KEY);
+        }
+    }
+
+    struct WorkerRegistryGuard {
+        worker: Arc<super::ImageUploadWorker>,
+    }
+    impl Drop for WorkerRegistryGuard {
+        fn drop(&mut self) {
+            self.worker.alive.store(false, Ordering::Release);
+            let mut reg = super::WORKER_REGISTRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.retain(|(_, w)| w.upgrade().is_some_and(|u| u.device_key != DEV_KEY));
+        }
+    }
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let mut pixels_a = vec![0x59u8; 16 * 16 * 4];
+    pixels_a[0] = 1;
+    let mut pixels_b = vec![0x59u8; 16 * 16 * 4];
+    pixels_b[0] = 2;
+    let img_a = cache.rgba(16, 16, pixels_a);
+    let img_b = cache.rgba(16, 16, pixels_b);
+    assert_eq!(img_a.wait(), Ok([16, 16]));
+    assert_eq!(img_b.wait(), Ok([16, 16]));
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let uploader = Arc::new(CaptureUploader {
+        wanted: [img_a.id(), img_b.id()],
+        alive: Arc::new(AtomicBool::new(true)),
+        enqueued: Mutex::new(Vec::new()),
+    });
+    let uploader_guard = UploaderGuard(Arc::clone(&uploader));
+    assert!(register_gpu_uploader_no_flush(
+        Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+    ));
+
+    img_a.warm();
+    img_b.warm();
+
+    let payloads =
+        std::mem::take(&mut *uploader.enqueued.lock().unwrap_or_else(|e| e.into_inner()));
+    let payload_a = payloads
+        .iter()
+        .find(|p| p.id == img_a.id())
+        .expect("img_a enqueued");
+    let payload_b = payloads
+        .iter()
+        .find(|p| p.id == img_b.id())
+        .expect("img_b enqueued");
+    let slot_a = payload_a
+        .publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8))
+        .expect("slot_a live")
+        .upgrade()
+        .expect("slot_a strong");
+    let slot_b = payload_b
+        .publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(2u8))
+        .expect("slot_b live")
+        .upgrade()
+        .expect("slot_b strong");
+    assert!(img_a.is_resident_on(DEV_KEY));
+    assert!(img_b.is_resident_on(DEV_KEY));
+    drop(uploader_guard);
+
+    let t0 = rune_core::time::now();
+    let worker = Arc::new(super::ImageUploadWorker {
+        device_key: DEV_KEY,
+        device_id: None,
+        max_texture_dim: 4096,
+        alive,
+        lost: Arc::new(AtomicBool::new(false)),
+        tail_pool: crate::upload::tail_pool::DeviceTailPool::new(DEV_KEY, 4096),
+        state: Mutex::new(super::WorkerState {
+            closed: false,
+            active_workers: 0,
+            queue: UploadJobQueue::default(),
+            gpu: None,
+            lru: VecDeque::from([
+                super::ResidentRecord {
+                    slot: Arc::downgrade(&slot_a),
+                    bytes: 1024,
+                    last_used: t0,
+                },
+                super::ResidentRecord {
+                    slot: Arc::downgrade(&slot_b),
+                    bytes: 1024,
+                    last_used: t0,
+                },
+            ]),
+            resident_bytes: 2048,
+            max_entries: super::DEFAULT_MAX_RESIDENT_ENTRIES,
+            max_bytes: super::DEFAULT_MAX_RESIDENT_BYTES,
+        }),
+        done_cvar: Condvar::new(),
+    });
+    super::WORKER_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((None, Arc::downgrade(&worker)));
+    let _worker_guard = WorkerRegistryGuard {
+        worker: Arc::clone(&worker),
+    };
+
+    rune_core::render_used::mark_image();
+    let min_age = Duration::from_secs(2);
+    let mut active = rune_core::HashSet::default();
+    active.insert(Arc::as_ptr(&slot_a) as usize);
+
+    // Touching `slot_a` refreshes its timestamp so an empty keep-set evicts only `slot_b`.
+    let t1 = t0 + Duration::from_secs(1);
+    super::touch_active_for_device(DEV_KEY, &active, t1);
+    let t2 = t0 + min_age;
+    assert!(super::evict_stale_for_device(
+        DEV_KEY,
+        &Default::default(),
+        t2,
+        min_age
+    ));
+    assert!(
+        img_a.is_resident_on(DEV_KEY),
+        "touched slot must stay resident before min_age"
+    );
+    assert!(
+        !img_b.is_resident_on(DEV_KEY),
+        "expired untouched slot must evict"
+    );
+
+    // Passing `slot_a` in `keep_slot_ptrs` retains it past `min_age` and refreshes `last_used`.
+    let t3 = t2 + Duration::from_secs(5);
+    assert!(!super::evict_stale_for_device(
+        DEV_KEY, &active, t3, min_age
+    ));
+    assert!(
+        img_a.is_resident_on(DEV_KEY),
+        "active keep-set slot must stay resident"
+    );
+
+    // Once `slot_a` ages out again, an empty `Default::default()` keep-set evicts it.
+    let t4 = t3 + min_age;
+    assert!(super::evict_stale_for_device(
+        DEV_KEY,
+        &Default::default(),
+        t4,
+        min_age
+    ));
+    assert!(
+        !img_a.is_resident_on(DEV_KEY),
+        "empty keep-set must evict expired slot"
+    );
+    let st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(st.lru.is_empty());
+    assert_eq!(st.resident_bytes, 0);
 }

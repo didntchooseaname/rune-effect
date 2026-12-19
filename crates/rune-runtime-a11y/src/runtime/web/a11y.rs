@@ -75,12 +75,15 @@ struct FrameStamp {
     loop_nodes: Vec<usize>,
     live_spatial_nodes: Vec<usize>,
     live_spatial_digest: u64,
+    live_region_nodes: Vec<usize>,
+    live_region_digest: u64,
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_refresh_scanned: usize,
     /// Monotonic counter bumped when a direct spatial scene property (e.g. zero-spring
     /// `live_offset`, `live_rect`, `live_scale`) is touched.
     spatial_rev: u64,
     built_spatial_rev: u64,
+    spatial_touch_seq: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
     last_frame: Option<FrameStamp>,
     /// Whether motion ran at the last build, and when (clock seconds) it was.
@@ -104,6 +107,7 @@ struct FrameStamp {
     /// generation, text-fill generation, label epoch, focus path, inline-link index, caret
     /// selection digest, and quantized CSS-pixel bounds bits it was read at.
     #[doc(hidden)] pub focus_at: (u64, u64, u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
+    #[doc(hidden)] pub focus_owner: Option<(u64, String, bool)>,
     #[doc(hidden)] pub focus_json: String,
 }
 
@@ -190,6 +194,7 @@ impl MirrorAriaFlags {
     #[doc(hidden)] pub const MULTILINE: u8 = 1 << 2;
     #[doc(hidden)] pub const READ_ONLY: u8 = 1 << 3;
     #[doc(hidden)] pub const INVALID: u8 = 1 << 4;
+    #[doc(hidden)] pub const MODAL: u8 = 1 << 5;
 
     #[inline]
     #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
@@ -281,6 +286,16 @@ impl MirrorAria {
     #[inline]
     #[doc(hidden)] pub fn set_invalid(&mut self, on: bool) {
         self.flags.set(MirrorAriaFlags::INVALID, on);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn modal(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::MODAL)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_modal(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::MODAL, on);
     }
 
     #[inline]

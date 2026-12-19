@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rune_window::keyboard::ModifiersState;
 use rune_window::window::Window;
 
-use super::{hide_menu, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
+use super::{hide_menu, sync_field_copy, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
 use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
 use crate::platform::web_math::{self, platform_events::PrimaryPointer};
 
@@ -133,7 +133,7 @@ impl Running {
             return !pinch_resized;
         }
         let bridge_visual = parsed.filter(|v| !v.zoomed).map(|v| (v.band, v.displaced));
-        let app_handles_keyboard = self.app.rt().keyboard_inset_read();
+        let app_handles_keyboard = self.app.rt().app_handles_keyboard();
         if bridge_visual != self.input.visual_viewport_sent
             || self.input.app_handles_keyboard_sent != app_handles_keyboard
         {
@@ -351,6 +351,7 @@ impl Running {
             rt.rest();
             rt.release_hidden();
         }
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Rest { all: true });
         if let Some(cpu) = self.draw.cpu_mut() {
             let outcome = cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches);
             if outcome.evicted_caches {
@@ -585,7 +586,10 @@ impl Running {
             // The browser's `forced-colors` system colours and `prefers-contrast: more` preference.
             Some("contrast") => if !pe::apply_contrast(self.app.rt_mut(), event) { return false; },
             // The browser's default font size (root `font-size` / 16px), for `Cx::system_text_scale`.
-            Some("text_scale") => if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; },
+            Some("text_scale") => {
+                if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; }
+                self.input.wheel_line_px = None;
+            }
             Some("focus") => {
                 let focus = self.app.apply_focus(event);
                 let cap_wake = self.frame_cap.set_focused(focus.focused);
@@ -619,6 +623,9 @@ impl Running {
                     self.last_presented = None;
                     self.frame_cap.reset_timing();
                     self.frame_cap.arm_urgent();
+                    if self.resume_if_laid_out(window) {
+                        self.frame_touch.mark_full();
+                    }
                     self.ensure_webgpu_surface_configured();
                     let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
                     self.on_window_focus_changed(focused, crate::time::Instant::now());
@@ -650,6 +657,11 @@ impl Running {
                 // draws it, one frame for every key and press that came before it.
                 if kind == "edit" && self.sync_live_edit() { return true; }
             }
+            Some(kind @ ("field_copy" | "field_cut")) => {
+                if let Some(text) = self.app.web_field_clipboard(event["key"].as_str().unwrap_or_default(), kind == "field_cut", &mut self.input.mirror) {
+                    sync_field_copy(&self.input.handle, &text);
+                }
+            }
             Some("sync") => self.input.mirror.invalidate(), // Composition's final sync was deferred by the DOM.
             Some("field_blur") => {
                 let escape = event["escape"].as_bool().unwrap_or(false);
@@ -668,16 +680,7 @@ impl Running {
             }
             Some("file_drag_over" | "file_drag_leave" | "file_drop" | "text_drag_over" | "text_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
-                let text = match event.get_mut("text") {
-                    Some(rune_json::Value::String(s)) => std::mem::take(s),
-                    _ => String::new(),
-                };
-                let mut content = crate::ClipboardContent::new(text);
-                if let Some(rune_json::Value::String(html)) = event.get_mut("html") && !html.is_empty() {
-                    content = content.with_html(std::mem::take(html));
-                }
-                // Claim the page's file handles now, so dropping the paste releases them.
-                let content = content.with_web_files(crate::clipboard::web_file::from_event(&event["files"]));
+                let content = super::take_paste_content(event);
                 let image = (event["image"].as_bool() == Some(true)).then_some(&self.input.handle);
                 self.app.paste_event(&self.clipboard, content, image);
             }

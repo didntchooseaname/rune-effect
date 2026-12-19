@@ -43,6 +43,7 @@ pub mod appearance;
 #[doc(hidden)] pub mod pointer;
 #[doc(hidden)] pub mod presence;
 mod presentation;
+#[doc(hidden)] pub mod remote_notification;
 #[doc(hidden)] pub mod restorable_state;
 #[doc(hidden)] pub mod services;
 #[doc(hidden)] pub mod surface;
@@ -54,6 +55,7 @@ mod presentation;
 #[doc(hidden)] pub use aspect_ratio::AspectRatio;
 #[doc(hidden)] pub use geometry::{
     backing_scale, content_origin, content_rect_for_outer, current_outer_size, display_bounds,
+    display_auxiliary_top_left_area, display_auxiliary_top_right_area, display_safe_area,
     display_wide_color, display_work_area, outer_rect_for_content, outer_size, overlay_rect,
     overlay_screen_area, place_window, pointer_display, primary_screen_height, screen_bounds,
     set_outer_frame, set_window_frame, visible_area_for_rect, window_geometry,
@@ -64,7 +66,7 @@ mod presentation;
 #[doc(hidden)] pub use surface::layer_occluded;
 #[doc(hidden)] pub use surface::{
     PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction,
-    flush_present_transaction, has_metal_device, launching, pin_contents, pin_contents_top_left,
+    flush_present_transaction, has_metal_device, has_metal_device_for, launching, pin_contents, pin_contents_top_left,
     present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity,
     surface_occluded, sync_contents_scale, window_occluded,
 };

@@ -11,11 +11,15 @@ pub(crate) use vtbl::IMFByteStreamVtbl;
 use core::ffi::c_void;
 use core::ptr;
 use vtbl::*;
-use rune_win32::core::PCWSTR;
+use rune_win32::core::{PCWSTR, PWSTR};
 
-use crate::win_com::{ComArg, ComResult, ComUnknown, DxWrapper, Guid, HResult, PropVariant};
+use crate::win_com::{
+    ComArg, ComInterface, ComResult, ComUnknown, DxWrapper, Guid, HResult, PropVariant,
+    pwstr_to_string_and_free,
+};
 
 media_interface!(pub(crate) struct IMFAttributes, vtbl = IMFAttributesVtbl, iid = 0x2cd2d921_c447_44a7_a13c_4adabfc247e3);
+media_interface!(pub(crate) struct IMFActivate, vtbl = IMFActivateVtbl, iid = 0x7fee9e9a_4a89_47a6_899c_b6a53a70fb67);
 media_interface!(pub(crate) struct IMFMediaSource, vtbl = IMFMediaSourceVtbl, iid = 0x279a808d_aec7_40c8_9c6b_a6b492c78a66);
 media_interface!(pub(crate) struct IMFMediaType, vtbl = IMFMediaTypeVtbl, iid = 0x44ae0fa8_ea31_4109_8d2e_4cae4997c555);
 media_interface!(pub(crate) struct IMFSample, vtbl = IMFSampleVtbl, iid = 0xc40a00f2_b93a_4d80_ae8c_5a1c634f58e4);
@@ -47,8 +51,38 @@ impl IMFAttributes {
         unsafe { (self.vtbl().SetGUID)(self.as_raw(), key, value) }.ok()
     }
 
+    pub(crate) unsafe fn GetAllocatedString(&self, key: &Guid) -> ComResult<String> {
+        let mut raw: PWSTR = ptr::null_mut();
+        let mut len: u32 = 0;
+        // SAFETY: `self` is a live `IMFAttributes`; `raw` and `len` are valid out-pointers.
+        unsafe { (self.vtbl().GetAllocatedString)(self.as_raw(), key, &mut raw, &mut len) }.ok()?;
+        // SAFETY: On success `GetAllocatedString` transfers a COM-allocated NUL-terminated UTF-16 string.
+        Ok(unsafe { pwstr_to_string_and_free(raw) })
+    }
+
     pub(crate) unsafe fn SetUnknown(&self, key: &Guid, unknown: &impl DxWrapper) -> ComResult<()> {
         unsafe { (self.vtbl().SetUnknown)(self.as_raw(), key, unknown.as_raw()) }.ok()
+    }
+}
+
+impl IMFActivate {
+    pub(crate) unsafe fn ActivateObject<T: DxWrapper>(&self) -> ComResult<T> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: `self` is a live `IMFActivate`; `T::IID` identifies the requested interface.
+        unsafe { (self.vtbl().ActivateObject)(self.as_raw(), &<T as ComInterface>::IID, &mut raw) }
+            .ok()?;
+        // SAFETY: On success `ActivateObject` transfers one owned `T` COM pointer into `raw`.
+        unsafe { T::from_raw_opt(raw) }.ok_or(HResult::E_POINTER)
+    }
+
+    pub(crate) unsafe fn GetAllocatedString(&self, key: &Guid) -> ComResult<String> {
+        let mut raw: PWSTR = ptr::null_mut();
+        let mut len: u32 = 0;
+        // SAFETY: `self` is a live `IMFActivate` inheriting `IMFAttributes` at offset 0.
+        unsafe { (self.vtbl().base.GetAllocatedString)(self.as_raw(), key, &mut raw, &mut len) }
+            .ok()?;
+        // SAFETY: On success `GetAllocatedString` transfers a COM-allocated NUL-terminated UTF-16 string.
+        Ok(unsafe { pwstr_to_string_and_free(raw) })
     }
 }
 
@@ -77,6 +111,14 @@ impl IMFMediaType {
         Ok(out)
     }
 
+    pub(crate) unsafe fn GetGUID(&self, key: &Guid) -> ComResult<Guid> {
+        let mut out = Guid::default();
+        // SAFETY: `self` is a live `IMFMediaType` inheriting `IMFAttributes` at offset 0;
+        // `key` and `out` are valid pointers for the duration of the call.
+        unsafe { (self.vtbl().base.GetGUID)(self.as_raw(), key, &mut out) }.ok()?;
+        Ok(out)
+    }
+
     pub(crate) unsafe fn GetBlob(
         &self,
         key: &Guid,
@@ -91,6 +133,12 @@ impl IMFMediaType {
 
     pub(crate) unsafe fn SetUINT32(&self, key: &Guid, value: u32) -> ComResult<()> {
         unsafe { (self.vtbl().base.SetUINT32)(self.as_raw(), key, value) }.ok()
+    }
+
+    pub(crate) unsafe fn SetUINT64(&self, key: &Guid, value: u64) -> ComResult<()> {
+        // SAFETY: `self` is a live `IMFMediaType` inheriting `IMFAttributes` at offset 0;
+        // `key` is a valid pointer for the duration of the call.
+        unsafe { (self.vtbl().base.SetUINT64)(self.as_raw(), key, value) }.ok()
     }
 
     pub(crate) unsafe fn SetGUID(&self, key: &Guid, value: &Guid) -> ComResult<()> {

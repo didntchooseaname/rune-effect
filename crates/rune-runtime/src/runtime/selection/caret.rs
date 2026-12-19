@@ -473,7 +473,7 @@ impl RuntimeCore {
             } else if stack.moving {
                 for j in (c + 1..r).filter(|&j| nodes[j].parent() == Some(c) && nodes[j].in_flow()) {
                     if let Some(g) = self.motion.grows.get(&nodes[j].id) {
-                        dy += (g.h - nodes[j].local.h) + stack.row_margin_delta(&nodes[j].id, g.h);
+                        dy += (g.h - self.node_h(&nodes[j])) + stack.row_margin_delta(&nodes[j].id, g.h);
                     }
                 }
                 if let Some(g) = self.motion.grows.get(&rid)
@@ -510,10 +510,10 @@ impl RuntimeCore {
         let n = &nodes[i];
         let layout = laid.view();
         let s = self.env.scale;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
+        let t = sticky::anchored_target(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
         let y = t[1] + self.stack_row_dy(nodes, i);
         let tw = text_width(layout.full_width()) / s;
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (x0, x1) = (t[0] + ins[0], t[2] - ins[2]);
         let (y0, y1) = (y + ins[1], y + (t[3] - t[1]) - ins[3]);
         let mut x = text_x_flow(spec, x0, x1, tw, layout, 1.0 / s);
@@ -544,7 +544,7 @@ impl RuntimeCore {
     /// Drops `keep_on_screen` and pending reveal requests only on scroll viewports enclosing the
     /// focused editor or caret-browse target, preserving holds on sibling viewports.
     #[doc(hidden)] pub fn drop_caret_scroll_holds(&mut self) {
-        if self.scroll.requests.is_empty() {
+        if self.scroll.requests.is_empty() && !self.scroll.scoped_anchors_skipped {
             return;
         }
         let target_idx = self
@@ -557,9 +557,7 @@ impl RuntimeCore {
             while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
                 cur = Some(v);
                 if self.tree.nodes[v].scroll.is_some() {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &self.tree.nodes[v].path,
-                    });
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.nodes[v].path, Some(self.tree.nodes[v].id));
                 }
             }
             return;
@@ -567,9 +565,8 @@ impl RuntimeCore {
         if let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p)) {
             for (vl_path, v) in &self.commit.virtuals {
                 if element_path::in_scope(&path, Some(vl_path)) {
-                    self.scroll.requests.step(requests::Event::CancelViewport {
-                        viewport: &v.scroll_path,
-                    });
+                    let id = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
+                    self.scroll.cancel_viewport(&self.tree.built_ids, &v.scroll_path, id);
                 }
             }
         }
@@ -722,6 +719,7 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        crate::runtime::api::clipboard::memory::register();
         self.edit.set_clipboard(clipboard.clone());
     }
 

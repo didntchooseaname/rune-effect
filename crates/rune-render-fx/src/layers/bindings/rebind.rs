@@ -5,7 +5,7 @@ use super::super::*;
 use super::super::fx_ext::{
     LayersBlurAtlasRebindFxExt as _, LayersScrollFadeBlurGpuFxExt as _, LayersTilesGpuFxExt as _,
 };
-use super::{drop_stale_slots, rebind_target};
+use super::{base_bind_group, drop_stale_slots, rebind_target};
 
 impl LayersBindingsRebindFxExt for crate::Renderer {
     /// Makes every live target's bind groups again (a new atlas or outline texture), and starts a
@@ -18,8 +18,8 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
             return;
         };
         let slab_gen = layers.slabs.generation();
-        let (layout, globals, outlines, atlas, sampler, slabs) = (
-            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, &layers.slabs,
+        let (layout, globals, outlines, atlas, stand_in, sampler, mip_sampler, slabs) = (
+            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.stand_in, &self.image_sampler, layers.mip_sampler.as_ref(), &layers.slabs,
         );
         for t in layers
             .targets
@@ -29,21 +29,21 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
             .chain(layers.tiled.all_targets_mut())
             .chain(layers.scroll_fade_blur.all_targets_mut())
         {
-            rebind_target(device, layout, globals, outlines, atlas, sampler, slabs, t, generation, slab_gen);
+            rebind_target(device, layout, globals, outlines, atlas, stand_in, sampler, mip_sampler, slabs, t, generation, slab_gen);
             #[cfg(any(test, feature = "test-hooks"))]
             { layers.binds += 1; }
         }
         for page in &mut layers.blur_atlas.pages {
-            page.capture.base = slab::bind_group(
-                device, layout, globals, outlines, atlas, atlas, sampler,
+            page.capture.base = base_bind_group(
+                device, layout, globals, outlines, atlas, stand_in, sampler,
                 slabs.projection_binding(page.capture.slab_slot.index()),
             );
             page.capture.clear_bound_pages();
             page.capture.binding = generation;
             page.capture.slab_gen = slab_gen;
             for ts in page.tile_slots.iter_mut().flatten() {
-                ts.base = slab::bind_group(
-                    device, layout, globals, outlines, atlas, atlas, sampler,
+                ts.base = base_bind_group(
+                    device, layout, globals, outlines, atlas, stand_in, sampler,
                     slabs.projection_binding(ts.slab_slot.index()),
                 );
                 ts.clear_bound_images();
@@ -99,12 +99,13 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
             } else {
                 &self.globals
             };
-            let composite = slab::bind_group(
+            let (composite, composite_mip0) = super::super::filter::composite_bind_groups(
                 device, &self.bind_layout, globals_buf, self.uber.outlines(),
-                &self.atlas, &t.texture, &self.image_sampler, parent_proj,
+                &self.atlas, &t.texture, &self.image_sampler, fx.mip_sampler.as_ref(), parent_proj,
             );
             if let Some(t) = fx.targets.get_mut(index).and_then(Option::as_mut) {
                 t.composite = composite;
+                t.composite_mip0 = composite_mip0;
                 t.composite_parent = parent_key;
                 t.composite_slab_gen = slab_gen;
                 t.composite_globals_state = want_state;
@@ -122,15 +123,17 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
     /// texture is released immediately rather than pinned by parked spares.
     fn rebind_spare_targets_for_shrink(&mut self, device: &rune_gpu::Device) {
         let Some(layers) = self.layers.fx.layers_mut() else { return };
-        let (layout, globals, outlines, atlas, sampler, slabs) = (
-            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, &layers.slabs,
+        let (layout, globals, outlines, atlas, stand_in, sampler, mip_sampler, slabs) = (
+            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.stand_in, &self.image_sampler, layers.mip_sampler.as_ref(), &layers.slabs,
         );
         for t in &mut layers.spare {
-            t.base = slab::bind_group(
-                device, layout, globals, outlines, atlas, atlas, sampler,
+            t.base = base_bind_group(
+                device, layout, globals, outlines, atlas, stand_in, sampler,
                 slabs.projection_binding(t.slab_slot.index()),
             );
-            t.composite = Self::bind_group(device, layout, globals, outlines, atlas, &t.texture, sampler, None);
+            let (composite, composite_mip0) = super::super::filter::composite_bind_groups(device, layout, globals, outlines, atlas, &t.texture, sampler, mip_sampler, None);
+            t.composite = composite;
+            t.composite_mip0 = composite_mip0;
             t.composite_parent = Some((0, 0));
             t.composite_globals_state = CompositeGlobalsState::Main;
             t.clear_bound_pages();
@@ -186,8 +189,8 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
     fn rebind_stale_slab_targets(&mut self, device: &rune_gpu::Device) {
         let Some(layers) = self.layers.fx.layers_mut() else { return };
         let slab_gen = layers.slabs.generation();
-        let (layout, globals, outlines, atlas, sampler, slabs) = (
-            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler, &layers.slabs,
+        let (layout, globals, outlines, atlas, stand_in, sampler, mip_sampler, slabs) = (
+            &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.stand_in, &self.image_sampler, layers.mip_sampler.as_ref(), &layers.slabs,
         );
         for t in layers
             .targets
@@ -199,14 +202,16 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
             .chain(layers.scroll_fade_blur.all_targets_mut())
         {
             if t.slab_gen == slab_gen { continue; }
-            t.base = slab::bind_group(
-                device, layout, globals, outlines, atlas, atlas, sampler,
+            t.base = base_bind_group(
+                device, layout, globals, outlines, atlas, stand_in, sampler,
                 slabs.projection_binding(t.slab_slot.index()),
             );
             if t.composite_parent.is_some() {
-                t.composite = Self::bind_group(
-                    device, layout, globals, outlines, atlas, &t.texture, sampler, None,
+                let (composite, composite_mip0) = super::super::filter::composite_bind_groups(
+                    device, layout, globals, outlines, atlas, &t.texture, sampler, mip_sampler, None,
                 );
+                t.composite = composite;
+                t.composite_mip0 = composite_mip0;
                 t.composite_parent = Some((0, 0));
                 t.composite_slab_gen = slab_gen;
                 t.composite_globals_state = CompositeGlobalsState::Main;
@@ -216,8 +221,8 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
         }
         for page in &mut layers.blur_atlas.pages {
             if page.capture.slab_gen != slab_gen {
-                page.capture.base = slab::bind_group(
-                    device, layout, globals, outlines, atlas, atlas, sampler,
+                page.capture.base = base_bind_group(
+                    device, layout, globals, outlines, atlas, stand_in, sampler,
                     slabs.projection_binding(page.capture.slab_slot.index()),
                 );
                 page.capture.clear_bound_pages();
@@ -225,8 +230,8 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
             }
             for ts in page.tile_slots.iter_mut().flatten() {
                 if ts.slab_gen == slab_gen { continue; }
-                ts.base = slab::bind_group(
-                    device, layout, globals, outlines, atlas, atlas, sampler,
+                ts.base = base_bind_group(
+                    device, layout, globals, outlines, atlas, stand_in, sampler,
                     slabs.projection_binding(ts.slab_slot.index()),
                 );
                 ts.clear_bound_images();
@@ -235,16 +240,16 @@ impl LayersBindingsRebindFxExt for crate::Renderer {
         }
     }
 
-    /// Binds `t` to the atlas and outline texture this frame draws with, if it was made or parked
-    /// against an earlier generation.
+    /// Binds `t` to the atlas, stand-in image, and outline texture this frame draws with, if it
+    /// was made or parked against an earlier generation.
     fn rebind_if_stale(&mut self, device: &rune_gpu::Device, t: &mut Target) {
         let generation = self.layers.bindings;
         if t.binding == generation { return; }
         let Some(fx) = self.layers.fx.layers_mut() else { return };
         let slab_gen = fx.slabs.generation();
         rebind_target(
-            device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler,
-            &fx.slabs, t, generation, slab_gen,
+            device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.stand_in, &self.image_sampler,
+            fx.mip_sampler.as_ref(), &fx.slabs, t, generation, slab_gen,
         );
         fx.slabs.invalidate_slot(t.slab_slot.index());
         #[cfg(any(test, feature = "test-hooks"))]

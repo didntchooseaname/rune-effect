@@ -55,22 +55,24 @@ impl RuntimeCore {
     /// outside a `selection_group(true)`.
     #[doc(hidden)] pub fn set_virtual_selection(
         &mut self,
+        app: &dyn crate::runtime::ViewDriver,
         anchor: VirtualSelectionEndpoint,
         focus: VirtualSelectionEndpoint,
     ) -> bool {
-        if anchor.list_path() != focus.list_path() {
-            return false;
-        }
         let list_path = anchor.list_path();
-        if self.selection_live(list_path).is_none() {
+        if list_path != focus.list_path() || self.selection_live(list_path).is_none() {
             return false;
         }
-        let Some(v) = self.commit.virtuals.get(list_path) else {
-            return false;
-        };
+        let Some(v) = self.commit.virtuals.get(list_path) else { return false };
         if v.selection.scope.inert || v.selection.scope.selection_off {
             return false;
         }
+        if v.has_unhydrated_prefix()
+            && (v.index_of(anchor.row_key()).is_none() || v.index_of(focus.row_key()).is_none())
+        {
+            self.hydrate_virtual_prefix_to(app, list_path, usize::MAX);
+        }
+        let Some(v) = self.commit.virtuals.get(list_path) else { return false };
         let (Some(ra), Some(rb)) = (v.index_of(anchor.row_key()), v.index_of(focus.row_key())) else {
             return false;
         };
@@ -343,7 +345,7 @@ impl RuntimeCore {
             VirtualSelectionQuery::Ready(Ordering::Less | Ordering::Equal) => (anchor, focus),
             VirtualSelectionQuery::Unmounted | VirtualSelectionQuery::Missing => return,
         };
-        self.host_mounted_ranges_between_into(&start, &end, out);
+        self.host_mounted_ranges_between_into(&start, &end, None, out);
     }
 
     /// Mounted `(node_idx, start_byte, end_byte)` ranges for ordered endpoints `start <= end` in
@@ -352,9 +354,10 @@ impl RuntimeCore {
         &self,
         start: &VirtualSelectionEndpoint,
         end: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
     ) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
-        self.host_mounted_ranges_between_into(start, end, &mut out);
+        self.host_mounted_ranges_between_into(start, end, state, &mut out);
         out
     }
 
@@ -362,6 +365,7 @@ impl RuntimeCore {
         &self,
         start: &VirtualSelectionEndpoint,
         end: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
         out: &mut Vec<(usize, usize, usize)>,
     ) {
         out.clear();
@@ -378,7 +382,8 @@ impl RuntimeCore {
         if v.selection.scope.inert || v.selection.scope.selection_off {
             return;
         }
-        let (Some(r0), Some(r1)) = (v.index_of(start.row_key()), v.index_of(end.row_key())) else {
+        let idx = |k: &str| state.map_or_else(|| v.index_of(k), |s| v.index_of_with_source(k, s));
+        let (Some(r0), Some(r1)) = (idx(start.row_key()), idx(end.row_key())) else {
             return;
         };
         if r0 > r1 {
@@ -498,7 +503,7 @@ impl RuntimeCore {
             return false;
         };
         let (r0, r1) = (ra.min(rb), ra.max(rb));
-        !v.is_mounted(r0) || !v.is_mounted(r1) || r0 < v.range.start || r1 >= v.range.end
+        !v.is_mounted(r0) || !v.is_mounted(r1) || r0 < v.range.start || r1 >= v.range.end || (v.is_col_windowed() && r0 / v.grid_cols != r1 / v.grid_cols)
     }
 
     /// Full `list_path` of the active `host_owned` selection, if any.
@@ -558,10 +563,7 @@ impl RuntimeCore {
             (Some(virtual_selection::EndRef::Mounted(i0)), Some(virtual_selection::EndRef::Mounted(i1))) => {
                 std::iter::successors(Some(i0), |&p| self.tree.nodes[p].parent())
                     .take_while(|&p| p != list_node)
-                    .any(|p| {
-                        self.tree.nodes[p].handlers.selection_copy.is_some()
-                            && self.tree.is_descendant(i1, p)
-                    })
+                    .any(|p| self.tree.has_selection_copy_hook(p) && self.tree.is_descendant(i1, p))
             }
             _ => false,
         };

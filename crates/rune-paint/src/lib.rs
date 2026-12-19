@@ -67,7 +67,7 @@ pub use instance::{
     STOP_FADE_BIAS, effect_mark, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
     unpack_fade, unpack_u64_f32, word,
 };
-pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
+pub use layer::{ClipCurve, LayerFilter, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma, layer_mip_level_count};
 pub use place::Points;
 pub use rune_core::{Blend, BlendMode, Color};
 pub use shader_spec::{
@@ -81,6 +81,11 @@ pub use subtree_capture::{
     TilePlacement, UNIT_SPAN_EPS, all_visible_tiles_resident, can_tile_cache_bounds, corner_extent,
     is_promotable_unit_image, is_scissor_clip, is_unit_aligned_image, pack_tile_coord,
     premul_to_straight_rgba, straight_alpha, tiled_cache_resident,
+};
+#[doc(hidden)]
+pub use subtree_capture::{
+    CaptureTile, MAX_CAPTURE_TILES, MAX_SUBTREE_CAPTURE_BYTES, TILE_GRID_HAS_TEST_FIELDS,
+    blit_capture_tile, checked_capture_bytes, plan_capture_tiles, try_alloc_capture_rgba,
 };
 
 const _: () = {

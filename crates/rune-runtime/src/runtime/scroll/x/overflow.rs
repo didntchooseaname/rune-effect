@@ -96,7 +96,7 @@ impl RuntimeCore {
     /// clamped at 0 (physical right in LTR, physical left in RTL).
     #[inline]
     #[doc(hidden)] pub fn scroll_end_inset_x(&self, i: usize) -> f32 {
-        let ins = self.tree.tables.node_inset(&self.tree.nodes[i]);
+        let ins = self.node_inset(&self.tree.nodes[i]);
         (match self.tree.nodes[i].flow() {
             crate::el::Flow::Ltr => ins[2],
             crate::el::Flow::Rtl => ins[0],
@@ -155,7 +155,7 @@ impl RuntimeCore {
             if let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout())
                 && spec.cold.has_nowrap_line_layout()
             {
-                let ins = self.tree.tables.node_inset(n);
+                let ins = self.node_inset(n);
                 let inner_w = (n.target[2] - n.target[0] - ins[0] - ins[2]).max(0.0);
                 let full_w = laid.view().full_width() / s;
                 let caret_pad = if n.input.is_some() { 2.0 } else { 0.0 };
@@ -226,6 +226,7 @@ impl RuntimeCore {
 
     /// `Tx::scroll_into_view` on x: scrolls the nearest horizontal viewport around row `key`
     /// (within `scope`, when given) just far enough to show it, leaving its `El::scroll_margin`.
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn reveal_row_x(
         &mut self,
         app: &mut dyn AppDriver,
@@ -233,11 +234,15 @@ impl RuntimeCore {
         key: &str,
         highlight: Option<&str>,
         instant: bool,
+        exact_virtual: Option<(&str, &str)>,
     ) {
         for pass in 0..4 {
             let mut estimated = false;
-            let geometry = self
-                .resolve_reveal_target(scope, key, highlight)
+            let geometry = exact_virtual
+                .map_or_else(
+                    || self.resolve_reveal_target(scope, key, highlight),
+                    |_| self.live(key).map(|i| (i, self.tree.nodes[i].target, true)),
+                )
                 .map(|(i, [x0, _, x1, _], _)| (i, x0, (x1 - x0).max(0.0)))
                 .and_then(|(i, target_x, target_w)| {
                     let v = std::iter::successors(self.tree.nodes[i].parent(), |&p| {
@@ -256,21 +261,39 @@ impl RuntimeCore {
                         v,
                         f64::from(start),
                         f64::from(target_w),
-                        f64::from(view.local.w),
+                        f64::from(self.node_w(view)),
                     ))
                 })
                 .or_else(|| {
-                    let (list, index) = self.resolve_virtual_row(scope, key)?;
-                    if !list.horizontal {
-                        return None;
+                    let (list, index) = exact_virtual.map_or_else(|| self.resolve_virtual_row(scope, key), |(lp, rk)| self.commit.virtuals.get(lp).and_then(|v| v.index_of(rk).map(|i| (v, i))))?;
+                    if list.horizontal {
+                        let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
+                        let v = *self.tree.node_index.get(&id)?;
+                        estimated = true;
+                        let left =
+                            list.top + f64::from(list.pad_left) + list.item_offset(index);
+                        let width = f64::from(list.item_extent(index));
+                        Some((v, left, width, f64::from(list.viewport)))
+                    } else if list.is_col_windowed() {
+                        let sx_path = list.grid_scroll_x_path();
+                        if !in_scope(sx_path, scope) {
+                            return None;
+                        }
+                        let id = *self.tree.path_ids.get(sx_path)?;
+                        let v = *self.tree.node_index.get(&id)?;
+                        let view = &self.tree.nodes[v];
+                        if !view.scroll_axes.x() {
+                            return None;
+                        }
+                        estimated = true;
+                        let col = index % list.grid_cols;
+                        let stride_x =
+                            f64::from(list.grid_cell_w) + f64::from(list.grid_col_gap.max(0.0));
+                        let left = list.grid_left + f64::from(list.pad_left) + col as f64 * stride_x;
+                        Some((v, left, f64::from(list.grid_cell_w), f64::from(self.node_w(view))))
+                    } else {
+                        None
                     }
-                    let id = *self.tree.path_ids.get(list.scroll_path.as_str())?;
-                    let v = *self.tree.node_index.get(&id)?;
-                    estimated = true;
-                    let left =
-                        list.top + f64::from(list.pad_left) + list.item_offset(index);
-                    let width = f64::from(list.item_extent(index));
-                    Some((v, left, width, f64::from(list.viewport)))
                 });
             let Some((v, left, width, viewport)) = geometry else {
                 return;

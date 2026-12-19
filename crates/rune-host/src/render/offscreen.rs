@@ -38,7 +38,7 @@ impl super::Renderer {
         let size = (target.width, target.height);
         let core = rt.core_mut();
         self.upload_images(device, queue, &mut core.images);
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, core, size);
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let (plan, base_stream_rev) = {
@@ -153,7 +153,7 @@ impl super::Renderer {
     ) -> rune_gpu::SubmissionIndex {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());
@@ -175,22 +175,26 @@ impl super::Renderer {
         self.draw(&mut encoder, &target.view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
         target.copy(&mut encoder);
         let captures = rt.take_frame_captures();
-        let can_copy = target
-            .texture()
-            .usage()
-            .contains(rune_gpu::TextureUsages::COPY_SRC);
-        let capture_batch = crate::frame::capture::encode_gpu_captures(
-            device,
-            &mut encoder,
-            target.texture(),
-            can_copy,
-            self.format(),
-            self.srgb_blend(),
-            size,
-            rt.env.scale,
-            captures,
-            &mut |id, res| rt.answer_frame_capture(id, res),
-        );
+        let capture_batch = if !captures.is_empty() {
+            let can_copy = target
+                .texture()
+                .usage()
+                .contains(rune_gpu::TextureUsages::COPY_SRC);
+            crate::frame::capture::encode_gpu_captures(
+                device,
+                &mut encoder,
+                target.texture(),
+                can_copy,
+                self.format(),
+                self.srgb_blend(),
+                size,
+                rt.env.scale,
+                captures,
+                &mut |id, res| rt.answer_frame_capture(id, res),
+            )
+        } else {
+            None
+        };
         before_submit(&mut encoder);
         let submission = self.submit(queue, encoder);
         self.sync_confirmed_tiled_residency(&mut rt.text.atlas);

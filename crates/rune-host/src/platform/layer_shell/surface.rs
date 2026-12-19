@@ -23,18 +23,19 @@ impl LayerSurface {
     /// Wayland, the compositor lacks layer-shell, or the display connection fails.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, Default::default(), output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, Default::default(), output_id, hold_keys, None, None, crate::platform::wayland::drop::types::DropInterest::ALL)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_layer_config(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, layer_config: crate::overlay::wayland_layer::WaylandLayerConfig, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, layer_config, output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, layer_config, output_id, hold_keys, None, None, crate::platform::wayland::drop::types::DropInterest::ALL)
     }
 
     /// Like [`LayerSurface::new`], carrying the Wayland layer-shell configuration, target output's
-    /// logical area, and tracked display-local pointer coordinates so `OverlayPlacement::AtPointer`
-    /// and bar/dock options commit before the compositor's initial `configure`.
+    /// logical area, tracked display-local pointer coordinates, and initial drop payload interest
+    /// so `OverlayPlacement::AtPointer`, bar/dock options, and `wl_data_device` filtering are set
+    /// before the compositor's initial `configure`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_anchored(
         display: RawDisplayHandle,
@@ -48,6 +49,7 @@ impl LayerSurface {
         hold_keys: bool,
         output_area: Option<(f32, f32)>,
         pointer_anchor: Option<(f32, f32)>,
+        drop_interest: crate::platform::wayland::drop::types::DropInterest,
     ) -> Result<LayerSurface, NewError> {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
@@ -139,6 +141,7 @@ impl LayerSurface {
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
             globals,
         };
+        this.set_drop_interest(drop_interest);
         this.sync_data_device();
         this.place(at);
         this.surface.commit();
@@ -151,7 +154,7 @@ impl LayerSurface {
     /// stall watchdog (`layer_shell_machine::key_watchdog`). Pass the same `hold_keys` given to
     /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
     #[doc(hidden)] pub fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
-        self.state.dnd.set_wake(wake.clone());
+        self.set_dnd_wake(wake.clone());
         self.wake = Some(wake);
         if !self.options.release_keys_on_stall { return; }
         let Some(layer) = self.role.layer() else { return };
@@ -507,7 +510,7 @@ impl LayerSurface {
     /// any due held-key repeat.
     pub fn dispatch(&mut self) -> Changes {
         let armed = self.state.repeat.attempt();
-        self.turn();
+        self.turn(true);
         if !self.is_ending() && let Some(attempt) = armed {
             self.state.fire_repeat(attempt, crate::time::now());
         }
@@ -525,7 +528,7 @@ impl LayerSurface {
     /// frees an undispatched event without closing its fd, so a queue left alone leaks every
     /// `wl_keyboard.keymap` (each virtual keyboard a paste tool makes sends a few).
     pub fn drain(&mut self) -> Option<CloseKind> {
-        self.turn();
+        self.turn(false);
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
@@ -536,7 +539,7 @@ impl LayerSurface {
         self.state.readiness.close_kind()
     }
 
-    fn turn(&mut self) {
+    fn turn(&mut self, deliver_dnd: bool) {
         let was_closed = self.state.readiness.closed();
         if was_closed {
             self.key_watchdog = None;
@@ -565,9 +568,10 @@ impl LayerSurface {
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
         self.reconcile_catcher();
-        self.pump_dnd();
-        if self.state.readiness.closed() {
+        if self.is_ending() {
             self.teardown_dnd(true);
+        } else {
+            self.pump_dnd_inner(deliver_dnd);
         }
         if !self.state.readiness.closed()
             && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)

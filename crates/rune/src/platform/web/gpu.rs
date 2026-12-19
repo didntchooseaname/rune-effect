@@ -2,14 +2,16 @@
 
 use std::{cell::{Cell, RefCell}, rc::Rc};
 use rune_window::event_loop::EventLoopProxy;
-use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
+use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
-pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};
+pub(super) use super::readback::{
+    DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done, when_done_or_timeout,
+};
 mod restore;
 pub(super) use restore::{
     acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
     has_configure_retry_due, is_unconfigured, on_covered_resized, on_presented, on_resized,
-    reblend, surface_health, unconfigure_surface,
+    reblend, surface_health, sync_under_alpha, unconfigure_surface,
 };
 
 use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};
@@ -351,14 +353,30 @@ pub(super) struct PreparedGpu {
     capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<rune_gpu::Device>)>,
 }
 
+/// Resolves effective web `whole_frames` (honoring `globalThis.RUNE_WHOLE_FRAMES`) and releases
+/// any resident retained-damage texture before opening a command encoder or branching on pose frames.
+pub(super) fn effective_whole_frames_and_release(side: &mut GpuSide, configured: bool) -> bool {
+    let force = crate::window::damage::resolve_whole_frames(
+        crate::window::damage::web_whole_frames_override(),
+        configured,
+    );
+    let has_retained = side.renderer.core.retained_damage_residency().is_some();
+    if super::web_math::present::should_release_retained_for_whole_frames(force, has_retained) {
+        side.renderer.core.release_damage_copy();
+    }
+    force
+}
+
 /// Prepares a 16-byte GPU pose-only frame without image uploads, damage diffing, or instance
 /// re-upload (`StagedPoseOp::PoseOnly` was already staged on `side.renderer`).
 pub(super) fn prepare_gpu_pose_frame(
     side: &mut GpuSide,
     frame: rune_gpu::SurfaceTexture,
+    whole_frames: bool,
     encoded_present_frame_id: Option<crate::present::FrameId>,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
+    let _ = effective_whole_frames_and_release(side, whole_frames);
     side.damage.reset();
     let encoder = side.renderer.core.create_command_encoder(&side.gpu.device, &Default::default());
     PreparedGpu {
@@ -376,7 +394,7 @@ pub(super) fn prepare_gpu_pose_frame(
     }
 }
 
-/// Uploads dirty images, registers the renderer's frame wake, plans retained partial damage (or a
+/// Uploads dirty images, syncs effect slices, registers the renderer's frame wake, plans retained partial damage (or a
 /// loop-only `Renderer::arm_loop` frame when `looped` applies), and opens the command encoder.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_gpu_frame(
@@ -386,13 +404,14 @@ pub(super) fn prepare_gpu_frame(
     readback: bool,
     looped: Option<Vec<u32>>,
     compositor_draws_own: bool,
+    whole_frames: bool,
     encoded_present_frame_id: Option<crate::present::FrameId>,
     stage_pose_arm: impl FnOnce(&mut GpuSide, &mut RuntimeCore, (u32, u32), bool, bool) -> bool,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
-    #[cfg(feature = "web-video")]
+    #[cfg(feature = "native-surface")]
     crate::render::runtime_hooks::prepare_gpu_surfaces(
         &mut side.renderer,
         &side.gpu.device,
@@ -400,6 +419,7 @@ pub(super) fn prepare_gpu_frame(
         rt,
         size,
     );
+    crate::frame::host_step::sync_effect_slices(&mut side.renderer, rt);
     side.renderer.set_frame_wake(rt.live_wake());
     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so
@@ -409,13 +429,14 @@ pub(super) fn prepare_gpu_frame(
     let is_loop = looped.is_some();
     let proof = rt.upload_prefix_proof(is_loop);
     rt.note_upload_prefix_submitted(paint, proof, rt.instances.len());
-    side.renderer.next_instances_with_prefix(paint, looped.clone(), proof, &rt.instances);
+    side.renderer.next_instances_with_prefix(paint, looped.as_deref(), proof, &rt.instances);
     let copy_dst = side.config.usage.contains(rune_gpu::TextureUsages::COPY_DST);
     let swap = side.surface_generation();
     let atlas = crate::window::damage::GlyphAtlas::of(&rt.text.atlas);
     let has_surfaces = !rt.surfaces.is_empty();
     let fade_stops = rt.fade_stops();
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+    let force_whole_frames = effective_whole_frames_and_release(side, whole_frames);
     let pose_arming = stage_pose_arm(side, rt, size, images_changed, is_loop);
     let whole_reason = super::web_math::present::web_gpu_whole_damage_reason(
         super::web_math::present::WebGpuDamageGate {
@@ -423,7 +444,7 @@ pub(super) fn prepare_gpu_frame(
             has_surfaces,
             compositor_draws_own,
             gpu_whole_reason: side.gpu.whole_frames_reason(),
-            force_whole_frames: crate::window::damage::whole_frames(),
+            force_whole_frames,
             supports_clear: crate::render::supports_clear(clear),
             size_cap_reason: side.renderer.core.damage_size_cap_reason(size, side.config.format),
             scroll_active: rt.web_scroll_damage_active(),
@@ -600,9 +621,16 @@ pub(super) fn encode_gpu_frame(
     } else {
         match (side.renderer.damage_drawn(), prepared.part.take()) {
             (Ok(crate::render::KeptDraw::Partial), part) => (part, prepared.whole_why),
+            (Ok(crate::render::KeptDraw::PartialWholePresent), Some(_)) => {
+                (None, Some("whole present"))
+            }
             (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
             (Err(why), Some(_)) => (None, Some(why)),
-            (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => (None, prepared.whole_why),
+            (
+                Ok(crate::render::KeptDraw::PartialWholePresent | crate::render::KeptDraw::Whole)
+                | Err(_),
+                None,
+            ) => (None, prepared.whole_why),
         }
     };
     app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);
@@ -689,6 +717,6 @@ fn finish_capture(
         }
     });
     if let Some(device) = poll_device {
-        poll_until_done(device, &done, Instant::now() + FINISH_LIMIT);
+        poll_until_done(device, &done, FINISH_LIMIT, None);
     }
 }

@@ -1,7 +1,7 @@
 //! Pierre's Highlights, the code highlighter OpenCode's desktop app colours diffs, files and
 //! Markdown with (`@pierre/highlights`, Apache-2.0), as Rust.
 //!
-//! Highlights is a set of hand-written lexers, one per language (190 of them), shipped as one
+//! Highlights is a set of hand-written lexers, one per language (190 bundled; 4 disabled), shipped as one
 //! WebAssembly module. On native and non-browser targets, `codegen/translate.rs` pre-translates
 //! `vendor/highlights.wasm` into `src/generated_highlights.rs.inc` so the lexers run with no WebAssembly runtime.
 //! On browser `wasm32-unknown-unknown`, `src/generated_highlights.rs.inc` is excluded and the crate
@@ -39,6 +39,8 @@ mod auto;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod bridge;
 mod env;
+#[cfg(test)]
+mod highlight_into_tests;
 mod langs;
 mod rt;
 #[cfg(test)]
@@ -50,6 +52,11 @@ mod session_tests;
 mod tests;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasm_host;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi", any(test, not(feature = "generated"))))]
+#[cfg_attr(feature = "generated", allow(dead_code))]
+mod wasmi_host;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi"))]
+mod wasmi_host_tests;
 mod web_state;
 #[cfg(test)]
 mod web_state_tests;
@@ -74,10 +81,18 @@ pub use web_state::set_web_highlights_url;
 pub use web_state::set_web_waker;
 pub use web_state::web_ready_generation;
 
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(feature = "generated", feature = "wasmi"))))]
+compile_error!(
+    "rune-highlights requires either the `generated` or `wasmi` feature on non-browser targets"
+);
+
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) use wasm_host::Wasm;
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "wasmi", not(feature = "generated")))]
+pub(crate) use wasmi_host::Wasm;
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "generated"))]
 include!("generated_highlights.rs.inc");
 
 use std::ops::Range;
@@ -91,6 +106,44 @@ pub struct Lang(u8);
 
 const AUTO_ID: u8 = u8::MAX;
 
+/// Language IDs disabled because their upstream lexer never returns on some inputs: `asciidoc`
+/// (`9`) and `rst` (`143`) on lines starting with VT (`\x0b`) or FF (`\x0c`), `imba` (`80`) on
+/// `<[----`, and `marko` (`105`) on `<a ==` followed by FF.
+pub(crate) const DISABLED_LANG_IDS: [u8; 4] = [9, 80, 105, 143];
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = {
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[0] as usize].as_bytes(), b"asciidoc"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[1] as usize].as_bytes(), b"imba"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[2] as usize].as_bytes(), b"marko"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[3] as usize].as_bytes(), b"rst"));
+};
+
+#[inline]
+pub(crate) const fn is_disabled_lang_id(id: u8) -> bool {
+    let mut i = 0;
+    while i < DISABLED_LANG_IDS.len() {
+        if DISABLED_LANG_IDS[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 impl Lang {
     /// Text without a lexer: no tokens.
     pub const PLAIN: Lang = Lang(0);
@@ -99,9 +152,24 @@ impl Lang {
 
     /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
     /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
+    #[inline]
+    pub(crate) const fn is_disabled(self) -> bool {
+        is_disabled_lang_id(self.0)
+    }
+
+    #[inline]
+    pub(crate) const fn normalize(self) -> Self {
+        if self.is_disabled() { Self::PLAIN } else { self }
+    }
+
     pub fn from_name(name: &str) -> Option<Lang> {
         let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
-        langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok().map(|i| Lang(langs::ALIASES[i].1))
+        langs::ALIASES
+            .binary_search_by(|(k, _)| k.bytes().cmp(lower()))
+            .ok()
+            .map(|i| langs::ALIASES[i].1)
+            .filter(|&id| !is_disabled_lang_id(id))
+            .map(Lang)
     }
 
     /// Resolves a code language tag or alias, ignoring ASCII case and surrounding ASCII
@@ -112,14 +180,11 @@ impl Lang {
     /// `prisma`, `cue`, `nu`, `v`, `kdl`, `ron`, `wit`, `capnp`, ...).
     pub fn from_name_or_auto(name: &str) -> Lang {
         let name = name.trim_ascii();
-        if name.is_empty() {
+        if name.is_empty() || auto::is_plain_tag(name) {
             return Self::PLAIN;
         }
         if let Some(lang) = Self::from_name(name) {
             return lang;
-        }
-        if auto::is_plain_tag(name) {
-            return Self::PLAIN;
         }
         Self::AUTO
     }
@@ -135,12 +200,15 @@ impl Lang {
 
     /// Every language with a lexer, in Highlights' order.
     pub fn all() -> impl Iterator<Item = Lang> {
-        (1..langs::NAMES.len() as u8).map(Lang)
+        (1..langs::NAMES.len() as u8).filter(|&id| !is_disabled_lang_id(id)).map(Lang)
     }
 
     /// Every name and alias of a language with a lexer, with its language.
     pub fn aliases() -> impl Iterator<Item = (&'static str, Lang)> {
-        langs::ALIASES.iter().filter(|(_, l)| *l != 0).map(|&(k, l)| (k, Lang(l)))
+        langs::ALIASES
+            .iter()
+            .filter(|(_, l)| *l != 0 && !is_disabled_lang_id(*l))
+            .map(|&(k, l)| (k, Lang(l)))
     }
 }
 
@@ -220,63 +288,108 @@ impl Highlighter {
         self.highlight_checked(lang, src).0
     }
 
+    /// Like [`Self::highlight`], clearing `out` and writing the token runs into it so callers can
+    /// reuse its buffer across snippets.
+    pub fn highlight_into(&mut self, lang: Lang, src: &str, out: &mut Vec<(Range<usize>, Token)>) {
+        let _ = self.highlight_checked_into(lang, src, out);
+    }
+
     /// Like [`Self::highlight`], also returning `true` when the tokens are provisional: either a
     /// temporary [`Lang::AUTO`] fallback on browser `wasm32` while `highlights.wasm` is downloading
     /// or an off-thread Web Worker job is still in flight, or an empty result after a Wasm lexer
-    /// trap (so host caches never permanently pin provisional or faulted results as settled).
+    /// trap (so host caches never permanently pin provisional or faulted results as settled). A
+    /// lexer that runs out of fuel (see `rt::fuel_budget`) returns no tokens, settled.
     pub fn highlight_checked(&mut self, lang: Lang, src: &str) -> (Vec<(Range<usize>, Token)>, bool) {
-        if lang == Lang::PLAIN || src.is_empty() {
-            return (Vec::new(), false);
+        let mut out = Vec::new();
+        let provisional = self.highlight_checked_into(lang, src, &mut out);
+        (out, provisional)
+    }
+
+    /// Like [`Self::highlight_checked`], clearing `out` and writing the token runs into it so
+    /// callers can reuse its buffer across snippets.
+    ///
+    /// On a Wasm lexer trap or out-of-fuel fault, `out` is cleared before returning so partial
+    /// runs from the aborted call are never exposed.
+    pub fn highlight_checked_into(
+        &mut self,
+        lang: Lang,
+        src: &str,
+        out: &mut Vec<(Range<usize>, Token)>,
+    ) -> bool {
+        out.clear();
+        if lang == Lang::PLAIN || lang.is_disabled() || src.is_empty() {
+            return false;
         }
         if lang == Lang::AUTO {
-            return (auto::highlight(src), false);
+            auto::highlight_into(src, out);
+            return false;
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
             match wasm_host::request_module_status() {
-                wasm_host::ModuleStatus::Pending => return (auto::highlight(src), true),
-                wasm_host::ModuleStatus::Failed => return (auto::highlight(src), false),
+                wasm_host::ModuleStatus::Pending => {
+                    auto::highlight_into(src, out);
+                    return true;
+                }
+                wasm_host::ModuleStatus::Failed => {
+                    auto::highlight_into(src, out);
+                    return false;
+                }
                 wasm_host::ModuleStatus::Ready => {}
             }
             match bridge::try_highlight_off_thread(lang, src) {
-                bridge::WorkerHighlightOutcome::Hit(runs) => return (runs, false),
-                bridge::WorkerHighlightOutcome::Pending => return (auto::highlight(src), true),
+                bridge::WorkerHighlightOutcome::Hit(runs) => {
+                    out.extend(runs);
+                    return false;
+                }
+                bridge::WorkerHighlightOutcome::Pending => {
+                    auto::highlight_into(src, out);
+                    return true;
+                }
                 bridge::WorkerHighlightOutcome::UseMainThread => {}
             }
             // Instantiate a fresh isolated `WebAssembly.Instance` for this synchronous fallback
             // call and drop it immediately on return (`0` resident main-thread Wasm instances).
             let Some(mut wasm) = self.wasm.take().or_else(Wasm::try_new) else {
-                return (auto::highlight(src), false);
+                auto::highlight_into(src, out);
+                return false;
             };
-            let mut out = Vec::new();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let records = wasm.highlight_records(lang, src);
-                push_runs_bytes(&mut out, src, records);
+                push_runs_bytes(out, src, records);
             }));
+            let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             drop(wasm);
-            return match result {
-                Ok(()) => (out, false),
-                Err(_) => (Vec::new(), true),
-            };
+            match result {
+                Ok(()) => false,
+                // Out of fuel is settled: retrying would only spend the budget again.
+                Err(_) => {
+                    out.clear();
+                    !out_of_fuel
+                }
+            }
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            let wasm = self.wasm.get_or_insert_with(Wasm::new);
-            let mut out = Vec::new();
+            let wasm = self.wasm.get_or_insert_with(Wasm::new_patched);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let records = wasm.highlight_records(lang, src);
-                push_runs_bytes(&mut out, src, records);
+                push_runs_bytes(out, src, records);
             }));
+            let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             if self.wasm.as_ref().is_some_and(|w| w.memory_bytes() > KEEP_PAGES * PAGE) {
                 self.wasm = None;
             }
             match result {
-                Ok(()) => (out, false),
+                Ok(()) => false,
                 // A trap is a bug in the lexers; the code draws plain rather than taking the app
                 // down, and marks the result provisional so host caches never pin empty highlights.
+                // A lexer that ran out of fuel (never returns on this input) is settled plain:
+                // retrying would only spend the whole budget again.
                 Err(_) => {
                     self.wasm = None;
-                    (Vec::new(), true)
+                    out.clear();
+                    !out_of_fuel
                 }
             }
         }

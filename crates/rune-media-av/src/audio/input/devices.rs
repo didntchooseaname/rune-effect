@@ -1,8 +1,8 @@
 //! Audio input device descriptor and cross-platform normalization/deduplication.
 
 use super::{
-    DEFAULT_INPUT_CHANNELS, DEFAULT_INPUT_SAMPLE_RATE, MAX_CHANNELS, MAX_SAMPLE_RATE,
-    MIN_CHANNELS, MIN_SAMPLE_RATE, platform,
+    AudioInputError, DEFAULT_INPUT_CHANNELS, DEFAULT_INPUT_SAMPLE_RATE, MAX_CHANNELS,
+    MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE, platform,
 };
 use rune_core::HashMap;
 
@@ -82,7 +82,34 @@ impl AudioInputDevice {
 /// Returns an empty list on web (`wasm32`), unsupported platforms, or headless hosts with no
 /// active audio capture hardware. Devices are normalized and sorted with the default input first.
 pub fn list_audio_input_devices() -> Vec<AudioInputDevice> {
+    if let Some(fake) = super::super::fake_devices::installed_fake_inputs() {
+        return fake;
+    }
     normalize_input_devices(platform::list_devices())
+}
+
+/// Asynchronously lists active audio input (microphone) devices.
+///
+/// On web (`wasm32-unknown-unknown` with `web-audio`), queries
+/// `navigator.mediaDevices.enumerateDevices()`, filters `audioinput` entries, normalizes and
+/// sorts them with `"default"` first, and passes the result (or a typed [`AudioInputError`]) to
+/// `callback`. Before permission is granted, browsers omit device IDs and labels, yielding an
+/// empty list. On other platforms, invokes `callback` with `Ok(list_audio_input_devices())`.
+pub fn list_audio_input_devices_async(
+    callback: impl FnOnce(Result<Vec<AudioInputDevice>, AudioInputError>) + Send + 'static,
+) {
+    if let Some(fake) = super::super::fake_devices::installed_fake_inputs() {
+        callback(Ok(fake));
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"))]
+    {
+        super::web::list_devices_async(Box::new(callback));
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")))]
+    {
+        callback(Ok(list_audio_input_devices()));
+    }
 }
 
 /// Normalizes, deduplicates, and deterministically sorts raw platform device descriptors.
@@ -144,7 +171,7 @@ pub(crate) fn normalize_input_devices(raw: Vec<AudioInputDevice>) -> Vec<AudioIn
     out
 }
 
-pub(super) fn clean_device_string(raw: &str) -> String {
+pub(crate) fn clean_device_string(raw: &str) -> String {
     if !raw.as_bytes().contains(&0) {
         return raw.trim().to_owned();
     }

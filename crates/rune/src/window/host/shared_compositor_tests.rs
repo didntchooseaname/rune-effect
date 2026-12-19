@@ -782,6 +782,7 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     let mut app = TypedWindowApp::from_app(app_spec, Arc::new(|| {}));
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
+    renderer.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
     let targets = [offscreen_copy_dst(&gpu, size, "quiet-bb0"), offscreen_copy_dst(&gpu, size, "quiet-bb1"), offscreen_copy_dst(&gpu, size, "quiet-bb2")];
     let mut damage = Damage::default();
     let preserving = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };
@@ -825,7 +826,12 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
         let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[step % 3], size, preserving);
         assert_eq!(renderer.core.uploads.prefix_stats.frames_total - before, 1);
         if out.scroll_blit.is_some() {
-            assert_eq!(out.drawn, Ok(KeptDraw::Partial));
+            let expected = if matches!(out.copy_plan, Some(CopyPlan::SubRects(_))) {
+                Ok(KeptDraw::Partial)
+            } else {
+                Ok(KeptDraw::PartialWholePresent)
+            };
+            assert_eq!(out.drawn, expected);
             saw_scroll_blit = true;
         }
     }
@@ -902,6 +908,7 @@ fn compositor_mid_session_transition_resets_copy_ring_and_reseeds_before_subrect
     app.rt_mut().track_marks = true;
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
+    renderer.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
     let targets = [offscreen_copy_dst(&gpu, size, "dyn-bb0"), offscreen_copy_dst(&gpu, size, "dyn-bb1"), offscreen_copy_dst(&gpu, size, "dyn-bb2")];
     let mut damage = Damage::default();
     let preserving = CopyRingTarget::Preserving { generation: 1, buffer_count: 3 };

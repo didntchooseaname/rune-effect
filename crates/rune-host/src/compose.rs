@@ -21,7 +21,19 @@ pub use cpu::{CpuFrame, CpuPaintFrame};
 pub use effect::{
     EffectCompositor, EffectPainter, EffectRegistry, PaintFrame, StatelessCompositor,
 };
-#[doc(hidden)] pub use paint::{draw_default_ui, precheck_pose_arm_stream};
+#[doc(hidden)] pub use paint::{draw_default_ui, precheck_pose_arm_stream, precheck_pose_arm_stream_for_scissor};
+
+/// Scope of a cache-trim notification delivered to [`Compositor::trim_caches`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CacheTrim {
+    /// Periodic soft trim during sustained active drawing (or mild foreground pressure).
+    Active,
+    /// Idle rest (`all == false`) or unseen/hidden give-back (`all == true`).
+    Rest { all: bool },
+    /// Operating-system memory-pressure warning (`all == true` when unseen or releasing all caches).
+    MemoryWarning { all: bool },
+}
 
 /// Draws a frame in place of Rune's default.
 ///
@@ -117,6 +129,15 @@ pub trait Compositor<S: 'static>: 'static {
     /// to fail until those resources are dropped. The default does nothing so existing compositors
     /// keep building without changes.
     fn release_gpu(&mut self) {}
+
+    /// Trims cold compositor-owned caches (textures, buffers, offscreen targets) during periodic
+    /// active trims, idle/hidden rest, or OS memory warnings, even when no frame is rendered.
+    ///
+    /// Return `true` if GPU resources were dropped so the host can issue a single non-blocking
+    /// device poll to retire them promptly. Defaults to `false` (no-op).
+    fn trim_caches(&mut self, _trim: CacheTrim) -> bool {
+        false
+    }
 
     /// True while something the compositor draws moves on its own: the window keeps its display
     /// link running. False lets it go idle (no frames at rest) and rest: a due `wake_after`
@@ -481,7 +502,7 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     #[inline]
     pub fn surface_texture(&mut self, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
         frame_surface_texture(self.ui, self.device, self.queue, self.encoder, surface)
@@ -556,7 +577,7 @@ impl<S: 'static> Frame<'_, S> {
     /// stay unaffected.
     #[inline]
     pub fn draw_scaled_range_with(&mut self, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
-        draw_scaled_range_core(self.scaled_draw_ctx(), scaled, view, format, load, range, hook);
+        draw_scaled_range_core(&mut self.scaled_draw_ctx(), scaled, view, format, load, range, hook);
     }
 
     #[inline(always)]
@@ -567,7 +588,7 @@ impl<S: 'static> Frame<'_, S> {
 
 struct ScaledDrawCtx<'a> { #[doc(hidden)] pub core: &'a mut RuntimeCore, #[doc(hidden)] pub ui: &'a mut Renderer, #[doc(hidden)] pub device: &'a rune_gpu::Device, #[doc(hidden)] pub queue: &'a rune_gpu::Queue, #[doc(hidden)] pub encoder: &'a mut rune_gpu::CommandEncoder, #[doc(hidden)] pub size: (u32, u32) }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[inline(never)]
 fn frame_surface_texture(ui: &mut Renderer, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: &mut rune_gpu::CommandEncoder, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
     let imported = ui.surface_texture(device, queue, surface)?;
@@ -576,23 +597,39 @@ fn frame_surface_texture(ui: &mut Renderer, device: &rune_gpu::Device, queue: &r
 }
 
 #[inline(never)]
-fn draw_ui_scaled_core(ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
-    let scaled = match rect { Some(r) => ctx.core.paint_rect_at_scale(r, scale)?, None => ctx.core.paint_at_scale(scale)? };
+fn draw_ui_scaled_core(mut ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, scale: f32) -> Result<(u32, u32), String> {
+    let scaled = if let Some(mut buf) = ctx.core.paint.isolated_scaled_paint.take() {
+        let res = match rect {
+            Some(r) => ctx.core.paint_rect_at_scale_into(r, scale, &mut buf),
+            None => ctx.core.paint_at_scale_into(scale, &mut buf),
+        };
+        if let Err(err) = res {
+            ctx.core.paint.park_scaled_paint(buf);
+            return Err(err);
+        }
+        buf
+    } else {
+        Box::new(match rect {
+            Some(r) => ctx.core.paint_rect_at_scale(r, scale)?,
+            None => ctx.core.paint_at_scale(scale)?,
+        })
+    };
     let (size, range) = (scaled.size, scaled.instance_range());
-    draw_scaled_range_core(ctx, &scaled, view, format, load, range, &mut |_, _| {});
+    draw_scaled_range_core(&mut ctx, &scaled, view, format, load, range, &mut |_, _| {});
+    ctx.core.paint.park_scaled_paint(scaled);
     Ok(size)
 }
 
 #[inline(never)]
-fn draw_scaled_range_core(ctx: ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
+fn draw_scaled_range_core(ctx: &mut ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
     ctx.core.frame.clear_default_ui_prepared();
     let paint = ctx.core.paint_buffers_mut();
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     let had_live_surfaces = !paint.surfaces.is_empty();
-    #[cfg(not(feature = "media"))]
+    #[cfg(not(feature = "native-surface"))]
     let _ = ctx.size;
     ctx.ui.draw_scaled_target_range_with(ctx.device, ctx.queue, ctx.encoder, paint.images, paint.atlas, scaled, view, format, load, range, hook);
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     if had_live_surfaces || !scaled.surfaces.is_empty() { ctx.ui.prepare_surfaces(ctx.device, ctx.queue, paint.surfaces, ctx.size); }
 }
 

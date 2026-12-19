@@ -64,6 +64,29 @@ pub mod ios_keys {
 #[doc(hidden)] pub use android::AndroidDrawTarget;
 #[cfg(any(target_os = "android", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use android::{AndroidPageState, ErasedAndroidPage};
+
+/// Rendering fallback inputs forwarded from `App::try_run` or `AnyWindowSpec` into the Android
+/// host shell so `resolve_android_render_mode` sees builder policy without erasing it.
+#[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct AndroidRenderPolicy {
+    #[doc(hidden)] pub cpu_first: crate::CpuFirst,
+    #[doc(hidden)] pub has_explicit_gpu: bool,
+    #[doc(hidden)] pub gpu_loss_policy: crate::GpuLossPolicy,
+}
+
+#[cfg(any(target_os = "android", test, feature = "test-hooks"))]
+impl AndroidRenderPolicy {
+    /// Captures the Android rendering fallback inputs configured on `app`.
+    #[inline]
+    #[doc(hidden)] pub fn from_app<S: 'static>(app: &crate::App<S>) -> Self {
+        Self {
+            cpu_first: app.cpu_first,
+            has_explicit_gpu: app.gpu.is_some(),
+            gpu_loss_policy: app.gpu_loss_policy,
+        }
+    }
+}
 #[cfg(any(target_os = "android", target_os = "ios", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use incoming::MobileIncomingSinks;
 #[cfg(target_os = "ios")]
@@ -164,9 +187,9 @@ impl Default for WebGpuCanvasProfile {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub web_claim_picked_file: fn(u32) -> bool,
     #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub web_attach_native_view: fn(&JsValue, &str, &JsValue, &JsValue),
+    #[doc(hidden)] pub web_attach_native_view: fn(&JsValue, &str, &JsValue, &JsValue, bool),
     #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub web_sync_native_views: fn(&JsValue, f64, bool, &[f64], &str),
+    #[doc(hidden)] pub web_sync_native_views: fn(&JsValue, f64, bool, &[f64], &str, bool, &str),
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub web_focus_native_view: fn(&JsValue, &str),
     #[cfg(target_arch = "wasm32")]
@@ -187,8 +210,11 @@ impl Default for WebGpuCanvasProfile {
     #[cfg(all(target_arch = "wasm32", debug_assertions))]
     #[doc(hidden)] pub web_take_dev_state: fn(&str) -> Option<Vec<u8>>,
     #[cfg(target_os = "android")]
-    #[doc(hidden)] pub android_run_windows:
-        fn(Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>, Option<String>) -> Result<(), String>,
+    #[doc(hidden)] pub android_run_windows: fn(
+        Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
+        Option<String>,
+        Option<AndroidRenderPolicy>,
+    ) -> Result<(), String>,
     #[cfg(target_os = "android")]
     #[doc(hidden)] pub android_notify_opened: fn(),
     #[cfg(target_os = "android")]
@@ -476,9 +502,10 @@ fn unregistered_web_promise() -> js_sys::Promise {
     id: &str,
     clip_el: &JsValue,
     container_el: &JsValue,
+    under: bool,
 ) {
     if let Some(hooks) = get() {
-        (hooks.web_attach_native_view)(handle, id, clip_el, container_el);
+        (hooks.web_attach_native_view)(handle, id, clip_el, container_el, under);
     }
 }
 
@@ -490,9 +517,19 @@ fn unregistered_web_promise() -> js_sys::Promise {
     prune: bool,
     updates: &[f64],
     clip_paths: &str,
+    shield_changed: bool,
+    shield_clip_path: &str,
 ) {
     if let Some(hooks) = get() {
-        (hooks.web_sync_native_views)(handle, scale, prune, updates, clip_paths);
+        (hooks.web_sync_native_views)(
+            handle,
+            scale,
+            prune,
+            updates,
+            clip_paths,
+            shield_changed,
+            shield_clip_path,
+        );
     }
 }
 
@@ -580,9 +617,10 @@ fn unregistered_web_promise() -> js_sys::Promise {
 #[doc(hidden)] pub fn android_run_windows(
     factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
     inspect_endpoint: Option<String>,
+    render_policy: Option<AndroidRenderPolicy>,
 ) -> Result<(), String> {
     match get() {
-        Some(hooks) => (hooks.android_run_windows)(factory, inspect_endpoint),
+        Some(hooks) => (hooks.android_run_windows)(factory, inspect_endpoint, render_policy),
         None => Err("android host is not registered".into()),
     }
 }

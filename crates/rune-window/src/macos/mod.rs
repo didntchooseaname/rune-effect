@@ -12,6 +12,8 @@ pub(crate) mod hooks;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
 pub(crate) mod objc;
+pub(crate) mod occlusion;
+pub(crate) mod quit_key;
 pub(crate) mod view;
 pub(crate) mod view_ime;
 pub(crate) mod window;
@@ -191,7 +193,9 @@ pub(crate) mod ffi {
         CFStringRef,
     };
     use rune_objc::core_graphics::CGDirectDisplayID;
-    use rune_objc::{AnyObject, Class, Imp, Method, NSInteger, RefType, Sel};
+    #[cfg(feature = "apple-private-apis")]
+    use rune_objc::{AnyObject, NSInteger};
+    use rune_objc::{Class, Imp, Method, RefType, Sel};
 
     type Opaque = UnsafeCell<PhantomData<(*const UnsafeCell<()>, PhantomPinned)>>;
 
@@ -371,6 +375,7 @@ pub(crate) mod ffi {
         pub fn CGDisplayGetDisplayIDFromUUID(uuid: *const CFUUID) -> CGDirectDisplayID;
     }
 
+    #[cfg(feature = "apple-private-apis")]
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         pub fn CGSMainConnectionID() -> *mut AnyObject;

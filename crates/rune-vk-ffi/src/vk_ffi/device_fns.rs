@@ -136,6 +136,8 @@ pub struct Device {
     get_memory_fd_properties_khr: Option<unsafe extern "system" fn(DeviceHandle, ExternalMemoryHandleTypeFlags, c_int, *mut MemoryFdPropertiesKHR) -> Result>,
     import_semaphore_fd_khr: Option<unsafe extern "system" fn(DeviceHandle, *const ImportSemaphoreFdInfoKHR) -> Result>,
     get_android_hardware_buffer_properties_android: Option<unsafe extern "system" fn(DeviceHandle, *const AHardwareBuffer, *mut AndroidHardwareBufferPropertiesANDROID) -> Result>,
+    get_refresh_cycle_duration_google: Option<unsafe extern "system" fn(DeviceHandle, SwapchainKHR, *mut RefreshCycleDurationGOOGLE) -> Result>,
+    get_past_presentation_timing_google: Option<unsafe extern "system" fn(DeviceHandle, SwapchainKHR, *mut u32, *mut PastPresentationTimingGOOGLE) -> Result>,
 }
 
 macro_rules! vk_create {
@@ -278,12 +280,17 @@ impl Device {
             get_memory_fd_properties_khr: load_dev_opt!(gdpa, h, exts.khr_external_memory_fd, c"vkGetMemoryFdPropertiesKHR", _),
             import_semaphore_fd_khr: load_dev_opt!(gdpa, h, exts.khr_external_semaphore_fd, c"vkImportSemaphoreFdKHR", _),
             get_android_hardware_buffer_properties_android: load_dev_opt!(gdpa, h, exts.android_external_memory_ahb, c"vkGetAndroidHardwareBufferPropertiesANDROID", _),
+            get_refresh_cycle_duration_google: load_dev_opt!(gdpa, h, exts.google_display_timing, c"vkGetRefreshCycleDurationGOOGLE", _),
+            get_past_presentation_timing_google: load_dev_opt!(gdpa, h, exts.google_display_timing, c"vkGetPastPresentationTimingGOOGLE", _),
         })
     }
 
     #[inline] #[must_use] pub const fn handle(&self) -> DeviceHandle { self.handle }
     #[inline] #[must_use] pub const fn has_timeline_semaphore(&self) -> bool {
         self.get_semaphore_counter_value.is_some() && self.wait_semaphores.is_some()
+    }
+    #[inline] #[must_use] pub const fn has_display_timing(&self) -> bool {
+        self.get_refresh_cycle_duration_google.is_some() && self.get_past_presentation_timing_google.is_some()
     }
     #[cfg(test)]
     #[must_use]
@@ -445,10 +452,16 @@ impl Device {
     vk_destroy!(destroy_descriptor_set_layout, destroy_descriptor_set_layout, DescriptorSetLayout);
     vk_create!(create_descriptor_pool, create_descriptor_pool, DescriptorPoolCreateInfo, DescriptorPool);
     vk_destroy!(destroy_descriptor_pool, destroy_descriptor_pool, DescriptorPool);
+    pub unsafe fn allocate_descriptor_sets_into(&self, info: &DescriptorSetAllocateInfo, out: &mut [DescriptorSet]) -> VkResult<()> {
+        assert_eq!(out.len(), info.descriptor_set_count as usize, "out length must match descriptor_set_count");
+        if out.is_empty() { return Ok(()); }
+        // SAFETY: `out.len()` equals `info.descriptor_set_count` and caller upholds Vulkan VUIDs.
+        vk_ok(unsafe { (self.allocate_descriptor_sets)(self.handle, info, out.as_mut_ptr()) })
+    }
     pub unsafe fn allocate_descriptor_sets(&self, info: &DescriptorSetAllocateInfo) -> VkResult<Vec<DescriptorSet>> {
         let mut out = vec![DescriptorSet::null(); info.descriptor_set_count as usize];
-        // SAFETY: `out` matches `info.descriptor_set_count`.
-        vk_ok(unsafe { (self.allocate_descriptor_sets)(self.handle, info, out.as_mut_ptr()) })?;
+        // SAFETY: `out.len()` equals `info.descriptor_set_count` and caller upholds Vulkan VUIDs.
+        unsafe { self.allocate_descriptor_sets_into(info, &mut out) }?;
         Ok(out)
     }
     pub unsafe fn free_descriptor_sets(&self, pool: DescriptorPool, sets: &[DescriptorSet]) -> VkResult<()> {
@@ -472,10 +485,16 @@ impl Device {
             unsafe { f(self.handle, pool, flags) };
         }
     }
+    pub unsafe fn allocate_command_buffers_into(&self, info: &CommandBufferAllocateInfo, out: &mut [CommandBuffer]) -> VkResult<()> {
+        assert_eq!(out.len(), info.command_buffer_count as usize, "out length must match command_buffer_count");
+        if out.is_empty() { return Ok(()); }
+        // SAFETY: `out.len()` equals `info.command_buffer_count` and caller upholds Vulkan VUIDs.
+        vk_ok(unsafe { (self.allocate_command_buffers)(self.handle, info, out.as_mut_ptr()) })
+    }
     pub unsafe fn allocate_command_buffers(&self, info: &CommandBufferAllocateInfo) -> VkResult<Vec<CommandBuffer>> {
         let mut out = vec![CommandBuffer::null(); info.command_buffer_count as usize];
-        // SAFETY: `out` matches `info.command_buffer_count`.
-        vk_ok(unsafe { (self.allocate_command_buffers)(self.handle, info, out.as_mut_ptr()) })?;
+        // SAFETY: `out.len()` equals `info.command_buffer_count` and caller upholds Vulkan VUIDs.
+        unsafe { self.allocate_command_buffers_into(info, &mut out) }?;
         Ok(out)
     }
     pub unsafe fn free_command_buffers(&self, pool: CommandPool, bufs: &[CommandBuffer]) {
@@ -726,5 +745,55 @@ impl Device {
         let Some(f) = self.get_android_hardware_buffer_properties_android else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
         // SAFETY: `buffer` is a valid live `AHardwareBuffer*` and `out` has a valid `p_next` chain.
         vk_ok(unsafe { f(self.handle, buffer, out) })
+    }
+    pub unsafe fn get_refresh_cycle_duration_google(&self, sc: SwapchainKHR) -> VkResult<u64> {
+        let Some(f) = self.get_refresh_cycle_duration_google else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
+        let mut props = RefreshCycleDurationGOOGLE::default();
+        // SAFETY: `sc` is live on `self.handle` and `props` is valid writable storage.
+        vk_ok(unsafe { f(self.handle, sc, &mut props) })?;
+        Ok(props.refresh_duration)
+    }
+    pub unsafe fn drain_past_presentation_timing_google(
+        &self,
+        sc: SwapchainKHR,
+        buf: &mut [PastPresentationTimingGOOGLE],
+    ) -> VkResult<(usize, bool)> {
+        let Some(f) = self.get_past_presentation_timing_google else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
+        if buf.is_empty() { return Ok((0, false)); }
+        let mut count = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `sc` is live on `self.handle` and `buf` holds `count` writable entries.
+        match unsafe { f(self.handle, sc, &mut count, buf.as_mut_ptr()) } {
+            Result::SUCCESS => Ok(((count as usize).min(buf.len()), false)),
+            Result::INCOMPLETE => Ok(((count as usize).min(buf.len()), true)),
+            err => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn dummy_dev() -> Device {
+        unsafe extern "system" fn nop() {}
+        unsafe extern "system" fn gdpa(_: DeviceHandle, _: *const core::ffi::c_char) -> PFN_vkVoidFunction { Some(nop) }
+        // SAFETY: `nop` is never invoked; tests exit via empty-slice fast path or mismatch panic.
+        unsafe { Device::load(Arc::new(DynLib::open_self()), gdpa, DeviceHandle::from_raw(1), API_VERSION_1_0, DeviceExtensions::default()) }.unwrap()
+    }
+    #[test]
+    fn allocate_into_handles_empty_and_rejects_len_mismatch() {
+        let dev = dummy_dev();
+        // SAFETY: zero-length slice returns `Ok(())` before calling FFI.
+        let ds_empty = unsafe { dev.allocate_descriptor_sets_into(&DescriptorSetAllocateInfo::default(), &mut []) };
+        // SAFETY: zero-length slice returns `Ok(())` before calling FFI.
+        let cb_empty = unsafe { dev.allocate_command_buffers_into(&CommandBufferAllocateInfo::default(), &mut []) };
+        let ds_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: mismatched length panics before calling FFI.
+            unsafe { dev.allocate_descriptor_sets_into(&DescriptorSetAllocateInfo { descriptor_set_count: 1, ..Default::default() }, &mut [DescriptorSet::null(); 2]) }
+        }));
+        let cb_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: mismatched length panics before calling FFI.
+            unsafe { dev.allocate_command_buffers_into(&CommandBufferAllocateInfo { command_buffer_count: 2, ..Default::default() }, &mut [CommandBuffer::null(); 1]) }
+        }));
+        assert!(ds_empty.is_ok() && cb_empty.is_ok() && ds_err.is_err() && cb_err.is_err());
     }
 }

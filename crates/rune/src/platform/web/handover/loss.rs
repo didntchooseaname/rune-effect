@@ -146,8 +146,9 @@ impl Browser {
                 r.mark_gpu_device_lost(Some(lost_epoch));
                 r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
-                r.in_canvas.release_gpu();
+                r.in_canvas.release_gpu(None);
                 let rt = r.app.rt_mut();
+                rt.set_render_tier(None);
                 rt.images.invalidate();
                 rt.reset_shader_statuses();
                 return false;
@@ -188,7 +189,7 @@ impl Browser {
     /// latches terminal mode, ends fatal GPU-first/inline/document pages, or falls back a
     /// full-window `CpuFirst` page to `CpuCanvas` without destroying `shared_webgpu` when the
     /// primary canvas shares its device. Returns true when the app ended.
-    fn handle_swapchain_error(
+    pub(in crate::platform::web) fn handle_swapchain_error(
         &mut self,
         event_loop: &ActiveEventLoop,
         window: &std::sync::Arc<rune_window::window::Window>,
@@ -343,8 +344,10 @@ impl Browser {
             r.draw.enter_terminal_failed(destroy_device);
             r.mark_gpu_device_lost(lost_epoch);
             r.app.release_compositor_gpu();
-            r.in_canvas.release_gpu();
-            r.app.rt_mut().reset_shader_statuses();
+            r.in_canvas.release_gpu(None);
+            let rt = r.app.rt_mut();
+            rt.set_render_tier(None);
+            rt.reset_shader_statuses();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
             r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());

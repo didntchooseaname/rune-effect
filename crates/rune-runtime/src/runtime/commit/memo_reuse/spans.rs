@@ -279,11 +279,16 @@ fn compose_spans(s1: &[A11yReusedSpan], s2: &[A11yReusedSpan], out: &mut Vec<A11
     }
 }
 
-fn build_prune_spans(remap: &[Option<usize>], out: &mut Vec<A11yReusedSpan>) {
+fn build_prune_spans(
+    prefix_identity: usize,
+    tail_remap: &[Option<usize>],
+    out: &mut Vec<A11yReusedSpan>,
+) {
     let mut run_old = 0usize;
     let mut run_new = 0usize;
-    let mut run_len = 0usize;
-    for (old_i, &mapped) in remap.iter().enumerate() {
+    let mut run_len = prefix_identity;
+    for (k, &mapped) in tail_remap.iter().enumerate() {
+        let old_i = prefix_identity + k;
         if let Some(new_i) = mapped {
             if run_len > 0 && old_i == run_old + run_len && new_i == run_new + run_len {
                 run_len += 1;
@@ -437,6 +442,8 @@ impl A11yReusedTracker {
         present_len: usize,
         reused: &[ReusedSpan],
         taffy: &LayoutEngine,
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         text_epoch_unchanged: bool,
         no_reflow_widths: bool,
     ) {
@@ -484,17 +491,18 @@ impl A11yReusedTracker {
                     }
                     continue;
                 }
+                let nl = new_geom.local(nodes, ni);
+                let ol = old_geom.local(old_nodes, oi);
                 let clean = can_box_clean
                     && new_n.epoch() == old_n.epoch()
                     && !is_box_written(taffy, new_n.taffy)
-                    && new_n.local.w.to_bits() == old_n.local.w.to_bits()
-                    && new_n.local.h.to_bits() == old_n.local.h.to_bits()
-                    && new_n.inset_idx == old_n.inset_idx
-                    && new_n.inset_idx != types::NodeTables::OVERFLOW
+                    && nl.w.to_bits() == ol.w.to_bits()
+                    && nl.h.to_bits() == ol.h.to_bits()
+                    && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
                     && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
                     && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
-                let xy_clean = new_n.local.x.to_bits() == old_n.local.x.to_bits()
-                    && new_n.local.y.to_bits() == old_n.local.y.to_bits();
+                let xy_clean = nl.x.to_bits() == ol.x.to_bits()
+                    && nl.y.to_bits() == ol.y.to_bits();
                 if !in_run {
                     run_k = k;
                     run_clean = clean;
@@ -529,8 +537,177 @@ impl A11yReusedTracker {
                 );
             }
         }
+        self.finish_record(prev_nodes_gen, cur_nodes_gen, desktop_active);
+    }
+
+    /// `O(|inner_reused|)` variant of [`Self::record_commit`] for a same-size in-place retained
+    /// splice whose exterior prefixes/suffixes (`0..container_idx` and `end..present_len`) stayed
+    /// untouched in `nodes`.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn record_in_place_commit(
+        &mut self,
+        prev_nodes_gen: u64,
+        cur_nodes_gen: u64,
+        old_interior: &[Node],
+        container_idx: usize,
+        start: usize,
+        end: usize,
+        nodes: &[Node],
+        present_len: usize,
+        inner_reused: &[ReusedSpan],
+        taffy: &LayoutEngine,
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
+        text_epoch_unchanged: bool,
+        no_reflow_widths: bool,
+        exterior_box_clean: bool,
+    ) {
+        let desktop_active =
+            self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
+        if !desktop_active && !cfg!(any(target_arch = "wasm32", any(test, feature = "test-helpers"))) {
+            self.clear_desktop();
+            return;
+        }
+        let can_box_clean =
+            boxes_clean_since_apply(taffy) && text_epoch_unchanged && no_reflow_widths;
+        let ext_clean = can_box_clean && exterior_box_clean;
+        let new_limit = present_len.min(nodes.len());
+        let cid = container_idx.min(new_limit);
+        let body_end = end.min(new_limit);
+        self.scratch.clear();
+        if cid > 0 {
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: 0,
+                    old_start: 0,
+                    len: cid as u32,
+                    box_clean: ext_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        if cid < new_limit && cid < start {
+            let cn = &nodes[cid];
+            let c_clean = can_box_clean
+                && !is_box_written(taffy, cn.taffy)
+                && !cn.text_spec().is_some_and(|t| t.cold.live.is_some());
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: cid as u32,
+                    old_start: cid as u32,
+                    len: 1,
+                    box_clean: c_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        for span in inner_reused {
+            if !span.same_path
+                || span.len == 0
+                || span.old_start < start
+                || span
+                    .old_start
+                    .checked_add(span.len)
+                    .is_none_or(|e| e > body_end || e - start > old_interior.len())
+                || span.new_start.checked_add(span.len).is_none_or(|e| e > new_limit)
+            {
+                continue;
+            }
+            let mut run_k = 0usize;
+            let mut run_clean = false;
+            let mut run_xy = false;
+            let mut in_run = false;
+            for k in 0..span.len {
+                let ni = span.new_start + k;
+                let oi = span.old_start - start + k;
+                let new_n = &nodes[ni];
+                let old_n = &old_interior[oi];
+                if new_n.id != old_n.id {
+                    if in_run {
+                        push_merged(
+                            &mut self.scratch,
+                            A11yReusedSpan {
+                                new_start: (span.new_start + run_k) as u32,
+                                old_start: (span.old_start + run_k) as u32,
+                                len: (k - run_k) as u32,
+                                box_clean: run_clean,
+                                local_xy_clean: run_xy,
+                            },
+                        );
+                        in_run = false;
+                    }
+                    continue;
+                }
+                let nl = new_geom.local(nodes, ni);
+                let old_parent = old_n.parent().and_then(|p| if p >= start { old_interior.get(p - start) } else { nodes.get(p) });
+                let ol = old_geom.local_with_parent(old_n, old_parent);
+                let clean = can_box_clean
+                    && new_n.epoch() == old_n.epoch()
+                    && !is_box_written(taffy, new_n.taffy)
+                    && nl.w.to_bits() == ol.w.to_bits()
+                    && nl.h.to_bits() == ol.h.to_bits()
+                    && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
+                    && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
+                    && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
+                let xy_clean = nl.x.to_bits() == ol.x.to_bits()
+                    && nl.y.to_bits() == ol.y.to_bits();
+                if !in_run {
+                    run_k = k;
+                    run_clean = clean;
+                    run_xy = xy_clean;
+                    in_run = true;
+                } else if clean != run_clean || xy_clean != run_xy {
+                    push_merged(
+                        &mut self.scratch,
+                        A11yReusedSpan {
+                            new_start: (span.new_start + run_k) as u32,
+                            old_start: (span.old_start + run_k) as u32,
+                            len: (k - run_k) as u32,
+                            box_clean: run_clean,
+                            local_xy_clean: run_xy,
+                        },
+                    );
+                    run_k = k;
+                    run_clean = clean;
+                    run_xy = xy_clean;
+                }
+            }
+            if in_run {
+                push_merged(
+                    &mut self.scratch,
+                    A11yReusedSpan {
+                        new_start: (span.new_start + run_k) as u32,
+                        old_start: (span.old_start + run_k) as u32,
+                        len: (span.len - run_k) as u32,
+                        box_clean: run_clean,
+                        local_xy_clean: run_xy,
+                    },
+                );
+            }
+        }
+        if body_end < new_limit {
+            push_merged(
+                &mut self.scratch,
+                A11yReusedSpan {
+                    new_start: body_end as u32,
+                    old_start: body_end as u32,
+                    len: (new_limit - body_end) as u32,
+                    box_clean: ext_clean,
+                    local_xy_clean: true,
+                },
+            );
+        }
+        self.finish_record(prev_nodes_gen, cur_nodes_gen, desktop_active);
+    }
+
+    fn finish_record(&mut self, prev_nodes_gen: u64, cur_nodes_gen: u64, desktop_active: bool) {
         #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
         self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
+        #[cfg(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))))]
+        let _ = prev_nodes_gen;
         if !desktop_active {
             self.clear_desktop();
             self.scratch.clear();
@@ -556,12 +733,34 @@ impl A11yReusedTracker {
         cur_nodes_gen: u64,
         remap: &[Option<usize>],
     ) {
+        self.on_prune_with(prev_nodes_gen, cur_nodes_gen, 0, remap);
+    }
+
+    /// Like [`Self::on_prune`] when `0..present_len` stayed at identical indices and only
+    /// `present_len..` was compacted according to `tail_remap`.
+    #[doc(hidden)] pub fn on_prune_tail(
+        &mut self,
+        prev_nodes_gen: u64,
+        cur_nodes_gen: u64,
+        present_len: usize,
+        tail_remap: &[Option<usize>],
+    ) {
+        self.on_prune_with(prev_nodes_gen, cur_nodes_gen, present_len, tail_remap);
+    }
+
+    fn on_prune_with(
+        &mut self,
+        prev_nodes_gen: u64,
+        cur_nodes_gen: u64,
+        prefix_identity: usize,
+        tail_remap: &[Option<usize>],
+    ) {
         let desktop_active =
             self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
         #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
         {
             self.scratch.clear();
-            build_prune_spans(remap, &mut self.scratch);
+            build_prune_spans(prefix_identity, tail_remap, &mut self.scratch);
             self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
         }
         if !desktop_active {
@@ -573,7 +772,7 @@ impl A11yReusedTracker {
             #[cfg(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))))]
             {
                 self.scratch.clear();
-                build_prune_spans(remap, &mut self.scratch);
+                build_prune_spans(prefix_identity, tail_remap, &mut self.scratch);
             }
             std::mem::swap(&mut self.spans, &mut self.scratch);
             self.scratch.clear();
@@ -581,6 +780,13 @@ impl A11yReusedTracker {
             self.to_nodes_gen = cur_nodes_gen;
             return;
         }
+        let map_idx = |i: usize| -> Option<usize> {
+            if i < prefix_identity {
+                Some(i)
+            } else {
+                tail_remap.get(i - prefix_identity).copied().flatten()
+            }
+        };
         self.scratch.clear();
         for &s in &self.spans {
             if s.len == 0 {
@@ -588,10 +794,8 @@ impl A11yReusedTracker {
             }
             let start = s.new_start as usize;
             let last = start + s.len as usize - 1;
-            if let (Some(ns), Some(nl)) = (
-                remap.get(start).copied().flatten(),
-                remap.get(last).copied().flatten(),
-            ) && nl + 1 == ns + s.len as usize
+            if let (Some(ns), Some(nl)) = (map_idx(start), map_idx(last))
+                && nl + 1 == ns + s.len as usize
             {
                 push_merged(
                     &mut self.scratch,
@@ -609,7 +813,7 @@ impl A11yReusedTracker {
             let mut run_new = 0usize;
             let mut run_len = 0usize;
             for k in 0..s.len as usize {
-                if let Some(new_i) = remap.get(start + k).copied().flatten() {
+                if let Some(new_i) = map_idx(start + k) {
                     if run_len > 0 && k == run_k + run_len && new_i == run_new + run_len {
                         run_len += 1;
                     } else {
@@ -830,5 +1034,36 @@ mod tests {
         ring.rest();
         assert!(!ring.compose_into(16, 19, &mut out));
         assert!(!ring.compose_into(16, 18, &mut out));
+    }
+
+    #[test]
+    fn on_prune_tail_matches_on_prune_for_identity_spans_and_web_ring() {
+        let cases: &[(usize, &[Option<usize>], &[Option<usize>])] = &[
+            (0, &[], &[]),
+            (4, &[], &[]),
+            (4, &[None, Some(4), Some(5)], &[None, Some(4)]),
+            (4, &[Some(4), None, Some(5)], &[Some(4), None]),
+            (4, &[None, None], &[]),
+        ];
+        for &(present_len, tail1, tail2) in cases {
+            let full1: Vec<_> = (0..present_len).map(Some).chain(tail1.iter().copied()).collect();
+            let full2: Vec<_> = (0..present_len).map(Some).chain(tail2.iter().copied()).collect();
+            let mut full = A11yReusedTracker::default();
+            let mut tail = A11yReusedTracker::default();
+            full.note_walk_gen(10);
+            tail.note_walk_gen(10);
+            full.on_prune(10, 11, &full1);
+            tail.on_prune_tail(10, 11, present_len, tail1);
+            assert_eq!(tail.spans_for(10, 11), full.spans_for(10, 11));
+            full.on_prune(11, 12, &full2);
+            tail.on_prune_tail(11, 12, present_len, tail2);
+            assert_eq!(tail.spans_for(10, 12), full.spans_for(10, 12));
+            let (mut web_full, mut web_tail) = (Vec::new(), Vec::new());
+            assert_eq!(
+                tail.compose_web_spans_into(10, 12, &mut web_tail),
+                full.compose_web_spans_into(10, 12, &mut web_full),
+            );
+            assert_eq!(web_tail, web_full);
+        }
     }
 }

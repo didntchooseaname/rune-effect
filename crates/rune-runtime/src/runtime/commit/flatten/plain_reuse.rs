@@ -12,15 +12,66 @@
 use super::*;
 
 #[doc(hidden)] pub mod container;
+mod defer_patch;
 
 #[doc(hidden)] pub use container::{PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref};
+pub(crate) use defer_patch::{
+    DeferTextPatchGuard, DeferredTextUndo, commit_deferred_text_patches, restore_moved_and_undo,
+};
+use defer_patch::TextMatch;
 
 #[doc(hidden)] pub const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
+const _: () = assert!(MAX_PLAIN_REUSE_CHILDREN <= 4);
+
+/// Returns `true` when `el` has no text and should flatten through [`PlainContainerFrame`]:
+/// either it exceeds [`MAX_PLAIN_REUSE_CHILDREN`] or at least one direct child is itself nested
+/// or carries a `memo` payload (which [`try_reuse_plain_same_slot`] cannot match inline).
+#[inline]
+pub(super) fn is_plain_container(el: &El) -> bool {
+    el.text.is_none()
+        && (el.children.len() > MAX_PLAIN_REUSE_CHILDREN
+            || el
+                .children
+                .iter()
+                .any(|c| !c.children.is_empty() || c.cold.has_memo()))
+}
+
+#[inline(always)]
+fn has_modal_handler(handlers: &crate::cold::Cold<crate::el::Handlers>) -> bool {
+    handlers
+        .get()
+        .is_some_and(|h| h.rare_get().is_some_and(|r| r.modal.is_some()))
+}
+
+#[inline]
+fn plain_handlers_match(
+    el: &crate::cold::Cold<crate::el::Handlers>,
+    old: &crate::cold::Cold<crate::el::Handlers>,
+) -> bool {
+    if el.is_empty() && old.is_empty() {
+        return true;
+    }
+    // Check `modal` before `Cold::ptr_eq` / `same_handlers`: `same_handlers` short-circuits on
+    // pointer equality for `Handlers`, `HandlersMid`, and `HandlersRare`, so a cloned `El`
+    // template carrying `modal: Some(...)` must stay excluded explicitly.
+    if has_modal_handler(el) {
+        return false;
+    }
+    if crate::cold::Cold::ptr_eq(el, old) {
+        return true;
+    }
+    if has_modal_handler(old) {
+        return false;
+    }
+    el.press_scale.map(f32::to_bits) == old.press_scale.map(f32::to_bits)
+        && memo_reuse::same::same_handlers(el, old)
+}
 
 #[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
     static PLAIN_SLOT_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PLAIN_SLOT_COALESCED_MERGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PLAIN_SLOT_DEFER_PATCH_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -34,9 +85,21 @@ thread_local! {
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn plain_slot_defer_patch_hits() -> u64 {
+    PLAIN_SLOT_DEFER_PATCH_HITS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn reset_plain_slot_reuse_hits() {
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(0));
     PLAIN_SLOT_COALESCED_MERGES.with(|c| c.set(0));
+    PLAIN_SLOT_DEFER_PATCH_HITS.with(|c| c.set(0));
+}
+
+#[inline(always)]
+fn record_defer_patch_hit() {
+    #[cfg(any(test, feature = "test-helpers"))]
+    PLAIN_SLOT_DEFER_PATCH_HITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 #[inline]
@@ -115,80 +178,99 @@ fn plain_vis_eq(a: &Visual, b: &Visual) -> bool {
         })
 }
 
+/// Returns `true` when `el` is a post-windowed virtual list/grid container whose `ElCold`
+/// carries only virtualization metadata (no `NodeCold`/`NodeRare` fields, memos, portals, live
+/// bindings, scroll, growth, or `on_path` hooks), so [`begin_plain_container_owned`] can reuse
+/// unchanged mounted children in bulk.
 #[inline]
-fn plain_text_eq(
-    new_t: &TextSpec,
-    old_t: &TextSpec,
-    old_deferred: bool,
-    scale_bits: u32,
-    foreground: Option<Color>,
-) -> bool {
-    let TextSpec {
-        content: _,
-        spans,
-        style_ref: _,
-        cold,
-        shape_key: _,
-        color,
-        shape_scale: _,
-        reveal,
-        max_lines,
-        flags,
-        align,
-        wrap,
-        truncate,
-        truncate_fade,
-        justify,
-        selectable,
-        redacted,
-        exact_lines,
-        by_line,
-        reveal_unit,
-    } = new_t;
-    if cold.get().is_some()
-        || old_t.cold.get().is_some()
-        || !spans.is_empty()
-        || !old_t.spans.is_empty()
-        || *redacted
-        || old_t.redacted
-        || *selectable
-        || old_t.selectable
-        || *reveal >= 0.0
-        || old_t.reveal >= 0.0
-        || new_t.has_display_projection()
-        || old_t.has_display_projection()
-        || new_t.is_input_plain_content()
-        || old_t.is_input_plain_content()
-        || old_t.shape_scale != scale_bits
-        || new_t.content_str() != old_t.content_str()
+#[doc(hidden)]
+pub fn is_plain_virtual_container(el: &El) -> bool {
+    if el.cold.has_memo() {
+        return false;
+    }
+    let Some(c) = el.cold.get() else {
+        return false;
+    };
+    if !c.focus.is_empty()
+        || c.input.is_some()
+        || c.a11y != crate::el::A11y::default()
+        || c.label.is_some()
+        || c.help.is_some()
+        || c.trace_name.is_some()
+        || c.trace_namespace.is_some()
+        || c.time_scale.to_bits() != 1.0f32.to_bits()
+        || c.scroll.is_some()
+        || c.scroll_axes != crate::el::ScrollAxes::Y
+        || c.help_cut
+        || c.help_open
+        || c.help_side.is_some()
+        || c.selection_enabled.is_some()
+        || c.trailing_space_on_double_click.is_some()
+        || c.freeze_while_selected.is_some()
     {
         return false;
     }
-    let expected_dir =
-        crate::el::step_text_dir(new_t.dir(), crate::el::TextDirEvent::Flatten(None));
-    let mut expected_flags = *flags;
-    // Offscreen deferred text leaves may omit `SHAPE_KEYED` while preserving `shape_scale == scale_bits`;
-    // active/visible leaves always require `SHAPE_KEYED == true`.
-    let expect_keyed = !old_deferred || old_t.flags.has(crate::el::TextFlags::SHAPE_KEYED);
-    expected_flags.set(crate::el::TextFlags::SHAPE_KEYED, expect_keyed);
-    expected_flags.set_dir(expected_dir);
-    let expected_color = match foreground {
-        Some(fg) if !new_t.inked() => fg,
-        _ => *color,
+    let Some(r) = c.rare.get() else {
+        return false;
     };
-    expected_flags == old_t.flags
-        && color_bits_eq(old_t.color, expected_color)
-        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches(new_t.style))
-        && *max_lines == old_t.max_lines
-        && reveal.to_bits() == old_t.reveal.to_bits()
-        && *align == old_t.align
-        && *wrap == old_t.wrap
-        && *truncate == old_t.truncate
-        && *truncate_fade == old_t.truncate_fade
-        && *justify == old_t.justify
-        && *exact_lines == old_t.exact_lines
-        && *by_line == old_t.by_line
-        && *reveal_unit == old_t.reveal_unit
+    let base = r.virtual_estimate.is_some()
+        && r.virtual_items.is_none()
+        && r.virtual_rows.is_none()
+        && r.virtual_flat == crate::el::VirtualFlat::None
+        && r.expanded_memo.is_none()
+        && r.memo_identity.is_none()
+        && r.retained.is_none()
+        && r.retained_layer.is_none()
+        && r.looping.is_none()
+        && r.loop_times.is_none()
+        && r.transition.is_none()
+        && r.motion.is_none()
+        && r.ride_bottom.is_none()
+        && r.live.is_empty()
+        && r.above.is_none()
+        && r.above_boundary.is_none()
+        && r.portal.is_none()
+        && r.span_y_of.is_none()
+        && r.frame_motion.is_none()
+        && r.opacity_motion.is_none()
+        && r.lead.is_none()
+        && !r.animated_changes
+        && !r.unmirrored
+        && r.lang.is_none()
+        && !r.width_leads
+        && !r.instant_entrances
+        && !r.mount_whole
+        && !r.modal_exempt
+        && r.option_as_alt == crate::el::OptionAsAlt::None
+        && r.ime_purpose == crate::ImePurpose::Normal
+        && r.window_drag_cold == crate::el::WindowDrag::None
+        && r.transition_motion.is_none()
+        && r.transition_opacity_motion.is_none()
+        && !r.enter_in_instant
+        && r.matched.is_none()
+        && r.matched_motion.is_none()
+        && r.wheel_scrolls.is_none()
+        && r.stick_bottom_stop.is_none()
+        && r.scroll_snap.is_none()
+        && r.on_path.is_none()
+        && r.sticky.is_none()
+        && r.scroll_edges == crate::el::ScrollEdges::default()
+        && r.growth.is_none()
+        && r.glide.is_none()
+        && r.help_icons.is_empty()
+        && r.help_cut_target.is_none()
+        && r.help_cut_rest == 0
+        && r.help_delay.is_none()
+        && r.help_anchor.is_none()
+        && r.large_content.is_none()
+        && r.material.is_none()
+        && r.native_view.is_none()
+        && r.aspect_fit.to_bits() == 0.0f32.to_bits()
+        && r.list_disc.is_none()
+        && r.data.is_empty();
+    #[cfg(debug_assertions)]
+    let base = base && r.scroll_source.is_none();
+    base
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +279,8 @@ fn plain_node_matches(
     el: &El,
     old: &Node,
     is_root: bool,
+    is_virtual: bool,
+    allow_defer_patch: bool,
     expected_flags: types::NodeFlags,
     motion: Spring,
     parent_hover_within_idx: u8,
@@ -209,10 +293,9 @@ fn plain_node_matches(
     if old.is_moved_stub()
         || old.has_table_overflow()
         || old.cold.get().is_some()
-        || !old.handlers.is_empty()
-        || !el.cold.is_empty()
+        || (!is_virtual && !el.cold.is_empty())
         || el.cold.has_memo()
-        || !el.handlers.is_empty()
+        || !plain_handlers_match(&el.handlers, &old.handlers)
         || el.role == crate::el::RoleTag::CUSTOM
         || el.role != old.role_tag
         || el.vis_flags != crate::el::VisualFlags::default()
@@ -226,6 +309,9 @@ fn plain_node_matches(
     let mut el_flags = el.flags;
     if is_root {
         el_flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, false);
+        if is_virtual {
+            el_flags.set(crate::el::ElFlags::HAS_VIRTUAL, false);
+        }
     }
     if el_flags != crate::el::ElFlags::default() {
         return false;
@@ -246,11 +332,18 @@ fn plain_node_matches(
     }
     match (el.text.as_deref(), old.text()) {
         (None, None) => {}
-        (Some(new_t), Some(old_t)) => {
-            if !plain_text_eq(new_t, old_t, old.deferred_offscreen(), scale_bits, foreground) {
-                return false;
-            }
-        }
+        (Some(new_t), Some(old_t)) => match defer_patch::match_plain_text(
+            new_t,
+            old_t,
+            old.deferred_offscreen(),
+            allow_defer_patch,
+            scale_bits,
+            foreground,
+        ) {
+            TextMatch::Equal => {}
+            TextMatch::DeferPatch if allow_defer_patch => {}
+            TextMatch::DeferPatch | TextMatch::Mismatch => return false,
+        },
         _ => return false,
     }
     taffy.can_reuse(old.id.0, old.taffy) && el.style == *taffy.style(old.taffy)
@@ -262,10 +355,44 @@ struct MatchedPlainRoot {
     old_root_parent: Option<usize>,
     root_flags: types::NodeFlags,
     new_vm: bool,
+    is_virtual: bool,
     root_in_whole_rows: bool,
     can_coalesce_parent: bool,
     hw_idx: u8,
     lang_idx: u8,
+}
+
+/// Whether `parent_node` meets the plain-reuse parent preconditions required before matching or
+/// coalescing plain keyed children under it.
+#[inline]
+#[doc(hidden)] pub fn is_plain_reuse_parent(parent_node: &Node) -> bool {
+    parent_node.id != NodeId(0)
+        && !parent_node.hidden()
+        && !parent_node.in_secure()
+        && !parent_node.is_secure()
+        && !parent_node.directed()
+        && parent_node.flow() == crate::el::Flow::Ltr
+        && parent_node.trace_namespace.is_none()
+        && parent_node.text().is_none()
+        && parent_node.hover_within_idx != types::NodeTables::OVERFLOW
+        && parent_node.lang_idx != types::NodeTables::OVERFLOW
+}
+
+/// Whether `parent_node` permits coalescing contiguous keyed plain siblings into one
+/// multi-sibling [`memo_reuse::ReusedSpan`] (non-growth, non-virtual-mount parents, plus 2D
+/// grids and horizontal virtual lists where `VirtualList::uses_growth_rows()` is false).
+#[inline]
+#[doc(hidden)] pub fn can_coalesce_keyed_parent(parent_node: &Node, taffy: &LayoutEngine) -> bool {
+    !parent_node.virtual_mount()
+        && parent_node.growth.is_none()
+        && (!parent_node.virtual_list() || {
+            let pst = taffy.style(parent_node.taffy);
+            pst.display() == Display::Grid
+                || matches!(
+                    pst.flex_direction(),
+                    FlexDirection::Row | FlexDirection::RowReverse
+                )
+        })
 }
 
 /// Validates that `el` at `at` matches `t.memo_ctx.old_nodes[old_cursor]` using a pointer-free
@@ -273,11 +400,16 @@ struct MatchedPlainRoot {
 /// cursor mismatches (e.g. head insertions, removals, or swaps) so trailing unchanged siblings
 /// still plain-reuse with zero allocations.
 #[inline]
-fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option<MatchedPlainRoot> {
+fn match_plain_root(
+    el: &El,
+    at: Place,
+    is_virtual: bool,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<MatchedPlainRoot> {
     let parent_idx = at.parent?;
     if at.parent_sx.is_some()
         || !t.memo_ctx.committing
-        || !el.cold.is_empty()
+        || (!is_virtual && !el.cold.is_empty())
         || el.cold.has_memo()
         || t.memo_ctx.frozen_texts.is_some_and(|m| !m.is_empty())
     {
@@ -288,17 +420,7 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
         return None;
     }
     let parent_node = &t.nodes[parent_idx];
-    if parent_node.id == NodeId(0)
-        || parent_node.hidden()
-        || parent_node.in_secure()
-        || parent_node.is_secure()
-        || parent_node.directed()
-        || parent_node.flow() != crate::el::Flow::Ltr
-        || parent_node.trace_namespace.is_some()
-        || parent_node.text().is_some()
-        || parent_node.hover_within_idx == types::NodeTables::OVERFLOW
-        || parent_node.lang_idx == types::NodeTables::OVERFLOW
-    {
+    if !is_plain_reuse_parent(parent_node) {
         return None;
     }
     let key = el.key.as_deref();
@@ -408,12 +530,15 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
     );
     let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
     root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
+    root_flags.set(types::NodeFlags::VIRTUAL_LIST, is_virtual);
     let hw_idx = parent_node.hover_within_idx;
     let lang_idx = parent_node.lang_idx;
     if !plain_node_matches(
         el,
         old_root,
         true,
+        is_virtual,
+        false,
         root_flags,
         at.motion,
         hw_idx,
@@ -432,23 +557,15 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
     // instead of O(cells). Keep unkeyed siblings uncoalesced so every unkeyed `ReusedSpan` root
     // stays individually visible at `span.new_start` to `apply/unkeyed.rs`.
     let can_coalesce_parent = key.is_some()
-        && !parent_node.virtual_mount()
-        && parent_node.growth.is_none()
         && at.in_row == RowLayout::Free
-        && (!parent_node.virtual_list() || {
-            let pst = t.taffy.style(parent_node.taffy);
-            pst.display() == Display::Grid
-                || matches!(
-                    pst.flex_direction(),
-                    FlexDirection::Row | FlexDirection::RowReverse
-                )
-        });
+        && can_coalesce_keyed_parent(parent_node, t.taffy);
     Some(MatchedPlainRoot {
         parent_idx,
         oi,
         old_root_parent: Some(old_parent_idx),
         root_flags,
         new_vm,
+        is_virtual,
         root_in_whole_rows,
         can_coalesce_parent,
         hw_idx,
@@ -466,7 +583,7 @@ fn take_reused_node(slot: &mut Node, parent_idx: usize, virtual_mount: bool) -> 
     n.set_virtual_mount(virtual_mount);
     n.set_parent(Some(parent_idx));
     n.target = [0.0; 4];
-    n.local = MRect::ZERO;
+    n.geom_flags = types::NodeGeomFlags::ZERO;
     n
 }
 
@@ -488,7 +605,7 @@ fn record_reused_span(
         && t.nodes[last.new_start].virtual_mount() == m.new_vm
         && t.nodes[last.new_start].key.as_deref().is_some()
         && t.nodes[last.new_start].cold.get().is_none()
-        && t.nodes[last.new_start].handlers.is_empty()
+        && !has_modal_handler(&t.nodes[last.new_start].handlers)
         && t.nodes[last.new_start].flow() == crate::el::Flow::Ltr
         && !t.nodes[last.new_start].virtual_list()
     {
@@ -510,24 +627,19 @@ fn record_reused_span(
 
 
 
-/// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
-/// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
-/// [`memo_reuse::ReusedSpan`], skipping path hashing, Taffy reconciliation, text preparation, and
-/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, handler, cold
-/// metadata, or inherited change.
 #[inline]
-#[doc(hidden)] pub fn try_reuse_plain_same_slot(
+fn match_plain_same_slot(
     el: &El,
     at: Place,
     t: &mut FlattenTarget<'_, '_>,
-) -> Option<(SlotId, bool)> {
+) -> Option<(MatchedPlainRoot, u8)> {
     let child_len = el.children.len();
     if child_len > MAX_PLAIN_REUSE_CHILDREN || (child_len > 0 && el.text.is_some()) {
         return None;
     }
     let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
     let span_len = 1 + child_len;
-    let matched = match_plain_root(el, at, t)?;
+    let matched = match_plain_root(el, at, false, t)?;
     let oi = matched.oi;
     let end = oi.checked_add(span_len)?;
     if end > old_limit {
@@ -537,6 +649,7 @@ fn record_reused_span(
     if end < old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {
         return None;
     }
+    let mut patch_mask: u8 = 0;
     if child_len > 0 {
         let parent_node = &t.nodes[matched.parent_idx];
         // Fast pre-check over child identity and text content so 1-dirty-leaf rows (e.g. steady
@@ -553,7 +666,13 @@ fn record_reused_span(
             if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text())
                 && nt.content_str() != ot.content_str()
             {
-                return None;
+                if !defer_patch::can_patch_child(
+                    child, old_child, old_nodes[oi].taffy, matched.lang_idx, t.taffy,
+                    patch_mask != 0,
+                ) {
+                    return None;
+                }
+                patch_mask |= 1u8 << k;
             }
         }
         let child_in_row = match at.in_row {
@@ -569,10 +688,13 @@ fn record_reused_span(
                 matched.root_in_whole_rows || child.style.whole_rows_column(),
             );
             let old_child = &old_nodes[oi + 1 + k];
+            let allow_defer_patch = (patch_mask & (1u8 << k)) != 0;
             if !plain_node_matches(
                 child,
                 old_child,
                 false,
+                false,
+                allow_defer_patch,
                 child_flags,
                 at.motion,
                 matched.hw_idx,
@@ -590,6 +712,16 @@ fn record_reused_span(
             );
         }
     }
+    Some((matched, patch_mask))
+}
+
+#[inline]
+fn move_plain_same_slot(
+    matched: MatchedPlainRoot,
+    span_len: usize,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (usize, SlotId) {
+    let oi = matched.oi;
     let new_start = t.nodes.len();
     let root_taffy = t.memo_ctx.old_nodes[oi].taffy;
     let mut batch = [SlotId(0); MAX_PLAIN_REUSE_CHILDREN + 1];
@@ -609,11 +741,59 @@ fn record_reused_span(
             },
             k == 0 && matched.new_vm,
         );
-        // Preserve `n.inset_idx` from the moved `old` node (`plain_node_matches` guarantees
+        // Preserve `n.geom_flags` from the moved `old` node (`plain_node_matches` guarantees
         // identical style and `!old.has_table_overflow()`).
         t.nodes.push(n);
     }
-    t.memo_ctx.old_cursor = end;
+    t.memo_ctx.old_cursor = oi + span_len;
     record_reused_span(t, &matched, new_start, span_len);
+    (new_start, root_taffy)
+}
+
+/// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
+/// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
+/// [`memo_reuse::ReusedSpan`], skipping path hashing, Taffy reconciliation, text preparation, and
+/// `apply`/`PaintKeep` diffing while failing closed on any non-plain element, mismatched or
+/// `modal` handler, cold metadata, or inherited change.
+///
+/// Inside an active `DeferTextPatchGuard` pass, a 1-level row whose only change is plain leaf
+/// text content on `DEFERRED_OFFSCREEN` children is also reused by patching the moved
+/// [`types::NodeText`] in place.
+#[inline]
+#[doc(hidden)] pub fn try_reuse_plain_same_slot(
+    el: &El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(SlotId, bool)> {
+    let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
+    let old_start = matched.oi;
+    let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
+    if patch_mask != 0 {
+        defer_patch::apply_patch_mask(
+            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
+            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.clone(),
+        );
+    }
+    Some((root_taffy, false))
+}
+
+/// Owned counterpart of [`try_reuse_plain_same_slot`] that moves [`crate::cold::SharedBox<TextSpec>`]
+/// payloads out of `el.children` when patching dirty `DEFERRED_OFFSCREEN` leaves, avoiding a
+/// `TextSpec` / string clone when uniquely owned. Leaves `el` untouched when returning `None`.
+#[inline]
+pub(super) fn try_reuse_plain_same_slot_owned(
+    el: &mut El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(SlotId, bool)> {
+    let (matched, patch_mask) = match_plain_same_slot(el, at, t)?;
+    let old_start = matched.oi;
+    let (new_start, root_taffy) = move_plain_same_slot(matched, 1 + el.children.len(), t);
+    if patch_mask != 0 {
+        defer_patch::apply_patch_mask(
+            t.nodes, t.memo_ctx.old_nodes, t.taffy, old_start, new_start, patch_mask,
+            t.scale.to_bits(), t.memo_ctx.foreground, |k| el.children[k].text.take(),
+        );
+    }
     Some((root_taffy, false))
 }

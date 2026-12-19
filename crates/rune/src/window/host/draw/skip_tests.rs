@@ -27,6 +27,7 @@ fn minimal_app(now: crate::time::Instant) -> TypedWindowApp<()> {
         on_frame_drawn: None,
         on_close_request: None,
         on_quit_request: None,
+        on_quit_key: None,
         on_open_failed: None,
         on_close: None,
         on_rest: None,
@@ -38,6 +39,7 @@ fn minimal_app(now: crate::time::Instant) -> TypedWindowApp<()> {
         on_reopen: None,
         on_power: None,
         on_clipboard_change: None,
+        on_active_space: None,
         on_open_args: None,
         on_spotlight_open: None, on_share: None, on_services: Default::default(),
         on_window_event: None,
@@ -48,6 +50,7 @@ fn minimal_app(now: crate::time::Instant) -> TypedWindowApp<()> {
         turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
+        remote_notifications: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
     }

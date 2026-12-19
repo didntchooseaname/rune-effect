@@ -12,15 +12,6 @@ use crate::platform::android::surface::AndroidSurface;
 use crate::platform::embed::EmbedFrame;
 use crate::runtime::{Env, Waker};
 
-#[inline]
-fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
-    match scheme {
-        ColorScheme::System => system_dark,
-        ColorScheme::Dark => true,
-        ColorScheme::Light => false,
-    }
-}
-
 impl Drop for TypedPage {
     fn drop(&mut self) {
         self.notify_released();
@@ -104,7 +95,9 @@ impl TypedPage {
             return;
         }
         let _startup = self.observability.scope_stages(None);
-        let dark = effective_dark(self.color_scheme, env.dark);
+        let dark = self
+            .color_scheme
+            .effective_dark(env.app_color_scheme, env.dark);
         if !self.state.start_runtime(
             env.viewport,
             Env::new(dark, env.scale),
@@ -166,7 +159,9 @@ impl TypedPage {
     }
 
     pub(in super::super) fn sync_env_inner(&mut self, env: StackEnv) {
-        let dark = effective_dark(self.color_scheme, env.dark);
+        let dark = self
+            .color_scheme
+            .effective_dark(env.app_color_scheme, env.dark);
         if let Some(core) = self.state.core_mut() {
             #[cfg(target_os = "android")]
             if core.env.scale.to_bits() != env.scale.to_bits() {
@@ -202,10 +197,19 @@ impl TypedPage {
         self.handle.set_non_winit_scale(Some(f64::from(env.scale)));
     }
 
+    pub(in super::super) fn color_scheme_inner(&self) -> ColorScheme {
+        self.color_scheme
+    }
+
+    pub(in super::super) fn take_tx_color_scheme_inner(&mut self) -> Option<ColorScheme> {
+        self.state.core_mut().and_then(|core| core.host.window_color_scheme.take())
+    }
+
     pub(in super::super) fn set_color_scheme_inner(&mut self, scheme: ColorScheme, system_dark: bool) {
         self.color_scheme = scheme;
-        let dark = effective_dark(scheme, system_dark);
+        let dark = scheme.is_dark(system_dark);
         if let Some(core) = self.state.core_mut() {
+            let _ = core.host.window_color_scheme.take();
             core.host.set_color_scheme(scheme);
             core.set_system_dark(dark);
         }
@@ -404,6 +408,25 @@ impl TypedPage {
         #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
         action: crate::platform::android::memory::TrimMemoryAction,
     ) -> bool {
+        if self.state.core().is_none() {
+            return false;
+        }
+        let trim = match action {
+            crate::platform::android::memory::TrimMemoryAction::Soft => {
+                crate::compose::CacheTrim::Active
+            }
+            crate::platform::android::memory::TrimMemoryAction::Rest => {
+                crate::compose::CacheTrim::Rest { all: false }
+            }
+            crate::platform::android::memory::TrimMemoryAction::UiHidden => {
+                crate::compose::CacheTrim::Rest { all: true }
+            }
+            crate::platform::android::memory::TrimMemoryAction::Pressure => {
+                crate::compose::CacheTrim::MemoryWarning { all: true }
+            }
+        };
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+        let comp_dropped = self.state.trim_compositor_caches(trim);
         let Some(core) = self.state.core_mut() else {
             return false;
         };
@@ -416,6 +439,12 @@ impl TypedPage {
                     if let Some(renderer) = &mut self.renderer {
                         renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
                         renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+                        if comp_dropped
+                            && let Some(gpu) = gpu
+                            && !gpu.is_lost()
+                        {
+                            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
+                        }
                     }
                 }
                 crate::platform::android::memory::TrimMemoryAction::Rest
@@ -444,7 +473,7 @@ impl TypedPage {
                                 rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
                             }
                             renderer.trim_uploads();
-                        } else if released_damage
+                        } else if (released_damage || comp_dropped)
                             && let Some(gpu) = gpu
                             && !gpu.is_lost()
                         {
@@ -484,6 +513,13 @@ impl TypedPage {
             #[cfg(not(target_os = "android"))]
             crate::clipboard::flush_memory(core);
         }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(in super::super) fn notify_network_path_change_inner(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.notify_network_path_change_with_driver(app);
+        });
     }
 
     #[cfg(target_os = "android")]
@@ -625,6 +661,45 @@ impl TypedPage {
             self.notify_ready_after_draw();
         }
         Ok(outcome)
+    }
+
+    #[cfg(all(target_os = "android", feature = "cpu-boot"))]
+    pub(in super::super) fn draw_cpu_inner(
+        &mut self,
+        surface: &mut crate::platform::android::surface::cpu::CpuSurface,
+        env: StackEnv,
+        wake: &Waker,
+        target: Option<crate::time::Instant>,
+        refresh_hz: Option<f64>,
+    ) -> Result<EmbedFrame, String> {
+        self.ensure_runtime_inner(env, wake);
+        if !self.state.is_started() {
+            return Ok(EmbedFrame::default());
+        }
+        if let Some(core) = self.state.core_mut() {
+            _ = self.clipboard.receive_core(core);
+            _ = self.frame_capture.receive_core(core);
+        }
+        let clock = self.clock.get_or_insert_with(|| FrameClock::new(crate::time::now()));
+        let transparent = self.transparent;
+        let mut capture_sink = Some(self.frame_capture.sink());
+        let frame_reports = &mut self.frame_reports;
+        let observability = &self.observability;
+        let mut outcome = Ok(EmbedFrame::default());
+        self.state.with_draw_target(&mut |page| {
+            if let Some(sink) = capture_sink.take() {
+                outcome = surface.draw_page(clock, page, transparent, target, refresh_hz, sink, frame_reports, observability);
+            }
+        });
+        if let Some(core) = self.state.core_mut() {
+            self.clipboard.flush_core(core);
+        }
+        if let Ok(ref frame) = outcome && frame.drew {
+            #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.notify_ready_after_draw();
+        }
+        outcome
     }
 
     #[cfg(target_os = "android")]

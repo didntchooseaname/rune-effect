@@ -74,6 +74,8 @@ impl types::TreeState {
         shrink_vec(&mut self.built_ids, 64);
         shrink_map(&mut self.path_ids, 64);
         shrink_map(&mut self.exit_slots, 16);
+        shrink_map(&mut self.local_overrides, 16);
+        shrink_map(&mut self.exiting_boxes, 16);
         shrink_vec(&mut self.aspect_snap, 16);
         self.exit_mask.rest(live);
         shrink_vec(&mut self.versioned_shape_nodes, 16);
@@ -223,12 +225,29 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn release_hidden(&mut self) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.drop_images();
+        let mut hidden_boxes = Vec::with_capacity(self.tree.nodes.len());
+        if !self.tree.nodes.is_empty() {
+            let geom = self.geom();
+            for (i, n) in self.tree.nodes.iter().enumerate() {
+                if !n.geom_flags.is_exiting() {
+                    let r = geom.local(&self.tree.nodes, i);
+                    let inset = geom.inset(n);
+                    hidden_boxes.push((n.id, rune_layout::BoxLayout { x: r.x, y: r.y, w: r.w, h: r.h, inset }));
+                }
+            }
+            hidden_boxes.sort_unstable_by_key(|&(id, _)| id.0);
+        }
         for node in &mut self.tree.nodes {
+            if !node.geom_flags.is_exiting() {
+                node.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HIDDEN_BOX);
+            }
             if node.has_text() {
                 node.set_text_layout(None);
                 node.set_text_epoch(0);
             }
         }
+        self.tree.hidden_boxes = hidden_boxes;
+        self.tree.local_overrides = HashMap::default();
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
         self.tree.nodes_changed();
@@ -245,6 +264,7 @@ impl RuntimeCore {
         self.commit.clear_memo();
         self.commit.layout = LayoutEngine::with_capacity(0);
         self.commit.rest();
+        self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge(None);
@@ -355,6 +375,9 @@ impl RuntimeCore {
         self.prune_path_ids_if_needed();
         let now_s = self.now_clock();
         self.commit.trim_unused(now_s);
+        if drop_spare {
+            self.compact_layout_at_rest();
+        }
         self.tree.rest(drop_spare, Some(&self.commit.memo));
         self.evict_offscreen_text(paint_state::TRIM_EVICT_VIEWPORTS, std::time::Duration::MAX);
         self.text.trim_unused();
@@ -394,6 +417,7 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn trim_after_view_close(&mut self) {
         self.commit.trim_after_view_close();
+        self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         if self.text.trim_after_view_close() {
@@ -446,6 +470,9 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
         if critical || unseen {
             self.text.flush_retired_paragraphs();
+            if self.commit.spare_layout.take().is_some() {
+                self.commit.sync_layout_gauge();
+            }
         }
         if rune_core::render_used::image_used() {
             if !unseen { self.classify_settled_image_visibility(); }
@@ -471,9 +498,29 @@ impl RuntimeCore {
             .collect()
     }
 
+    fn compact_layout_at_rest(&mut self) {
+        if self.commit.layout.needs_compact_at_rest() {
+            let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
+            self.commit.layout.trim_with_parked(
+                true,
+                None,
+                |me, slot| {
+                    debug_assert!((me as usize) < nodes.len());
+                    if let Some(n) = nodes.get_mut(me as usize) {
+                        n.taffy = slot;
+                    }
+                },
+                |table| memo_reuse.remap_parked_slots(table),
+            );
+            self.commit.sync_layout_gauge();
+        }
+    }
+
     fn rest_inner(&mut self, unseen_budgeted: bool) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.commit.rest();
+        self.compact_layout_at_rest();
+        self.commit.panic.trim_boundaries(Some(self.now_clock()));
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         self.defer_idle_eager_scroll_overscan();

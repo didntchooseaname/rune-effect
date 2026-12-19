@@ -20,6 +20,7 @@ use super::touch_machine::{
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod press_delay;
 #[doc(hidden)] pub mod raw;
+mod two_finger;
 #[cfg(any(test, feature = "test-helpers"))]
 use hold::{HOST_HOLD_FALLBACK, compensated_hold_due, hold_duration};
 use hold::{LONG_PRESS, sanitize_long_press};
@@ -27,6 +28,24 @@ use hold::{LONG_PRESS, sanitize_long_press};
 #[doc(hidden)] pub use hold::{HoldEffect, HoldEvent, HoldState, step_hold};
 #[doc(hidden)] pub use raw::RawTouchAction;
 use super::*;
+
+/// Snapshot of visibly observable state an active single-finger scroll pan can mutate on
+/// `TouchPhase::Moved`, letting web skip redundant redraws on zero-delta off-axis/clamped moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct TouchPanPose {
+    #[doc(hidden)] pub scroll: NodeId,
+    #[doc(hidden)] pub horizontal: bool,
+    #[doc(hidden)] pub offset_bits: u64,
+    #[doc(hidden)] pub has_press: bool,
+    #[doc(hidden)] pub hover_dirty: bool,
+    #[doc(hidden)] pub needs_commit: bool,
+    #[doc(hidden)] pub keyboard_dismiss: bool,
+    #[doc(hidden)] pub scroll_active: bool,
+    #[doc(hidden)] pub pending_pose: bool,
+    #[doc(hidden)] pub scene_mutation_gen: u64,
+    #[doc(hidden)] pub touch_seq: u64,
+    #[doc(hidden)] pub store_active_len: usize,
+}
 
 pub use rune_el::runtime::touch::TouchPhase;
 
@@ -177,9 +196,9 @@ impl RuntimeCore {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
         if self.enqueue_raw_touch(id, phase, x, y, time, pointer) { return; }
         match phase {
-            TouchPhase::Started => self.touch_down(app, id, x, y, time),
-            TouchPhase::Moved => self.touch_move(app, id, x, y, time),
-            TouchPhase::Ended | TouchPhase::Cancelled => self.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled),
+            TouchPhase::Started => self.observe_pointer_down(x, y, true, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
+            TouchPhase::Moved => self.observe_pointer_touch_move(x, y, |rt| rt.touch_move(app, id, x, y, time)),
+            TouchPhase::Ended | TouchPhase::Cancelled => self.observe_pointer_up(x, y, true, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
         }
     }
 
@@ -205,6 +224,23 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn touch_pan_active_for(&self, id: u64) -> bool {
         self.touch_pan_viewport(Some(id)).is_some()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn touch_pan_pose(&self, id: u64) -> Option<TouchPanPose> {
+        let scroll = self.touch_pan_viewport(Some(id))?;
+        let Mode::Pan { horizontal, .. } = self.pointer.touch.state.single()?.mode else { return None };
+        let st = self.scroll.scrolls.get(&scroll)?;
+        let offset = if horizontal { st.x.offset } else { st.offset };
+        Some(TouchPanPose {
+            scroll, horizontal, offset_bits: (offset + 0.0).to_bits(),
+            has_press: self.pointer.press.path().is_some(), hover_dirty: self.pointer.hover_dirty,
+            needs_commit: self.needs_commit(), keyboard_dismiss: self.keyboard_dismiss_requested(),
+            scroll_active: !matches!(st.mode, ScrollMode::Rest(_)) || st.coast() != 0.0 || st.x.coast() != 0.0,
+            pending_pose: self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pending_pose_wheel),
+            scene_mutation_gen: self.scene.mutation_gen(),
+            touch_seq: self.scene.store().touch_seq(), store_active_len: self.scene.store().active_len(),
+        })
     }
 
     #[inline]
@@ -410,18 +446,9 @@ impl RuntimeCore {
                 TouchEffect::EndHoldSelectionDrag { pos: (x, y), cancelled } => {
                     self.end_hold_selection_drag(app, x, y, cancelled);
                 }
-                TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase, cancelled } => {
-                    self.touch_wheel_event_at(
-                        crate::WheelEvent::new(dx, dy).at(mid.0, mid.1).phase(phase).cancelled(cancelled).precise(true).touch(true),
-                        hit,
-                    );
-                }
-                TouchEffect::EmitMagnify { delta, mid, hit, phase, cancelled } => {
-                    self.magnify_event_at(crate::MagnifyEvent::new(delta).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
-                TouchEffect::EmitRotate { degrees, mid, hit, phase, cancelled } => {
-                    self.rotate_event_at(crate::RotateEvent::new(degrees).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
+                TouchEffect::EmitTouchWheel { .. }
+                | TouchEffect::EmitMagnify { .. }
+                | TouchEffect::EmitRotate { .. } => self.emit_two_finger_effect(effect),
             }
         }
     }
@@ -557,6 +584,7 @@ impl RuntimeCore {
                     SlopResolution { press_drags, drag_axis, across, claim, select_drag: false }
                 })
             };
+            rt.flush_two_finger_before_move(id, time);
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
             if rt.pointer.touch.active_edge.is_none()
                 && rt.pointer.touch.state.single().is_some_and(|f| matches!(f.mode, Mode::Edge { .. }))
@@ -582,6 +610,7 @@ impl RuntimeCore {
                 }
                 rt.finish_touch_keyboard_dismiss(cancelled);
             }
+            rt.flush_two_finger_before_end(id, (x, y), time, cancelled);
             rt.dispatch_touch(app, TouchInput::End { id, pos: (x, y), time, cancelled });
             if !rt.pointer.touch.state.is_active() {
                 rt.pointer.touch.down_telemetry = None;

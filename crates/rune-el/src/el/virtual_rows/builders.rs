@@ -19,10 +19,11 @@ impl El {
     /// that builds more than 200 rows and four times what it mounts.
     ///
     /// The same element must also be a growth stack: call `.growth(GrowthSpec)` on it as well
-    /// as `.virtualize(..)`, and put it inside a `.scroll(..)` viewport: as its content, or
-    /// under or among other content in it, at any depth (a page whose figures sit above a long
-    /// list in one scroll). It windows against the nearest viewport around it. Layout panics
-    /// with the element's path otherwise.
+    /// as `.virtualize(..)`; layout panics with the element's path if `.growth(GrowthSpec)` is
+    /// missing. Put it inside a `.scroll(..)` viewport: as its content, or under or among other
+    /// content in it, at any depth (a page whose figures sit above a long list in one scroll). It
+    /// windows against the nearest enclosing scroll viewport; without one, layout warns once and
+    /// falls back to the window's viewport bounds.
     ///
     /// ```
     /// # use rune::{El, GrowthSpec, ScrollSpec, col};
@@ -300,6 +301,41 @@ impl El {
         if let Some(pair) = crate::el::virtual_list::clamp_virtual_overscan(overscan, edge) {
             self.cold_mut().virtual_overscan = Some(pair);
         }
+        self
+    }
+
+    /// Keeps every item of a virtual list ([`El::virtual_rows`], [`El::virtualize`],
+    /// [`El::virtual_cols`], or [`El::virtual_grid`]) mounted when its total item count is at most
+    /// `cap` (`0`, the default, disables this policy and uses the normal overscan window).
+    ///
+    /// Preserves known heights, stamp caching, [`El::virtual_rows_append_only`], scroll anchoring,
+    /// and strictly viewport-only [`El::on_visible_rows`], [`El::on_fully_visible_rows`], and
+    /// [`El::on_visible_rows_detail`] reporting (reporting only rows overlapping the real scroll
+    /// viewport, not `0..count`) without exceeding [`El::virtual_overscan`]'s cap. Once the item
+    /// count exceeds `cap`, the list reverts to its normal overscan window. When active, all
+    /// `0..count` items mount in one pass regardless of [`El::virtual_fill`]; mounted offscreen
+    /// rows behave like overscanned rows in layout and accessibility (including any `rune-a11y`
+    /// scroll-clipping filter and offscreen state). Values above `u32::MAX` clamp to `u32::MAX`.
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, text};
+    /// # struct App { rows: Vec<String> }
+    /// # let s = App { rows: vec!["row-0".into()] };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("rows").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.rows.len(),
+    ///             80.0,
+    ///             |s: &App, i| s.rows[i].as_str().into(),
+    ///             |s: &App, i| text(&s.rows[i]),
+    ///         )
+    ///         .virtual_keep_mounted_up_to(200),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_keep_mounted_up_to(mut self, cap: usize) -> Self {
+        self.cold_mut().virtual_keep_mounted_up_to = u32::try_from(cap).unwrap_or(u32::MAX);
         self
     }
 

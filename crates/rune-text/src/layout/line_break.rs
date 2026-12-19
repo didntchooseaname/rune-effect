@@ -387,6 +387,45 @@ pub(crate) fn break_new(
 }
 
 
+/// Applies `text-wrap-style: pretty` line caps to an already-greedily-broken plain (unindented,
+/// non-justified, single-paragraph) `target` when it spans at least two lines and `pretty::caps`
+/// requests a rebreak.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_plain_pretty(
+    scratch: &mut EngineScratch,
+    target: &mut BrokenParagraph,
+    text: &str,
+    font_size: f32,
+    scale: f32,
+    max_width: f32,
+    wrap_anywhere: bool,
+    alignment: Alignment,
+) {
+    if target.len() < 2 {
+        return;
+    }
+    let raw = super::pretty::caps(target, text, &[], font_size, scale, max_width);
+    if raw.is_empty() {
+        return;
+    }
+    let caps = CapsMap::from_pretty(raw);
+    let shaped = Arc::clone(&target.shaped);
+    let spec = BreakSpec {
+        blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
+        first_indent: 0.0,
+        hanging: ResolvedHanging::None,
+        line_layouts: &[],
+        font_size,
+        scale,
+        max_width: Some(max_width),
+        alignment,
+        alignment_options: super::justify::alignment(false),
+        wrap_anywhere,
+    };
+    spec.break_capped(scratch, target, shaped, &caps, &mut Vec::new(), 0.0, &[]);
+}
+
 /// Re-breaks `l` in place if uniquely owned (`Rc::strong_count == 1`), else pops a recycled
 /// [`BrokenParagraph`] from `layouts` and shares `Arc::clone(&l.shaped)` with zero Stage-1 copies.
 #[allow(clippy::too_many_arguments)]
@@ -409,10 +448,16 @@ pub(crate) fn rebreak_rc_at_y_with_gaps(
     line_gaps: &[(usize, f64)],
 ) {
     let shaped = Arc::clone(&l.shaped);
+    let redacted = l.redacted.get();
     if Rc::get_mut(l).is_none() {
-        *l = layouts.take_recycled(text.len(), false).0;
+        *l = if redacted {
+            Rc::new(BrokenParagraph::default())
+        } else {
+            layouts.take_recycled(text.len(), false).0
+        };
     }
     let target = Rc::get_mut(l).expect("exclusive BrokenParagraph");
+    target.redacted.set(redacted);
     rebreak_at_y_with_gaps(
         scratch, target, shaped, text, blocks, code_block, text_indent, hanging_indent,
         line_layouts, font_size, scale, max_width, wrap_anywhere, align, y_frac, line_gaps,

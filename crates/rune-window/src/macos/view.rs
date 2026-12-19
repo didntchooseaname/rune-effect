@@ -3,7 +3,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::Range;
@@ -37,7 +36,7 @@ use super::hooks::{
     ActiveDirectKeyDown, KeyMetadataQueue, has_standard_menu_handler,
     invoke_standard_menu_handler, is_standard_menu_selector,
 };
-use super::keyboard::{ModLocationMask, create_key_event};
+use super::keyboard::{PhysicalModifiers, create_key_event};
 use super::objc::{
     ENC_BOOL_0, ENC_BOOL_OBJ, ENC_BOOL_SEL, ENC_OBJ_0, ENC_OBJ_PT, ENC_OBJ_RANGE_RANGEPTR,
     ENC_RANGE_0, ENC_RECT_RANGE_RANGEPTR, ENC_USIZE_OBJ, ENC_USIZE_PT, ENC_VOID_0, ENC_VOID_1,
@@ -49,7 +48,6 @@ use super::view_ime::{LazyInputContext, MacosIme};
 use super::window::RuneWindow;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent};
-use crate::keyboard::Key;
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
 };
@@ -76,8 +74,9 @@ pub(crate) struct ViewState {
     pub(crate) ime_position: Cell<NSPoint>,
     pub(crate) ime_size: Cell<NSSize>,
     pub(crate) modifiers: Cell<Modifiers>,
-    pub(crate) phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
+    pub(crate) phys_modifiers: Cell<PhysicalModifiers>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
+    pub(crate) observing_frame: Cell<bool>,
     pub(crate) ime: Cell<MacosIme>,
     pub(crate) input_source: RefCell<String>,
     pub(crate) ime_allowed: Cell<bool>,
@@ -126,6 +125,7 @@ unsafe fn view_ref<'a>(this: *mut AnyObject) -> Option<&'a RuneView> {
 }
 
 unsafe extern "C-unwind" fn imp_yes(_this: *mut AnyObject, _cmd: Sel) -> BOOL { YES }
+#[cfg(feature = "apple-private-apis")]
 unsafe extern "C-unwind" fn imp_yes_ev(_this: *mut AnyObject, _cmd: Sel, _e: *mut NSEvent) -> BOOL { YES }
 unsafe extern "C-unwind" fn imp_null(_this: *mut AnyObject, _cmd: Sel) -> *mut NSObject { ptr::null_mut() }
 unsafe extern "C-unwind" fn imp_zero_pt(_this: *mut AnyObject, _cmd: Sel, _p: NSPoint) -> NSUInteger { 0 }
@@ -619,6 +619,7 @@ impl RuneView {
                     add_m!(b, sel!(rotateWithEvent:), imp_rotate, FnVEv, ENC_VOID_1);
                     add_m!(b, sel!(swipeWithEvent:), imp_swipe, FnVEv, ENC_VOID_1);
                     add_m!(b, sel!(pressureChangeWithEvent:), imp_pressure, FnVEv, ENC_VOID_1);
+                    #[cfg(feature = "apple-private-apis")]
                     add_m!(b, sel!(_wantsKeyDownForEvent:), imp_yes_ev, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSEvent) -> BOOL, ENC_BOOL_OBJ);
                     add_m!(b, sel!(acceptsFirstMouse:), imp_accepts_first_mouse, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSEvent) -> BOOL, ENC_BOOL_OBJ);
                     add_m!(b, sel!(quickLookWithEvent:), imp_quick_look, FnVEv, ENC_VOID_1);
@@ -672,8 +673,9 @@ impl RuneView {
             ime_position: Cell::new(NSPoint::new(0.0, 0.0)),
             ime_size: Cell::new(NSSize::new(0.0, 0.0)),
             modifiers: Cell::default(),
-            phys_modifiers: RefCell::default(),
+            phys_modifiers: Cell::default(),
             tracking_rect: Cell::new(None),
+            observing_frame: Cell::new(false),
             ime: Cell::default(),
             input_source: RefCell::default(),
             ime_allowed: Cell::new(false),
@@ -712,19 +714,10 @@ impl RuneView {
         let this = unsafe { Retained::from_retained(inited) }.expect("RuneView init failed");
         app_delegate.register_view(window.id(), &this);
 
-        this.set_posts_frame_changed_notifications(true);
-        let center = NSNotificationCenter::default_center();
-        // SAFETY: `NSViewFrameDidChangeNotification` is an immutable AppKit `NSString *` constant.
-        let notif_name = unsafe { retain_static_str(NSViewFrameDidChangeNotification) };
-        // SAFETY: `frameDidChange:` matches `NSViewFrameDidChangeNotification` observer signature.
-        unsafe {
-            center.add_observer_selector(
-                this.as_any_object(),
-                sel!(frameDidChange:),
-                Some(&notif_name),
-                Some(this.as_any_object()),
-            );
-        }
+        // AppKit defaults `postsFrameChangedNotifications` to `YES`; wait until
+        // `RuneWindowDelegate::new` finishes min/max clamping, maximize/fullscreen, and ordering
+        // so intermediate setup frames cannot queue stale `WindowEvent::Resized` events.
+        this.set_posts_frame_changed_notifications(false);
 
         // SAFETY: Valid `NSTrackingArea` owned by `this` using `InVisibleRect`.
         let tracking_area = unsafe {
@@ -736,6 +729,28 @@ impl RuneView {
         };
         this.add_tracking_area(&tracking_area);
         this
+    }
+
+    /// Enables `NSViewFrameDidChangeNotification` observation and syncs the tracking rect once
+    /// initial window setup has settled. Idempotent so duplicate observers are never registered.
+    pub(crate) fn begin_frame_observations(&self) {
+        if self.ivars().observing_frame.replace(true) {
+            return;
+        }
+        self.reset_tracking_rect();
+        self.set_posts_frame_changed_notifications(true);
+        let center = NSNotificationCenter::default_center();
+        // SAFETY: `NSViewFrameDidChangeNotification` is an immutable AppKit `NSString *` constant.
+        let notif_name = unsafe { retain_static_str(NSViewFrameDidChangeNotification) };
+        // SAFETY: `frameDidChange:` matches `NSViewFrameDidChangeNotification` observer signature.
+        unsafe {
+            center.add_observer_selector(
+                self.as_any_object(),
+                sel!(frameDidChange:),
+                Some(&notif_name),
+                Some(self.as_any_object()),
+            );
+        }
     }
 
     fn handle_reset_cursor_rects(&self) {

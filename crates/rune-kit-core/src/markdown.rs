@@ -233,6 +233,7 @@ pub struct Markdown {
     reveal_caret: Option<rune::Live<[f32; 4]>>,
     streaming: bool,
     streaming_motion: bool,
+    stable_block_paths: bool,
     windowed: bool,
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
@@ -251,6 +252,8 @@ pub struct Markdown {
     inline_text_key: Option<u64>,
     selectable: bool,
     copy_source: bool,
+    copy_html: bool,
+    mono_tab_columns: std::num::NonZeroU8,
     scroll_wide: bool,
     wrap_code: bool,
     wrap_anywhere: bool,
@@ -274,6 +277,7 @@ pub struct Markdown {
     trailing_last_line: Option<(f32, El)>,
     justify: bool,
     reveal_lines: Option<f32>,
+    heading_level_offset: u8,
 }
 
 #[cfg(test)]
@@ -296,9 +300,6 @@ impl Markdown {
         let reveal_caret = self.reveal_caret.take();
         let root_key = self.key.take();
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
-        let has_fence = src_ref.contains("```") || src_ref.contains("~~~");
-        let may_have_math = renderers::may_have_math(src_ref);
-        let global_renderers_active = renderers::has_any_global_renderer();
         let doc_id = render::greedy_doc_id(
             root_key.as_deref(),
             self.stream_key,
@@ -307,13 +308,13 @@ impl Markdown {
             self.input_transform.as_ref(),
         );
         let fence_doc = doc_id.or_else(render::view_doc_id);
-        let can_cache = !self.streaming
+        let base_can_cache = !self.streaming
             && self.stream_key.is_none()
-            && self.on_link.is_none()
-            && self.on_link_secondary.is_none()
-            && self.on_link_hover.is_none()
+            && links::wire_memoable(self.on_link.as_ref(), self.link_keys.on_link)
+            && links::wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
+            && links::wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover)
             && self.link_look.is_none()
-            && self.link_help.is_none()
+            && (self.link_help.is_none() || self.link_keys.link_help.is_some())
             && self.link_ring.is_none()
             && self.link_targets.is_none()
             && self.code_link.is_none()
@@ -321,37 +322,54 @@ impl Markdown {
             && self.text_links.is_none()
             && self.inline_text.is_none()
             && self.on_task.is_none()
-            && !(self.selectable && self.copy_source)
+            && !(self.selectable && (self.copy_source || !self.copy_html))
+            && self.mono_tab_columns == rune::text::DEFAULT_MONO_TAB_COLUMNS
             && self.highlighter.is_builtin()
             && self.renderers.is_none()
-            && self.diagram_frame.is_none()
-            && self.code_frame.is_none()
+            && (self.diagram_frame.is_none() || self.diagram_frame_key.is_some())
+            && (self.code_frame.is_none() || self.code_frame_key.is_some())
             && self.diff_frame.is_none()
-            && self.code_wrap.is_none()
+            && (self.code_wrap.is_none() || self.code_wrap_key.is_some())
             && self.quote_frame.is_none()
-            && self.link_favicon.is_none()
+            && (self.link_favicon.is_none() || self.link_keys.link_favicon.is_some())
             && self.link_pill.is_none()
             && self.emoji.is_none()
             && self.images.is_none()
             && self.on_image.is_none()
-            && self.trailing_last_line.is_none()
-            && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))
-            && !(cfg!(feature = "math") && may_have_math)
-            && !(global_renderers_active && (has_fence || may_have_math));
+            && self.trailing_last_line.is_none();
+        let cache_hints = base_can_cache.then(|| renderers::scan_source_hints(src_ref)).filter(|h| {
+            !(cfg!(feature = "mermaid") && h.has_mermaid())
+                && !(cfg!(feature = "math") && h.may_have_math())
+                && !((h.has_fence() || h.may_have_math()) && renderers::has_any_global_renderer())
+        });
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
-        let root = if can_cache {
+        let root = if let Some(hints) = cache_hints {
             struct StyleHash<'a>(&'a MarkdownStyle, bool);
             impl Hash for StyleHash<'_> {
                 fn hash<H: Hasher>(&self, state: &mut H) {
                     style::hash::hash_style(self.0, self.1, state);
                 }
             }
-            let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
-            // `can_cache` already excludes `code_frame`, `renderers`, active global fence/math hooks,
-            // and built-in math (including entity/backslash-escaped fence labels), so only windowed
-            // height estimates and GFM tables read `text_width`.
-            let include_text_width = self.windowed || src_ref.contains('|');
+            let renderer_gen =
+                if hints.has_fence() || hints.may_have_math() { renderers::renderer_generation() } else { 0 };
+            // `base_can_cache` already excludes `renderers`, active global fence/math hooks, and
+            // built-in math (including entity/backslash-escaped fence labels), so only windowed
+            // height estimates, GFM tables, and keyed `code_frame` (`CodeFrame::overflows`) read
+            // `text_width` (`diagram_frame`, `code_wrap`, `link_help`, and `link_favicon` do not).
+            let include_text_width = self.windowed || hints.has_pipe() || self.code_frame.is_some();
+            let frame_keys = (
+                self.code_frame.as_ref().and(self.code_frame_key),
+                self.diagram_frame.as_ref().and(self.diagram_frame_key),
+                self.code_wrap.as_ref().and(self.code_wrap_key),
+            );
+            let link_ident = (
+                self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
+                self.on_link_secondary.as_ref().map(|w| (w.type_id, self.link_keys.on_link_secondary)),
+                self.on_link_hover.as_ref().map(|w| (w.type_id, self.link_keys.on_link_hover)),
+                self.link_help.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_help)),
+                self.link_favicon.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_favicon)),
+            );
             let h = rune::memo::digest(&(
                 (
                     src_ref,
@@ -367,6 +385,7 @@ impl Markdown {
                 (
                     [
                         self.streaming_motion,
+                        self.stable_block_paths,
                         self.tasks_read_only,
                         self.link_menu,
                         self.selectable,
@@ -381,6 +400,9 @@ impl Markdown {
                     self.reveal_lines.map(f32::to_bits),
                     self.missing_image,
                     self.tentative,
+                    self.heading_level_offset,
+                    frame_keys,
+                    link_ident,
                 ),
             ));
             rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail))
@@ -435,15 +457,27 @@ impl Markdown {
             ..self.renderer(style, sources, tasks)
         };
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
-        let chunked =
-            !windowed_blocks && self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
+        let stable = self.stable_block_paths && !self.windowed && !blocks.is_empty();
+        let chunked = !windowed_blocks && keys.is_empty()
+            && (stable || (blocks.len() > render::LEAF_SIZE && chunks.is_some()));
+        // The settled parser needs no incremental summaries. An empty index renders the
+        // same ranges without claiming any cached groups.
+        let empty;
+        let render_chunks = if chunked && chunks.is_none() {
+            empty = render::ChunkIndex::default();
+            Some(&empty)
+        } else if chunked || windowed_blocks {
+            chunks.as_deref()
+        } else {
+            None
+        };
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
             bidi::directed(
                 r.blocks_with_chunks(
                     &blocks,
                     Some(&meta),
-                    chunks.as_deref(),
+                    render_chunks,
                     &maps,
                     &starts,
                     &keys,
@@ -456,22 +490,41 @@ impl Markdown {
             .selection_group(self.selectable)
         });
         let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
-        let Some(copy_src) = copy_src else {
-            return root;
+        let copy_html = self.copy_html;
+        let plain_fallback = move |sel: &rune::TextSelection| {
+            (!copy_html && (!sel.text().is_empty() || sel.truncated())).then(|| sel.text().to_owned())
         };
-        let names = if chunked || (windowed_blocks && keys.is_empty()) {
-            Vec::new()
+        let root = if let Some(copy_src) = copy_src {
+            let names = if chunked || (windowed_blocks && keys.is_empty()) {
+                Vec::new()
+            } else {
+                rendered_keys(blocks.len(), &keys)
+            };
+            if windowed_blocks {
+                // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
+                let starts_copy: Box<[usize]> = starts.as_slice().into();
+                root.selection_copy(move |sel| {
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+                        .or_else(|| plain_fallback(sel))
+                })
+            } else {
+                root.selection_copy(move |sel| {
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts, &names, chunked, false, sel))
+                        .or_else(|| plain_fallback(sel))
+                })
+            }
+        } else if self.selectable && !copy_html {
+            root.selection_copy(plain_fallback)
         } else {
-            rendered_keys(blocks.len(), &keys)
+            root
         };
-        if windowed_blocks {
-            // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
-            let starts_copy: Box<[usize]> = starts.as_slice().into();
-            return root.selection_copy(move |sel| {
-                copy_src.with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
-            });
+        if self.selectable && !self.copy_html {
+            root.selection_copy_html(|_| None)
+        } else {
+            root
         }
-        root.selection_copy(move |sel| copy_src.with_str(|s| source_copy(s, &starts, &names, chunked, false, sel)))
     }
 }
 

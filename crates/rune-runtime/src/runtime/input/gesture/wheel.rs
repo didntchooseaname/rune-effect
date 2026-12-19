@@ -10,6 +10,44 @@ fn wheel_snaps(ev: WheelEvent) -> bool {
     ev.phase == GesturePhase::Moved && (ev.precise || ev.touch) && !ev.notch
 }
 
+fn clear_wheel_forward_tx(tx: &mut Tx) {
+    let Some(cold) = tx.cold.as_deref_mut() else {
+        return;
+    };
+    cold.wheel_route = None;
+    cold.wheel_forward_event = None;
+    cold.wheel_forward_curve = None;
+    cold.wheel_forward_keep_handler = false;
+}
+
+impl crate::runtime::scroll_x::WheelLock {
+    /// Returns the scoped `WheelCurve` bound to `gesture` by [`Tx::forward_wheel_with`], if any.
+    #[inline]
+    pub(crate) fn forward_curve_of(&self, gesture: Attempt) -> Option<crate::WheelCurve> {
+        self.forward_curves.iter().flatten().find(|(g, _)| *g == gesture).map(|(_, c)| *c)
+    }
+
+    /// Sets or clears the scoped `WheelCurve` bound to `gesture` ([`Tx::forward_wheel_with`]).
+    pub(crate) fn set_forward_curve(&mut self, gesture: Attempt, curve: Option<crate::WheelCurve>) {
+        let waiting = match &self.run {
+            crate::runtime::scroll_x::lock::WheelRun::Waiting { gesture: g, .. } => Some(*g),
+            crate::runtime::scroll_x::lock::WheelRun::Arriving(_) => None,
+        };
+        let mut free: Option<usize> = None;
+        for (i, slot) in self.forward_curves.iter_mut().enumerate() {
+            if slot.is_some_and(|(g, _)| g == gesture || (g != self.gesture && Some(g) != waiting)) {
+                *slot = None;
+            }
+            if slot.is_none() && free.is_none() {
+                free = Some(i);
+            }
+        }
+        if let (Some(curve), Some(i)) = (curve, free) {
+            self.forward_curves[i] = Some((gesture, curve));
+        }
+    }
+}
+
 /// Outcome of calling a single element's `on_wheel` handler.
 enum WheelCall {
     /// Element unmounted, started exiting, or became inert before dispatch.
@@ -18,8 +56,15 @@ enum WheelCall {
     Took,
     /// Handler returned `false` without setting a [`WheelRoute`] override.
     Declined,
-    /// Handler called [`Tx::forward_wheel_to`].
-    Forward { from: usize, key: String },
+    /// Handler called [`Tx::forward_wheel_to`], [`Tx::forward_wheel_event_to`], or
+    /// [`Tx::forward_wheel_with`].
+    Forward {
+        from: usize,
+        key: String,
+        event: Option<Box<WheelEvent>>,
+        curve: Option<crate::WheelCurve>,
+        keep_handler: bool,
+    },
     /// Handler called [`Tx::release_wheel_owner`].
     Release,
 }
@@ -27,10 +72,14 @@ enum WheelCall {
 /// How [`RuntimeCore::run_wheel`] finishes routing the event once handler dispatch ends.
 enum WheelOutcome {
     /// A handler claimed the event and owns `gesture`.
-    Taken,
+    Taken(Option<usize>),
     /// Route to native scrolling starting at `WheelStart` (`Unknown` resolves under `(ev.x, ev.y)`,
     /// `At(Some(i))` starts from a resolved `Tx::forward_wheel_to` target).
-    Scroll(WheelStart),
+    Scroll {
+        start: WheelStart,
+        event: Option<Box<WheelEvent>>,
+        policy: Option<(String, crate::NodeId)>,
+    },
     /// A handler forwarded to a missing, exiting, or modal-blocked key: quiet no-op.
     Drop,
 }
@@ -232,7 +281,7 @@ impl RuntimeCore {
             || matches!(self.scroll.wheel_owner(), WheelOwner::Handler(_))
             || self.scroll.wheel_forward_of(gesture).is_some()
             || self.wheel_queued(Some(gesture))
-            || !self.gesture_chain_from(start_node, |g| g.wheel.is_some()).is_empty()
+            || self.has_gesture_in_chain_from(start_node, |g| g.wheel.is_some())
         {
             return true;
         }
@@ -297,6 +346,16 @@ impl RuntimeCore {
                 self.wheel_ended();
             }
         }
+    }
+
+    /// Effective notch-easing curve for `gesture`: the scoped [`Tx::forward_wheel_with`] curve
+    /// when active on `gesture`, otherwise the runtime-wide `ScrollTables::wheel_curve`.
+    #[inline]
+    pub(crate) fn wheel_curve_for(&self, gesture: Attempt) -> crate::WheelCurve {
+        self.scroll
+            .wheel_lock
+            .forward_curve_of(gesture)
+            .unwrap_or_else(|| self.scroll.wheel_curve())
     }
 
     /// Resolves an active [`Tx::forward_wheel_to`] target bound to `gesture` into a live
@@ -365,28 +424,61 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         gesture: Attempt,
-        chain: Option<Vec<String>>,
+        chain: Option<Vec<types::NodePath>>,
         ev: WheelEvent,
         phased: bool,
         tx: &mut Tx,
     ) -> bool {
+        self.run_wheel_inner(app, gesture, chain, ev, phased, tx, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_wheel_inner(
+        &mut self,
+        app: &mut dyn AppDriver,
+        gesture: Attempt,
+        chain: Option<Vec<types::NodePath>>,
+        ev: WheelEvent,
+        phased: bool,
+        tx: &mut Tx,
+        observe: bool,
+    ) -> bool {
+        use rune_present::timing::stage::PointerHandled;
+
         self.scroll.sync_wheel_gesture(gesture);
         if let Some(start) = self.wheel_forward_start(gesture) {
             self.apply_wheel_prefs(tx);
+            let scroll_fp = observe.then(|| self.scroll_obs_fingerprint()).flatten();
             self.wheel_scroll_for(gesture, ev, phased, start);
+            if let Some(fp) = scroll_fp {
+                let handled = if self.scroll_obs_fingerprint() != Some(fp) {
+                    PointerHandled::BuiltIn
+                } else {
+                    PointerHandled::None
+                };
+                self.emit_observed_scroll(ev.x, ev.y, None, handled);
+            }
             return false;
         }
         let mut commit = WheelCommit::default();
-        let mut visited: Vec<String> = Vec::new();
+        let mut visited: Vec<types::NodePath> = Vec::new();
         let outcome = match self.scroll.wheel_owner_of(gesture).cloned() {
             Some(WheelOwner::Handler(path)) => {
                 match self.call_wheel(app, &path, ev, tx, &mut commit) {
-                    WheelCall::Took => WheelOutcome::Taken,
-                    WheelCall::Forward { from, key } => {
-                        self.forward_wheel_target(gesture, from, &key, ev, phased)
+                    WheelCall::Took => {
+                        self.scroll.wheel_lock.clear_policy_owner(gesture);
+                        self.scroll.wheel_lock.set_forward_curve(gesture, None);
+                        let target = self
+                            .has_window_pointer_hook()
+                            .then(|| self.live_index(&path))
+                            .flatten();
+                        WheelOutcome::Taken(target)
+                    }
+                    WheelCall::Forward { from, key, event, curve, keep_handler } => {
+                        self.forward_wheel_target(gesture, from, &path, &key, ev, event, curve, keep_handler, phased)
                     }
                     WheelCall::Release => {
-                        visited.push(path);
+                        visited.push(path.into());
                         self.reset_released_wheel(gesture);
                         let live = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
                         self.dispatch_wheel_chain(
@@ -401,8 +493,9 @@ impl RuntimeCore {
                         )
                     }
                     WheelCall::Declined => {
-                        visited.push(path.clone());
+                        visited.push(path.as_str().into());
                         self.scroll.set_wheel_owner(gesture, WheelOwner::default());
+                        self.scroll.wheel_lock.set_forward_curve(gesture, None);
                         let parent = self
                             .live_index(&path)
                             .and_then(|i| self.tree.nodes[i].parent());
@@ -419,7 +512,10 @@ impl RuntimeCore {
                         )
                     }
                     WheelCall::Gone => {
-                        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
+                        self.reset_released_wheel(gesture);
+                        if phased && gesture == self.scroll.wheel_gesture() {
+                            self.trackpad_lost();
+                        }
                         let live = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
                         self.dispatch_wheel_chain(
                             app,
@@ -448,25 +544,46 @@ impl RuntimeCore {
                     &mut visited,
                 )
             }
-            _ => WheelOutcome::Scroll(WheelStart::Unknown),
+            _ => WheelOutcome::Scroll { start: WheelStart::Unknown, event: None, policy: None },
         };
-        match outcome {
-            WheelOutcome::Scroll(start) => {
+        let (handled, target_idx) = match outcome {
+            WheelOutcome::Scroll { start, event, policy } => {
                 self.apply_wheel_prefs(tx);
+                let scroll_fp = observe.then(|| self.scroll_obs_fingerprint()).flatten();
                 // Queued from an earlier frame: what lies under the pointer may have moved since.
-                self.wheel_scroll_for(gesture, ev, phased, start);
-            }
-            WheelOutcome::Taken | WheelOutcome::Drop => {
-                if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() {
-                    if ev.cancelled {
-                        self.trackpad_lost();
-                    } else {
-                        self.trackpad_ended(self.now_clock());
-                    }
+                let scroll_ev = event.as_deref().copied().unwrap_or(ev);
+                self.wheel_scroll_for(gesture, scroll_ev, phased, start);
+                if let Some((handler_path, target_id)) = policy {
+                    self.scroll.wheel_lock.set_forward_curve(gesture, None);
+                    self.scroll.wheel_lock.park_policy_handler(gesture, target_id, handler_path);
                 }
+                let scrolled = scroll_fp.is_some_and(|fp| self.scroll_obs_fingerprint() != Some(fp));
+                let handled = if scrolled { PointerHandled::BuiltIn } else { PointerHandled::None };
+                (handled, None)
             }
+            WheelOutcome::Taken(target) => {
+                self.finish_taken_wheel_momentum(ev);
+                (PointerHandled::Handler, target)
+            }
+            WheelOutcome::Drop => {
+                self.finish_taken_wheel_momentum(ev);
+                (PointerHandled::None, None)
+            }
+        };
+        if observe {
+            self.emit_observed_scroll(ev.x, ev.y, target_idx, handled);
         }
         commit.apply(tx)
+    }
+
+    fn finish_taken_wheel_momentum(&mut self, ev: WheelEvent) {
+        if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() {
+            if ev.cancelled {
+                self.trackpad_lost();
+            } else {
+                self.trackpad_ended(self.now_clock());
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -474,12 +591,12 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         gesture: Attempt,
-        mut chain: Vec<String>,
+        mut chain: Vec<types::NodePath>,
         ev: WheelEvent,
         phased: bool,
         tx: &mut Tx,
         commit: &mut WheelCommit,
-        visited: &mut Vec<String>,
+        visited: &mut Vec<types::NodePath>,
     ) -> WheelOutcome {
         loop {
             let mut restarted = false;
@@ -489,12 +606,16 @@ impl RuntimeCore {
                 }
                 match self.call_wheel(app, &path, ev, tx, commit) {
                     WheelCall::Took => {
+                        let target = self
+                            .has_window_pointer_hook()
+                            .then(|| self.live_index(&path))
+                            .flatten();
                         self.scroll
-                            .set_wheel_owner(gesture, WheelOwner::Handler(path));
-                        return WheelOutcome::Taken;
+                            .set_wheel_owner(gesture, WheelOwner::Handler(path.into()));
+                        return WheelOutcome::Taken(target);
                     }
-                    WheelCall::Forward { from, key } => {
-                        return self.forward_wheel_target(gesture, from, &key, ev, phased);
+                    WheelCall::Forward { from, key, event, curve, keep_handler } => {
+                        return self.forward_wheel_target(gesture, from, &path, &key, ev, event, curve, keep_handler, phased);
                     }
                     WheelCall::Release => {
                         visited.push(path);
@@ -507,7 +628,7 @@ impl RuntimeCore {
                 }
             }
             if !restarted {
-                return WheelOutcome::Scroll(WheelStart::Unknown);
+                return WheelOutcome::Scroll { start: WheelStart::Unknown, event: None, policy: None };
             }
             chain = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
         }
@@ -516,34 +637,61 @@ impl RuntimeCore {
     fn reset_released_wheel(&mut self, gesture: Attempt) {
         self.scroll.set_wheel_owner(gesture, WheelOwner::default());
         self.scroll.clear_wheel_forward(gesture);
+        self.scroll.wheel_lock.set_forward_curve(gesture, None);
         self.scroll.end_wheel_vertical();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_wheel_target(
         &mut self,
         gesture: Attempt,
         from: usize,
+        handler_path: &str,
         key: &str,
         ev: WheelEvent,
+        custom: Option<Box<WheelEvent>>,
+        curve: Option<crate::WheelCurve>,
+        keep_handler: bool,
         phased: bool,
     ) -> WheelOutcome {
-        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
         self.scroll.clear_wheel_forward(gesture);
+        self.scroll.wheel_lock.set_forward_curve(gesture, None);
         let Some(target) = self.wheel_scroll_viewport(from, key) else {
+            self.scroll.set_wheel_owner(gesture, WheelOwner::default());
             return WheelOutcome::Drop;
         };
         let target_id = self.tree.nodes[target].id;
-        let (_, dy) = crate::runtime::scroll_x::shift_scroll_delta(ev);
+        let prev_owner = self
+            .scroll
+            .wheel_lock
+            .take_policy_owner(gesture, target_id)
+            .unwrap_or_default();
+        self.scroll.set_wheel_owner(gesture, prev_owner);
+        let custom = custom.map(|mut c| {
+            c.x = ev.x;
+            c.y = ev.y;
+            c
+        });
+        let routed = custom.as_deref().copied().unwrap_or(ev);
+        let (_, dy) = crate::runtime::scroll_x::shift_scroll_delta(routed);
         let now = self.now_clock();
         if self
             .scroll
-            .wheel_vertical_run(now, ev.x, ev.y, dy, ev.mods, phased)
+            .wheel_vertical_run(now, routed.x, routed.y, dy, routed.mods, phased)
             != Some(target_id)
         {
             self.scroll.end_wheel_vertical();
         }
-        self.scroll.set_wheel_forward(gesture, target_id);
-        WheelOutcome::Scroll(WheelStart::At(Some(target)))
+        self.scroll.wheel_lock.set_forward_curve(gesture, curve);
+        let policy = if keep_handler {
+            // Keep handler ownership on the gesture so subsequent deltas also pass through the
+            // caller's policy instead of short-circuiting via wheel_forward.
+            Some((handler_path.to_owned(), target_id))
+        } else {
+            self.scroll.set_wheel_forward(gesture, target_id);
+            None
+        };
+        WheelOutcome::Scroll { start: WheelStart::At(Some(target)), event: custom, policy }
     }
 
     fn apply_wheel_prefs(&mut self, tx: &mut Tx) {
@@ -573,7 +721,7 @@ impl RuntimeCore {
         tx.live_only = false;
         tx.local_only = false;
         let _ = tx.take_cold(|cold| &mut cold.retained_only);
-        drop(tx.take_cold(|cold| &mut cold.wheel_route));
+        clear_wheel_forward_tx(tx);
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let changed = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
@@ -581,11 +729,21 @@ impl RuntimeCore {
         if changed && self.is_node_local_only(i) {
             tx.local_only = true;
         }
-        let route = tx.take_cold(|cold| &mut cold.wheel_route);
-        let retained_only = !tx.live_only && tx.cold().is_some_and(|cold| cold.retained_only);
+        let (route, custom_ev, curve, keep_handler, retained_only) = match tx.cold.as_deref_mut() {
+            Some(cold) => (
+                cold.wheel_route.take(),
+                cold.wheel_forward_event.take(),
+                cold.wheel_forward_curve.take(),
+                std::mem::take(&mut cold.wheel_forward_keep_handler),
+                !tx.live_only && cold.retained_only,
+            ),
+            None => (None, None, None, false, false),
+        };
         commit.note(changed, tx.live_only, tx.local_only, retained_only);
         match route {
-            Some(WheelRoute::ForwardTo(key)) => WheelCall::Forward { from: i, key },
+            Some(WheelRoute::ForwardTo(key)) => {
+                WheelCall::Forward { from: i, key, event: custom_ev, curve, keep_handler }
+            }
             Some(WheelRoute::Release) => WheelCall::Release,
             None if changed => WheelCall::Took,
             None => WheelCall::Declined,
@@ -603,11 +761,12 @@ impl RuntimeCore {
     ) -> Option<bool> {
         let cancelled_end = ev.phase == crate::GesturePhase::Ended && ev.cancelled;
         let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.wheel.clone())?;
-        drop(tx.take_cold(|cold| &mut cold.wheel_route));
+        clear_wheel_forward_tx(tx);
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let raw = f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx);
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
+        clear_wheel_forward_tx(tx);
         let took = Tx::took(raw && !matches!(route, Some(WheelRoute::Release)), tx);
         finish_gesture_motion(tx, took, wheel_snaps(ev), prev);
         if took && self.is_node_local_only(i) {

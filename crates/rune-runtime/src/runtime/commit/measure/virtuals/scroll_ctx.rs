@@ -39,7 +39,10 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
         // The model keeps its own flag; `set_focus_entry` writes the cleared one back with it.
         if inert || el.cold.focus.opt_out { input.edit.focused = false; }
         if read_only { input.read_only = true; }
-        if secure { input.secure = true; }
+        if secure {
+            input.secure = true;
+            input.detach_edit();
+        }
         input.local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only || input.local_only);
         inputs.insert(path.clone(), input);
     }
@@ -416,6 +419,116 @@ impl OwnedAxisScrollCtx {
             in_whole_rows: self.in_whole_rows,
         }
     }
+}
+
+/// Pre-layout horizontal scroll/clip viewport snapshot resolved for a 2D `virtual_grid`.
+#[derive(Clone, Copy)]
+pub(super) struct GridXPre<'a> {
+    pub ext_path: Option<&'a str>,
+    pub meas_w: f32,
+    pub prev_sx_hidden: bool,
+    pub prev_sx: Option<usize>,
+    pub raw_x: f64,
+    pub ok: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_grid_x_prelayout<'a>(
+    m: &Measurement<'_>,
+    el: &El,
+    is_grid: bool,
+    horizontal: bool,
+    has_scroll: bool,
+    is_rtl: bool,
+    scroll_ctx: ScrollCtx<'a>,
+    scroll_x_ctx: Option<ScrollCtx<'a>>,
+    relayout: bool,
+) -> GridXPre<'a> {
+    let disabled = GridXPre {
+        ext_path: None,
+        meas_w: 0.0,
+        prev_sx_hidden: false,
+        prev_sx: None,
+        raw_x: 0.0,
+        ok: false,
+    };
+    if !is_grid
+        || horizontal
+        || !has_scroll
+        || is_rtl
+        || !crate::el::virtual_list::grid_col_window_style_ok(&el.style)
+    {
+        return disabled;
+    }
+    // Use `.scroll_xy()` directly (`sx.path == scroll_ctx.path`) or an inner `.scroll_x()`
+    // nested inside an outer `.scroll(..)` (`sx.path.len() > scroll_ctx.path.len()`). When an
+    // outer `.scroll_x()` wraps an inner vertical `.scroll(..)`, bind to `scroll_ctx` so the
+    // inner viewport's X clip governs `col_range` without coupling `VirtualWindowCertificate`
+    // or `LayoutBoundary` to an ancestor scrollport.
+    let chosen = match scroll_x_ctx {
+        Some(sx) if sx.path == scroll_ctx.path || sx.path.len() > scroll_ctx.path.len() => sx,
+        _ => scroll_ctx,
+    };
+    if chosen.rtl {
+        return disabled;
+    }
+    let prev_sx = m.committed_node(chosen.path);
+    let prev_sx_hidden = prev_sx.is_some_and(|i| m.nodes[i].hidden());
+    let first_w = if chosen.bound_w.is_finite() { chosen.bound_w } else { m.viewport.0 };
+    let meas_w = match prev_sx {
+        Some(i) if !m.nodes[i].hidden() => {
+            let mg = m.prev_geom(m.layout); let (old, root_old) = (mg.w(&m.nodes[i]), mg.w(&m.nodes[0]));
+            if relayout && old == root_old { first_w } else { old }
+        }
+        _ => first_w,
+    };
+    let raw_x = if chosen.axes.x() {
+        m.path_ids
+            .get(chosen.path)
+            .and_then(|id| m.scrolls.get(id))
+            .map_or(0.0, |s| s.x.offset)
+    } else {
+        0.0
+    };
+    GridXPre {
+        ext_path: (chosen.path != scroll_ctx.path).then_some(chosen.path),
+        meas_w,
+        prev_sx_hidden,
+        prev_sx,
+        raw_x,
+        ok: true,
+    }
+}
+
+/// Updates a 2D `virtual_grid`'s measured horizontal viewport width and left offset inside its
+/// horizontal scroll/clip viewport `sxi`, returning `true` when layout uncovered columns or
+/// changed horizontal geometry past the overscan edge.
+pub(super) fn update_grid_x_measured(
+    nodes: &[Node],
+    geom: super::types::NodeGeom<'_>,
+    ci: usize,
+    sxi: usize,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    v: &mut crate::el::virtual_list::VirtualList,
+) -> bool {
+    let sn = &nodes[sxi];
+    if sn.hidden() {
+        return false;
+    }
+    let (prev_vp_w, prev_left) = (v.grid_viewport_w, v.grid_left);
+    let new_vp_w = geom.w(sn);
+    let new_left = f64::from(nodes[ci].target[0] - sn.target[0]).max(0.0);
+    v.grid_viewport_w = new_vp_w;
+    v.grid_left = new_left;
+    let raw_x = if sn.scroll_axes.x() {
+        scrolls.get(&sn.id).map_or(0.0, |s| s.x.offset)
+    } else {
+        0.0
+    };
+    let local_x = raw_x - new_left;
+    v.col_window_uncovered(local_x, new_vp_w)
+        || (((new_vp_w - prev_vp_w).abs() > 1e-3 || (new_left - prev_left).abs() > 1e-3)
+            && v.needs_col_window(local_x, new_vp_w))
 }
 
 #[doc(hidden)] pub fn exact_need_for_virtual(

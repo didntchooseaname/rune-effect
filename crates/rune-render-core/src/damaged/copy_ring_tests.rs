@@ -156,7 +156,7 @@ fn resize_generation_change_and_whole_frame_reset_seeding() {
 }
 
 #[test]
-fn large_area_at_or_above_60_percent_collapses_to_single_whole_copy_and_recovers_after_aging() {
+fn large_area_above_60_percent_collapses_to_single_whole_copy_and_recovers_after_aging() {
     let mut ring = CopyRing::default();
     let target = preserving(1, 3);
     let size = (100, 100); // viewport = 10_000 px; 60% = 6_000 px
@@ -173,16 +173,23 @@ fn large_area_at_or_above_60_percent_collapses_to_single_whole_copy_and_recovers
         vec![under_60],
     );
 
-    // Exactly 60% (`6_000 px`): collapses to Whole.
+    // Exactly 60% (`6_000 px`): stays SubRects (matching `damage::exceeds_most_pct`'s `> 60%`).
     let exact_60 = [0, 0, 100, 60];
-    assert_eq!(ring.plan_copy(target, size, true, &[exact_60]), CopyPlan::Whole);
+    assert_eq!(
+        rects_of(ring.plan_copy(target, size, true, &[exact_60])),
+        vec![exact_60],
+    );
 
-    // Next 2 frames still have `exact_60` in the 3-frame ring so the other 2 back buffers
+    // Strictly above 60% (`6_100 px` = 61%): collapses to Whole.
+    let over_60 = [0, 0, 100, 61];
+    assert_eq!(ring.plan_copy(target, size, true, &[over_60]), CopyPlan::Whole);
+
+    // Next 2 frames still have `over_60` in the 3-frame ring so the other 2 back buffers
     // also get Whole copies instead of risking stale pixels!
     assert_eq!(ring.plan_copy(target, size, true, &[small]), CopyPlan::Whole);
     assert_eq!(ring.plan_copy(target, size, true, &[small]), CopyPlan::Whole);
 
-    // Once `exact_60` ages out of the 3-frame ring (all 3 back buffers have seen it),
+    // Once `over_60` ages out of the 3-frame ring (all 3 back buffers have seen it),
     // sub-rect copying resumes cleanly.
     assert_eq!(
         rects_of(ring.plan_copy(target, size, true, &[small])),
@@ -433,4 +440,28 @@ fn simulated_swapchain_ring_matches_kept_framebuffer_pixel_for_pixel() {
             "buffer_count={buffer_count}: expected steady sub-rect frames, got {subrect_frames}",
         );
     }
+}
+
+#[test]
+fn kept_draw_escalates_preserving_whole_copy_only() {
+    use super::super::KeptDraw;
+    let pres = preserving(1, 3);
+    let mut list = RectList::new();
+    assert!(list.try_push([0, 0, 8, 8]));
+    let sub = CopyPlan::SubRects(list);
+
+    assert_eq!(
+        kept_draw_for(true, true, pres, &CopyPlan::Whole),
+        KeptDraw::PartialWholePresent
+    );
+    assert_eq!(kept_draw_for(true, true, pres, &sub), KeptDraw::Partial);
+    assert_eq!(kept_draw_for(true, true, CopyRingTarget::NonPreserving, &CopyPlan::Whole), KeptDraw::Partial);
+    assert_eq!(kept_draw_for(true, false, pres, &CopyPlan::Whole), KeptDraw::Partial);
+    assert_eq!(kept_draw_for(false, true, pres, &CopyPlan::Whole), KeptDraw::Whole);
+    assert_eq!(kept_draw_for(false, true, pres, &sub), KeptDraw::Whole);
+    assert_eq!(
+        kept_draw_for(false, false, pres, &CopyPlan::Whole),
+        KeptDraw::Whole
+    );
+    assert_eq!(kept_draw_for(false, true, CopyRingTarget::NonPreserving, &CopyPlan::Whole), KeptDraw::Whole);
 }

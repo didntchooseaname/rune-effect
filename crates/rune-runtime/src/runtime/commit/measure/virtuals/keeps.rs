@@ -125,6 +125,9 @@ fn has_offscreen_pin(v: &crate::el::virtual_list::VirtualList) -> bool {
     held: bool,
     passed: bool,
     #[doc(hidden)] pub range: std::ops::Range<usize>,
+    col_range: std::ops::Range<usize>,
+    pad_left_grid: f32,
+    pad_right_grid: f32,
     before: f32,
     after: f32,
     before_f64: f64,
@@ -141,6 +144,9 @@ impl NestedSnapshot {
     fn restore(self, v: &mut crate::el::virtual_list::VirtualList) {
         v.set_passed(self.passed);
         v.range = self.range;
+        v.col_range = self.col_range;
+        v.pad_left_grid = self.pad_left_grid;
+        v.pad_right_grid = self.pad_right_grid;
         v.before = self.before;
         v.after = self.after;
         v.before_f64 = self.before_f64;
@@ -283,6 +289,9 @@ fn is_descendant_path(candidate: &str, ancestor: &str) -> bool {
             held,
             passed: v.passed(),
             range: v.range.clone(),
+            col_range: v.col_range.clone(),
+            pad_left_grid: v.pad_left_grid,
+            pad_right_grid: v.pad_right_grid,
             before: v.before,
             after: v.after,
             before_f64: v.before_f64,
@@ -380,18 +389,20 @@ fn precheck_nested(
     if rows.count != v.keys.len() || rows.deps.is_none() || !rows.is_tracked() || !v.row_reads.hold() {
         return None;
     }
+    let mgeom = m.prev_geom(m.layout);
+    let (inner_w, inner_h) = mgeom.size(inner_node);
     if v.is_grid() {
-        if !(inner_node.local.w > 0.0 && inner_node.local.w.is_finite()) {
+        if v.is_col_windowed() || !(inner_w > 0.0 && inner_w.is_finite()) {
             return None;
         }
         let spec = crate::el::virtual_list::VirtualGridSpec {
             cell_w: v.grid_cell_w,
             cols: v.grid_fixed_cols,
         };
-        if spec.cols_for_width(inner_node.local.w, v.pad_left, v.pad_right, v.grid_col_gap) != v.grid_cols {
+        if spec.cols_for_width(inner_w, v.pad_left, v.pad_right, v.grid_col_gap) != v.grid_cols {
             return None;
         }
-        if v.has_grid_full_rows() && (inner_node.local.w - v.grid_avail_w).abs() > 0.5 {
+        if v.has_grid_full_rows() && (inner_w - v.grid_avail_w).abs() > 0.5 {
             return None;
         }
     }
@@ -415,7 +426,7 @@ fn precheck_nested(
     if !m.resize_proportions.is_empty() && scroll_node.scroll_edges.resize_proportion {
         return None;
     }
-    let extent = if v.horizontal { scroll_node.local.w } else { scroll_node.local.h };
+    let extent = if v.horizontal { mgeom.w(scroll_node) } else { mgeom.h(scroll_node) };
     if !extent.is_finite()
         || crate::el::virtual_list::norm_f32_bits(extent)
             != crate::el::virtual_list::norm_f32_bits(v.viewport)
@@ -432,7 +443,7 @@ fn precheck_nested(
         scroll_node,
         outer.scroll,
     )?;
-    let committed_cross = Some(if v.horizontal { inner_node.local.h } else { inner_node.local.w });
+    let committed_cross = Some(if v.horizontal { inner_h } else { inner_w });
     if !v.nested_heights_hold(env, committed_cross, shared_scroll_cross_bound, m.state_unchanged) {
         return None;
     }
@@ -623,6 +634,7 @@ struct ParkedProbe {
     snap: NestedSnapshot,
     meta_idx: usize,
     rows: std::rc::Rc<crate::el::virtual_rows::RowSource>,
+    seed_scroll: Option<f64>,
 }
 
 fn rollback_parked_probes(m: &mut super::Measurement<'_>, probes: Vec<ParkedProbe>) {
@@ -632,6 +644,55 @@ fn rollback_parked_probes(m: &mut super::Measurement<'_>, probes: Vec<ParkedProb
     }
 }
 
+/// Resolves matching instant anchored `scroll_offsets` requests (`Top` or `CenterSnapped`) against
+/// a single direct row key of restored vertical list `v`, returning the clamped vertical offset.
+fn anchored_parked_scroll(
+    v: &crate::el::virtual_list::VirtualList,
+    meta: &crate::runtime::memo_reuse::ParkedVirtualMeta,
+    tx: &super::Tx, live_nodes: &[super::Node], scale: f32,
+) -> Option<f64> {
+    use crate::runtime::ScrollKeyAnchor;
+    if v.horizontal || v.grid_cols != 0 || v.nested || tx.commit.pins_bottom()
+        || !meta.top.is_finite() || v.has_stale_extents() || v.has_unhydrated_prefix()
+        || !v.viewport.is_finite() || v.viewport <= 0.0
+    {
+        return None;
+    }
+    let snaps = tx.commit.snaps();
+    let mut target: Option<(&str, usize, u64, ScrollKeyAnchor)> = None;
+    for r in &tx.cold()?.scroll_offsets {
+        if r.anchor == ScrollKeyAnchor::None { continue; }
+        if !matches!(r.anchor, ScrollKeyAnchor::Top | ScrollKeyAnchor::CenterSnapped)
+            || (r.glide.is_some() && !snaps) || r.relative || r.hand || r.x.is_some()
+            || r.key.is_empty() || r.key.contains('/')
+        {
+            return None;
+        }
+        let at = r.y.filter(|y| y.is_finite())?;
+        let idx = v.index_of(&r.key)?;
+        let entry = (idx, at.to_bits(), r.anchor);
+        if let Some((_, pi, pa, pm)) = target {
+            if (pi, pa, pm) != entry { return None; }
+        } else {
+            target = Some((r.key.as_str(), idx, entry.1, r.anchor));
+        }
+    }
+    let (key, idx, at_bits, anchor) = target?;
+    if live_nodes.iter().any(|n| n.key.as_deref() == Some(key)) { return None; }
+    let at = f64::from_bits(at_bits);
+    let mid = if anchor == ScrollKeyAnchor::CenterSnapped { v.item_extent_f64(idx) * 0.5 } else { 0.0 };
+    let raw = meta.top + v.pad_start_f64() + v.prefix(v.row_of_item(idx)) + mid - at;
+    let raw_max = meta.top + v.extent() - f64::from(v.viewport);
+    if !raw.is_finite() || !raw_max.is_finite() { return None; }
+    let mut raw = raw.max(0.0);
+    if anchor == ScrollKeyAnchor::CenterSnapped {
+        let s = f64::from(scale);
+        let s = if s.is_finite() { s.max(1.0) } else { 1.0 };
+        raw = (raw * s).round() / s;
+    }
+    Some(raw.clamp(0.0, raw_max.max(0.0)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn probe_parked_list(
     m: &mut super::Measurement<'_>, list_el: &super::El, list_path: &str, estimate: f32,
@@ -639,11 +700,25 @@ fn probe_parked_list(
     tx: &super::Tx, force_all: bool, flow: crate::el::Flow,
     meta: &crate::runtime::memo_reuse::ParkedVirtualMeta, meta_idx: usize,
 ) -> Result<ParkedProbe, Option<super::Window>> {
+    let has_anchored = tx.cold().is_some_and(|c| {
+        c.scroll_offsets.iter().any(|r| r.anchor != crate::runtime::ScrollKeyAnchor::None)
+    });
     if m.virtuals.contains_key(list_path)
         || m.windowed.contains_key(list_path)
         || list_el.cold.focus.reveal_selected
         || m.scroll_requests.owns(&meta.scroll_path)
         || m.scroll_requests.owns_anchor(&meta.scroll_path)
+        || tx.cold().is_some_and(|c| {
+            c.scroll_affects_path_ignoring_anchored(&meta.scroll_path)
+                || (meta.scroll_path.as_ref() != list_path
+                    && c.scroll_affects_path_ignoring_anchored(list_path))
+        })
+        || (has_anchored
+            && (m.parked_scroll_seed.is_some()
+                || scroll.y.is_none()
+                || meta.horizontal
+                || meta.grid_cols != 0
+                || tx.commit.pins_bottom()))
         || meta.group_path.as_deref() != list_group
         || !meta.row_reads.hold()
     {
@@ -665,22 +740,36 @@ fn probe_parked_list(
         && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())));
     let raw_offset = if v.horizontal { old_scroll.map_or(0.0, |s| s.x.offset) } else { old_scroll.map_or(0.0, |s| s.offset) };
     if !raw_offset.is_finite() { return Err(Some(w)); }
+    let enclosing = scroll.y.map_or(eg::EnclosingGrowth::Empty, |s| s.enclosing_growth);
+    let seed_scroll = if has_anchored {
+        if old_scroll.is_some() || prev_scroll.is_some() || !enclosing.is_empty() { return Err(Some(w)); }
+        let live_nodes = &m.nodes[..m.memo.present_len.min(m.nodes.len())];
+        let Some(seeded) = anchored_parked_scroll(v, meta, tx, live_nodes, m.env.scale) else {
+            return Err(Some(w));
+        };
+        Some(seeded)
+    } else {
+        None
+    };
     let snap = NestedSnapshot {
-        path: list_path.to_owned(), indices: None, raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(),
+        path: list_path.to_owned(), indices: None, raw_offset, held: pinned, passed: v.passed(), range: v.range.clone(), col_range: v.col_range.clone(), pad_left_grid: v.pad_left_grid, pad_right_grid: v.pad_right_grid,
         before: v.before, after: v.after, before_f64: v.before_f64, after_f64: v.after_f64,
         layout_origin: v.layout_origin, tail_omitted: v.tail_omitted, pinned_headers: v.pinned_headers.clone(),
         overscan_fill: v.overscan_fill(), anchor: v.anchor.clone(), anchor_offset: v.anchor_offset,
     };
-    let enclosing = scroll.y.map_or(eg::EnclosingGrowth::Empty, |s| s.enclosing_growth);
-    let prior_list_extent = v.extent();
-    let (list_offset, list_pinned) = eg::locate_prelayout(
-        enclosing, list_path, None, prev_scroll, prior_list_extent, m.pass.trusts_estimates(),
-        m.nodes, m.path_ids, m.node_index, m.motion, m.virtuals, raw_offset, pinned,
-        tx, m.commits == 0, m.reduced_motion, m.viewport,
-    );
+    let (list_offset, list_pinned) = if let Some(raw_to) = seed_scroll {
+        ((raw_to - meta.top).max(0.0), false)
+    } else {
+        let prior_list_extent = v.extent();
+        eg::locate_prelayout(
+            enclosing, list_path, None, prev_scroll, prior_list_extent, m.pass.trusts_estimates(),
+            m.nodes, m.path_ids, m.node_index, m.motion, m.virtuals, raw_offset, pinned,
+            tx, m.commits == 0, m.reduced_motion, m.viewport,
+        )
+    };
     let v = m.virtuals.get_mut(list_path).expect("probed parked list");
     v.select_with(list_offset, list_pinned, crate::el::virtual_list::SelectBudget::None, m.committing);
-    if pinned { v.anchor = None; v.anchor_offset = None; }
+    if pinned && seed_scroll.is_none() { v.anchor = None; v.anchor_offset = None; }
     let ok = crate::el::virtual_list::Mounted::of(v) == meta.mounted
         && v.mounted_indices()
             .map(|i| v.keys[i].as_str())
@@ -692,7 +781,7 @@ fn probe_parked_list(
         snap.restore(v);
         return Err(Some(w));
     }
-    Ok(ParkedProbe { path: list_path.to_owned(), window: w, snap, meta_idx, rows })
+    Ok(ParkedProbe { path: list_path.to_owned(), window: w, snap, meta_idx, rows, seed_scroll })
 }
 
 fn finalize_parked_probes(
@@ -713,12 +802,20 @@ fn finalize_parked_probes(
         v.row_reads.replay();
         tags.extend(v.mounted_indices().map(|i| crate::memo::virtual_row_tag(&probe.path, &v.keys[i])));
         m.kept_lists.push((probe.path, quiet));
+        if let Some(raw_to) = probe.seed_scroll {
+            m.parked_scroll_seed = Some(Box::new(super::ParkedScrollSeed {
+                scroll_path: meta.scroll_path.clone(),
+                list_path: meta.path.clone(),
+                raw_to,
+                top: meta.top,
+            }));
+        }
     }
     crate::memo::keep_rows(tags.into_iter());
 }
 
 fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, in_secure: bool) -> bool {
-    m.committing && !tx.relayout && !in_secure && !tx.cold().is_some_and(|c| c.scrolls())
+    m.committing && !tx.relayout && !in_secure
         && (m.virtual_items.is_empty()
             || !m.virtual_items.keys().any(|k| k == path || is_descendant_path(k, path)))
 }
@@ -760,6 +857,10 @@ fn parked_keep_eligible(m: &super::Measurement<'_>, path: &str, tx: &super::Tx, 
                 return false;
             }
         }
+    }
+    if probes.len() > 1 && probes.iter().any(|p| p.seed_scroll.is_some()) {
+        rollback_parked_probes(m, probes);
+        return false;
     }
     finalize_parked_probes(m, probes, &metas);
     true

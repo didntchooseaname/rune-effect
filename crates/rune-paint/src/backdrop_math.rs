@@ -7,6 +7,8 @@
 use std::hash::{Hash, Hasher};
 use std::mem::offset_of;
 
+use rune_core::{SmallBuf, SmallVec};
+
 use crate::{Instance, Kind, shader_consts};
 
 /// Initial uniform-slot capacity for backdrop blurs in a frame. Frames with more blurred
@@ -205,6 +207,30 @@ pub fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
         origin,
         size,
     })
+}
+
+/// Conservative source-pixel reach `[x0, y0, x1, y1]` sampled by a `Kind::BackdropBlur` (`+3σ + 2`
+/// expanded to integer pixel edges plus a `1 px` bilinear-clamp guard), without clamping to the
+/// window viewport so isolated offscreen layers and pose-only disjointness checks stay sound.
+#[inline]
+pub fn blur_source_reach(inst: &Instance) -> Option<[f32; 4]> {
+    let sigma = inst.params[0];
+    let r = inst.rect;
+    if !sigma.is_finite() || !r.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let reach = sigma.max(0.0) * 3.0 + 2.0;
+    let rx0 = r[0].min(r[0] + r[2]);
+    let rx1 = r[0].max(r[0] + r[2]);
+    let ry0 = r[1].min(r[1] + r[3]);
+    let ry1 = r[1].max(r[1] + r[3]);
+    let out = [
+        (rx0 - reach).floor() - 1.0,
+        (ry0 - reach).floor() - 1.0,
+        (rx1 + reach).ceil() + 1.0,
+        (ry1 + reach).ceil() + 1.0,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
 }
 
 /// Inclusive-start, exclusive-end texel bounds `(x0, y0, x1, y1)` of pyramid level `m` covering
@@ -709,19 +735,20 @@ pub fn plan_effect_backdrop_batches(
     if inputs.len() == 1 {
         return vec![vec![0]];
     }
-    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::with_capacity(inputs.len().min(4));
+    let mut by_target: SmallBuf<(Option<usize>, SmallVec<usize, MAX_EFFECT_BACKDROP_BATCH>), 4> =
+        SmallBuf::new();
     for (idx, inp) in inputs.iter().enumerate() {
         if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
             list.push(idx);
         } else {
-            by_target.push((inp.target, vec![idx]));
+            by_target.push((inp.target, SmallVec::from(std::slice::from_ref(&idx))));
         }
     }
     let mut out: Vec<Vec<usize>> = Vec::with_capacity(inputs.len());
-    let mut gaps: Vec<GapSummary> = Vec::new();
+    let mut gaps: SmallBuf<GapSummary, MAX_EFFECT_BACKDROP_BATCH> = SmallBuf::new();
     for (_, list) in by_target {
         if list.len() == 1 {
-            out.push(list);
+            out.push(list.into_vec());
             continue;
         }
         gaps.clear();

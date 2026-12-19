@@ -211,6 +211,8 @@ fn reject_duplicate_window_key(spec: AnyWindowSpec) {
     #[doc(hidden)] pub on_display_close: Vec<crate::app::OnDisplayClose>,
     /// `App::on_displays` hooks, last snapshot, and platform display-change watcher.
     #[doc(hidden)] pub display_watch: displays::DisplayWatch,
+    /// Lazy macOS active-Space observer driving `on_active_space` hooks (no-op elsewhere).
+    #[doc(hidden)] pub active_space_watch: displays::ActiveSpaceWatch,
     /// Platform system sleep/wake and screen-lock watcher for `App::on_power`.
     #[doc(hidden)] pub power_watch: crate::window::shell_hooks::PowerWatch,
     /// Opt-in platform clipboard change watcher for `App::on_clipboard_change`.
@@ -249,6 +251,7 @@ impl Windows {
     /// immediately rather than hanging.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn guard(&mut self, event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        let _wd_turn = crate::watchdog::enter_turn();
         if self.panic.is_panicking() {
             return;
         }
@@ -267,6 +270,7 @@ impl Windows {
     #[cfg(not(target_os = "macos"))]
     #[inline(always)]
     #[doc(hidden)] pub fn guard(&mut self, _event_loop: &ActiveEventLoop, f: impl FnOnce(&mut Self)) {
+        let _wd_turn = crate::watchdog::enter_turn();
         f(self);
     }
     /// Drains and rejects any queued window/shared-window opens while exiting or running quit
@@ -378,17 +382,19 @@ impl Windows {
                     }
                 }
                 if live {
-                    self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
+                    let _ = self.display_watch.add_hooks(on_displays, event_loop, None, &self.proxy);
                     self.connect_overlays(overlays, event_loop);
+                    let _ = self.display_watch.sync_hosts(&self.hosts, event_loop, None, &self.proxy);
                 }
             }
             app_events::sync_quit_request_hooks(&self.hosts);
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
             self.network_watch.sync(&self.hosts, &self.proxy);
-            if let Some(status) = self.network_watch.latest() {
-                self.network_status(event_loop, status);
+            if let Some((status, watch_gen)) = self.network_watch.latest_snapshot() {
+                self.network_status(event_loop, status, watch_gen);
             }
+            self.active_space_watch.sync(&self.hosts, &self.proxy);
             self.clock_watch.sync(&mut self.hosts, &self.proxy);
         }
     }

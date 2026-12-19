@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rune_objc::app_kit::{NSColorSpace, NSWindow};
 use rune_objc::core_graphics::{CGColorSpace, CGColorSpaceRef};
 use rune_objc::foundation::NSDictionary;
-use rune_objc::metal::{copy_all_devices, create_system_default_device};
 use rune_objc::quartz_core::{
     kCAGravityBottom, kCAGravityBottomLeft, kCAGravityBottomRight, kCAGravityCenter,
     kCAGravityLeft, kCAGravityRight, kCAGravityTop, kCAGravityTopLeft, kCAGravityTopRight,
@@ -194,13 +193,78 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
     }
 }
 
+#[cfg(not(feature = "metal-backend"))]
+fn has_raw_metal_device(defer_intel_macos: bool) -> bool {
+    use rune_objc::foundation::NSProcessInfo;
+    use rune_objc::metal::{MTLDevice, MTLGPUFamily, copy_all_devices, create_system_default_device};
+
+    let arr = copy_all_devices();
+    if !defer_intel_macos {
+        return !arr.is_empty() || create_system_default_device().is_some();
+    }
+    let major = u32::try_from(
+        NSProcessInfo::process_info().operating_system_version().majorVersion,
+    )
+    .unwrap_or(0);
+    let usable = |dev: &MTLDevice| {
+        if major < crate::gpu::present_policy::MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR
+            || dev.supports_family(MTLGPUFamily::Apple1)
+        {
+            return true;
+        }
+        !crate::gpu::present_policy::should_prefer_cpu_for_macos_gpu(
+            major,
+            &dev.name().to_string(),
+            false,
+            dev.supports_family(MTLGPUFamily::Metal3),
+        )
+    };
+    if arr.is_empty() {
+        return create_system_default_device().is_some_and(|d| usable(&d));
+    }
+    (0..arr.len()).any(|i| {
+        let Some(ptr) = arr.get_raw(i) else { return false };
+        // SAFETY: `copy_all_devices` yields a `CFArray` of live `id<MTLDevice>` objects.
+        unsafe { Retained::retain_raw(ptr.cast_mut().cast::<MTLDevice>()) }
+            .is_some_and(|d| usable(&d))
+    })
+}
+
+fn has_metal_device_with(defer_intel_macos: bool) -> bool {
+    if crate::gpu::backend::unavailable_reason().is_some() {
+        return false;
+    }
+    #[cfg(feature = "metal-backend")]
+    {
+        if defer_intel_macos {
+            crate::gpu::metal::has_auto_shared_event_device()
+        } else {
+            crate::gpu::metal::has_shared_event_device()
+        }
+    }
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        has_raw_metal_device(defer_intel_macos)
+    }
+}
+
 /// Whether this Mac exposes at least one Metal device.
 ///
-/// Checks `MTLCopyAllDevices()` first (matching how `rune-gpu` and `wgpu-hal` enumerate Metal
-/// adapters without paying `MTLCreateSystemDefaultDevice`'s extra window-server query on Macs
-/// with a GPU), then falls back to `MTLCreateSystemDefaultDevice()`.
+/// Checks `MTLCopyAllDevices()` first (matching how `rune-gpu` enumerates Metal adapters without
+/// paying `MTLCreateSystemDefaultDevice`'s extra window-server query on Macs with a GPU), then
+/// falls back to `MTLCreateSystemDefaultDevice()`.
 #[doc(hidden)] pub fn has_metal_device() -> bool {
-    !copy_all_devices().is_empty() || create_system_default_device().is_some()
+    has_metal_device_with(false)
+}
+
+/// Whether this Mac exposes at least one Metal device eligible for the resolved `CpuFirst` `mode`.
+///
+/// Under `CpuFirst::Auto`, Intel GPUs on `macOS >= 13` are excluded so Intel-only Macs fall back
+/// to `CpuPainter` while dual-GPU Macs with a non-Intel Metal GPU (such as AMD Radeon Pro) keep
+/// using Metal (`macOS < 13` stays unchanged). `CpuFirst::Gpu` (`prefer-gpu`) and other modes
+/// match [`has_metal_device`].
+#[doc(hidden)] pub fn has_metal_device_for(mode: crate::CpuFirst) -> bool {
+    has_metal_device_with(crate::window::macos::defers_intel_macos(mode))
 }
 
 /// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped
@@ -281,6 +345,61 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
             }
         }
     });
+}
+
+/// Shrinks `CAMetalLayer.drawableSize` to `1×1` inside an action-disabled `CATransaction`
+/// (leaving `CALayer.contents` untouched because `CAMetalLayer` owns it for its private
+/// `CAImageQueue`, and without flushing synchronously while holding the surface lock), and (on
+/// native Metal) suppresses acquires/presents and lowers `maximumDrawableCount` to `2` once idle.
+/// Returns `true` when a drawable is still checked out or in flight on the GPU and must be purged
+/// again after drain.
+pub(crate) fn release_hidden_drawable(surface: &rune_gpu::Surface<'_>) -> bool {
+    #[cfg(feature = "metal-backend")]
+    if let Some(still_busy) = crate::gpu::metal::release_surface_drawables(surface) {
+        return still_busy;
+    }
+    let size = CGSize::new(1.0, 1.0);
+    crate::gpu::with_layer(surface, |layer| {
+        struct CommitGuard;
+        impl Drop for CommitGuard {
+            fn drop(&mut self) { rune_objc::quartz_core::CATransaction::commit(); }
+        }
+        rune_objc::quartz_core::CATransaction::begin();
+        let _commit = CommitGuard;
+        rune_objc::quartz_core::CATransaction::set_disable_actions(true);
+        // SAFETY: `layer` is a live `CAMetalLayer` on the main thread under the surface lock.
+        unsafe { let (): () = msg_send![layer, setDrawableSize: size]; }
+    });
+    false
+}
+
+/// Returns whether native Metal presentation is currently suppressed for `surface` (or `false`
+/// when the native Metal backend is inactive).
+#[inline]
+pub(crate) fn is_hidden_drawable_suppressed(surface: &rune_gpu::Surface<'_>) -> bool {
+    #[cfg(feature = "metal-backend")]
+    {
+        crate::gpu::metal::is_surface_present_suppressed(surface)
+    }
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        let _ = surface;
+        false
+    }
+}
+
+/// Restores `CAMetalLayer` drawables to `(width, height)` (clamped to at least `1×1`) and
+/// re-enables presentation after [`release_hidden_drawable`].
+pub(crate) fn restore_hidden_drawable(
+    surface: &rune_gpu::Surface<'_>,
+    width: u32,
+    height: u32,
+) {
+    #[cfg(feature = "metal-backend")]
+    if crate::gpu::metal::restore_surface_drawables(surface, width, height) {
+        return;
+    }
+    set_drawable_size(surface, width, height);
 }
 
 /// Sets `CAMetalLayer.drawableSize` to `(width, height)` (clamped to at least 1×1) on either
@@ -459,7 +578,11 @@ impl Drop for PresumeShown {
     }
 }
 
+/// Whether `window` is ordered out (`!isVisible`) or lacks `NSWindowOcclusionState::Visible`.
 #[doc(hidden)] pub fn occlusion_hidden(window: &NSWindow) -> bool {
+    if !window.is_visible() {
+        return true;
+    }
     // SAFETY: a property read on the main thread.
     let state: usize = unsafe { msg_send![window, occlusionState] };
     state & OCCLUSION_VISIBLE == 0

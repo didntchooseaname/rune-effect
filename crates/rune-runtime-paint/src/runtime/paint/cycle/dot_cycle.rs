@@ -365,10 +365,12 @@ impl CyclePaint {
         if delta == 0 { return; }
         let bump = |idx: &mut usize| if *idx >= at { *idx += delta; };
         for s in &mut self.slots { shift_slot_kind(&mut s.kind, at, delta); }
+        for s in &mut self.sequences { shift_slot_kind(&mut s.kind, at, delta); }
         for s in &mut self.dot_cycles { bump(&mut s.first_inst); }
         for r in &mut self.rotations { bump(&mut r.at); }
         for ic in &mut self.icons { bump(&mut ic.at); }
         for ts in &mut self.track_slots { shift_slot_kind(&mut ts.kind, at, delta); }
+        for fs in &mut self.fill_slots { bump(&mut fs.at); }
         for sl in &mut self.slides {
             if sl.instances.start >= at {
                 sl.instances.start += delta;
@@ -385,13 +387,12 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
     fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>) {
         if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.or_insert().had_painted_loop = true;
-        if let Some(dt) = spec.frame_interval() {
+        if let Some((hz, dt)) = crate::runtime::paint::helpers::dot_cycle_wake_rate(spec, self.host.renderer_kind.is_cpu()) {
             if node_time_scale > 0.0 {
                 match ambient_slot {
                     Some(amb) => *amb = Some(amb.map_or(dt, |a| a.min(dt))),
                     None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt, |a| a.min(dt))),
                 }
-                let hz = f64::from(spec.effective_fps());
                 let next_clock = if self.clock >= 0.0 {
                     (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
                 } else {
@@ -440,7 +441,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
             && p.pcold.blur == 0.0 && n.vis.blur == 0.0 && n.vis.backdrop_blur == 0.0
             && p.pcold.rounded.is_none() && n.vis.clip_radius.is_none() && n.vis.clip_corners.is_none()
             && n.vis.slant == 0.0 && !n.vis.has_layer_affine() && n.vis.rotate == 0.0 && !n.vis.has_3d_static()
-            && n.vis.blend_mode.is_normal() && n.vis.cutouts.is_empty() && n.vis.mask.is_none()
+            && n.vis.blend_mode.is_normal() && n.vis.layer_filter().is_linear() && !n.vis.layer_mips() && n.vis.cutouts.is_empty() && n.vis.mask.is_none()
             && n.vis.motion_blur.is_none() && n.vis.shader.is_none() && n.vis.effect.is_none() && !n.vis_flags.cache()
             && n.text().is_none_or(|t| !t.truncate_fade && t.cold.live.is_none())
             && no_filter && vis_non_empty && ca_stops_valid(&spec);

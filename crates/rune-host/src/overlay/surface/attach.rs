@@ -19,14 +19,20 @@ impl OverlayCore {
             None
         } else {
             let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
-            wake.and_then(|wake| match &backing {
-                Backing::Window(window) => crate::a11y_host::Adapter::new(window, wake),
-                #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                Backing::Layer(_) => crate::a11y_host::Adapter::windowless(wake),
-                #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-                Backing::Xwayland(_) => crate::a11y_host::Adapter::windowless(wake),
+            wake.and_then(|wake| {
+                let wake = self.wrap_a11y_wake(wake);
+                match &backing {
+                    Backing::Window(window) => crate::a11y_host::Adapter::new(window, wake),
+                    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+                    Backing::Layer(_) => crate::a11y_host::Adapter::windowless(wake),
+                    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+                    Backing::Xwayland(_) => crate::a11y_host::Adapter::windowless(wake),
+                }
             })
         };
+        if a11y.is_none() {
+            self.a11y_woken = None;
+        }
         #[cfg(target_os = "macos")]
         let moved = self.panel.as_ref().map(|p| p.raw_handles());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
@@ -140,6 +146,7 @@ impl OverlayCore {
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             present_mode: self.present_mode,
+            retain_large_damage: self.retain_large_damage,
             frame_latency: backing.window().map_or_else(
                 || crate::window::frame_latency(self.frame_latency),
                 |w| crate::window::window_frame_latency(self.frame_latency, w),
@@ -431,6 +438,8 @@ impl OverlayCore {
             present: None,
             #[cfg(target_os = "macos")]
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            #[cfg(target_os = "macos")]
+            hidden_drawable_drain: Default::default(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             materials: crate::window::shell_hooks::WindowsMaterials::new(),
             #[cfg(target_os = "windows")]

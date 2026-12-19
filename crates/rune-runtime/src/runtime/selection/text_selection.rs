@@ -138,6 +138,7 @@ impl crate::runtime::RuntimeCore {
         if self.edit.sel_heard.from.as_ref().is_some_and(|f| self.edit.same_selection_basis(self.commit.commits, f)) {
             return Vec::new();
         }
+        self.hydrate_selection_crossed_prefixes(app);
         // A release is heard by whoever holds the selection, though it didn't change.
         let released = self.edit.sel_heard.from.as_ref().is_some_and(|f| f.5 && !self.edit.selectable.phase.dragging());
         self.edit.sel_heard.from = Some(self.edit.selection_basis(self.commit.commits));
@@ -184,7 +185,7 @@ impl crate::runtime::RuntimeCore {
         let (sel, vsel) = if !selected.is_empty() { self.selection_state_snapshot(app) } else { (None, None) };
         let (mut out, mut heard) = (Vec::new(), crate::runtime::HashMap::default());
         for w in watchers {
-            let path = self.tree.nodes[w].path.to_string();
+            let path = self.tree.nodes[w].path.clone();
             let now = if !selected.iter().any(|&j| inside(w, j)) {
                 None
             } else if skip_eager_text && let Some(v) = vsel.clone() {
@@ -227,10 +228,10 @@ impl crate::runtime::RuntimeCore {
                     None => (None, None),
                 };
                 let change = SelectionChange { selection, lazy, was: before.is_some(), dragging: self.edit.selectable.phase.dragging() };
-                out.push(crate::runtime::Action::SelectionChange(path.to_string(), change));
+                out.push(crate::runtime::Action::SelectionChange(path.clone(), change));
             }
             if let Some(now) = now {
-                heard.insert(path, now);
+                heard.insert(String::from(path), now);
             }
         }
         self.edit.sel_heard.by_path = heard;

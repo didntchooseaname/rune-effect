@@ -911,6 +911,8 @@ fn animating_retained_scroll_certifies_stationary_chrome_and_blockers_fail_close
         has_pose_blocking_descendants: false,
         early_fallback: None,
         duplicate_id: false,
+        stationary: Default::default(),
+        scroll_fade: None,
     });
     assert!(
         rt.core()

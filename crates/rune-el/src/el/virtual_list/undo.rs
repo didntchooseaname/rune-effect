@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::heights::HeightsCache;
-use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
+use super::{GridFullRow, KnownHeightsKey, Mounted, OptExtent, OverscanFill, PinnedHeaders, PrefixBootstrap, RowKey, RowKeySet, StickyIndex, VirtualFill, VirtualList};
 use crate::el::virtual_rows::{EagerSetItems, RowHeights, RowLabels, RowSetPos};
 use rune_core::HashSet;
 use crate::runtime::selectable::virtual_selection::PinnedSelection;
@@ -110,7 +110,16 @@ impl VirtualListUndo {
     grid_measured_width: Option<f32>,
     grid_full_rows: Option<Rc<[GridFullRow]>>,
     grid_avail_w: f32,
+    col_range: Range<usize>,
+    pad_left_grid: f32,
+    pad_right_grid: f32,
+    grid_viewport_w: f32,
+    grid_left: f64,
+    grid_scroll_x_path: Option<Box<str>>,
+    grid_col_window_ok: bool,
     overscan_override: Option<(f32, f32)>,
+    last_scroll_vel: f32,
+    keep_mounted_up_to: u32,
     fill_mode: VirtualFill,
     set_pos: Option<RowSetPos>,
     row_labels: Option<RowLabels>,
@@ -147,6 +156,7 @@ impl VirtualListUndo {
     reported_visible_detail: Option<crate::el::VisibleRows>,
     mounted: Option<Mounted>,
     overscan_fill: OverscanFill,
+    prefix_bootstrap: Option<PrefixBootstrap>,
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
@@ -189,7 +199,16 @@ impl VirtualListDelta {
             grid_measured_width: v.grid_measured_width,
             grid_full_rows: v.grid_full_rows.clone(),
             grid_avail_w: v.grid_avail_w,
+            col_range: v.col_range.clone(),
+            pad_left_grid: v.pad_left_grid,
+            pad_right_grid: v.pad_right_grid,
+            grid_viewport_w: v.grid_viewport_w,
+            grid_left: v.grid_left,
+            grid_scroll_x_path: v.grid_scroll_x_path.clone(),
+            grid_col_window_ok: v.grid_col_window_ok,
             overscan_override: v.overscan_override,
+            last_scroll_vel: v.last_scroll_vel,
+            keep_mounted_up_to: v.keep_mounted_up_to,
             fill_mode: v.fill_mode,
             set_pos: v.set_pos.clone(),
             row_labels: v.row_labels.clone(),
@@ -226,6 +245,7 @@ impl VirtualListDelta {
             reported_visible_detail: v.reported_visible_detail.clone(),
             mounted: v.mounted.clone(),
             overscan_fill: v.overscan_fill,
+            prefix_bootstrap: v.prefix_bootstrap.clone(),
             keys_gen: v.keys_gen,
             layout_gen: v.layout_gen,
             last_committed_geom: v.last_committed_geom,
@@ -336,7 +356,16 @@ impl VirtualListDelta {
         v.grid_measured_width = self.grid_measured_width;
         v.grid_full_rows = self.grid_full_rows;
         v.grid_avail_w = self.grid_avail_w;
+        v.col_range = self.col_range;
+        v.pad_left_grid = self.pad_left_grid;
+        v.pad_right_grid = self.pad_right_grid;
+        v.grid_viewport_w = self.grid_viewport_w;
+        v.grid_left = self.grid_left;
+        v.grid_scroll_x_path = self.grid_scroll_x_path;
+        v.grid_col_window_ok = self.grid_col_window_ok;
         v.overscan_override = self.overscan_override;
+        v.last_scroll_vel = self.last_scroll_vel;
+        v.keep_mounted_up_to = self.keep_mounted_up_to;
         v.fill_mode = self.fill_mode;
         v.set_pos = self.set_pos;
         v.row_labels = self.row_labels;
@@ -373,6 +402,7 @@ impl VirtualListDelta {
         v.reported_visible_detail = self.reported_visible_detail;
         v.mounted = self.mounted;
         v.overscan_fill = self.overscan_fill;
+        v.prefix_bootstrap = self.prefix_bootstrap;
         v.keys_gen = self.keys_gen;
         v.layout_gen = self.layout_gen;
         v.last_committed_geom = self.last_committed_geom;

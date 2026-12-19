@@ -8,6 +8,8 @@ use super::super::{ByteFrame, ByteFrameDelta, Format, Frame};
 use super::supports_16bit_unorm;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use upload::can_use_direct_pitch;
 use upload::{UploadPlan, byte_slot_residency, plan_subrect_upload};
 pub(in crate::native_surface::pipeline) use upload::{
     byte_plane_formats, clamp_dirty_rect, create_byte_textures, write_byte_frame_rect,
@@ -85,14 +87,7 @@ pub(in crate::native_surface::pipeline) struct ByteRingPool {
     pub(crate) uploaded_luma_texels: u64,
 }
 
-#[cfg_attr(
-    all(
-        target_arch = "wasm32",
-        target_os = "unknown",
-        not(feature = "web-video")
-    ),
-    allow(dead_code)
-)]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
 impl ByteRingPool {
     pub(in crate::native_surface::pipeline) fn retain(
         &mut self,
@@ -262,7 +257,9 @@ impl ByteRingPool {
         }
         let size = [b.width, b.height];
         let frame_id = frame.id;
-        let (formats, biplanar, swizzle_bgra) = byte_plane_formats(b.format);
+        let layout = byte_plane_formats(b.format);
+        let (formats, biplanar, transform) = (layout.formats, layout.biplanar, layout.transform);
+        let plane0_stride = frame.plane0_stride_bytes();
         let staging_lost = staging.map_or(0, rune_staging::Staging::lost);
         let plane_ptrs = [b.planes[0].as_ptr().addr(), b.planes[1].as_ptr().addr()];
         let plane_lens = [b.planes[0].len(), b.planes[1].len()];
@@ -358,7 +355,8 @@ impl ByteRingPool {
                 &mut self.scratch,
                 &textures,
                 b,
-                swizzle_bgra,
+                plane0_stride,
+                transform,
                 [0, 0, b.width, b.height],
             );
             #[cfg(test)]
@@ -419,7 +417,8 @@ impl ByteRingPool {
                     &mut self.scratch,
                     &textures,
                     b,
-                    swizzle_bgra,
+                    plane0_stride,
+                    transform,
                     [0, 0, b.width, b.height],
                 );
                 #[cfg(test)]
@@ -441,7 +440,8 @@ impl ByteRingPool {
                         &mut self.scratch,
                         &textures,
                         b,
-                        swizzle_bgra,
+                        plane0_stride,
+                        transform,
                         r,
                     );
                 }

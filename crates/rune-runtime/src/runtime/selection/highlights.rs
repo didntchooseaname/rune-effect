@@ -39,7 +39,7 @@ impl RuntimeCore {
         let style = crate::runtime::paint::state::highlight_caret_style(h);
         let w_pt = crate::runtime::paint::state::caret_width_px(Some(style), z, s) / s;
         let half_pt = crate::runtime::paint::state::caret_center_offset_px(Some(style), w_pt);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             #[cfg(any(test, feature = "test-helpers"))]
             super::links::note_span_box_query();
@@ -366,7 +366,7 @@ impl RuntimeCore {
                     scroll_axes: [false, false],
                     raised: false,
                     path: format!("{}#mark-{k}", n.path),
-                    key: h.key.clone(),
+                    key: h.key.as_deref().map(str::to_owned),
                     test_id: None,
                     role: "mark",
                     label: words.clone(),

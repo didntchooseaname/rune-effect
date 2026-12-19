@@ -255,6 +255,8 @@ mod drop_text_tests;
 #[cfg(test)]
 mod elements_tests;
 #[cfg(test)]
+mod grid_gaps_tests;
+#[cfg(test)]
 mod grid_tests;
 #[cfg(test)]
 mod grid_tracks_tests;
@@ -615,6 +617,8 @@ pub mod commit {
         use super::*;
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::commit::live_size::*;
+        #[path = "commit/animated_size_tests.rs"]
+        mod animated_size_tests;
         #[path = "commit/live_size/reflow_edge_tests.rs"]
         mod live_text_reflow_edge_tests;
         #[path = "commit/live_text_reflow_tests.rs"]
@@ -713,6 +717,8 @@ pub mod commit {
                 use super::*;
                 #[allow(unused_imports)]
                 pub use rune_runtime::runtime::commit::measure::virtuals::window::*;
+                #[path = "commit/measure/virtuals/prefix_hydration_tests.rs"]
+                mod prefix_hydration_tests;
                 #[path = "commit/measure/virtuals/window_tests.rs"]
                 mod tests;
             }
@@ -747,7 +753,7 @@ pub mod commit {
         #[path = "."]
         pub mod parked {
             #[allow(unused_imports)]
-            use self::data::{NestedFlat, ParkedAt, ParkedFlatCore, ParkedLayoutSnap};
+            use self::data::{NestedFlat, ParkedAt, ParkedFlatCore};
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
@@ -756,6 +762,8 @@ pub mod commit {
             use std::collections::VecDeque;
             #[path = "commit/memo_reuse/parked_row_tests.rs"]
             mod row_tests;
+            #[path = "commit/memo_reuse/parked_slots_tests.rs"]
+            mod slots_tests;
             #[path = "commit/memo_reuse/parked_tests.rs"]
             mod tests;
             #[path = "commit/memo_reuse/parked_warm_tests.rs"]
@@ -950,8 +958,14 @@ pub mod commit {
         pub use rune_runtime::runtime::commit::retained::*;
         #[allow(unused_imports)]
         use std::rc::Rc;
+        #[path = "commit/retained/coalesce_tests.rs"]
+        mod coalesce_tests;
+        #[path = "commit/retained/in_place_tests.rs"]
+        mod in_place_tests;
         #[path = "commit/retained/latch_tests.rs"]
         mod latch_tests;
+        #[path = "commit/retained/optimistic_subtree_tests.rs"]
+        mod optimistic_subtree_tests;
         #[path = "commit/retained/scroll_splice_tests.rs"]
         mod scroll_splice_tests;
         #[path = "commit/retained/subtree_layout_tests.rs"]
@@ -1207,7 +1221,7 @@ pub mod elements {
     #[doc(hidden)]
     #[path = "."]
     pub mod inspect {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         #[allow(unused_imports)]
         use super::super::HashMap;
         #[allow(unused_imports)]
@@ -1299,6 +1313,9 @@ pub mod frame {
     pub use rune_runtime::runtime::frame::*;
     #[path = "frame/cold_outline_guard_tests.rs"]
     mod cold_outline_guard_tests;
+    #[cfg(feature = "text-edit")]
+    #[path = "frame/drain_text_coalesce_tests.rs"]
+    mod drain_text_coalesce_tests;
     #[doc(hidden)]
     #[path = "."]
     pub mod hidden {
@@ -1488,6 +1505,8 @@ pub mod input {
         pub use rune_runtime::runtime::input::action::*;
         #[path = "input/action_merge_tests.rs"]
         mod merge_tests;
+        #[path = "input/action_drag_wheel_tests.rs"]
+        mod drag_wheel_tests;
         #[path = "input/action_tests.rs"]
         mod tests;
     }
@@ -1744,6 +1763,8 @@ pub mod input {
             pub use rune_runtime::runtime::input::gesture::wheel::*;
             #[path = "input/gesture/wheel_tests.rs"]
             mod tests;
+            #[path = "input/gesture/wheel_forward_tests.rs"]
+            mod forward_tests;
         }
     }
     #[doc(hidden)]
@@ -1948,7 +1969,7 @@ pub mod input {
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::input::paste::MAX_PENDING_PASTES;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::input::paste::PasteRequest;
+        pub use rune_runtime::runtime::input::paste::{PasteCompletion, PasteRequest};
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::input::paste::*;
         #[allow(unused_imports)]
@@ -2198,6 +2219,8 @@ pub mod input {
         mod pinch_tests;
         #[path = "input/touch_tests.rs"]
         mod tests;
+        #[path = "input/touch/two_finger_tests.rs"]
+        mod two_finger_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod press_delay {
@@ -2235,8 +2258,13 @@ pub mod layout_read {
     #[allow(unused_imports)]
     pub use rune_runtime::runtime::layout_read::*;
     #[cfg(all(feature = "text-edit", feature = "text-full"))]
+    #[path = "layout_read/field_selection_bounds_tests.rs"]
+    mod field_selection_bounds_tests;
+    #[cfg(all(feature = "text-edit", feature = "text-full"))]
     #[path = "layout_read/field_selection_cache_tests.rs"]
     mod field_selection_cache_tests;
+    #[path = "layout_read/sticky_tests.rs"]
+    mod sticky_tests;
     #[path = "layout_read/tests.rs"]
     mod tests;
     #[doc(hidden)]
@@ -2501,6 +2529,8 @@ pub mod paint {
         mod blend_mode_tests;
         #[path = "paint/color_matrix_tests.rs"]
         mod color_matrix_tests;
+        #[path = "paint/layer_filter_tests.rs"]
+        mod layer_filter_tests;
     }
     #[doc(hidden)]
     #[path = "."]
@@ -2579,7 +2609,7 @@ pub mod paint {
             };
             #[allow(unused_imports)]
             use super::*;
-            #[cfg(not(feature = "media"))]
+            #[cfg(not(feature = "native-surface"))]
             #[allow(unused_imports)]
             pub use rune_runtime_paint::runtime::paint::build::scaled::ScaledPaint;
             #[allow(unused_imports)]
@@ -2671,6 +2701,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::build::subtree::*;
             #[path = "paint/build/subtree_color_filter_tests.rs"]
             mod color_filter_tests;
+            #[path = "paint/build/subtree_options_tests.rs"]
+            mod options_tests;
             #[path = "paint/build/subtree_tests.rs"]
             mod tests;
         }
@@ -2790,6 +2822,8 @@ pub mod paint {
         mod scaled_tests;
         #[path = "paint/keep/slack_text_tests.rs"]
         mod slack_text_tests;
+        #[path = "paint/keep/subtree_pruners_tests.rs"]
+        mod subtree_pruners_tests;
         #[path = "paint/keep_tests.rs"]
         mod tests;
         #[path = "paint/keep_trim_tests.rs"]
@@ -2834,6 +2868,8 @@ pub mod paint {
                 pub use rune_runtime_paint::runtime::paint::keep::cycle::quiet::*;
                 #[path = "paint/cycle_quiet_tests.rs"]
                 mod quiet_tests;
+                #[path = "paint/cycle/quiet_track_offset_tests.rs"]
+                mod quiet_track_offset_tests;
                 #[path = "paint/cycle/unchanged_leak_tests.rs"]
                 mod unchanged_leak_tests;
             }
@@ -2885,6 +2921,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::keep::scan::*;
             #[path = "paint/keep_scan_tests.rs"]
             mod tests;
+            #[path = "paint/keep_scan_clean_spans_tests.rs"]
+            mod clean_spans_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod upload_prefix {
@@ -2907,6 +2945,8 @@ pub mod paint {
                     pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::certify::*;
                     #[path = "paint/build/upload_prefix/certify_tests.rs"]
                     mod tests;
+                    #[path = "paint/build/upload_prefix/certify_retained_tests.rs"]
+                    mod retained_tests;
                 }
             }
         }
@@ -3063,16 +3103,22 @@ pub mod paint {
         use std::sync::Arc;
         #[path = "paint/retained/auto_pose_tests.rs"]
         mod auto_pose_tests;
+        #[path = "paint/retained/chrome_splice_tests.rs"]
+        mod chrome_splice_tests;
         #[path = "paint/retained/chrome_tests.rs"]
         mod chrome_tests;
         #[path = "paint/retained/coverage_tests.rs"]
         mod coverage_tests;
         #[path = "paint/retained/keep_tests.rs"]
         mod keep_tests;
+        #[path = "paint/retained/motion_passthrough_tests.rs"]
+        mod motion_passthrough_tests;
         #[path = "paint/retained/pose_focus_hold_tests.rs"]
         mod pose_focus_hold_tests;
         #[path = "paint/retained/side_table_tests.rs"]
         mod side_table_tests;
+        #[path = "paint/retained/scroll_fade_pose_tests.rs"]
+        mod scroll_fade_pose_tests;
         #[path = "paint/retained/sticky_pose_tests.rs"]
         mod sticky_pose_tests;
         #[path = "paint/retained/timeline_pose_tests.rs"]
@@ -3142,6 +3188,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::retained::wheel_pose::*;
             #[path = "paint/retained/wheel_pose/tests.rs"]
             mod tests;
+            #[path = "paint/retained/wheel_pose/survival_tests.rs"]
+            mod survival_tests;
             #[path = "paint/retained/wheel_pose/visible_slide_tests.rs"]
             mod visible_slide_tests;
         }
@@ -3301,6 +3349,8 @@ pub mod panic_recovery {
     use std::fmt::{self, Write as _};
     #[allow(unused_imports)]
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    #[path = "panic_recovery/boundary_tests.rs"]
+    mod boundary_tests;
     #[path = "panic_recovery/teardown_tests.rs"]
     mod teardown_tests;
 }
@@ -3376,6 +3426,8 @@ pub mod scroll {
     mod end_padding_tests;
     #[path = "scroll/overscroll_tests.rs"]
     mod overscroll_tests;
+    #[path = "scroll/mouse_drag_tests.rs"]
+    mod mouse_drag_tests;
     #[path = "scroll/touch_bounce_tests.rs"]
     mod touch_bounce_tests;
     #[path = "scroll/touch_coast_tests.rs"]
@@ -3630,6 +3682,8 @@ pub mod scroll {
         use rune_motion::{CubicBezier, Spring};
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::scroll::wheel::*;
+        #[path = "scroll/wheel_first_frame_tests.rs"]
+        mod first_frame_tests;
         #[path = "scroll/wheel_tests.rs"]
         mod tests;
     }
@@ -3739,6 +3793,8 @@ pub mod selection {
         pub use rune_runtime::runtime::selection::drag::*;
         #[path = "selection/drag_tests.rs"]
         mod tests;
+        #[path = "selection/readonly_drag_tests.rs"]
+        mod readonly_tests;
     }
     #[doc(hidden)]
     #[path = "."]
@@ -4443,6 +4499,8 @@ pub mod web {
         mod ime_tests;
         #[path = "web/mobile_input_tests.rs"]
         mod mobile_input_tests;
+        #[path = "web/runtime_mirror_tests.rs"]
+        mod mirror_tests;
         #[path = "web/runtime_tests.rs"]
         mod tests;
     }

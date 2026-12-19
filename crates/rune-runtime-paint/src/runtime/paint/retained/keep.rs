@@ -38,7 +38,7 @@ const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)] pub struct CloseIneligibleMemo {
     #[doc(hidden)] pub id: RetainedLayerId,
-    #[doc(hidden)] pub commit_gen: u64,
+    #[doc(hidden)] pub viewport_bits: [u32; 2],
     #[doc(hidden)] pub nodes_gen: u64,
     #[doc(hidden)] pub scroll_offset: [f32; 2],
     #[doc(hidden)] pub half_span: [f32; 2],
@@ -130,16 +130,24 @@ impl RetainedKeepState {
         self.drawn_rect_entries.clear();
     }
 
-    /// Appends captured descendant `(base_rect, target_live)` bindings for `layer_id`.
-    #[doc(hidden)] pub fn push_drawn_rect_group(
+    /// Takes `drawn_rect_entries` so capture appends directly into its retained capacity without
+    /// allocating a temporary `Vec`.
+    #[inline]
+    pub(super) fn take_drawn_rect_entries(&mut self) -> Vec<([f32; 4], crate::Live<[f32; 4]>)> {
+        std::mem::take(&mut self.drawn_rect_entries)
+    }
+
+    /// Restores `entries` taken by [`Self::take_drawn_rect_entries`] and records a group for the
+    /// newly appended `start..` tail when non-empty.
+    pub(super) fn finish_drawn_rect_entries(
         &mut self,
         layer_id: RetainedLayerId,
         base_scroll_offset: rune_motion::Vec2,
-        entries: impl IntoIterator<Item = ([f32; 4], crate::Live<[f32; 4]>)>,
+        start: usize,
+        entries: Vec<([f32; 4], crate::Live<[f32; 4]>)>,
     ) {
-        let start = self.drawn_rect_entries.len();
-        self.drawn_rect_entries.extend(entries);
-        let len = self.drawn_rect_entries.len() - start;
+        self.drawn_rect_entries = entries;
+        let len = self.drawn_rect_entries.len().saturating_sub(start);
         if len > 0 {
             self.drawn_rect_groups.push(RetainedDrawnRectGroup {
                 layer_id,
@@ -185,7 +193,7 @@ impl RetainedKeepState {
     /// Consumes the per-node unpainted coverage flag when `keep_painted` finishes a node.
     #[inline]
     #[doc(hidden)] pub fn take_node_unpainted(&mut self) -> bool {
-        rune_core::render_used::retained_layer_used() && std::mem::take(&mut self.node_unpainted)
+        super::latch::used() && std::mem::take(&mut self.node_unpainted)
     }
 
     /// Marks the start index in `cur_unpainted` for the newly activated eligible capture.
@@ -327,7 +335,7 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
     let k = paint.keep.or_init();
     let ex = &k.prev_rec_extras;
     let was_inst = was.inst(ex);
-    if was.capture_slot() == BASE_CAPTURE_SLOT || !rune_core::render_used::retained_layer_used() { debug_assert_eq!(was.capture_slot(), BASE_CAPTURE_SLOT);
+    if was.capture_slot() == BASE_CAPTURE_SLOT || !super::latch::used() { debug_assert_eq!(was.capture_slot(), BASE_CAPTURE_SLOT);
         return PrevPaintSlices {
             instances: &k.instances[range_of(was_inst)],
             marks: k.marks.get(range_of(was_inst)),
@@ -403,7 +411,7 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
     if found_marker || r.has_marker() {
         rt.paint.has_compositor_markers = true;
     }
-    if rune_core::render_used::retained_layer_used() && r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
+    if super::latch::used() && r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
         let slot = rt.paint.keep.or_init().retained.prev_slots[(r.capture_slot() - 1) as usize];
         if slot.unpainted_len > 0
             && let Some(&cur_i) = rt.tree.node_index.get(&r.id)
@@ -566,11 +574,10 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
     ) -> bool {
         let (i, o, end) = span;
         let (any_seen, bounds, cull, shift_px) = geom;
-        let Some(slot) = self.paint.keep.or_init().retained.prev_slots.get((r.capture_slot() - 1) as usize) else {
-            return false;
-        };
+        let Some(slot) = self.paint.keep.or_init().retained.prev_slots.get((r.capture_slot() - 1) as usize) else { return false };
         let Some(bridge) = self.paint.present.as_deref() else { return false };
         let Some(cap) = bridge.open_capture.as_ref() else { return false };
+        if self.blocks_retained_keep_for_sticky_ancestor(cap, i) { return false; }
         let Some(content) = bridge
             .contents
             .get(slot.content_idx)

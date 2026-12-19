@@ -14,22 +14,22 @@ use std::sync::Arc;
 pub(super) const VIDEO_APPSINK_CAPS: &str = "video/x-raw,format=(string){NV12,BGRA,RGBA}";
 
 /// DRM fourcc `NV12` (8-bit 4:2:0 biplanar Y + interleaved CbCr).
-pub(super) const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+pub(crate) const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 /// DRM fourcc `P010` (10-bit 4:2:0 biplanar left-aligned in `u16`).
-pub(super) const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+pub(crate) const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
 /// DRM fourcc `AR24` (`DRM_FORMAT_ARGB8888`, `[B, G, R, A]` bytes in memory / GStreamer `BGRA`).
-pub(super) const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+pub(crate) const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 /// DRM fourcc `XR24` (`DRM_FORMAT_XRGB8888`, `[B, G, R, x]` bytes in memory / GStreamer `BGRx`).
-pub(super) const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+pub(crate) const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 /// DRM fourcc `AB24` (`DRM_FORMAT_ABGR8888`, `[R, G, B, A]` bytes in memory / GStreamer `RGBA`).
-pub(super) const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+pub(crate) const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 /// DRM fourcc `XB24` (`DRM_FORMAT_XBGR8888`, `[R, G, B, x]` bytes in memory / GStreamer `RGBx`).
-pub(super) const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+pub(crate) const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 /// Explicit linear DRM format modifier (`0`).
-pub(super) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+pub(crate) const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 /// Implicit/invalid DRM format modifier sentinel (`0x00ff_ffff_ffff_ffff`), forbidden under
 /// `VK_EXT_image_drm_format_modifier`.
-pub(super) const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+pub(crate) const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 #[cfg(target_os = "linux")]
 const _: () = {
@@ -77,7 +77,7 @@ pub(super) struct DrmFormatCaps {
 ///   2. Legacy linear `video/x-raw(memory:DMABuf),format=(string){...}` when at least one video
 ///      fourcc supports `DRM_FORMAT_MOD_LINEAR`;
 ///   3. System-memory fallback `; video/x-raw,format=(string){NV12,BGRA,RGBA}`.
-pub(super) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bool) -> String {
+pub(crate) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bool) -> String {
     if !allow_dmabuf || import_formats.is_empty() {
         return VIDEO_APPSINK_CAPS.to_owned();
     }
@@ -264,7 +264,7 @@ impl GstPixelFormat {
 
 /// Parsed video stream caps negotiated on the `appsink` pad.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct NegotiatedCaps {
+pub(crate) struct NegotiatedCaps {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) format: GstPixelFormat,
@@ -749,4 +749,30 @@ fn odd_nv12_to_bgra(
         }
     }
     out
+}
+
+/// Whether a `GstStructure` media type represents an audio stream (`audio/*`) that a
+/// `video_only` pipeline should leave un-autoplugged instead of loading parsers/decoders.
+#[inline]
+pub(super) fn is_audio_caps_media_type(name: &str) -> bool {
+    name.starts_with("audio/")
+}
+
+/// Whether `autoplug-continue` should proceed (`true`) for a `GstCaps` whose structure media
+/// types are `media_types` in a `video_only` pipeline.
+///
+/// Returns `false` only when `media_types` is non-empty and every entry is `audio/*`; `ANY` /
+/// `EMPTY` caps (0 structures), missing/non-UTF-8 names, containers (`video/quicktime`,
+/// `application/ogg`), and mixed caps continue autoplugging (`true`).
+pub(super) fn should_continue_autoplug_video_only<'a>(
+    media_types: impl IntoIterator<Item = Option<&'a str>>,
+) -> bool {
+    let mut count = 0usize;
+    for name in media_types {
+        count += 1;
+        if !name.is_some_and(is_audio_caps_media_type) {
+            return true;
+        }
+    }
+    count == 0
 }

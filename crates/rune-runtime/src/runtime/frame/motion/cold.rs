@@ -109,10 +109,12 @@ impl RuntimeCore {
         build_anim: &mut bool,
         chrome_projected: &mut bool,
     ) {
+        let mut kept_moved = false;
         for _ in 0..3 {
             if !self.follow_keeps() {
                 break;
             }
+            kept_moved = true;
             if self.materialize_eager_scroll_culls() {
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
@@ -126,6 +128,21 @@ impl RuntimeCore {
             if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
+            self.motion.sync_live_anim_source((*sources & AnimSource::LIVE) != 0);
+            *build_anim |= hooks::paint::build(self);
+        }
+        // Reconcile synchronous `on_scroll_offset` with post-`follow_keeps()` geometry/source so
+        // coexisting `on_scroll_offset` and `on_scroll_offset_tx` receive the same final
+        // `ScrollPos` in every frame (already-projected `scroll_chrome` deduplicates cleanly).
+        if kept_moved && self.tell_scroll_offsets(instant_scroll) {
+            *chrome_projected = true;
+            self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+            self.paint
+                .record_moved(self.scene.paint_changed().iter().copied());
+            if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
+                hooks::paint::advance_keep_frame(&mut self.paint);
+            }
+            self.motion.sync_live_anim_source((*sources & AnimSource::LIVE) != 0);
             *build_anim |= hooks::paint::build(self);
         }
     }
@@ -155,6 +172,7 @@ impl RuntimeCore {
         if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }
+        self.motion.sync_live_anim_source((*sources & AnimSource::LIVE) != 0);
         let repaint_anim = hooks::paint::build(self);
         *build_anim |= repaint_anim;
         *post_anim |= repaint_anim;

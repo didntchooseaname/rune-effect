@@ -100,12 +100,14 @@ impl<S: 'static> IosRuntimeTarget for TypedIosRuntime<'_, S> {
     fn run_on_edr_headroom(&mut self, headroom: EdrHeadroom);
     fn run_on_rest(&mut self);
     fn run_on_memory_warning(&mut self);
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool;
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self);
 
     fn set_live_visible(&mut self, visible: bool);
     fn window_focus(&mut self, focused: bool);
     fn set_network_status(&mut self, status: NetworkStatus) -> bool;
+    fn notify_network_path_change(&mut self);
     fn notify_clock_change(&mut self, kind: ClockChangeKind);
     fn scroll_to_top(&mut self) -> bool;
     fn dispatch_window_platform_pointer(
@@ -275,6 +277,10 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
         }
     }
 
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool {
+        self.compositor.as_mut().is_some_and(|c| c.trim_caches(trim))
+    }
+
     fn run_on_close(&mut self) {
         if let (Some(rt), Some(on_close)) = (self.rt.as_deref_mut(), self.on_close) {
             rt.update(|s, tx| on_close(s, tx));
@@ -303,6 +309,12 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
         self.rt
             .as_deref_mut()
             .is_some_and(|rt| rt.set_network_status(status))
+    }
+
+    fn notify_network_path_change(&mut self) {
+        if let Some(rt) = self.rt.as_deref_mut() {
+            rt.notify_network_path_change();
+        }
     }
 
     fn notify_clock_change(&mut self, kind: ClockChangeKind) {
@@ -501,7 +513,7 @@ impl PreparedIosApp {
         runtime_config.trackpad_momentum.get_or_insert(true);
         let menus = MenuGuard::attach(&shared, false);
         #[cfg(feature = "accessibility")]
-        let root_name = spec.title.to_owned();
+        let root_name = spec.title.as_ref().to_owned();
         Self {
             color_scheme,
             system_chrome,
