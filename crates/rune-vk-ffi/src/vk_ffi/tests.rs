@@ -59,6 +59,10 @@ fn fixed_array_driver_output_struct_sizes_and_alignments() {
         assert_eq!(align_of::<PhysicalDeviceProperties>(), 8);
         assert_eq!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 96);
         assert_eq!(align_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 8);
+        assert_eq!(size_of::<PhysicalDevice16BitStorageFeatures>(), 32);
+        assert_eq!(align_of::<PhysicalDevice16BitStorageFeatures>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceShaderFloat16Int8Features>(), 24);
+        assert_eq!(align_of::<PhysicalDeviceShaderFloat16Int8Features>(), 8);
         assert_eq!(size_of::<PhysicalDeviceDrmPropertiesEXT>(), 56);
         assert_eq!(size_of::<PhysicalDevicePCIBusInfoPropertiesEXT>(), 32);
         assert_eq!(size_of::<AndroidHardwareBufferPropertiesANDROID>(), 32);
@@ -150,6 +154,8 @@ fn default_s_types_and_push_next_chain_order() {
     assert_eq!(props2.s_type, StructureType::PHYSICAL_DEVICE_PROPERTIES_2);
     assert_eq!(pci.s_type, StructureType::PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT);
     assert_eq!(drm.s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
+    assert_eq!(PhysicalDevice16BitStorageFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
+    assert_eq!(PhysicalDeviceShaderFloat16Int8Features::default().s_type, StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
     assert!(props2.p_next.is_null());
 
     // SAFETY: all three structs start with `(StructureType, *mut c_void)` and live on stack.
@@ -230,18 +236,20 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     assert!(!d10.has_bind_image_memory2());
     assert!(!d10.has_timeline_semaphore());
     assert!(!d10.has_swapchain());
+    assert!(!d10.has_display_timing());
     let q = QUERIED.lock().unwrap().clone();
     assert!(!q.iter().any(|s| s == "vkTrimCommandPool" || s == "vkTrimCommandPoolKHR" || s == "vkWaitSemaphores" || s == "vkWaitSemaphoresKHR"));
 
     // Device 1.1 with KHR_timeline_semaphore: core 1.1 trim/bind2, KHR timeline (never core 1.2).
     QUERIED.lock().unwrap().clear();
-    let dexts = DeviceExtensions { khr_timeline_semaphore: true, khr_swapchain: true, ..Default::default() };
+    let dexts = DeviceExtensions { khr_timeline_semaphore: true, khr_swapchain: true, google_display_timing: true, ..Default::default() };
     // SAFETY: `fake_gdpa` returns valid non-null function pointers for inspection without invocation.
     let d11 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_1, dexts) }.unwrap();
     assert!(d11.has_trim_command_pool());
     assert!(d11.has_bind_image_memory2());
     assert!(d11.has_timeline_semaphore());
     assert!(d11.has_swapchain());
+    assert!(d11.has_display_timing());
     let q = QUERIED.lock().unwrap().clone();
     assert!(q.iter().any(|s| s == "vkTrimCommandPool"));
     assert!(!q.iter().any(|s| s == "vkWaitSemaphores"));
@@ -287,4 +295,64 @@ fn surface_transform_flags_match_vulkan_spec() {
     let rot = SurfaceTransformFlagsKHR::IDENTITY | SurfaceTransformFlagsKHR::ROTATE_90;
     assert_eq!(rot & SurfaceTransformFlagsKHR::ROTATE_90, SurfaceTransformFlagsKHR::ROTATE_90);
     assert_eq!(rot & !SurfaceTransformFlagsKHR::ROTATE_90, SurfaceTransformFlagsKHR::IDENTITY);
+}
+
+#[test]
+fn google_display_timing_abi_matches_vulkan_spec() {
+    assert_eq!(GOOGLE_DISPLAY_TIMING_NAME, c"VK_GOOGLE_display_timing");
+    assert_eq!(StructureType::PRESENT_TIMES_INFO_GOOGLE.as_raw(), 1_000_092_000);
+    assert_eq!(size_of::<RefreshCycleDurationGOOGLE>(), 8);
+    assert_eq!(offset_of!(RefreshCycleDurationGOOGLE, refresh_duration), 0);
+    let info = PresentTimesInfoGOOGLE::default();
+    assert_eq!(info.s_type, StructureType::PRESENT_TIMES_INFO_GOOGLE);
+    assert!(info.p_next.is_null());
+    #[cfg(not(target_arch = "x86"))]
+    {
+        assert_eq!(size_of::<PresentTimeGOOGLE>(), 16);
+        assert_eq!(align_of::<PresentTimeGOOGLE>(), 8);
+        assert_eq!(offset_of!(PresentTimeGOOGLE, desired_present_time), 8);
+        assert_eq!(size_of::<PastPresentationTimingGOOGLE>(), 40);
+        assert_eq!(align_of::<PastPresentationTimingGOOGLE>(), 8);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, desired_present_time), 8);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, actual_present_time), 16);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, earliest_present_time), 24);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, present_margin), 32);
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        assert_eq!(size_of::<PresentTimeGOOGLE>(), 12);
+        assert_eq!(size_of::<PastPresentationTimingGOOGLE>(), 36);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, actual_present_time), 12);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<PresentTimesInfoGOOGLE>(), 32);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, swapchain_count), 16);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, p_times), 24);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<PresentTimesInfoGOOGLE>(), 16);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, swapchain_count), 8);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, p_times), 12);
+    }
+}
+
+#[test]
+fn transient_attachment_and_lazy_memory_flags_match_vulkan_spec() {
+    assert_eq!(ImageUsageFlags::TRANSIENT_ATTACHMENT.as_raw(), 0x0000_0040);
+    let other_usage = ImageUsageFlags::TRANSFER_SRC
+        | ImageUsageFlags::TRANSFER_DST
+        | ImageUsageFlags::SAMPLED
+        | ImageUsageFlags::STORAGE
+        | ImageUsageFlags::COLOR_ATTACHMENT
+        | ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    assert!(!other_usage.intersects(ImageUsageFlags::TRANSIENT_ATTACHMENT));
+
+    assert_eq!(MemoryPropertyFlags::LAZILY_ALLOCATED.as_raw(), 0x0000_0010);
+    let other_mem = MemoryPropertyFlags::DEVICE_LOCAL
+        | MemoryPropertyFlags::HOST_VISIBLE
+        | MemoryPropertyFlags::HOST_COHERENT
+        | MemoryPropertyFlags::HOST_CACHED;
+    assert!(!other_mem.intersects(MemoryPropertyFlags::LAZILY_ALLOCATED));
 }

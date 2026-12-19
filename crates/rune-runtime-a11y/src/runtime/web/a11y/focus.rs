@@ -114,9 +114,20 @@ impl WebA11yFocusCoreExt for RuntimeCore {
         // what a reader is told about, as the native trees hand it focus.
         let focused = self.focused_index().map(|i| {
             // Secure inputs stay on the password focus proxy and never announce suggestion rows.
+            // Targets masked behind an active modal are also dropped so the focus proxy cannot
+            // expose inert background nodes.
             let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
                 .any(|j| self.tree.nodes[j].is_secure());
-            let active = (!in_secure).then(|| self.a11y_active_descendant(i)).flatten();
+            let active = (!in_secure)
+                .then(|| self.a11y_active_descendant(i))
+                .flatten()
+                .filter(|&j| {
+                    self.active_modal().is_none()
+                        || self.modal_member(j)
+                        || self
+                            .a11y_modal_mask()
+                            .is_some_and(|m| m.included.get(j).copied().unwrap_or(false))
+                });
             let target = active.unwrap_or(i);
             let inline_link = (active.is_none() && !self.tree.nodes[target].is_secure())
                 .then_some(link_focus)
@@ -208,11 +219,30 @@ impl WebA11yFocusCoreExt for RuntimeCore {
                 item.to_string()
             }
         }).unwrap_or_default();
-        if mirror.focus_json == next { return None; }
+        let focus_owner = focused.map(|(i, _, _, _, text_owner)| {
+            (self.tree.nodes[i].id.0, self.tree.nodes[i].path.as_str(), text_owner)
+        });
+        let same_owner = match (&mirror.focus_owner, focus_owner) {
+            (Some((pid, ppath, pt)), Some((id, path, t))) => {
+                *pid == id && ppath.as_str() == path && *pt == t
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if mirror.focus_json == next && same_owner { return None; }
         if let Some((text, password)) = emitted_fl {
             mirror.patch.note_sent_field_labels(&text, &password);
         }
         mirror.focus_json = next;
+        match (focus_owner, &mut mirror.focus_owner) {
+            (Some((id, path, t)), Some((pid, ppath, pt))) => {
+                *pid = id;
+                path.clone_into(ppath);
+                *pt = t;
+            }
+            (Some((id, path, t)), slot @ None) => *slot = Some((id, path.to_owned(), t)),
+            (None, slot) => *slot = None,
+        }
         Some(&mirror.focus_json)
     }
 }
@@ -413,6 +443,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         if aria.multiline() { o["ml"] = json!(true); }
         if aria.read_only() { o["ro"] = json!(true); }
         if aria.invalid() { o["inv"] = json!(true); }
+        if aria.modal() { o["mo"] = json!(true); }
         if let Some(so) = aria.sorted_aria() { o["so"] = json!(so); }
         if let Some(rd) = aria.role_description.as_deref() { o["rd"] = json!(rd); }
         if let Some(ph) = aria.placeholder.as_deref() { o["ph"] = json!(ph); }

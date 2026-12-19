@@ -3,7 +3,7 @@
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rune_json::Value;
 
@@ -19,6 +19,7 @@ struct MirrorModel {
     nodes: BTreeMap<String, Value>,
     children: BTreeMap<String, Vec<String>>,
     dir: Option<String>,
+    masked: BTreeSet<String>,
 }
 
 impl MirrorModel {
@@ -43,6 +44,7 @@ impl MirrorModel {
                 let key = k.as_str().expect("removed key");
                 self.nodes.remove(key);
                 self.children.remove(key);
+                self.masked.remove(key);
                 for list in self.children.values_mut() {
                     list.retain(|c| c != key);
                 }
@@ -72,6 +74,34 @@ impl MirrorModel {
             }
         }
         self.children.retain(|_, list| !list.is_empty());
+        if let Some(masked) = patch.get("m").and_then(Value::as_array) {
+            self.masked = masked.iter().map(|v| v.as_str().expect("masked key").to_owned()).collect();
+        }
+    }
+
+    fn unmasked_view(&self) -> Self {
+        if self.masked.is_empty() {
+            return self.clone();
+        }
+        let mut hidden = BTreeSet::new();
+        let mut stack: Vec<&str> = self.masked.iter().map(String::as_str).collect();
+        while let Some(k) = stack.pop() {
+            if hidden.insert(k.to_owned()) && let Some(kids) = self.children.get(k) {
+                stack.extend(kids.iter().map(String::as_str));
+            }
+        }
+        let nodes = self.nodes.iter().filter(|(k, _)| !hidden.contains(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut children = BTreeMap::new();
+        for (pk, kids) in &self.children {
+            if !pk.is_empty() && hidden.contains(pk.as_str()) {
+                continue;
+            }
+            let kept: Vec<String> = kids.iter().filter(|k| !hidden.contains(k.as_str())).cloned().collect();
+            if !kept.is_empty() {
+                children.insert(pk.clone(), kept);
+            }
+        }
+        Self { nodes, children, dir: self.dir.clone(), masked: BTreeSet::new() }
     }
 
     fn assert_canonical_eq(&self, other: &Self, label: &str) {
@@ -156,7 +186,10 @@ fn sync_and_check<S: 'static>(
     }
     let full = rt.web_a11y_items();
     assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");
-    model.assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
+    model.unmasked_view().assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
+    if rt.core().a11y_modal_mask().is_none() {
+        assert!(model.masked.is_empty(), "{label}: masked set must clear when modal closes");
+    }
     patch
 }
 
@@ -179,6 +212,7 @@ fn next_u64(seed: &mut u64) -> u64 {
 
 #[test]
 fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
+    let _labels = crate::labels::test_lock();
     struct State { draft: TextEdit }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut list = col().key("list").w_full();
@@ -253,6 +287,7 @@ fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
 
 #[test]
 fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_sticky_headers() {
+    let _labels = crate::labels::test_lock();
     fn view_plain(_: &(), _: &mut Cx<()>) -> El {
         let mut list = col().key("list").w_full();
         for i in 0..1_000usize {
@@ -353,6 +388,7 @@ fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_stick
 
 #[test]
 fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
+    let _labels = crate::labels::test_lock();
     struct State { rev: u64, active: String }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut list = col().key("list").w_full();
@@ -418,6 +454,7 @@ fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
 
 #[test]
 fn inline_joins_flow_paragraphs_focus_handoff_and_cross_subtree_relations_match_full_oracle() {
+    let _labels = crate::labels::test_lock();
     struct State {
         split_inline: bool,
         mid: String,
@@ -523,6 +560,7 @@ fn inline_joins_flow_paragraphs_focus_handoff_and_cross_subtree_relations_match_
 
 #[test]
 fn differential_multi_commit_ui_fuzz_matches_fresh_full_walk_and_patch() {
+    let _labels = crate::labels::test_lock();
     #[derive(Clone)]
     struct Card {
         id: u64,
@@ -690,6 +728,7 @@ fn differential_multi_commit_ui_fuzz_matches_fresh_full_walk_and_patch() {
 
 #[test]
 fn tier3_custom_action_container_preserves_order_on_sibling_insert_and_remove() {
+    let _labels = crate::labels::test_lock();
     struct State {
         items: Vec<&'static str>,
     }
@@ -751,6 +790,7 @@ fn tier3_custom_action_container_preserves_order_on_sibling_insert_and_remove() 
 
 #[test]
 fn interleaved_web_a11y_snapshot_and_patch_on_same_mirror_stay_synced() {
+    let _labels = crate::labels::test_lock();
     struct State {
         label: &'static str,
         draft: TextEdit,
@@ -817,6 +857,7 @@ fn interleaved_web_a11y_snapshot_and_patch_on_same_mirror_stay_synced() {
 
 #[test]
 fn duplicate_keys_bypass_tier1_and_use_full_fallback() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().size(200.0, 100.0).child(text("Only").key("dup").h(20.0))
     }
@@ -858,3 +899,6 @@ fn duplicate_keys_bypass_tier1_and_use_full_fallback() {
     assert!(patch.diff_cached(&cache, "ltr", None, ("Text input", "Password input")).is_none());
     assert_eq!(patch.last_stats().tier, 0);
 }
+
+#[path = "cache_modal_tests.rs"]
+mod modal_tests;

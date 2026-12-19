@@ -95,6 +95,11 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     DisplaysChanged,
+    /// macOS: the active Space changed (`NSWorkspaceActiveSpaceDidChangeNotification`); delivered
+    /// to every live host's `on_active_space` hook.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ActiveSpaceChanged,
     /// macOS: coalesced screen-parameter or window-screen notification; re-check EDR headroom.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -120,7 +125,7 @@ use super::*;
     /// live host's `Cx::network_status` and `App::on_network_change`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
-    NetworkStatus(crate::NetworkStatus),
+    NetworkStatus(crate::NetworkStatus, u64),
     /// System wall-clock, time-zone, or sleep/wake change (`crate::clock`); updates
     /// `Cx::clock_generation`, invalidates views/memos, re-evaluates wall-clock deadlines, and
     /// runs `App::on_clock_change` on every live host.
@@ -255,6 +260,10 @@ use super::*;
     /// Asks `App::on_quit_request` / `App::on_quit_request_with_reason` inside a normal update
     /// transaction (overlays return None).
     fn quit_request_hook(&mut self, _event_loop: &ActiveEventLoop, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
+    /// Whether this live host has `App::on_quit_key` registered (overlays return false).
+    fn has_quit_key(&self) -> bool { false }
+    /// Runs `App::on_quit_key` inside a normal update transaction (overlays return None).
+    fn quit_key_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::QuitKeyEvent) -> Option<crate::QuitKeyResponse> { None }
     /// The app starts to quit: runs `App::on_quit` (including in a window whose close ended the app).
     fn quit_hook(&mut self) {}
     /// Timeout registered via `App::on_quit_cleanup`, or `None` when this host has no cleanup hook.
@@ -314,7 +323,7 @@ use super::*;
     /// Whether this live host watches network status (`App::on_network_change` or `Cx::network_status`).
     fn wants_network_watch(&self) -> bool { false }
     /// Delivers a host network reachability update to `Cx::network_status` and `App::on_network_change`.
-    fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus) {}
+    fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus, _watch_gen: u64) {}
     /// Whether this live host watches wall-clock or time-zone changes (`App::on_clock_change`,
     /// `Cx::clock_generation`, or an armed wall-clock wake).
     fn wants_clock_watch(&self) -> bool { false }
@@ -323,6 +332,15 @@ use super::*;
     fn invalidate_dormant_clock_memos(&mut self) {}
     /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this host.
     fn clock_change(&mut self, _event_loop: &ActiveEventLoop, _kind: crate::ClockChangeKind) {}
+    /// Whether this live host watches display-change notifications (overlays with `on_displays`,
+    /// or macOS windows with `App::on_placement`).
+    fn wants_display_watch(&self) -> bool { false }
+    /// Delivers a display change event to this host (used by `OverlaySpec::on_displays`).
+    fn displays_changed(&mut self, _event_loop: &ActiveEventLoop, _event: &crate::DisplayEvent, _displays: &[crate::Display]) {}
+    /// Whether this live host watches macOS active-Space changes (`on_active_space`).
+    fn wants_active_space_watch(&self) -> bool { false }
+    /// Delivers a macOS active-Space change notification to this host.
+    fn active_space_changed(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}

@@ -17,8 +17,8 @@ impl<S: 'static> App<S> {
     /// `presents_at` or `refresh_hz` (frames it doesn't draw aren't reported there); the primary
     /// app reports its frames with its [`App::window_key`] (default `"main"`), an island made
     /// from its own `App` reports with its window key, and sibling shared-state islands attach
-    /// their own hook via [`crate::WebIsland::on_frame_encoded`]. Overlays and multi-window
-    /// headless runs never call it.
+    /// their own hook via [`crate::WebIsland::on_frame_encoded`]. Multi-window headless runs
+    /// never call it; configure overlays with [`crate::OverlaySpec::on_frame_encoded`].
     pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + 'static) -> Self {
         self.on_frame_encoded = Some(Box::new(f));
         self
@@ -60,7 +60,8 @@ impl<S: 'static> App<S> {
     }
 
     /// Runs on the UI thread after each `Drawn` frame of the app's window (desktop windows and
-    /// the web runner, and never on unchanged or skipped frames), with the runtime as that frame
+    /// the web runner, and overlays via [`crate::OverlaySpec::on_frame_drawn`]; never on unchanged
+    /// or skipped frames), with the runtime as that frame
     /// presented it (`Runtime::elements`, `Runtime::state`), for an app that watches its own
     /// motion or waits for presented frames. Pair it with [`last_input`](crate::last_input) to
     /// tell motion the user caused from motion they didn't. Like `on_frame_encoded`, it changes
@@ -180,6 +181,60 @@ impl<S: 'static> App<S> {
     /// independent of app logic. Zero-cost when unset.
     pub fn on_window_focus(mut self, f: impl FnMut(&crate::WindowFocusEvent) + 'static) -> Self {
         self.observability.on_window_focus = Some(Box::new(f));
+        self
+    }
+    /// Runs on the UI thread after Rune dispatches a pointer or scroll interaction (down, up,
+    /// synthesized click/tap, move, or scroll) on this window.
+    ///
+    /// Reports only privacy-safe metadata ([`WindowPointerEvent`](crate::WindowPointerEvent)):
+    /// interaction kind, logical window position, dispatch timestamp, platform `input_time`,
+    /// window key, target `node_id`, static `role`, optional compile-time `trace_name`,
+    /// `disabled`, and [`PointerHandled`](crate::PointerHandled) (`None`, `BuiltIn`, or
+    /// `Handler`) — never dynamic element keys, text, or input content. Zero-cost when unset.
+    pub fn on_window_pointer(mut self, f: impl FnMut(&crate::WindowPointerEvent) + 'static) -> Self {
+        self.runtime.core.on_window_pointer = Some(std::rc::Rc::new(std::cell::RefCell::new(f)) as crate::frame::stage::SharedWindowPointer);
+        self
+    }
+
+    /// Sets a process-wide programmatic commit duration threshold (`Duration::ZERO` disables it).
+    ///
+    /// When an outer commit exceeds `budget` (rate-limited to at most once per second), Rune emits
+    /// [`DiagnosticCode::CommitOverBudget`](crate::DiagnosticCode::CommitOverBudget) under
+    /// [`DiagnosticSubsystem::Runtime`](crate::DiagnosticSubsystem::Runtime) with phase timings
+    /// (`view`, `layout`, `text`, `apply`), commit cause, and window key without writing to
+    /// `stderr`. Setting the `RUNE_COMMIT_BUDGET_MS` environment variable to a positive value
+    /// overrides this threshold and continues printing the summary line to `stderr` as well.
+    /// No-op on `wasm32`.
+    pub fn commit_budget(self, budget: std::time::Duration) -> Self {
+        rune_runtime::runtime::watchdog::set_commit_budget(budget);
+        self
+    }
+
+    /// Enables an opt-in native UI-thread stall watchdog for this app's desktop event loop
+    /// (`Duration::ZERO` disables it).
+    ///
+    /// When omitted or zero, no helper thread is spawned. When set to a positive duration on
+    /// macOS, Windows, or Linux, a single `"rune-stall-watchdog"` thread parks on a condition
+    /// variable while the UI thread is idle between frames (zero polling wakeups) and watches an
+    /// atomic phase slot (`view`, `poll`, `handler`, `update`, `layout`, `paint`, `present`) while
+    /// a turn is running. If a single turn runs past `threshold`, it emits
+    /// [`DiagnosticCode::UiStalled`](crate::DiagnosticCode::UiStalled) once from the watchdog
+    /// thread while the UI thread is still blocked (naming the phase, window, elapsed
+    /// milliseconds, and UI thread ID), and emits
+    /// [`DiagnosticCode::UiResumed`](crate::DiagnosticCode::UiResumed) with the total elapsed
+    /// duration once that turn completes. The thread shuts down and joins cleanly when the event
+    /// loop exits. No-op on `wasm32`, iOS, Android, and headless runs.
+    pub fn stall_watchdog(mut self, threshold: std::time::Duration) -> Self {
+        self.stall_watchdog = (!threshold.is_zero()).then_some(threshold);
+        self
+    }
+}
+
+impl<S: 'static> crate::WindowSpec<S> {
+    /// Reports post-dispatch pointer and scroll interactions on this window, like
+    /// [`App::on_window_pointer`].
+    pub fn on_window_pointer(mut self, f: impl FnMut(&crate::WindowPointerEvent) + 'static) -> Self {
+        self.app = self.app.on_window_pointer(f);
         self
     }
 }

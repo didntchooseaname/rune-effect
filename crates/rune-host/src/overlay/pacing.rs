@@ -107,13 +107,51 @@ impl OverlayCore {
             .chain(self.activation_tokens.deadline())
             .chain(self.frame_hold.deadline())
             .chain(self.rest.deadline())
-            .chain(self.retire.deadline()).min()
+            .chain(self.retire.deadline()).chain(self.hidden_drawable_drain_deadline()).min()
     }
 
     #[doc(hidden)] pub fn clear_app_wake(&self) {
         if let Some(gate) = &self.app_woken {
             gate.clear();
         }
+    }
+
+    /// Wraps `base` so wakes from the live accessibility adapter latch `a11y_woken`. Starts
+    /// latched once per attach so a toggle between [`Self::refresh_preferences_for_show`] and OS
+    /// hook/observer registration (including async Wayland layer configure) is not missed.
+    #[doc(hidden)] pub fn wrap_a11y_wake(&mut self, base: Waker) -> Waker {
+        let woken = Arc::new(AtomicBool::new(true));
+        self.a11y_woken = Some(Arc::clone(&woken));
+        Arc::new(move || {
+            woken.store(true, Ordering::Release);
+            base();
+        })
+    }
+
+    /// Atomically clears and returns whether the live accessibility adapter has woken this overlay.
+    #[inline]
+    #[doc(hidden)] pub fn take_a11y_woken(flag: Option<&AtomicBool>) -> bool {
+        flag.is_some_and(|f| f.load(Ordering::Acquire) && f.swap(false, Ordering::AcqRel))
+    }
+
+    /// Re-samples `probe` only when the overlay is shown and its accessibility adapter woke since
+    /// the last refresh. Returns `true` when the value flipped for a reading view/retained region.
+    #[inline]
+    #[doc(hidden)] pub fn refresh_screen_reader_if_woken(
+        shown: bool,
+        woken: Option<&AtomicBool>,
+        rt: &mut RuntimeCore,
+        probe: impl FnOnce() -> bool,
+    ) -> bool {
+        if !shown || !Self::take_a11y_woken(woken) {
+            return false;
+        }
+        let was_sr = rt.host.system_screen_reader;
+        let sr = probe();
+        rt.set_system_screen_reader(sr);
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        rt.set_a11y_expand_static_text_runs(sr);
+        was_sr != sr && rt.system_screen_reader_read()
     }
 
     #[cfg(target_os = "windows")]
@@ -131,10 +169,12 @@ impl OverlayCore {
             rt.set_live_waker(wake.clone());
             rt.enable_async_system_fallbacks();
             rt.host.open_urls_natively = true;
+            rt.host.set_open_with_waker(wake.clone());
             rt.frame.set_record_events(false);
         }
         self.clipboard.connect(wake.clone());
         self.frame_capture.connect(wake.clone());
+        app.rt_mut().host.trash.connect(wake.clone());
         self.popup.connect(wake.clone());
         self.file_dialog.connect(wake.clone());
         self.gpu_pool = gpu;
@@ -187,6 +227,7 @@ impl OverlayCore {
         self.close_after_presented(app);
         self.close_after_committed(app);
         self.hide(app);
+        crate::platform::reopen::dispatch_app_hide(app.rt_mut(), false);
         self.release();
         crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
         self.set_availability(Availability::Unavailable);

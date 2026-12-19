@@ -58,6 +58,7 @@ use exit::{prepare_fast_exit_wayland_with, run_display_close};
 #[doc(hidden)] pub fn sync_quit_request_hooks(hosts: &[Option<Box<dyn AnyHost>>]) {
     let mut has_request = false;
     let mut has_cleanup = false;
+    let mut has_quit_key = false;
     let mut live_main_hosts = 0usize;
     for host in hosts.iter().flatten() {
         if host.finished() {
@@ -65,11 +66,13 @@ use exit::{prepare_fast_exit_wayland_with, run_display_close};
         }
         has_request |= host.has_quit_request();
         has_cleanup |= host.quit_cleanup_timeout().is_some();
+        has_quit_key |= host.has_quit_key();
         if host.keeps_loop() {
             live_main_hosts += 1;
         }
     }
     crate::quit::sync_hooks(has_request, has_cleanup, live_main_hosts);
+    winit::platform::macos::set_quit_key_interception(has_quit_key);
 }
 
 /// Whether `WakeEvent::Reopen` and single-instance activation must be suppressed (during loop
@@ -359,10 +362,50 @@ impl Windows {
 
     /// Delivers an OS network reachability update to every live host (`Cx::network_status` and
     /// `App::on_network_change`).
-    #[doc(hidden)] pub fn network_status(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+    #[doc(hidden)] pub fn network_status(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) {
         for host in self.hosts.iter_mut().flatten() {
             if !host.finished() {
-                host.network_status_changed(event_loop, status);
+                host.network_status_changed(event_loop, status, watch_gen);
+            }
+        }
+    }
+
+    /// Marks every live window host's `on_placement` watcher dirty (e.g. after display changes).
+    #[doc(hidden)] pub fn mark_placements_dirty(&mut self) {
+        for host in self.hosts.iter_mut().flatten() {
+            if let Some(window_host) = host.as_inspect_host() {
+                window_host.placement_watch.mark_dirty();
+            }
+        }
+    }
+
+    /// Delivers newly observed display change events to live hosts (such as overlays with
+    /// `OverlaySpec::on_displays`) and marks window placement watchers dirty when non-empty.
+    #[doc(hidden)] pub fn on_display_events(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        events: &[crate::DisplayEvent],
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let displays = &self.display_watch.last;
+        for event in events {
+            for host in self.hosts.iter_mut().flatten() {
+                if !host.finished() {
+                    host.displays_changed(event_loop, event, displays);
+                }
+            }
+        }
+        self.mark_placements_dirty();
+    }
+
+    /// Delivers a macOS active-Space change notification to every live host.
+    #[doc(hidden)] pub fn active_space_changed(&mut self, event_loop: &ActiveEventLoop) {
+        self.active_space_watch.clear_queued();
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.active_space_changed(event_loop);
             }
         }
     }

@@ -104,10 +104,12 @@ pub mod effect_backdrop {
         _layer_at: impl Fn(u32) -> Option<LayerStep>,
     ) -> Vec<Vec<usize>> {
         let mut order: Vec<usize> = (0..inputs.len()).collect();
-        order.sort_by_key(|&i| inputs[i].at);
+        rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (inputs[a].at, a) < (inputs[b].at, b));
         order.into_iter().map(|i| vec![i]).collect()
     }
 }
+#[cfg(test)]
+mod effect_backdrop_tests;
 #[doc(hidden)]
 pub mod effect_warm {
     pub use crate::layers_core::PrewarmEffects;
@@ -291,9 +293,6 @@ pub mod upload;
 pub mod variant;
 #[doc(hidden)]
 pub mod warm;
-#[cfg(feature = "wgsl-compiler")]
-#[path = "pipelines/wgsl_bridge.rs"]
-mod wgsl_bridge;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod wgsl_minify;
@@ -366,9 +365,9 @@ pub use surface_hooks::{
 pub use instance::{
     ClipCurve, Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT,
     KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL,
-    KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LayerTransform, NO_CLIP,
+    KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerFilter, LayerSpec, LayerTransform, NO_CLIP,
     LAYER_FADE_STOPS_PARAM, STOP_FADE_BIAS, affine_bounds, effect_mark, end_layer, f16_bits_to_f32, homography_bounds_f64,
-    homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3, mul_homography_3x3,
+    homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3, layer_mip_level_count, mul_homography_3x3,
     pack_clip_radii, pack_fade, pack_u64_f32, perspective_approx_affine, perspective_bounds,
     shader_consts, unpack_clip_radii, unpack_fade, unpack_u64_f32, unturn_point_2x3,
     unturn_point_3x3, word,
@@ -389,7 +388,7 @@ pub use pass::SplitFailure;
 pub use pass::blit::should_prefer_blit as should_prefer_backdrop_blit;
 #[cfg(target_arch = "wasm32")]
 pub use pipelines::cache::evict_by_id;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use pipelines::cache::flush_pipeline_cache_async;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
 pub use pipelines::cache::without_cache as without_pipeline_cache;
@@ -401,7 +400,7 @@ pub use pipelines::vulkan_cache::{
     set_android_vulkan_cache_dir, validate_cache_dir as validate_vulkan_cache_dir,
 };
 pub use pipelines::{choose_pipeline_cache, pipeline_cache_enabled};
-pub use renderer_kind::{RenderTier, RendererKind};
+pub use renderer_kind::{BlurPolicy, RenderTier, RendererKind};
 pub use residency::{
     GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage, LedgerSummary,
     MemoryDomain, OwnerResidency, ResidencyLedger, ResourceOwner, SharedAllocation,
@@ -411,7 +410,7 @@ pub use residency::{
 };
 pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
 pub use shader_check::{ShaderError, ShaderErrorKind};
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 pub use uber_wgsl::{vulkan_shader_fingerprint, vulkan_uber_shader_fingerprint};
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;
@@ -709,7 +708,9 @@ impl Renderer {
     #[doc(hidden)]
     #[inline]
     pub fn set_device_key(&mut self, key: DeviceKey) {
+        #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))] let old = self.device_key.as_u64();
         self.device_key = key;
+        #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))] self.move_disabled_compression_key(old, key.as_u64());
     }
 
     /// Whether this renderer runs on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP).
@@ -770,8 +771,29 @@ impl Renderer {
 
     #[doc(hidden)]
     #[inline]
+    pub fn retained_damage_policy(&self) -> damaged::RetainedDamagePolicy {
+        damaged::lock(&self.damage).policy
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_occlusion_disabled(&mut self, disabled: bool) {
+        let before = self.uploads.occlusion.heap_bytes();
+        self.uploads.occlusion.set_disabled(disabled);
+        if self.uploads.occlusion.heap_bytes() != before {
+            self.uploads.sync_gauge();
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn set_retained_damage_policy(&mut self, policy: damaged::RetainedDamagePolicy) {
         self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy = policy;
+        let disabled = policy.is_disabled();
+        if disabled {
+            self.release_damage_copy();
+        }
+        self.set_occlusion_disabled(disabled);
     }
 
     /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact
@@ -1104,5 +1126,5 @@ pub const CONTINUOUS_K: f32 = instance::shader_consts::CONTINUOUS_K;
 #[inline]
 pub fn register_wgsl_compiler() {
     #[cfg(feature = "wgsl-compiler")]
-    wgsl_bridge::install();
+    rune_wgsl_gpu::install();
 }

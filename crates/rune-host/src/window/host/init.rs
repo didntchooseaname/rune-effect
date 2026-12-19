@@ -101,6 +101,7 @@ impl HostWaker {
     #[doc(hidden)] pub wide_color_depth: crate::WideColorDepth,
     #[doc(hidden)] pub vsync: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[doc(hidden)] pub retain_large_damage: bool,
     #[doc(hidden)] pub native_handle: WindowHandle,
     #[doc(hidden)] pub hooks: crate::window::geometry::WindowHooks,
     #[doc(hidden)] pub on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -165,6 +166,7 @@ impl Host {
         ) {
             app.rest_after = after;
         }
+        app.window_options.copy_runtime_overrides(&options);
         let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);
@@ -220,6 +222,7 @@ impl Host {
         let wide_color_depth = app.wide_color_depth;
         let vsync = app.vsync;
         let present_mode = app.present_mode;
+        let retain_large_damage = app.retain_large_damage;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -238,10 +241,16 @@ impl Host {
         let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_reopen, on_power, on_clipboard_change, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
             app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_memory_warning, app.on_active_trim, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
+        let on_quit_key = app.on_quit_key;
+        let on_active_space = app.on_active_space;
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
         let on_share = app.on_share.take();
         let on_services = std::mem::take(&mut app.on_services);
+        #[cfg(target_os = "macos")]
+        let remote_notifications = (app.on_remote_notification_token.is_some() || app.on_remote_notification.is_some()).then(|| crate::app::remote_notification::RemoteNotificationHost::from_app(&mut app));
+        #[cfg(not(target_os = "macos"))]
+        let remote_notifications = None;
         let on_window_event = app.on_window_event;
         let on_geometry = app.on_window_geometry;
         let on_edr = app.on_edr_headroom;
@@ -345,8 +354,9 @@ impl Host {
         // while keeping the inherited copy installed on SharedState.
         let turn_scope = rt.take_turn_scope();
         let typed = Box::new(TypedWindowApp {
-            rt, shared, shared_waker: prepared.waker.clone(), shared_defaults: Some(shared_defaults), comp, on_frame_drawn, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: prepared.waker.clone(), shared_defaults: Some(shared_defaults), comp, on_frame_drawn, on_close_request, on_quit_request, on_quit_key, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_active_space, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
+            remote_notifications,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
         });
@@ -378,6 +388,7 @@ impl Host {
             wide_color_depth,
             vsync,
             present_mode,
+            retain_large_damage,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -458,6 +469,7 @@ impl Host {
             wide_color_depth,
             vsync,
             present_mode,
+            retain_large_damage,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -580,6 +592,9 @@ impl Host {
             rt.track_marks = has_comp;
             rt.wall_start = Some(crate::time::now());
             rt.host.open_urls_natively = interactive;
+            if interactive {
+                rt.host.set_open_with_waker(waker.clone());
+            }
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
                 rt.host.defer_open_urls = interactive && wayland;
@@ -596,6 +611,7 @@ impl Host {
         let clipboard = crate::overlay::runtime_hooks::shell_presenters::ClipboardSlot::new(waker.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
+        app.rt_mut().host.trash.connect(waker.clone());
         let popup = crate::overlay::runtime_hooks::shell_presenters::PopupMenuSlot::new(waker.clone());
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
         let inspect_active = inspect_socket || args.inspect_socket.is_some();
@@ -630,6 +646,7 @@ impl Host {
                 size.filter(|_| options.physical_size.is_none() && args.size.is_none() && !fit_height),
             );
         }
+        let idle_inhibit = crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title.as_ref());
         Host {
             app_woken,
             chrome,
@@ -654,6 +671,7 @@ impl Host {
             wide_color_depth,
             vsync,
             present_mode,
+            retain_large_damage,
             applied_theme: None,
             native_handle,
             hooks,
@@ -762,7 +780,7 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
             inspect: super::inspect_state::HostInspectState::new(inspect_background_lock),
             meter,
-            idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
+            idle_inhibit,
             shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit::new(inhibit_shortcuts, Arc::new(move || { shortcuts_proxy.send_event(WakeEvent::App(slot)).ok(); })),
             #[cfg(target_os = "macos")]
             present_log,

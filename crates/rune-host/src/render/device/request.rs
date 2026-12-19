@@ -21,9 +21,9 @@ impl Gpu {
         presented: bool,
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(target_vendor = "apple")]
         let fallback = false;
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(target_vendor = "apple"))]
         let fallback = surface.is_none() && crate::gpu::backend::native_instance(&instance);
         Self::try_picked_with_fallback_for(
             instance,
@@ -163,7 +163,7 @@ impl Gpu {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
-        #[cfg(feature = "media")] crate::native_surface::release_removed_device();
+        #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
         let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only, app_choice) {
             Ok(pick) => pick,
             Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
@@ -182,11 +182,13 @@ impl Gpu {
             _ => pick.adapter,
         };
         let first_info = adapter.get_info();
-        if effective_hardware_only && crate::gpu::pick::is_software_info(&first_info) {
-            return Err(DisplayDeviceError::NoHardwareAdapter(format!(
-                "only software GPU adapter available ({})",
-                first_info.name
-            )));
+        if effective_hardware_only && crate::gpu::pick::is_auto_deferred_info(&first_info) {
+            let msg = if crate::gpu::pick::is_software_info(&first_info) {
+                format!("only software GPU adapter available ({})", first_info.name)
+            } else {
+                format!("deferred NVIDIA Kepler NVK adapter ({})", first_info.name)
+            };
+            return Err(DisplayDeviceError::NoHardwareAdapter(msg));
         }
         crate::marks::mark("gpu.adapter");
         if !crate::marks::noted("adapter") {
@@ -198,7 +200,7 @@ impl Gpu {
         let mut event = match Self::device_on(&adapter, wanted) {
             Ok((device, queue)) => {
                 crate::marks::mark("gpu.device");
-                #[cfg(feature = "media")] crate::native_surface::note_device(&device, draws_surfaces);
+                #[cfg(feature = "native-surface")] crate::native_surface::note_device(&device, draws_surfaces);
                 return Ok(Gpu::made(instance, adapter, device, queue, draws_surfaces));
             }
             Err(error) => Event::Failed { kind: Failure::DeviceCreate, error },
@@ -210,12 +212,8 @@ impl Gpu {
             let list = rune_core::task::block_on(inst.enumerate_adapters(Self::default_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
             let mut ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
-            if effective_hardware_only {
-                let before = ordered.len();
-                ordered.retain(|&idx| !crate::gpu::pick::is_software_info(&list[idx].get_info()));
-                if ordered.len() < before {
-                    *saw_sw = true;
-                }
+            if Self::filter_hardware_only_fallbacks(&mut ordered, hardware_only, policy, &list, |a| a.get_info()) {
+                *saw_sw = true;
             }
             (list, cands, ordered)
         };
@@ -238,7 +236,7 @@ impl Gpu {
                             );
                             eprintln!("rune: {msg}");
                             pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
-                            #[cfg(feature = "media")] crate::native_surface::note_device(&device, draws_surfaces);
+                            #[cfg(feature = "native-surface")] crate::native_surface::note_device(&device, draws_surfaces);
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
                         Err(error) => {
@@ -278,6 +276,25 @@ impl Gpu {
             }
             event = next_event.expect("fallback state machine must emit an effect");
         }
+    }
+
+    /// Drops software and NVIDIA Kepler `NVK` fallback candidates during hardware-only automatic
+    /// selection (`hardware_only && policy == Policy::Automatic`), returning `true` if any were
+    /// removed so callers can report `NoHardwareAdapter` instead of `Failed`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn filter_hardware_only_fallbacks<T>(
+        ordered: &mut Vec<usize>,
+        hardware_only: bool,
+        policy: crate::gpu::fallback::Policy,
+        list: &[T],
+        mut info_of: impl FnMut(&T) -> crate::gpu::AdapterInfo,
+    ) -> bool {
+        if !(hardware_only && policy == crate::gpu::fallback::Policy::Automatic) {
+            return false;
+        }
+        let before = ordered.len();
+        ordered.retain(|&idx| !crate::gpu::pick::is_auto_deferred_info(&info_of(&list[idx])));
+        ordered.len() < before
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -403,12 +420,12 @@ impl Gpu {
             | wanted;
         // 10-bit P010 video planes (`R16Unorm` / `Rg16Unorm`) for `NativeSurface::push_bytes` and
         // hardware decoders on wgpu devices.
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let features = features | rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         // Linux Vulkan 1.1+ dmabuf imports for biplanar `NV12` / `P010` video surfaces.
-        #[cfg(all(feature = "media", target_os = "linux"))]
+        #[cfg(all(feature = "native-surface", target_os = "linux"))]
         let features = features | rune_gpu::Features::TEXTURE_FORMAT_NV12 | rune_gpu::Features::TEXTURE_FORMAT_P010;
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         let features = features | rune_gpu::Features::PIPELINE_CACHE;
         features
     }
@@ -447,7 +464,7 @@ impl Gpu {
     ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
         let app_choice = Self::evaluate_app_selector_unlocked(instance);
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "media")] crate::native_surface::release_removed_device();
+        #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
         let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
             instance,
             surface,
@@ -485,7 +502,7 @@ impl Gpu {
     ) -> Result<rune_gpu::Adapter, SurfaceSetupError> {
         let pick = {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(feature = "media")] crate::native_surface::release_removed_device();
+            #[cfg(feature = "native-surface")] crate::native_surface::release_removed_device();
             crate::gpu::pick::pick_software_quiet(instance, surface)
         };
         let pick = pick
@@ -516,19 +533,19 @@ mod tests {
         let optional = Gpu::default_optional_features(rune_gpu::Features::empty());
         assert_eq!(
             optional.contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-            cfg!(feature = "media"),
+            cfg!(feature = "native-surface"),
         );
         assert_eq!(
             optional.contains(rune_gpu::Features::TEXTURE_FORMAT_NV12),
-            cfg!(all(feature = "media", target_os = "linux")),
+            cfg!(all(feature = "native-surface", target_os = "linux")),
         );
         assert_eq!(
             optional.contains(rune_gpu::Features::TEXTURE_FORMAT_P010),
-            cfg!(all(feature = "media", target_os = "linux")),
+            cfg!(all(feature = "native-surface", target_os = "linux")),
         );
         assert_eq!(
             optional.contains(rune_gpu::Features::PIPELINE_CACHE),
-            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos")),
+            cfg!(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")),
         );
 
         // Explicit compositor features pass through alongside Rune's optional defaults.
@@ -536,7 +553,7 @@ mod tests {
         assert!(with_wanted.contains(rune_gpu::Features::POLYGON_MODE_LINE));
         assert_eq!(
             with_wanted.contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-            cfg!(feature = "media"),
+            cfg!(feature = "native-surface"),
         );
 
         // Supported adapters retain 16-bit norm (and Linux NV12/P010) without experimental opt-in.
@@ -553,15 +570,15 @@ mod tests {
         assert!(required_supported.contains(rune_gpu::Features::TIMESTAMP_QUERY));
         assert_eq!(
             required_supported.contains(rune_gpu::Features::TEXTURE_FORMAT_16BIT_NORM),
-            cfg!(feature = "media"),
+            cfg!(feature = "native-surface"),
         );
         assert_eq!(
             required_supported.contains(rune_gpu::Features::TEXTURE_FORMAT_NV12),
-            cfg!(all(feature = "media", target_os = "linux")),
+            cfg!(all(feature = "native-surface", target_os = "linux")),
         );
         assert_eq!(
             required_supported.contains(rune_gpu::Features::TEXTURE_FORMAT_P010),
-            cfg!(all(feature = "media", target_os = "linux")),
+            cfg!(all(feature = "native-surface", target_os = "linux")),
         );
 
         // Downlevel adapters (such as GLES without 16-bit normalized formats) drop unsupported

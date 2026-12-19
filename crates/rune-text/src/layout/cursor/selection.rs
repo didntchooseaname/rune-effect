@@ -134,9 +134,22 @@ pub(crate) fn clamp_adjacent_line_overlaps(
 /// highlights and links cover the image instead of leaving a gap.
 #[doc(hidden)]
 pub fn range_boxes(layout: &BrokenParagraph, a: usize, b: usize, pill_boxes: bool) -> Vec<(BoundingBox, usize)> {
-    let mut rects = range_boxes_unclamped(layout, a, b, pill_boxes);
-    clamp_adjacent_line_overlaps(layout, &mut rects);
+    let (mut rects, mut intervals) = (Vec::new(), Vec::new());
+    range_boxes_into(layout, a, b, pill_boxes, &mut rects, &mut intervals);
     rects
+}
+
+/// Like [`range_boxes`], writing into caller-owned `rects` and reusing `intervals` scratch.
+pub(crate) fn range_boxes_into(
+    layout: &BrokenParagraph,
+    a: usize,
+    b: usize,
+    pill_boxes: bool,
+    rects: &mut Vec<(BoundingBox, usize)>,
+    intervals: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    range_boxes_unclamped_into(layout, a, b, pill_boxes, rects, intervals);
+    clamp_adjacent_line_overlaps(layout, rects);
 }
 
 /// Binary-searches the first line with `line.text_range().end > a` (probing past `usize::MAX..0`
@@ -204,13 +217,26 @@ fn finish_line_intervals(
 }
 
 pub(crate) fn range_boxes_unclamped(layout: &BrokenParagraph, a: usize, b: usize, pill_boxes: bool) -> Vec<(BoundingBox, usize)> {
+    let (mut rects, mut intervals) = (Vec::new(), Vec::new());
+    range_boxes_unclamped_into(layout, a, b, pill_boxes, &mut rects, &mut intervals);
+    rects
+}
 
+/// Like [`range_boxes_unclamped`], writing into caller-owned `rects` and reusing `intervals` scratch.
+pub(crate) fn range_boxes_unclamped_into(
+    layout: &BrokenParagraph,
+    a: usize,
+    b: usize,
+    pill_boxes: bool,
+    rects: &mut Vec<(BoundingBox, usize)>,
+    intervals: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    rects.clear();
+    intervals.clear();
     let n = layout.len();
-    if a >= b || n == 0 { return Vec::new(); }
+    if a >= b || n == 0 { return; }
     let (range, plain, justified) = (a..b, layout.inline_boxes().next().is_none(), layout.alignment() == Alignment::Justify);
-    let (mut pill_lookup, mut inline_lookup, mut rects) = (None, None, Vec::new());
-    // One interval scratch for every line, merged in place, instead of two fresh `Vec`s per line.
-    let mut intervals: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let (mut pill_lookup, mut inline_lookup) = (None, None);
     let lo = first_line_after(layout, a);
 
     for line_ix in lo..n {
@@ -275,9 +301,8 @@ pub(crate) fn range_boxes_unclamped(layout: &BrokenParagraph, a: usize, b: usize
         if newline_ws > 0.0 {
             intervals.push(if newline_rtl { (start - newline_ws, start, line_min, line_max) } else { (end, end + newline_ws, line_min, line_max) });
         }
-        finish_line_intervals(&mut intervals, line_ix, &mut rects);
+        finish_line_intervals(intervals, line_ix, rects);
     }
-    rects
 }
 
 struct CachedBoxLine {
@@ -383,24 +408,38 @@ impl RangeBoxCache {
         a: usize,
         b: usize,
     ) -> Vec<(BoundingBox, usize)> {
-        let mut rects = self.range_boxes_unclamped(layout, para_idx, a, b);
-        clamp_adjacent_line_overlaps(layout, &mut rects);
+        let mut rects = Vec::new();
+        self.range_boxes_into(layout, para_idx, a, b, &mut rects);
         rects
     }
 
-    fn range_boxes_unclamped(
+    pub(crate) fn range_boxes_into(
         &mut self,
         layout: &BrokenParagraph,
         para_idx: usize,
         a: usize,
         b: usize,
-    ) -> Vec<(BoundingBox, usize)> {
+        rects: &mut Vec<(BoundingBox, usize)>,
+    ) {
+        self.range_boxes_unclamped_into(layout, para_idx, a, b, rects);
+        clamp_adjacent_line_overlaps(layout, rects);
+    }
+
+    fn range_boxes_unclamped_into(
+        &mut self,
+        layout: &BrokenParagraph,
+        para_idx: usize,
+        a: usize,
+        b: usize,
+        rects: &mut Vec<(BoundingBox, usize)>,
+    ) {
+        rects.clear();
+        self.intervals.clear();
         let n = layout.len();
-        if a >= b || n == 0 { return Vec::new(); }
+        if a >= b || n == 0 { return; }
         let plain = layout.inline_boxes().next().is_none();
         let justified = layout.alignment() == Alignment::Justify;
         let lo = first_line_after(layout, a);
-        let mut rects = Vec::new();
 
         for line_ix in lo..n {
             count_range_box_line_visit();
@@ -460,9 +499,8 @@ impl RangeBoxCache {
                     self.intervals.push((nx0, nx1, cached.line_min, cached.line_max));
                 }
             }
-            finish_line_intervals(&mut self.intervals, line_ix, &mut rects);
+            finish_line_intervals(&mut self.intervals, line_ix, rects);
         }
-        rects
     }
 }
 
@@ -662,4 +700,73 @@ pub fn space_ahead(layout: &BrokenParagraph, at: usize, side: crate::Affinity, r
         pos.checked_sub(1).and_then(|i| nth_visual_cluster(&line, i))
     };
     adj.is_some_and(|vc| vc.cluster.is_space_or_nbsp() && vc.cluster.is_rtl() != right)
+}
+
+/// Whether `at` sits at or after a non-bare `PILL_BOX` trailing edge on `line`, with only
+/// whitespace between that pill's end and `at`.
+fn is_after_pill_on_line(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> bool {
+    let Some(trail_idx) = line
+        .items()
+        .filter_map(|it| match it {
+            PositionedItem::InlineBox(b)
+                if b.id & PILL_BOX != 0 && b.id & PILL_BARE == 0 && b.id & 1 == 1 =>
+            {
+                layout.inline_boxes().find(|ib| ib.id == b.id).map(|ib| ib.index)
+            }
+            _ => None,
+        })
+        .max()
+    else {
+        return false;
+    };
+    if at < trail_idx {
+        return false;
+    }
+    !line.runs().any(|run| {
+        let r = run.text_range();
+        r.start < at
+            && trail_idx < r.end
+            && run.clusters().any(|c| {
+                let cr = c.text_range();
+                cr.start >= trail_idx && cr.end <= at && c.advance() > 0.0 && !c.is_space_or_nbsp()
+            })
+    })
+}
+
+/// Clamps a post-pill caret (for example after the trailing space inserted following a wrapped
+/// pill) back inside a bounded line box so `caret_rect_in_clip` (`rect[0] < clip[2]`) and
+/// `finish_endpoint_rects` keep it visible even after integer pixel rounding. Leaves plain text
+/// without pills (and lines whose non-hanging content itself overflows, or unbounded lines)
+/// untouched so trailing-space caret positions in plain text stay distinct.
+pub(super) fn clamp_post_pill_caret_x(
+    layout: &BrokenParagraph,
+    line: &LineView<'_>,
+    at: usize,
+    x: f32,
+    caret_w: f32,
+    m: &LineMetrics,
+) -> f32 {
+    if layout.max_width.is_none()
+        || !m.inline_max_coord.is_finite()
+        || m.inline_max_coord >= f32::MAX * 0.5
+        || !is_after_pill_on_line(layout, line, at)
+    {
+        return x;
+    }
+    let wrap_anywhere = layout.shaped.span_overflow_wrap(0);
+    if line_is_rtl(layout, line) {
+        if (wrap_anywhere || m.min_coord + m.hanging_advance >= m.inline_min_coord - 0.5)
+            && x < m.inline_min_coord
+        {
+            return m.inline_min_coord;
+        }
+    } else if wrap_anywhere || m.min_coord + m.advance - m.hanging_advance <= m.inline_max_coord + 0.5 {
+        // Reserve at least 1 px (or `caret_w` when wider) so `caret_pixel_rect`'s `.round()` at
+        // scale 1.0 stays strictly `< clip[2]`, satisfying `caret_rect_in_clip`.
+        let max_x = (m.inline_max_coord - caret_w.max(1.0)).max(m.inline_min_coord);
+        if x > max_x {
+            return max_x;
+        }
+    }
+    x
 }

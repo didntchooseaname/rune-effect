@@ -113,7 +113,9 @@ pub use pose::POSE_CHROME_QUAD_BYTES;
 pub use pose::POSE_MAX_ARMED_LAYERS;
 pub use pose::POSE_MAX_CAPTURE_OVERSCAN_VP;
 pub use pose::POSE_MAX_CHROME_QUADS;
+pub use pose::POSE_MAX_FADE_QUADS;
 pub use pose::POSE_MAX_RETAINED_INSTANCES;
+pub use pose::POSE_MAX_STATIONARY_SPANS;
 pub use pose::POSE_MIN_CAPTURE_OVERSCAN_PT;
 pub use pose::POSE_PROJECTION_UNIFORM_BYTES;
 pub use pose::PaintedCoverage;
@@ -128,11 +130,17 @@ pub use pose::PoseNoArmedReason;
 pub use pose::PoseRejectReason;
 pub use pose::PoseSubmit;
 pub use pose::PoseTelemetry;
+pub use pose::RetainedScrollFadeEdge;
+pub use pose::RetainedScrollFadeSpec;
+pub use pose::ScrollFadeCapture;
+pub use pose::StationaryCapture;
+pub use pose::StationaryTargetSpans;
 pub use pose::VerticalNativeChromeSpec;
 pub use pose::compute_pose_projection;
 pub use pose::compute_pose_projection_from_base;
 pub use pose::outer_clip_to_integer_scissor;
 pub use pose::slice_has_layers_or_effects;
+pub use pose::stationary_spans_valid;
 pub use pose::step_pose_fast_path;
 pub use query::CapturedGesture;
 pub use query::HitOutcome;
@@ -153,10 +161,13 @@ pub use threaded::SubmitError;
 pub use threaded::ThreadedPacing;
 #[cfg(not(target_arch = "wasm32"))]
 pub use threaded::ThreadedPresenter;
-pub use timing::build::{LayerTargetAllocEvent, PipelineBuildEvent};
+pub use timing::build::{
+    FrameAcquireTiming, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
+    PresentWorkerTiming,
+};
 pub use timing::encoded::{
     CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
-    FramePacingCode, FrameSkip,
+    FramePacingCode, FrameSkip, NativeSurfaceId, SampledSurfaceFrame,
 };
 pub use timing::fast_paths::CrossBoundaryCounts;
 pub use timing::fast_paths::FrameFastPaths;
@@ -174,8 +185,8 @@ pub use timing::gpu::{
 };
 pub use timing::presented::{FramePresented, PresentedOutcome};
 pub use timing::stage::{
-    FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
-    WindowKeyEvent,
+    FrameGate, FrameObservation, FrameStage, FrameStageEvent, PointerHandled, StageBoundary,
+    WindowFocusEvent, WindowKeyEvent, WindowPointerEvent, WindowPointerKind,
 };
 pub use timing::stall::ArmSummary;
 pub use timing::stall::EncodedAttempt;

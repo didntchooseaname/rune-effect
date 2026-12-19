@@ -100,6 +100,11 @@ fn finish_configure(errors: rune_gpu::health::ScopeErrors, config: &rune_gpu::Su
         return Err(ConfigureError { kind: ConfigureErrorKind::DeviceLost, message: lost_device(config) });
     }
     validate_config_size(config)?;
+    #[cfg(target_os = "windows")]
+    surface.set_prefer_flip_discard(
+        rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter))
+            .is_disabled(),
+    );
     let ((), errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
         // No other thread of Rune's submits while wgpu waits for the queue to empty: a submission
         // that lands inside the wait makes it refuse the configuration (`rune_gpu::configure`).
@@ -194,6 +199,16 @@ fn format_error(text: &str, width: u32, height: u32, format: rune_gpu::TextureFo
     out
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn take_sync_configure_error(surface: &rune_gpu::Surface) -> Option<String> {
+    surface.take_configure_error()
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "unknown")))]
+fn take_sync_configure_error(_surface: &rune_gpu::Surface) -> Option<String> {
+    None
+}
+
 /// Configures `surface` on WebGL2, whose `wgpu-core` error scopes answer at once. A WebGPU
 /// surface goes through `configure_then`: wgpu's own scopes there panic on a `GPUInternalError`.
 #[cfg(target_arch = "wasm32")]
@@ -202,6 +217,12 @@ fn format_error(text: &str, width: u32, height: u32, format: rune_gpu::TextureFo
     let ((), errors) = rune_gpu::health::with_error_scopes(&gpu.device, || {
         surface.configure(&gpu.device, config);
     });
+    if let Some(err) = take_sync_configure_error(surface) {
+        return Err(ConfigureError {
+            kind: ConfigureErrorKind::Refused,
+            message: format_error(&err, config.width, config.height, config.format, config.alpha_mode, config.present_mode),
+        });
+    }
     finish_configure(errors, config)?;
     configured(surface);
     Ok(())
@@ -230,6 +251,11 @@ fn format_error(text: &str, width: u32, height: u32, format: rune_gpu::TextureFo
         let (w, h, fmt, alpha, present) = (config.width, config.height, config.format, config.alpha_mode, config.present_mode);
         let key = std::ptr::from_ref(surface).addr();
         surface.configure(&gpu.device, config);
+        if let Some(err) = take_sync_configure_error(surface) {
+            scopes.pop(|_| {});
+            on_result(Err(format_error(&err, w, h, fmt, alpha, present)));
+            return;
+        }
         scopes.pop(move |error| {
             let res = match error {
                 None => {

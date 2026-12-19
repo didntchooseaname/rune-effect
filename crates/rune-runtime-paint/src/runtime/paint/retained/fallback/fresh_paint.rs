@@ -61,7 +61,12 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
                     }
                     None => true,
                 };
+            let root_certifiable_fade = j == root_idx
+                && crate::runtime::paint::retained::scroll_fade::is_certifiable_root_scroll_fade(
+                    node,
+                );
             let blocking_scroll_fade = node.scroll_edges.fade != 0.0
+                && !root_certifiable_fade
                 && (j == root_idx
                     || node.scroll.is_none()
                     || same_scroll_axis
@@ -395,6 +400,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
         if !needs_retry {
             return false;
         }
+        self.clear_lazy_chrome_arm_slot();
         if let Some(b) = self.paint.present.as_deref_mut() {
             b.reset_retry_pass();
         }

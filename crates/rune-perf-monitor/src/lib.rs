@@ -56,6 +56,7 @@ pub use monitor::Control;
 pub use monitor::FrameCacheSummary;
 pub use monitor::FrameSample;
 pub use monitor::Readiness;
+pub use monitor::RetiredInputSkipCounts;
 pub use monitor::WindowMonitor;
 pub use monitor::WindowSnapshot;
 pub use process::EXPORT_MEMORY_CAPACITY;
@@ -123,6 +124,8 @@ mod fast_paths_tests;
 mod gpu_export_tests;
 #[cfg(test)]
 mod layer_pools_tests;
+#[cfg(test)]
+mod present_wait_trace_tests;
 #[cfg(test)]
 mod span_tests;
 #[cfg(test)]

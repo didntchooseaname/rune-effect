@@ -376,11 +376,12 @@ impl Host {
             | WakeEvent::SessionLock
             | WakeEvent::AppColorScheme
             | WakeEvent::DisplaysChanged
+            | WakeEvent::ActiveSpaceChanged
             | WakeEvent::Power(_)
             | WakeEvent::ClipboardChange
             | WakeEvent::DesktopPointer
             | WakeEvent::MemoryWarning
-            | WakeEvent::NetworkStatus(_)
+            | WakeEvent::NetworkStatus(..)
             | WakeEvent::ClockChange(_) => {}
         }
     }

@@ -42,7 +42,7 @@ fn intern_inh_cold_with_parent(
     next_idx
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn remap_kept_inh_cold_with_parent(
     parent_idx: Option<usize>,
@@ -119,7 +119,7 @@ fn remap_kept_inh_cold_with_parent(
     *glyph_count += r.glyphs(&k.prev_rec_extras) as usize;
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn shifted_child_inh_keys(
     nodes: &[Node],
@@ -196,8 +196,7 @@ fn shifted_child_inh_keys(
     } else {
         0
     };
-    let rigid_glide_changed =
-        plan.mode == ShiftMode::Offscreen && plan.growth_bottom_base_xor != expected_gb_xor;
+    let rigid_glide_changed = plan.growth_bottom_base_xor != expected_gb_xor;
     let (new_rigid_gliding, new_rigid_corr) = if rigid_glide_changed {
         root_parent.map_or(([false; 2], [0.0; 2]), |pr| {
             let pc = rt.paint.inh_cold_of(&rt.paint.inh_scratch[pr]);
@@ -225,8 +224,8 @@ fn shifted_child_inh_keys(
     let (mut last_cold, mut last_clip, mut last_mod, mut last_sticky) = ((0u32, 0u32), (0u16, 0u16), (0u32, 0u32), (0u16, 0u16));
     let (mut layer_end, mut round_end, mut self_contain_end, mut next_sib) = (0usize, 0usize, 0usize, i);
 
-    let (paint, nodes, scene, sticky_frame, motion, virtuals) =
-        (&mut rt.paint, &rt.tree.nodes, &rt.scene, &mut rt.scroll.sticky_frame, &rt.motion, &rt.commit.virtuals);
+    let (paint, nodes, geom, scene, sticky_frame, motion, virtuals) =
+        (&mut rt.paint, &rt.tree.nodes, rt.tree.geom(&rt.commit.layout), &rt.scene, &mut rt.scroll.sticky_frame, &rt.motion, &rt.commit.virtuals);
     let k = paint.keep.or_insert();
 
     for d in 0..len {
@@ -350,7 +349,7 @@ fn shifted_child_inh_keys(
             [nx, ny, old_d[2], old_d[3]]
         } else {
             let row_h = paint.row_h.get(idx).copied().unwrap_or(-1.0);
-            shift_drawn(old_d, &h, plan, s, pow2, (scene, &nodes[idx], row_h))
+            shift_drawn(old_d, &h, plan, s, pow2, (scene, &nodes[idx], geom.h(&nodes[idx]), row_h))
         };
         paint.drawn[idx] = new_drawn;
 
@@ -498,7 +497,7 @@ fn shifted_child_inh_keys(
     let (r, bases) = rt.begin_kept_copy(o);
     if plan.mode == ShiftMode::Visible {
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
-        if (plan.flags & HAS_OUTLINE_GLYPH) != 0 {
+        if (rt.paint.keep.or_init().prev_shift[o].extra_flags & HAS_TRUE_OUTLINE) != 0 {
             for j in i..end { if rt.tree.nodes[j].text().is_some() { rt.text.keep_outline_moving(rt.tree.nodes[j].id.0); } }
             rt.paint.keep.or_insert().has_outlines = true;
         }
@@ -533,11 +532,11 @@ fn shifted_child_inh_keys(
         if paint.inh_cold_of(&h).group_hidden { return None; }
         if for_hit
             && (has_scale_hover || n.text().is_some_and(|t| !t.cold.links.is_empty())
-                || n.handlers.get().is_some_and(|hd| hd.has_press_scale() || hd.press_offset.is_some()))
+                || n.has_press_scale() || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some()))
         {
             return None;
         }
-        let [mut y0, mut y1] = presented_y_edges(scene, n, h.dy, paint.row_h_at(idx), h.snap_off(), s)?;
+        let [mut y0, mut y1] = presented_y_edges(scene, n, tree.geom(&rt.commit.layout).h(n), h.dy, paint.row_h_at(idx), h.snap_off(), s)?;
         if for_hit { (y0, y1) = ((y0 * s) / s, (y1 * s) / s); }
         if let Some(p) = n.parent() {
             let c = if idx == i || (multi_sib && Some(p) == root_parent) { plan.outer_clip } else { paint.inh_clip_of(&paint.inh_scratch[p]) };
@@ -556,7 +555,7 @@ fn shifted_child_inh_keys(
 
 /// Advances a descendant's inherited vertical `(dy, scroll_dy_err)` and
 /// `(rigid[1], scroll_rigid_err)` across a scroll shift, matching `build()` bit-for-bit.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_scroll_y(
     h: &mut Inh,
     scroll_dy_err: &mut f64,
@@ -584,7 +583,7 @@ fn shifted_child_inh_keys(
 }
 
 #[inline(always)]
-fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, dy: f32, row_h: f32, snap_off: bool, s: f32) -> Option<[f32; 2]> {
+fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, local_h: f32, dy: f32, row_h: f32, snap_off: bool, s: f32) -> Option<[f32; 2]> {
     let rect = if snap_off { scene.exact_rect(n.id).or_else(|| scene.presented(n.id).map(|p| p.rect))? } else { scene.presented(n.id)?.rect };
     let mut raw_edges = rect.edges();
     raw_edges[1] += dy;
@@ -593,20 +592,20 @@ fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, dy: f32, row_h: f32, 
     let size_frac = crate::runtime::paint::build::pose::size_frac(scene, n);
     if size_frac[1].is_some() { raw_edges = crate::runtime::paint::build::pose::apply_size_frac(raw_edges, n.vis.origin, size_frac); }
     if !snap_off {
-        let target = grid(n.local.h * size_frac[1].unwrap_or(1.0), s);
+        let target = grid(local_h * size_frac[1].unwrap_or(1.0), s);
         if ((raw_edges[3] - raw_edges[1]) - target).abs() * s < 1.0 / 32.0 { raw_edges[3] = raw_edges[1] + target; }
     }
     Some([raw_edges[1], raw_edges[3]])
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_drawn(
     old: [f32; 4],
     h: &Inh,
     plan: &ShiftPlan,
     s: f32,
     pow2: bool,
-    (scene, n, row_h): (&rune_motion::Scene, &Node, f32),
+    (scene, n, local_h, row_h): (&rune_motion::Scene, &Node, f32, f32),
 ) -> [f32; 4] {
     if h.snap_off() {
         if let Some(exact) = scene.exact_rect(n.id) {
@@ -620,7 +619,7 @@ fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, dy: f32, row_h: f32, 
         return [if plan.ddx == 0.0 { old[0] } else { old[0] + plan.ddx }, if plan.ddy == 0.0 { old[1] } else { old[1] + plan.ddy }, old[2], old[3]];
     }
     let nx = if plan.ddx == 0.0 { old[0] } else if pow2 { old[0] + plan.ddx } else { grid(old[0] + plan.ddx, s) };
-    if plan.recompute_drawn_y && let Some([e1, e3]) = presented_y_edges(scene, n, h.dy, row_h, false, s) {
+    if plan.recompute_drawn_y && let Some([e1, e3]) = presented_y_edges(scene, n, local_h, h.dy, row_h, false, s) {
         let y0 = grid(e1, s) * s;
         let y1 = (grid(e3, s) * s).max(y0);
         return [nx, y0 / s, old[2], (y1 - y0) / s];

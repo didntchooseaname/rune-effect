@@ -36,6 +36,8 @@ use super::Factory;
     #[doc(hidden)] pub fonts: &'static [&'static [u8]],
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub service_messages: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub stall_watchdog: Option<std::time::Duration>,
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -52,6 +54,7 @@ impl LaunchConfig {
             cpu_first: app.cpu_first,
             fonts: app.spec.fonts,
             service_messages: app.collect_service_messages(),
+            stall_watchdog: app.stall_watchdog,
         }
     }
 
@@ -69,6 +72,8 @@ impl LaunchConfig {
             fonts: &[],
             #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            stall_watchdog: None,
         }
     }
 
@@ -97,7 +102,7 @@ pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
     {
         let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
         let _ = (options, cpu_first);
-        crate::platform::target_hooks::android_run_windows(factory, inspect)
+        crate::platform::target_hooks::android_run_windows(factory, inspect, None)
     }
     #[cfg(target_os = "ios")]
     {
@@ -367,6 +372,7 @@ fn run_configured(
         wayland_wake: super::wayland_wake::State::default(),
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
+        active_space_watch: super::displays::ActiveSpaceWatch::default(),
         power_watch: super::shell_hooks::PowerWatch::default(),
         clipboard_watch: Default::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
@@ -384,6 +390,11 @@ fn run_configured(
         inspect,
     };
     super::shell_hooks::incoming_prepare();
+    #[cfg(target_os = "macos")]
+    let _remote_notifications_guard = {
+        crate::app::remote_notification::prepare();
+        crate::platform::macos::remote_notification::install_guard()
+    };
     crate::app::service::prepare(&config.service_messages);
     super::shell_hooks::instance_start_dbus(config.single_instance_dbus);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -416,9 +427,13 @@ fn run_configured(
         }),
     );
     crate::marks::mark("loop.run");
+    let stall_watchdog = config.stall_watchdog.and_then(crate::watchdog::StallWatchdog::start);
     let result = event_loop.run_app(&mut windows);
+    drop(stall_watchdog);
     crate::marks::mark("loop.exited");
     drop(_desktop_pointer_guard);
+    #[cfg(target_os = "macos")]
+    drop(_remote_notifications_guard);
     // Mark every surviving Wayland helper dead, detach any surviving `SessionLockWire`, and shut
     // down global TLS helpers *before* `linux_display_guard` / `wayland_owned_display` drops the
     // last `OwnedDisplayHandle` and closes `wl_display`.

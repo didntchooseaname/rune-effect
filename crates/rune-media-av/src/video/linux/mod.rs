@@ -31,20 +31,25 @@
 //! unsound in GLib/GObject.
 
 #[cfg(target_os = "linux")]
-mod abi;
-mod caps;
+pub(crate) mod abi;
+mod audio_sink;
+#[cfg(test)]
+mod autoplug_tests;
+pub(crate) mod caps;
 #[cfg(test)]
 mod dmabuf_tests;
 #[cfg(target_os = "linux")]
-mod ffi;
+pub(crate) mod ffi;
 mod gpu;
-mod lifecycle;
+pub(crate) mod lifecycle;
+#[cfg(test)]
+mod pause_tests;
 #[cfg(target_os = "linux")]
 mod pipeline;
-mod pool;
+pub(crate) mod pool;
 #[cfg(test)]
 mod pool_tests;
-mod state;
+pub(crate) mod state;
 #[cfg(target_os = "linux")]
 mod still;
 #[cfg(test)]
@@ -101,6 +106,7 @@ impl LinuxMediaHost for GstHost<'_> {
         video_only: bool,
         muted: bool,
         volume: f32,
+        output_device: Option<&str>,
     ) -> Result<(), String> {
         let handle = WorkerHandle::spawn(
             self.shared,
@@ -110,6 +116,7 @@ impl LinuxMediaHost for GstHost<'_> {
             video_only,
             muted,
             volume,
+            output_device,
         )?;
         self.native.worker = Some(handle);
         Ok(())
@@ -136,6 +143,12 @@ impl LinuxMediaHost for GstHost<'_> {
     fn set_volume(&mut self, volume: f32) {
         if let Some(worker) = &self.native.worker {
             worker.set_volume(volume);
+        }
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) {
+        if let Some(worker) = &self.native.worker {
+            worker.set_output_device(device_id);
         }
     }
 

@@ -24,13 +24,14 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
     assert_eq!(iso_nodes.len(), full_nodes.len(), "{label}: node count mismatch");
     for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at {i}");
+        let (la, lb) = (iso_core.node_local(i), full_core.node_local(i));
         assert_eq!(
-            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
-            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local mismatch at {i} ({:?})", a.path.as_str(),
         );
         assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits), "{label}: target mismatch at {i}");
-        let (a_ins, b_ins) = (iso_core.tree.tables.node_inset(a), full_core.tree.tables.node_inset(b));
+        let (a_ins, b_ins) = (iso_core.node_inset(a), full_core.node_inset(b));
         assert_eq!(a_ins.map(f32::to_bits), b_ins.map(f32::to_bits), "{label}: inset mismatch at {i}");
         assert_eq!(a.text_layout().is_some(), b.text_layout().is_some(), "{label}: text_layout mismatch at {i}");
         if a.scroll.is_some() || b.scroll.is_some() {
@@ -118,7 +119,7 @@ fn el_rect_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
     let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let left = n.target[0] + rt.core().tree.tables.node_inset(n)[0];
+    let left = n.target[0] + rt.core().node_inset(n)[0];
     if byte == 0 { return left + 0.5; }
     let scale = rt.core().env.scale;
     let flow = n.text_layout().expect("laid-out text").view();
@@ -291,6 +292,7 @@ fn virtual_rows_cols_grid_and_virtualize_splice_equivalence() {
 // 2. Splice -> Scroll `Remount` (`LayoutBoundary`) -> Splice round-trip on 1,000 `virtual_rows`.
 #[test]
 fn splice_remount_layout_boundary_splice_round_trip() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct State { tag: u32, count: usize, region: RetainedRegion, root_views: Arc<AtomicUsize> }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         s.root_views.fetch_add(1, Ordering::Relaxed);

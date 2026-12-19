@@ -70,7 +70,7 @@ impl OverlayFrame<'_> {
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);
         #[cfg(target_os = "macos")]
-        if ok { let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured); }
+        if ok { let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured); live.hidden_drawable_drain.clear(); }
         ok
     }
 
@@ -106,6 +106,7 @@ impl OverlayFrame<'_> {
             Ok(true) => {
                 live.reset_damage();
                 let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                live.hidden_drawable_drain.clear();
                 debug_assert!(effects.is_empty());
                 true
             }
@@ -141,6 +142,7 @@ impl OverlayFrame<'_> {
             Ok(true) => {
                 live.reset_damage();
                 let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                live.hidden_drawable_drain.clear();
                 debug_assert!(effects.is_empty());
                 true
             }
@@ -226,6 +228,8 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
     let timer = !overlay.core.quiet.step(frame::QuietEvent::FrameStarts).is_empty();
     overlay.core.poll_pending_layer(overlay.app);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    overlay.core.sync_layer_drop_interest(overlay.app.rt());
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     if let Some(Live { backing: Backing::Layer(layer), .. }) = overlay.core.surface.live_mut() {
         let changes = layer.dispatch();
         if let Some(kind) = changes.closed {
@@ -252,6 +256,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         }
         if overlay.core.surface.live().is_none() { return Gate::Skip; }
         overlay.core.sync_layer_secure_focus(overlay.app.rt());
+        overlay.core.sync_layer_drop_interest(overlay.app.rt());
         if let Some((w, h)) = changes.size {
             let layer_scale = changes.scale.unwrap_or_else(|| {
                 match overlay.core.surface.live().map(|l| &l.backing) {
@@ -350,6 +355,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
                     }
                     overlay.core.fail_waiting_after_committed(overlay.app);
                     overlay.core.meter.skipped();
+                    overlay.core.frame_reports.skipped(crate::FrameSkip::Covered);
                     overlay.core.meter.set_pacing(overlay.core.pacing_state(true));
                     return Gate::Skip;
                 }
@@ -378,6 +384,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
         frame::Turn::Occluded { recheck } => {
             if recheck {
                 overlay.core.meter.skipped();
+                overlay.core.frame_reports.skipped(crate::FrameSkip::Covered);
                 overlay.core.missed(overlay.app, crate::window::Missed::Occluded, false, overlay.core.turn_frame.stepped());
             }
             return Gate::Skip;
@@ -389,6 +396,7 @@ fn gate(overlay: &mut OverlayFrame<'_>) -> Gate {
                 overlay.core.commit_at(overlay.app, crate::time::now());
             }
             overlay.core.meter.skipped();
+            overlay.core.frame_reports.skipped(crate::FrameSkip::Timeout);
             overlay.core.meter.set_pacing(overlay.core.pacing_state(true));
             return Gate::Skip;
         }
@@ -589,6 +597,9 @@ fn on_unchanged(overlay: &mut OverlayFrame<'_>, _info: &StepInfo) {
         live.compositor_pace.unclaim_frame();
     }
     overlay.more = overlay.core.unchanged_frame(overlay.app);
+    if !overlay.prewarm {
+        overlay.core.frame_reports.unchanged(None);
+    }
     if !overlay.prewarm && overlay.core.surface.live().is_some_and(|live| live.presented_once) {
         overlay.core.note_overlay_committed(overlay.app, false, true);
     }

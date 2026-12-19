@@ -4,15 +4,16 @@
 
 use core::ffi::{CStr, c_char};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+
+use rune_core::FxHashMap;
 
 use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocator};
 use super::buffer::{UploadRing, VulkanBuffer};
-use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool};
+use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool, scratch::EncoderScratchPool};
 use super::descriptors::{
     DescriptorArena, VulkanBindGroup, VulkanBindGroupEntry, VulkanBindGroupLayout,
     VulkanPipelineLayout, VulkanSampler, VulkanTextureView,
@@ -29,7 +30,7 @@ use crate::types::{
     AdapterInfo, BindGroupLayoutEntry, BufferDescriptor, DeviceDescriptor, DeviceLostReason,
     ErrorFilter, ExternalTextureDescriptor, Features, InternalCounters, Label, Limits,
     PollStatus, PollType, QuerySetDescriptor, SamplerDescriptor,
-    TextureDescriptor, TextureDimension, TextureFormat,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
 /// Tracked layout, stage, and access mask for one `(mip, layer)` image subresource (P1-1, P1-2).
@@ -86,6 +87,7 @@ pub struct VulkanDeviceShared {
     pub enabled_extensions: Vec<&'static CStr>,
     pub has_dedicated_allocation: bool,
     pub has_incremental_present: bool,
+    pub has_display_timing: bool,
     pub has_sampler_ycbcr_conversion: bool,
     pub has_queue_family_foreign: bool,
     pub has_external_semaphore_fd: bool,
@@ -98,6 +100,7 @@ pub struct VulkanDeviceShared {
     pub has_descriptor_binding_partially_bound: bool,
     pub has_extended_usage: bool,
     pub has_image_format_list: bool,
+    pub has_storage_push_constant_16: bool,
 
     hardware_lost: AtomicBool,
     error_gen: AtomicU64,
@@ -108,12 +111,13 @@ pub struct VulkanDeviceShared {
     pub(crate) counters: super::query::VulkanCounters,
     /// Active acquired swapchain frames keyed by swapchain `VkImage`, shared between `Surface`,
     /// `Device`, and `Queue` so unrelated submits never consume another surface's sync (P0-2).
-    pub(crate) active_surfaces: Mutex<HashMap<vk::Image, Arc<Mutex<Option<super::swapchain::VulkanSurfaceTexture>>>>>,
+    pub(crate) active_surfaces: Mutex<FxHashMap<vk::Image, Arc<Mutex<Option<super::swapchain::VulkanSurfaceTexture>>>>>,
     pub(crate) queue_lock: Mutex<()>,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
-    pub(crate) render_pass_cache: Mutex<HashMap<RenderPassKey, vk::RenderPass>>,
+    pub(crate) render_pass_cache: Mutex<FxHashMap<RenderPassKey, vk::RenderPass>>,
     pub(crate) command_pools: CommandPoolRecycler,
+    pub(crate) encoder_scratch: EncoderScratchPool,
     pub(crate) descriptor_arena: DescriptorArena,
     pub(crate) upload_ring: UploadRing,
     pub(crate) pending_init_textures: Mutex<Vec<Weak<VulkanTextureInner>>>,
@@ -160,6 +164,7 @@ impl VulkanDeviceShared {
 impl Drop for VulkanDeviceShared {
     fn drop(&mut self) {
         lock_unpoison(&self.pending_init_textures).clear();
+        self.encoder_scratch.clear();
         if !self.sync.shutdown(self) {
             // Non-device-loss idle wait failure: conservatively leak the parent `VkInstance` ref
             // and skip destroying child pools/allocations/`VkDevice` while live children may run.
@@ -189,9 +194,14 @@ pub struct VulkanDevice {
 impl VulkanDevice {
     pub(crate) fn open(
         adapter: &VulkanAdapter,
-        _desc: &DeviceDescriptor<Label<'_>>,
+        desc: &DeviceDescriptor<Label<'_>>,
     ) -> Result<(Self, VulkanQueue), VulkanError> {
-        let enabled_extensions = collect_device_extensions(adapter);
+        let enable_shader_f16 = super::shader_f16::resolve_requested(adapter.features(), desc.required_features)
+            .map_err(VulkanError::Unsupported)?;
+        let mut enabled_extensions = collect_device_extensions(adapter);
+        if let Some(ext) = super::shader_f16::required_device_extension(enable_shader_f16, adapter.device_api_version) && !enabled_extensions.contains(&ext) {
+            enabled_extensions.push(ext);
+        }
         let dev_ver = adapter.device_api_version;
         let inst_ver = adapter.instance.api_version;
 
@@ -268,11 +278,18 @@ impl VulkanDevice {
             p_enabled_features: &enabled_v10,
             ..Default::default()
         };
-        // SAFETY: chained feature structs have Vulkan headers and stay live across `vkCreateDevice`.
+        let (mut en_f16, mut en_16bit) = super::shader_f16::enable_feature_structs(adapter.shader_f16_support);
+        // SAFETY: all chained feature structs (including `en_f16` and `en_16bit` when
+        // `enable_shader_f16` is true) start with `(s_type, p_next)` and remain live and pinned
+        // on this stack frame through `vkCreateDevice` below.
         unsafe {
             if has_ycbcr { vk::push_next(&mut create_info, &mut en_ycbcr); }
             if has_timeline { vk::push_next(&mut create_info, &mut en_timeline); }
             if has_indexing { vk::push_next(&mut create_info, &mut en_indexing); }
+            if enable_shader_f16 {
+                vk::push_next(&mut create_info, &mut en_f16);
+                vk::push_next(&mut create_info, &mut en_16bit);
+            }
         }
 
         let dev_exts = vk::DeviceExtensions::from_enabled(&enabled_extensions);
@@ -284,6 +301,8 @@ impl VulkanDevice {
 
         let has_dedicated = supports_dedicated_allocation(&enabled_extensions, inst_ver, dev_ver);
         let use_timeline = has_timeline && raw.has_timeline_semaphore();
+        let has_display_timing =
+            enabled_extensions.contains(&vk::GOOGLE_DISPLAY_TIMING_NAME) && raw.has_display_timing();
         // SAFETY: `raw` is stored alongside `sync` in `VulkanDeviceShared`, and `Drop` runs
         // `sync.shutdown` before `raw.destroy_device()`.
         let sync = match unsafe { VulkanSync::new(&raw, use_timeline) } {
@@ -311,6 +330,7 @@ impl VulkanDevice {
             physical_properties: adapter.physical_properties,
             has_dedicated_allocation: has_dedicated,
             has_incremental_present: enabled_extensions.contains(&vk::KHR_INCREMENTAL_PRESENT_NAME),
+            has_display_timing,
             has_sampler_ycbcr_conversion: has_ycbcr,
             has_queue_family_foreign: enabled_extensions.contains(&vk::EXT_QUEUE_FAMILY_FOREIGN_NAME),
             has_external_semaphore_fd: enabled_extensions.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME),
@@ -324,6 +344,7 @@ impl VulkanDevice {
             has_extended_usage: dev_ver >= vk::API_VERSION_1_1,
             has_image_format_list: dev_ver >= vk::API_VERSION_1_2
                 || enabled_extensions.contains(&vk::KHR_IMAGE_FORMAT_LIST_NAME),
+            has_storage_push_constant_16: enable_shader_f16 && adapter.shader_f16_support.storage_push_constant_16,
             features: {
                 let mut f = adapter.features();
                 if !(enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
@@ -331,6 +352,7 @@ impl VulkanDevice {
                 {
                     f.remove(Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
                 }
+                if !enable_shader_f16 { f.remove(Features::SHADER_F16); }
                 f
             },
             enabled_extensions,
@@ -340,12 +362,13 @@ impl VulkanDevice {
             limits: adapter.limits().clone(),
             error_hub: ErrorHub::new(),
             counters: super::query::VulkanCounters::default(),
-            active_surfaces: Mutex::new(HashMap::new()),
+            active_surfaces: Mutex::new(FxHashMap::default()),
             queue_lock: Mutex::new(()),
             submit_lock: Mutex::new(()),
             allocator,
-            render_pass_cache: Mutex::new(HashMap::new()),
+            render_pass_cache: Mutex::new(FxHashMap::default()),
             command_pools: CommandPoolRecycler::default(),
+            encoder_scratch: EncoderScratchPool::default(),
             descriptor_arena: DescriptorArena::new(),
             upload_ring: UploadRing::new(),
             pending_init_textures: Mutex::new(Vec::new()),
@@ -379,6 +402,7 @@ impl VulkanDevice {
     }
     pub fn destroy(&self) {
         self.shared.error_hub.destroy();
+        self.shared.encoder_scratch.clear();
     }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
         self.shared.counters.snapshot()
@@ -437,7 +461,7 @@ impl VulkanDevice {
             array_layers,
             samples: super::sample_count_to_vk(desc.sample_count),
             tiling: vk::ImageTiling::OPTIMAL,
-            usage: super::texture_usage_to_vk(desc.usage, desc.format) | vk::ImageUsageFlags::TRANSFER_DST,
+            usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default()
@@ -457,8 +481,10 @@ impl VulkanDevice {
             .map_err(|e| VulkanError::from_vk("vkCreateImage", e))?;
         // SAFETY: `raw` is a live `VkImage` on `self.shared.raw`.
         let reqs = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
+        let is_transient = desc.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT);
+        let mem_class = if is_transient { MemoryClass::Transient } else { MemoryClass::GpuOnly };
         // SAFETY: `self.shared.raw` owns `self.shared.allocator` and `raw`.
-        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, MemoryClass::GpuOnly, AllocationKind::Image(raw)) } {
+        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, mem_class, AllocationKind::Image(raw)) } {
             Ok(a) => a,
             Err(err) => {
                 // SAFETY: destroy unbound image on allocation failure.
@@ -475,8 +501,12 @@ impl VulkanDevice {
             return Err(VulkanError::from_vk("vkBindImageMemory", err));
         }
 
-        let init_state = super::state_for_layout(super::texture::initial_texture_layout(desc.usage));
+        let init_layout = super::texture::initial_texture_layout(desc.usage);
+        let init_state = super::state_for_layout(init_layout);
         let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
+        let transient_valid_aspects = super::texture::initial_transient_valid_aspects(
+            desc.usage, desc.format, init_layout, subresources,
+        );
         let tex = VulkanTexture {
             inner: Arc::new(VulkanTextureInner {
                 shared: Arc::clone(&self.shared),
@@ -492,12 +522,15 @@ impl VulkanDevice {
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
                 subresource_states: Mutex::new(vec![init_state; subresources]),
+                transient_valid_aspects,
                 last_used_serial: AtomicU64::new(0),
                 swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         };
-        lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
+        if !is_transient {
+            lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
+        }
         Ok(tex)
     }
 
@@ -573,6 +606,9 @@ impl VulkanDevice {
                 view_formats: Arc::from(desc.view_formats),
                 view_components,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
+                transient_valid_aspects: super::texture::initial_transient_valid_aspects(
+                    desc.usage, desc.format, initial_layout, subresources,
+                ),
                 last_used_serial: AtomicU64::new(0),
                 swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
@@ -623,6 +659,12 @@ impl VulkanDevice {
         wgsl: &str,
         constants: &[(&str, f64)],
     ) -> Result<VulkanShaderModule, VulkanError> {
+        let shader_f16 = self.shared.features.contains(Features::SHADER_F16);
+        if !shader_f16 && super::shader_f16::wgsl_enables_f16(wgsl) {
+            return Err(VulkanError::Unsupported(
+                "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the Vulkan device",
+            ));
+        }
         if let Some(words) = crate::builtin_spv::lookup_builtin_spv_with_constants(wgsl, constants) {
             return Ok(VulkanShaderModule::from_spv(&self.shared, words)?);
         }
@@ -633,7 +675,7 @@ impl VulkanDevice {
                     "WGSL source not found in precompiled builtin_spv archive (enable `wgsl-compiler` and call `register_wgsl_compiler()` for runtime compilation)",
                 ));
             };
-            let req = crate::wgsl_hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None };
+            let req = crate::wgsl_hooks::SpvEmitRequest { source: wgsl, constants, entry_point: None, shader_f16 };
             match (table.emit_spv)(&req) {
                 Ok(resp) => Ok(VulkanShaderModule::from_spv(&self.shared, &resp.words)?),
                 Err(err) => Err(VulkanError::Shader(ShaderError::WgslCompile(err))),
@@ -672,7 +714,7 @@ impl VulkanDevice {
     ) -> Result<VulkanRenderPipeline, VulkanError> {
         check_same_device(&self.shared, &vertex.shared)?;
         if let Some(f) = fragment { check_same_device(&self.shared, &f.shared)?; }
-        VulkanRenderPipeline::from_modules(&self.shared, desc, vertex.raw(), fragment.map(VulkanShaderModule::raw))
+        VulkanRenderPipeline::from_modules(&self.shared, desc, (vertex.raw(), vertex.renames()), fragment.map(|f| (f.raw(), f.renames())))
     }
 
     pub fn create_render_pipeline_from_spv(
@@ -690,7 +732,7 @@ impl VulkanDevice {
         module: &VulkanShaderModule,
     ) -> Result<VulkanComputePipeline, VulkanError> {
         check_same_device(&self.shared, &module.shared)?;
-        VulkanComputePipeline::from_module(&self.shared, desc, module.raw())
+        VulkanComputePipeline::from_module(&self.shared, desc, (module.raw(), module.renames()))
     }
 
     pub fn create_compute_pipeline_from_spv(

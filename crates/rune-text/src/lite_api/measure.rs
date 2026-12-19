@@ -70,9 +70,13 @@ impl TextInk {
 
 pub fn ink(_text: &str, _style: TextStyle) -> Option<TextInk> { None }
 
-pub use rune_text_types::spec::{MiddleFit, MiddleTruncate};
+pub use rune_text_types::spec::{MiddleFit, MiddleTruncate, MiddleTruncateOptions};
 
 pub fn fit_middle(text: &str, style: TextStyle, _max_width: f32, _options: &MiddleTruncate) -> MiddleFit {
+    MiddleFit { head: text.len(), tail: text.len(), truncated: false, width: advance(text, style) }
+}
+
+pub fn fit_middle_with(text: &str, style: TextStyle, _max_width: f32, _options: &MiddleTruncateOptions) -> MiddleFit {
     MiddleFit { head: text.len(), tail: text.len(), truncated: false, width: advance(text, style) }
 }
 
@@ -285,6 +289,7 @@ pub fn active_measurer() -> Option<Rc<dyn TextMeasurer>> { None }
 pub fn lend<R>(_text: &mut TextSystem, f: impl FnOnce() -> R) -> R { f() }
 #[doc(hidden)]
 pub fn font_epoch() -> u64 { 0 }
+pub fn metrics_stamp() -> Option<(u64, u64)> { Some((0, 0)) }
 
 pub struct FamiliesGuard;
 impl Drop for FamiliesGuard { fn drop(&mut self) {} }

@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap as StdHashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,11 +17,6 @@ use crate::present::{
     ArmedPoseLayer, FrameId, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge,
 };
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
-#[cfg(any(
-    feature = "devtools",
-    all(debug_assertions, feature = "json"),
-    any(test, feature = "test-helpers")
-))]
 use crate::runtime::HashMap;
 use crate::runtime::input::action::Action;
 use crate::runtime::input::help::draw::TipRow;
@@ -42,7 +36,9 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn init_app_drag_preview(&mut self, node_idx: usize, origin: (f32, f32), spec: &AppDragSourceSpec) -> ([f32; 2], [f32; 2], Rc<RefCell<Option<PreparedDragPreview>>>) { super::init_app_drag_preview(self, node_idx, origin, spec) }
     #[inline(always)] #[doc(hidden)] pub fn sync_app_drag_preview(&mut self, app: &dyn ViewDriver, committed: bool) { super::sync_app_drag_preview(self, app, committed) }
     #[inline(always)] #[doc(hidden)] pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> { super::paint_at_scale(self, scale) }
+    #[inline(always)] #[doc(hidden)] pub fn paint_at_scale_into(&mut self, scale: f32, out: &mut ScaledPaint) -> Result<(), String> { super::paint_at_scale_into(self, scale, out) }
     #[inline(always)] #[doc(hidden)] pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> { super::paint_rect_at_scale(self, rect, scale) }
+    #[inline(always)] #[doc(hidden)] pub fn paint_rect_at_scale_into(&mut self, rect: [f32; 4], scale: f32, out: &mut ScaledPaint) -> Result<(), String> { super::paint_rect_at_scale_into(self, rect, scale, out) }
     #[inline(always)] #[doc(hidden)] pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> { super::paint_subtree_at_scale(self, key, scale) }
     #[inline(always)] #[doc(hidden)] pub fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame { super::frame_snapshot(self, app, dt) }
     #[inline(always)] #[doc(hidden)] pub fn snapshot_tooltip(&mut self, r_px: [f32; 4], bounds_pt: [f32; 4], radius_pt: f32, fill: Color, ring: Option<(f32, Color)>, alpha: f32, s: f32, has_shadow: bool, has_arrow: bool, has_content: bool) -> [f32; 4] { super::snapshot_tooltip(self, r_px, bounds_pt, radius_pt, fill, ring, alpha, s, has_shadow, has_arrow, has_content) }
@@ -51,6 +47,7 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn headless_shown_pixels_current(&self) -> bool { super::headless_shown_pixels_current(self) }
     #[inline(always)] #[doc(hidden)] pub fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool { super::step_headless(self, app, dt) }
     #[inline(always)] #[doc(hidden)] pub fn prepare_subtree_capture(&mut self, key: &str) -> Result<SubtreeCapture, String> { super::prepare_subtree_capture(self, key) }
+    #[inline(always)] #[doc(hidden)] pub fn prepare_subtree_capture_with(&mut self, key: &str, options: crate::el::SubtreeCaptureOptions) -> Result<SubtreeCapture, String> { super::prepare_subtree_capture_with(self, key, options) }
     #[inline(always)] #[doc(hidden)] pub fn sync_quiet_idle_upload_prefix(&mut self, patched: &[u32], pre: (u64, usize)) { super::sync_quiet_idle_upload_prefix(self, patched, pre) }
     #[inline(always)] #[doc(hidden)] pub fn upload_prefix_proof(&self, looped: bool) -> Option<UploadPrefixProof> { super::upload_prefix_proof(self, looped) }
     #[inline(always)] #[doc(hidden)] pub fn has_dirty_active_shape(&self) -> bool { super::has_dirty_active_shape(self) }
@@ -146,6 +143,7 @@ impl RuntimeCore {
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     #[inline(always)] #[doc(hidden)] pub fn wants_present_feedback(&self) -> bool { super::has_active_retained_layers(&self.paint) }
     #[inline(always)] #[doc(hidden)] pub fn has_continuous_pose_blocker(&self) -> bool { super::has_continuous_pose_blocker(self) }
+    #[inline(always)] #[doc(hidden)] pub fn prepare_pose_arm_staging(&mut self) -> bool { super::prepare_pose_arm_staging(self) }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -162,7 +160,7 @@ impl PaintState {
     #[inline(always)] #[doc(hidden)] pub fn scale_settling(&self) -> bool { super::scale_settling(self) }
     #[inline(always)] #[doc(hidden)] pub fn prune_static_scales(&mut self, scene: &Scene) { super::prune_static_scales(self, scene) }
     #[inline(always)] #[doc(hidden)] pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) { super::record_static_scale_target(self, id, target) }
-    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut StdHashMap<u64, u64>) { super::prune_caches(self, has_cache, scene, resident_caches) }
+    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { super::prune_caches(self, has_cache, scene, resident_caches) }
     #[inline(always)] #[doc(hidden)] pub fn begin_frame(&mut self) { super::begin_frame(self) }
     #[inline] #[doc(hidden)] pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         if self.keep.as_slot().is_none() {
@@ -195,7 +193,7 @@ impl PaintState {
     #[inline(always)] #[doc(hidden)] pub fn take_cycle_check_t(&mut self) -> Option<f64> { super::take_cycle_check_t(self) }
     #[inline(always)] #[doc(hidden)] pub fn scratch_retained_bytes(&self) -> usize { super::scratch_retained_bytes(self) }
     #[inline(always)] #[doc(hidden)] pub fn release_hidden(&mut self) { super::release_hidden(self) }
-    #[inline(always)] #[doc(hidden)] pub fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], tables: &types::NodeTables, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { super::draw_text_flights(self, flights, nodes, tables, scene, text, images, instances, s, now, reduced, viewport) }
+    #[inline(always)] #[doc(hidden)] pub fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { super::draw_text_flights(self, flights, nodes, geom, scene, text, images, instances, s, now, reduced, viewport) }
     #[inline(always)] #[doc(hidden)] pub fn has_presenter(&self) -> bool { super::has_presenter(self) }
     #[inline(always)] #[doc(hidden)] pub fn has_active_retained_layers(&self) -> bool { super::has_active_retained_layers(self) }
     #[inline(always)] #[doc(hidden)] pub fn is_snapshot(&self) -> bool { super::is_snapshot(self) }

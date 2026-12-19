@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use wasm_bindgen::JsValue;
@@ -42,10 +43,12 @@ pub(super) fn wrap_start_with_startup_drain(raw: RawStartFn) -> StartFn {
 
 /// Everything `Browser` holds of an `App<S>` before `start_app` constructs its `Runtime<S>`.
 pub(super) struct PendingApp {
-    pub(super) title: &'static str,
+    pub(super) title: Cow<'static, str>,
     pub(super) size: (f32, f32),
     pub(super) window_key: String,
     pub(super) canvas_id: Option<String>,
+    pub(super) primary_registry_key: Option<String>,
+    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) embedded: bool,
     pub(super) document: bool,
     pub(super) fit_height: bool,
@@ -61,6 +64,7 @@ pub(super) struct PendingApp {
     pub(super) unfocused_period: Option<std::time::Duration>,
     pub(super) rest_after: std::time::Duration,
     pub(super) web_idle_surface_reconfigure: Option<std::time::Duration>,
+    pub(super) whole_frames: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
@@ -85,8 +89,13 @@ pub(super) struct PendingApp {
 
 
 impl PendingApp {
-    pub(super) fn from_erased(mut app: ErasedWebApp) -> Result<PendingApp, String> {
+    pub(super) fn from_erased(
+        mut app: ErasedWebApp,
+        primary_registry_key: Option<String>,
+        canvas: Option<web_sys::HtmlCanvasElement>,
+    ) -> Result<PendingApp, String> {
         app.check()?;
+        let shared_targets = app.pending_shared_island_targets();
         let ErasedWebApp {
             title,
             size,
@@ -108,6 +117,7 @@ impl PendingApp {
             unfocused_period,
             rest_after,
             web_idle_surface_reconfigure,
+            whole_frames,
             cpu_first,
             gpu_loss_policy,
             font_urls,
@@ -125,7 +135,7 @@ impl PendingApp {
             overlay_defaults,
             #[cfg(debug_assertions)]
             has_dev_state,
-            launcher,
+            mut launcher,
             ..
         } = app;
         let mut initial_windows = Vec::new();
@@ -133,18 +143,42 @@ impl PendingApp {
         for window in raw_windows {
             if window.has_canvas_id() {
                 let (cid, wkey, child_app, control) = window.into_web_island()?;
+                let is_direct = child_app
+                    .canvas_id
+                    .as_deref()
+                    .is_some_and(crate::app::web_island::is_direct_canvas);
+                let reg_key = super::canvas::next_registry_key(&cid, is_direct);
                 initial_windows.push(super::islands::pending_from_erased(
-                    cid, wkey, child_app, control, false,
+                    cid, reg_key, wkey, child_app, control, false,
                 )?);
             } else {
                 initial_in_canvas.push(window);
             }
         }
+        let mut seen_keys: Vec<String> = primary_registry_key.iter().cloned().collect();
+        let mut seen_canvases: Vec<web_sys::HtmlCanvasElement> = canvas.iter().cloned().collect();
+        for extra in &mut initial_windows {
+            if let Err(err) =
+                super::canvas::validate_pending_tree(extra, &mut seen_keys, &mut seen_canvases, false)
+            {
+                launcher.fail_pending_islands(&err);
+                return Err(err);
+            }
+        }
+        if let Err(err) = super::canvas::validate_shared_targets(
+            &shared_targets,
+            &mut seen_keys,
+            &mut seen_canvases,
+            false,
+        ) {
+            launcher.fail_pending_islands(&err);
+            return Err(err);
+        }
         let automation = resolve_web_automation(web_automation);
         let embedded = web_inline && !document;
         #[cfg(debug_assertions)]
         let dev_state_key =
-            has_dev_state.then(|| super::dev_state::storage_key(title, canvas_id.as_deref()));
+            has_dev_state.then(|| super::dev_state::storage_key(&title, canvas_id.as_deref()));
         #[cfg(debug_assertions)]
         let restore_key = dev_state_key.clone();
         let start = wrap_start_with_startup_drain(launcher.into_start(
@@ -160,6 +194,8 @@ impl PendingApp {
             size,
             window_key,
             canvas_id,
+            primary_registry_key,
+            canvas,
             embedded,
             document,
             fit_height,
@@ -175,6 +211,7 @@ impl PendingApp {
             unfocused_period,
             rest_after,
             web_idle_surface_reconfigure,
+            whole_frames,
             cpu_first,
             gpu_loss_policy,
             font_urls,
@@ -312,6 +349,9 @@ pub(super) trait WebAppExt {
         event: &rune_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction;
     fn apply_url_change(&mut self, url: &str) -> bool;
+    fn has_on_service_worker_update(&mut self) -> bool;
+    fn apply_service_worker_update(&mut self) -> bool;
+    fn apply_popstate(&mut self, url: &str) -> bool;
     fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool;
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError>;
     fn pointer_move(&mut self, x: f32, y: f32);
@@ -349,6 +389,7 @@ pub(super) trait WebAppExt {
     fn web_tab_enter(&mut self, backward: bool) -> bool;
     fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) -> bool;
     fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror);
+    fn web_field_clipboard(&mut self, key: &str, cut: bool, mirror: &mut crate::runtime::web_runtime::Mirror) -> Option<String>;
     fn web_secure_replace(&mut self, key: &str, text: String);
     fn web_autofill(&mut self, key: &str, text: String, secure: bool);
     fn paste_event(
@@ -456,6 +497,18 @@ impl WebAppExt for dyn WebApp + '_ {
 
     fn apply_url_change(&mut self, url: &str) -> bool {
         driver(self, |rt, app| rt.notify_url_change(app, url))
+    }
+
+    fn has_on_service_worker_update(&mut self) -> bool {
+        driver(self, |_, app| app.has_on_service_worker_update())
+    }
+
+    fn apply_service_worker_update(&mut self) -> bool {
+        driver(self, |rt, app| rt.notify_service_worker_update(app))
+    }
+
+    fn apply_popstate(&mut self, url: &str) -> bool {
+        driver(self, |rt, app| rt.notify_popstate(app, url))
     }
 
     fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool {
@@ -569,6 +622,10 @@ impl WebAppExt for dyn WebApp + '_ {
 
     fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) {
         driver(self, |rt, app| rt.web_edit(app, event, mirror));
+    }
+
+    fn web_field_clipboard(&mut self, key: &str, cut: bool, mirror: &mut crate::runtime::web_runtime::Mirror) -> Option<String> {
+        driver(self, |rt, app| rt.web_field_clipboard(app, key, cut, mirror))
     }
 
     fn web_secure_replace(&mut self, key: &str, text: String) {

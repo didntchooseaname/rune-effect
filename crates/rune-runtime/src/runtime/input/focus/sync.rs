@@ -133,6 +133,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         nodes: &mut Vec<Node>,
+        new_overrides: &mut HashMap<NodeId, MRect>,
         reused: &[crate::runtime::commit::memo_reuse::ReusedSpan],
         no_focus_rescue: bool,
         revalidating: bool,
@@ -204,21 +205,23 @@ impl RuntimeCore {
         let within = |path: &str, root: &str| {
             path == root || (path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'/')
         };
-        let shown = |idx: usize| node_shown(nodes, idx);
+        let old_geom = self.tree.prev_geom(&self.commit.layout);
+        let new_geom = types::NodeGeom::curr(&self.commit.layout, new_overrides, &self.tree.exiting_boxes, &[]);
+        let shown = |idx: usize| node_shown(nodes, new_geom, idx);
         let first_link = |j: usize| {
             (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
         };
-        let in_focus_scope = |j: usize, scope: Option<&str>| match scope {
+        let in_focus_scope = |j: usize, scope: Option<&str>, ask: crate::el::FocusAsk| match scope {
             None => true,
             Some("") => false,
             Some(s) => nodes[j]
                 .parent()
-                .is_some_and(|p| crate::runtime::element_path::in_scope(&nodes[p].path, Some(s))),
+                .is_some_and(|p| super::focus_scope_matches(&nodes[p].path, s, ask)),
         };
-        let link_target = |scope: Option<&str>, key: &str| {
+        let link_target = |scope: Option<&str>, key: &str, ask: crate::el::FocusAsk| {
             (0..nodes.len()).find_map(|j| {
                 if nodes[j].input.is_some() { return None; }
-                if !scope.is_none_or(|s| !s.is_empty() && crate::runtime::element_path::in_scope(&nodes[j].path, Some(s))) {
+                if !scope.is_none_or(|s| !s.is_empty() && super::focus_scope_matches(&nodes[j].path, s, ask)) {
                     return None;
                 }
                 let k = nodes[j].text()?.cold.links.iter().position(|l| l.id == key)?;
@@ -240,7 +243,7 @@ impl RuntimeCore {
                 let focused = self.kbd.focus.now_or_blurred()?;
                 let has_children = self.tree.nodes.iter().any(|m| m.parent() == Some(i));
                 let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
-                    && old.local.w == 0.0 && old.local.h == 0.0 {
+                    && { let (ow, oh) = old_geom.size(old); ow == 0.0 && oh == 0.0 } {
                     let p = self.tree.nodes.get(old.parent()?)?;
                     if p.is_moved_stub() || p.path.is_empty() {
                         nodes.get(*self.tree.node_index.get(&p.id)?)?.path.as_str()
@@ -261,7 +264,7 @@ impl RuntimeCore {
                         .or_else(|| candidates.into_iter().next())
                         .map(|j| (j, first_link(j)))
                 });
-                let (j, link) = by_key.or_else(|| link_target(None, key).map(|(j, k)| (j, Some(k))))?;
+                let (j, link) = by_key.or_else(|| link_target(None, key, crate::el::FocusAsk::Return).map(|(j, k)| (j, Some(k))))?;
                 if pointer_return_blocked(j) {
                     restore_suppressed = true;
                     return None;
@@ -303,13 +306,13 @@ impl RuntimeCore {
         let asked = asked.and_then(|(scope, key, ring, ask)| {
             let scope_ref = scope.as_deref();
             let by_key = (0..nodes.len())
-                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref))
+                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref, ask))
                 .and_then(|anchor| {
                     (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
                         .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
                         .map(|j| (j, first_link(j)))
                 });
-            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str(), ask).map(|(j, k)| (j, Some(k))))?;
             if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
                 return_suppressed = true;
                 return None;
@@ -365,7 +368,7 @@ impl RuntimeCore {
         };
         let virtual_req = || self.commit.virtual_inputs.iter()
             .filter(|(_, i)| i.edit.focused)
-            .map(|(p, i)| (p.as_str(), &i.edit));
+            .map(|(p, i)| (p.as_str(), &*i.edit));
         // Hash iteration must not decide between simultaneous offscreen requests. Select
         // only the winning path rather than allocating and sorting every focused field.
         let newly_requested = |p: &str, edit: &crate::edit::TextEdit| {
@@ -412,6 +415,7 @@ impl RuntimeCore {
             .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
                 let sel = match ask {
                     crate::el::FocusAsk::Focus
+                    | crate::el::FocusAsk::FocusPath
                     | crate::el::FocusAsk::WhenShown
                     | crate::el::FocusAsk::NextIn
                     | crate::el::FocusAsk::PreviousIn => true,
@@ -426,13 +430,13 @@ impl RuntimeCore {
                 any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
                     self.locally_focusable(n)
                         && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
-                        && (node_sized(nodes, j) || n.input.is_some())
+                        && (node_sized(nodes, new_geom, j) || n.input.is_some())
                         && node_visible(nodes, j)
                         && !ancestor_disabled(nodes, j)
                 }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
             })).flatten().map(|p| (p, false)))
             .or_else(|| keep_focus.then(|| first_requested.or_else(|| virtual_req().min_by_key(|&(p, _)| p).map(|(p, _)| p)).map(|p| (p.to_owned(), false))).flatten())
-            .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes).map(|p| (p, kbd_active))).flatten());
+            .or_else(|| (keep_focus && !no_focus_rescue && step_in.is_none() && !keep_pending_step && self.kbd.pending_virtual_focus.is_none()).then(|| self.focus_fallback(nodes, new_geom, old_geom).map(|p| (p, kbd_active))).flatten());
         let (next, select_all) = match next_with_select {
             Some((p, sel)) => (Some(p), sel),
             None => (None, false),
@@ -490,6 +494,7 @@ impl RuntimeCore {
         let before_swap_gen = self.tree.nodes_gen();
         let saved_modal_scope = self.kbd.modal_scope.take();
         std::mem::swap(&mut self.tree.nodes, nodes);
+        std::mem::swap(&mut self.tree.local_overrides, new_overrides);
         self.nodes_replaced();
         let mut changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
         if let Some(link) = target_link {
@@ -507,6 +512,7 @@ impl RuntimeCore {
         let space_cb = if (moved || self.edit.link_focus() != old_link) && self.kbd.armed_space.is_held() { self.disarm_space_collecting(app) } else { None };
         let link_cb = self.notify_link_focus_change(app, Some(nodes));
         std::mem::swap(&mut self.tree.nodes, nodes);
+        std::mem::swap(&mut self.tree.local_overrides, new_overrides);
         self.kbd.modal_scope = saved_modal_scope;
         self.tree.built = was_built;
         self.nodes_replaced();
@@ -519,9 +525,11 @@ impl RuntimeCore {
         for item in [cb, space_cb, link_cb].into_iter().flatten() {
             let (dirty, cb_shared, mut cb_tx) = item;
             changed |= dirty;
+            self.kbd.focus_cb_dirty = true;
             if cb_shared { app.notify_state_changed(); }
             self.finish_focus_tx(app, &mut cb_tx);
         }
+        if changed { self.kbd.focus_cb_dirty = true; }
         if (blurred || drop_return || no_focus_rescue) && self.kbd.focus.path().is_none() {
             // An explicit blur, suppressed pointer focus-return, or `Cx::no_focus_rescue` hands
             // nothing on from a gone control. Keep `blurred` intact while a pointer press is held

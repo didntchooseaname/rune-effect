@@ -209,12 +209,13 @@ use crate::frame::host_step::{
     });
     let size = (live.config.width, live.config.height);
     let images_changed = overlay.app.rt().images.pages.iter().any(|p| p.dirty.is_some());
+    renderer.core.set_collect_sampled_surfaces(!overlay.prewarm && overlay.core.frame_reports.wanted());
     {
         let rt = overlay.app.rt_mut();
         prepare_gpu_resources(renderer, gpu, rt, size, true);
         let proof = rt.upload_prefix_proof(overlay.looped.is_some());
         rt.note_upload_prefix_submitted(rt.paint_count(), proof, rt.instances.len());
-        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.clone(), proof, &rt.instances);
+        renderer.next_instances_with_prefix(rt.paint_count(), overlay.looped.as_deref(), proof, &rt.instances);
     }
     let encoder = create_frame_encoder(gpu);
     // On a loop-only frame, redraw only where the loop drew into the renderer's kept frame and
@@ -405,6 +406,10 @@ use crate::frame::host_step::{
             if !overlay.prewarm { overlay.core.fail_waiting_after_committed(overlay.app); }
             return crate::time::now();
         };
+        #[cfg(target_os = "windows")]
+        let mut encoder = encoder;
+        #[cfg(target_os = "windows")]
+        gpu.transition_for_dx12_present(&mut encoder, &frame.texture);
         renderer.submit(&gpu.queue, encoder);
     }
     let terminal_lost = overlay.core.poll_device_for_terminal_loss(overlay.app);
@@ -482,7 +487,7 @@ use crate::frame::host_step::{
             renderer.warm_element_shaders(&gpu.device);
         } else {
             renderer.warm_effects(&gpu.device);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             crate::render::flush_pipeline_cache_async(&gpu.device);
         }
     }
@@ -536,6 +541,14 @@ use crate::frame::host_step::{
     overlay.core.dirty = false;
 
     let gpu_live = overlay.core.gpu.as_ref().is_some_and(|g| !g.is_lost());
+    if !overlay.prewarm && gpu_live {
+        if let Some(renderer) = overlay.core.renderer.as_ref() {
+            crate::frame::encoded::collect_sampled_surfaces(&mut overlay.core.frame_reports, renderer);
+        }
+        let started = overlay.now.unwrap_or(submitted);
+        let _seq = overlay.core.frame_reports.drawn(Some(submitted), None, started, info.update_ms);
+        overlay.app.run_on_frame_drawn();
+    }
     #[cfg(target_os = "macos")]
     if gpu_live { overlay.settle_copy_src(); }
     let Some(live) = overlay.core.surface.live_mut() else {

@@ -68,7 +68,7 @@ pub use frame_sink::{
 };
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
-pub use quit_request::QuitResponse;
+pub use quit_request::{QuitKeyEvent, QuitKeyResponse, QuitResponse};
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
 pub use service::ServiceInput;
@@ -110,7 +110,7 @@ use app_args::{app_id_in, set_app_id_in};
 #[cfg(any(debug_assertions, test, feature = "test-hooks"))]
 #[doc(hidden)] pub use dev_state::DevState;
 #[doc(hidden)] pub use hooks::TurnScope;
-#[doc(hidden)] pub use quit_request::{QuitCleanupHook, QuitRequestHook};
+#[doc(hidden)] pub use quit_request::{QuitCleanupHook, QuitKeyHook, QuitRequestHook};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use requests::window_request_order;
 #[doc(hidden)] pub use requests::{Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
@@ -133,6 +133,10 @@ use app_args::{app_id_in, set_app_id_in};
 /// `App::on_displays`'s hook, run on the UI thread whenever connected displays change.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Display])>;
+
+/// `App::on_active_space`'s hook, run on the UI thread when the active Space changes on macOS.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub type OnActiveSpace<S> = fn(&mut S, &mut Tx);
 
 /// An `AppSpec` with its lifetime: by default it opens one window and quits when it closes,
 /// like `rune::run`.
@@ -168,6 +172,7 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub keep_running: bool,
     #[doc(hidden)] pub on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     #[doc(hidden)] pub on_quit_request: Option<QuitRequestHook<S>>,
+    #[doc(hidden)] pub on_quit_key: Option<QuitKeyHook<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     #[doc(hidden)] pub on_close: Option<fn(&mut S, &mut Tx)>,
@@ -184,6 +189,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_power: Option<OnPower<S>>,
     #[doc(hidden)] pub on_clipboard_change: Option<OnClipboardChange<S>>,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub on_active_space: Option<OnActiveSpace<S>>,
     #[doc(hidden)] pub on_open_url: Option<OnOpenUrl<S>>,
     #[doc(hidden)] pub on_open_files: Option<OnOpenFiles<S>>,
     #[doc(hidden)] pub on_open_args: Option<OnOpenArgs<S>>,
@@ -227,6 +234,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub on_frame_presented: Option<crate::frame::presented::OnFramePresented>,
     #[doc(hidden)] pub on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
     #[doc(hidden)] pub observability: crate::frame::stage::WindowObservability,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub stall_watchdog: Option<std::time::Duration>,
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub ambient_period: Option<std::time::Duration>,
     #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
@@ -265,6 +274,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub vsync: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub retain_large_damage: bool,
     #[doc(hidden)] pub gpu: Option<crate::render::Gpu>,
     #[doc(hidden)] pub compositor: Option<Box<dyn crate::compose::Compositor<S>>>,
     #[doc(hidden)] pub window_options: crate::WindowOptions,
@@ -327,7 +338,7 @@ impl<S: 'static> App<S> {
             rune_core::render_used::mark_layer_isolation();
         }
         let shared: Arc<Shared<S>> = Arc::default();
-        shared.shortcuts.named(spec.title);
+        shared.shortcuts.named(spec.title.clone());
         App {
             spec,
             chrome: Chrome::DEFAULT,
@@ -354,6 +365,7 @@ impl<S: 'static> App<S> {
             keep_running: false,
             on_close_request: None,
             on_quit_request: None,
+            on_quit_key: None,
             on_open_failed: None,
             on_close: None,
             on_quit: None,
@@ -365,6 +377,7 @@ impl<S: 'static> App<S> {
             on_reopen: None,
             on_power: None,
             on_clipboard_change: None,
+            on_active_space: None,
             on_open_url: None,
             on_open_files: None,
             on_open_args: None,
@@ -399,6 +412,7 @@ impl<S: 'static> App<S> {
             on_frame_presented: None,
             on_frame_drawn: None,
             observability: crate::frame::stage::WindowObservability::default(),
+            stall_watchdog: None,
             ambient_period: None,
             unfocused_period: None,
             layout_seed: None,
@@ -422,6 +436,7 @@ impl<S: 'static> App<S> {
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             present_mode: None,
+            retain_large_damage: false,
             gpu: None,
             compositor: None,
             window_options: crate::WindowOptions::default(),

@@ -18,27 +18,9 @@ use crate::runtime::{AnimSource, RuntimeCore};
 const TRANSIENT_POSE_ANIM_SOURCES: u16 =
     AnimSource::TRACKS | AnimSource::VIRTUAL_FILL | AnimSource::LIVE;
 
-#[inline]
-fn rect_finite(r: [f32; 4]) -> bool {
-    r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite()
-}
-
-#[inline]
-fn rects_disjoint(a: [f32; 4], b: [f32; 4]) -> bool {
-    rect_finite(a)
-        && rect_finite(b)
-        && (a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3])
-}
-
-#[inline]
-fn rect_contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
-    rect_finite(outer)
-        && rect_finite(inner)
-        && outer[0] <= inner[0]
-        && outer[1] <= inner[1]
-        && outer[2] >= inner[2]
-        && outer[3] >= inner[3]
-}
+#[path = "chrome_effects.rs"]
+mod chrome_effects;
+use chrome_effects::{rect_contains, rect_finite, rects_disjoint};
 
 #[inline]
 fn present_rect_to_px(rect: PresentRect, scale: f32) -> [f32; 4] {
@@ -70,16 +52,16 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
     }
 
     /// Returns `true` when `AnimSource::LOOP | AnimSource::ICON_ANIM` are paced (not due on this
-    /// frame) or fully offloaded to Core Animation (`host_dot_cycles`).
+    /// frame, or within the bounded active-scroll deferral window) or fully offloaded to Core
+    /// Animation (`host_dot_cycles`).
     #[inline]
-    fn paced_loops_exempt_for_pose_frame(
-        &self,
-        now_clock: f64,
-    ) -> bool {
+    fn paced_loops_exempt_for_pose_frame(&self, now_clock: f64) -> bool {
         self.all_loops_ca_offloaded()
             || (!self.motion.loops_active()
                 && !self.paint.animated_icons()
-                && self.motion.loop_wake().is_none_or(|w| w.0 > now_clock))
+                && self.motion.loop_wake().is_none_or(|w| {
+                    w.0 > now_clock || super::guard::can_defer_ambient_loop_wake(self, now_clock)
+                }))
     }
 
     /// `AnimSource` bitmask permitted during a `PoseOnly` frame at `now_clock`.
@@ -141,6 +123,8 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         if self.paint.layer_masks.is_empty()
             && self.paint.layer_drop_shadows.is_empty()
             && self.paint.layer_motion_blurs.is_empty()
+            && self.paint.backdrop_filters.is_empty()
+            && self.paint.materials.is_empty()
         {
             return true;
         }
@@ -204,7 +188,12 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
                 return false;
             }
         }
-        true
+        chrome_effects::materials_and_backdrop_filters_clear(
+            self,
+            outer_clip_px,
+            retained_span,
+            target_viewport,
+        )
     }
 
     fn pose_target_clip_and_span(
@@ -231,7 +220,9 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
                             .map(|r| present_rect_to_px(r, armed.dpi_scale))
                     })?;
                 let start = armed.prefix_end as usize;
-                let end = start.saturating_add(armed.retained_len as usize);
+                let end = start
+                    .saturating_add(armed.retained_len as usize)
+                    .saturating_add(usize::from(armed.fade_count()));
                 return Some((outer_clip_px, Some((start, end))));
             }
             if bridge.contents.len() == 1 {
@@ -255,7 +246,9 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
                                 .map(|r| present_rect_to_px(r, content.dpi_scale))
                         })?;
                     let start = content.z_slot.min(bridge.base_instances.len());
-                    let end = start.saturating_add(content.instances.len());
+                    let end = start
+                        .saturating_add(content.instances.len())
+                        .saturating_add(usize::from(content.fade_count()));
                     return Some((outer_clip_px, Some((start, end))));
                 }
             }
@@ -305,7 +298,12 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
     /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
     #[inline]
     fn has_continuous_pose_blocker(&self) -> bool {
-        !rune_core::render_used::retained_layer_used() || self.has_continuous_pose_blocker_for(None)
+        !super::super::latch::used() || self.has_continuous_pose_blocker_for(None)
+    }
+
+    #[inline]
+    fn prepare_pose_arm_staging(&mut self) -> bool {
+        super::super::latch::used() && super::guard::prepare_pose_arm_staging(self)
     }
 
     /// Like [`Self::has_continuous_pose_blocker`], optionally scoping stationary chrome effect
@@ -332,11 +330,10 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         }
         let now_clock = self.now_clock();
         let mut exempt_anim = AnimSource::SCROLL | TRANSIENT_POSE_ANIM_SOURCES;
-        if self.all_loops_ca_offloaded()
+        if self.paced_loops_exempt_for_pose_frame(now_clock)
             || (!self.motion.loops_active()
                 && !self.paint.animated_icons()
-                && (self.ambient.is_some()
-                    || self.motion.loop_wake().is_none_or(|w| w.0 > now_clock)))
+                && self.ambient.is_some())
         {
             exempt_anim |= PACED_LOOP_ANIM_SOURCES;
         }
@@ -350,9 +347,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.pose_chrome_effect_rects_clear(target_viewport)
-            || !self.paint.backdrop_filters.is_empty()
             || !self.paint.effect_backdrops.is_empty()
-            || !self.paint.materials.is_empty()
             || self.has_post_composite_overlays()
     }
 
@@ -509,7 +504,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
             return Err((PoseRejectReason::GenerationMismatch, false));
         };
-        let list_path = self.tree.nodes[list_idx].path.to_string();
+        let list_path = self.tree.nodes[list_idx].path.clone();
 
         let dirty0 = self.commit.dirty;
         let relayout0 = self.commit.relayout;
@@ -759,6 +754,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
     fn pose_target_clip_and_span(&self, target_viewport: Option<NodeId>) -> Option<([f32; 4], Option<(usize, usize)>)>;
     fn layer_instance_disjoint_from_retained(&self, layer_inst: u32, retained_span: Option<(usize, usize)>) -> bool;
     fn has_continuous_pose_blocker(&self) -> bool;
+    fn prepare_pose_arm_staging(&mut self) -> bool;
     fn has_continuous_pose_blocker_for(&self, target_viewport: Option<NodeId>) -> bool;
     fn is_transient_paced_loop_wake_tick(&self) -> bool;
     fn can_pre_poll_for_pose_impl(&self, app_wake_pending: bool) -> bool;

@@ -58,12 +58,12 @@ fn same_node_rare(
     let crate::runtime::types::NodeRare {
         custom_role, input, trace_name, trace_namespace, ride_bottom, live, retired_size_frac, run_layout,
         tabular_layout, live_text_seen, live_placeholder, looping, loop_times, frame_motion,
-        opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant, mount_whole,
+        opacity_motion, lead, transition_motion, transition_opacity_motion, enter_in_instant, mount_whole, modal_exempt,
         matched, matched_motion, above, above_boundary, portal, span_y_of, resolved_anchor,
         scroll_edges, wheel_scrolls, stick_bottom_stop, scroll_snap, sticky, growth, glide,
         pixel_aspect, aspect_fit, material, native_view, help_icons, help_cut_target,
         help_cut_rest, help_delay, help_anchor, large_content, data, retained_layer, window_drag, ime_purpose,
-        motion_overflow: _, hover_within_overflow: _, inset_overflow: _, lang_overflow: _, scroll_chrome,
+        motion_overflow: _, hover_within_overflow: _, lang_overflow: _, scroll_chrome,
         #[cfg(debug_assertions)]
         scroll_source: _,
     } = &**b;
@@ -92,6 +92,7 @@ fn same_node_rare(
         && opt_box_eq(&a.transition_opacity_motion, transition_opacity_motion)
         && a.enter_in_instant == *enter_in_instant
         && a.mount_whole == *mount_whole
+        && a.modal_exempt == *modal_exempt
         && a.matched == *matched
         && opt_box_eq(&a.matched_motion, matched_motion)
         && a.above == *above
@@ -116,8 +117,7 @@ fn same_node_rare(
         && a.help_delay.map(f64::to_bits) == help_delay.map(f64::to_bits)
         && a.help_anchor == *help_anchor
         && opt_box_eq(&a.large_content, large_content)
-        && a.data.len() == data.len()
-        && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+        && crate::el::data::same_el_data(&a.data, data)
         && match (&a.retained_layer, retained_layer) {
             (Some(x), Some(y)) => x.same_bits(y),
             (None, None) => true,
@@ -161,14 +161,16 @@ fn same_node_cold(
 fn same_node(
     old: &Node,
     new: &Node,
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     released_layout: Option<apply_scratch::ReleasedLayoutId>,
     text: &TextSystem,
 ) -> bool {
     let Node {
         id, path: _, key,
-        handlers, cold, vis, target: _, local,
+        handlers, cold, vis, target: _,
         taffy: _, epoch: _, flags, parent_idx: _, role_tag, vis_flags,
-        hover_within_idx: _, motion_idx: _, inset_idx: _, layout_flags, lang_idx: _,
+        hover_within_idx: _, motion_idx: _, geom_flags: _, layout_flags, lang_idx: _,
     } = new;
 
     // Moved stubs and text inputs never count as unchanged.
@@ -182,9 +184,9 @@ fn same_node(
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
         || old.layout_flags != *layout_flags
-        || old.local.w.to_bits() != local.w.to_bits()
-        || old.local.h.to_bits() != local.h.to_bits()
-        || !old.same_inset_bits(new)
+        || old_geom.w(old).to_bits() != new_geom.w(new).to_bits()
+        || old_geom.h(old).to_bits() != new_geom.h(new).to_bits()
+        || !types::inset_bits_eq(old_geom.inset(old), new_geom.inset(new))
         || old.text_epoch() != cold.text_ref().map_or(0, |t| t.epoch)
         || !old.same_motion(new)
         || !old.same_hover_within(new)
@@ -277,12 +279,19 @@ fn is_line_widget_parent(n: &Node) -> bool {
 #[doc(hidden)] pub fn preserve_unchanged_epochs(
     old_nodes: &[Node],
     nodes: &mut [Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     reused: &[memo_reuse::ReusedSpan],
     spans_scratch: &mut Vec<(usize, usize)>,
     node_index: &NodeIndex,
-    released_layouts: &[Option<(NodeId, apply_scratch::ReleasedLayoutId)>],
+    released_layouts: &[(usize, NodeId, apply_scratch::ReleasedLayoutId)],
     text: &TextSystem,
 ) {
+    debug_assert!(
+        released_layouts.windows(2).all(|w| w[0].0 < w[1].0),
+        "released_layouts must be strictly sorted by old node index",
+    );
+    let mut rel_cursor = 0usize;
     memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, false, spans_scratch, |oi| {
         let old = &old_nodes[oi];
         if old.is_moved_stub() {
@@ -312,15 +321,62 @@ fn is_line_widget_parent(n: &Node) -> bool {
         if old_lw != new_lw {
             return;
         }
+        while rel_cursor < released_layouts.len() && released_layouts[rel_cursor].0 < oi {
+            rel_cursor += 1;
+        }
         let released = released_layouts
-            .get(oi)
-            .copied()
-            .flatten()
-            .filter(|&(id, _)| id == old.id)
-            .map(|(_, lid)| lid);
-        if same_node(old, &nodes[ni], released, text) {
+            .get(rel_cursor)
+            .filter(|&&(idx, id, _)| idx == oi && id == old.id)
+            .map(|&(_, _, lid)| lid);
+        if same_node(old, &nodes[ni], old_geom, new_geom, released, text) {
             nodes[ni].epoch = old.epoch;
             nodes[ni].clear_repainted();
         }
     });
+}
+
+/// Like [`preserve_unchanged_epochs`] for a same-size in-place retained splice whose replaced
+/// old nodes for `start..start + old_slice.len()` live in `old_slice`.
+#[doc(hidden)]
+pub fn preserve_unchanged_epochs_slice(
+    old_slice: &[Node],
+    start: usize,
+    nodes: &mut [Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
+    text: &TextSystem,
+) {
+    let end = start + old_slice.len();
+    for (k, old) in old_slice.iter().enumerate() {
+        if old.is_moved_stub() {
+            continue;
+        }
+        let ni = start + k;
+        if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
+            continue;
+        }
+        let new_lw = nodes[ni]
+            .parent()
+            .and_then(|p| nodes.get(p))
+            .is_some_and(is_line_widget_parent);
+        let old_lw = old.parent().is_some_and(|p| {
+            if p >= start && p < end {
+                let op = &old_slice[p - start];
+                if op.is_moved_stub() {
+                    new_lw
+                } else {
+                    is_line_widget_parent(op)
+                }
+            } else {
+                nodes.get(p).is_some_and(is_line_widget_parent)
+            }
+        });
+        if old_lw != new_lw {
+            continue;
+        }
+        if same_node(old, &nodes[ni], old_geom, new_geom, None, text) {
+            nodes[ni].epoch = old.epoch;
+            nodes[ni].clear_repainted();
+        }
+    }
 }

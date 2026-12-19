@@ -299,7 +299,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         if let Some(w) = &self.win {
             if let Some(path) = represented_change {
-                let fallback_title = self.app.rt().host.window_title.current().unwrap_or(self.geometry.title);
+                let fallback_title = self.app.rt().host.window_title.current().unwrap_or(&self.geometry.title);
                 crate::platform::macos::document::set_represented_file(
                     &w.window,
                     path.as_deref(),
@@ -351,11 +351,11 @@ impl Host {
     }
 
     /// Handles a desktop OS network reachability update inside the window's turn scope.
-    #[doc(hidden)] pub fn network_status_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+    #[doc(hidden)] pub fn network_status_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) {
         if !self.started || self.life.finished() || self.poll_gpu_loss() {
             return;
         }
-        if !self.app.set_network_status(status) {
+        if !self.app.apply_network_watch_snapshot(status, watch_gen) {
             return;
         }
         self.drain(event_loop, false);

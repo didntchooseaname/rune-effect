@@ -19,6 +19,7 @@ use super::{
 #[derive(Clone, Copy)]
 struct SingleRowProbe<'a> {
     content: &'a str,
+    doc_len: usize,
     ascii: &'a AsciiLine,
     fw: FixedWrapCfg,
 }
@@ -97,9 +98,10 @@ impl FixedWrapCache {
         old_doc_len: usize,
         new_doc_len: usize,
     ) -> Option<FixedWrapRow> {
-        if probe.content.len() != new_doc_len
+        if probe.doc_len != new_doc_len
             || old_start >= new_end
             || new_end > new_doc_len
+            || new_end > probe.content.len()
             || !probe.content.is_char_boundary(old_start)
             || !probe.content.is_char_boundary(new_end)
         {
@@ -119,7 +121,7 @@ impl FixedWrapCache {
                 return None;
             }
             raw.strip_suffix('\r').map_or((raw, false), |w| (w, true))
-        } else if old_at_eof && new_end == new_doc_len {
+        } else if old_at_eof && new_end == new_doc_len && probe.content.len() == new_doc_len {
             if slice.ends_with('\r') {
                 return None;
             }
@@ -130,10 +132,14 @@ impl FixedWrapCache {
         if words.is_empty()
             || words.len() > FIXED_WRAP_ROW_MAX_BYTES
             || words.as_bytes().contains(&b'\n')
-            || !words.bytes().any(|b| b.is_ascii_alphabetic())
+            || words.as_bytes().contains(&b'\r')
         {
             return None;
         }
+        if !words.is_ascii() {
+            return FixedWrapRow::invalid(old_start, words.len(), crlf);
+        }
+        if !words.bytes().any(|b| b.is_ascii_alphabetic()) { return None; }
         let metrics = probe.fw.measure_line(probe.ascii, words, false)?;
         FixedWrapRow::new(old_start, words.len(), metrics, true, crlf)
     }
@@ -499,14 +505,21 @@ impl FixedWrapCache {
                 }
             }
             if !replaced {
-                if !self.materialize_shifts() {
-                    return;
-                }
                 let shift_bytes = self.shifts.capacity().saturating_mul(size_of::<WrapShiftSpan>());
                 let run_bytes = self.runs.capacity().saturating_mul(size_of::<FixedWrapRunDigest>());
                 let row_budget = budget.saturating_sub(shift_bytes).saturating_sub(run_bytes);
+                let skip = self.row_start_at(0).is_some_and(|first| {
+                    self.rows.misaligned_prefix_cannot_fit(first, &staged_rows, row_budget, max_bytes)
+                });
                 note_merge_peak(self.heap_bytes().saturating_add(staged_rows.allocated_bytes()));
-                self.rows.merge_sorted(staged_rows, row_budget, max_bytes);
+                if skip {
+                    drop(staged_rows);
+                } else {
+                    if !self.materialize_shifts() {
+                        return;
+                    }
+                    self.rows.merge_sorted(staged_rows, row_budget, max_bytes);
+                }
             }
         }
         self.prune_trailing_runs();
@@ -746,6 +759,7 @@ fn finish_layout_wrap_cache_inner(
 }
 
 /// Resolves the next [`FixedWrapCache`] across an incremental splice pass.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::paragraphs) fn finish_spliced_wrap_cache(
     prev: Option<Rc<RefCell<FixedWrapCache>>>,
@@ -762,13 +776,20 @@ pub(in crate::paragraphs) fn finish_spliced_wrap_cache(
     family_features_hash: u64,
     staged: WrapStage,
 ) -> Option<Rc<RefCell<FixedWrapCache>>> {
-    if !allow_fw_plain || stamped_epoch != epoch_start {
-        return None;
-    }
+    finish_spliced_wrap_cache_with_len(prev, ascii, spec, scale, max_width, style_key, allow_fw_plain, old_len, spec.content.len(), edit, epoch_start, stamped_epoch, family_features_hash, staged)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::paragraphs) fn finish_spliced_wrap_cache_with_len(
+    prev: Option<Rc<RefCell<FixedWrapCache>>>, ascii: &AsciiLine, spec: &TextInput<'_>, scale: f32,
+    max_width: Option<f32>, style_key: u64, allow_fw_plain: bool, old_len: usize, new_len: usize,
+    edit: (usize, usize, usize), epoch_start: u64, stamped_epoch: u64, family_features_hash: u64, staged: WrapStage,
+) -> Option<Rc<RefCell<FixedWrapCache>>> {
+    if !allow_fw_plain || stamped_epoch != epoch_start { return None; }
     let fw = FixedWrapCfg::from_ascii(ascii, spec.style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)?;
     let old_stamp = WrapCacheStamp::from_ascii_cfg(old_len, style_key, epoch_start, family_features_hash, ascii, fw);
-    let new_stamp = WrapCacheStamp::from_ascii_cfg(spec.content.len(), style_key, stamped_epoch, family_features_hash, ascii, fw);
+    let new_stamp = WrapCacheStamp::from_ascii_cfg(new_len, style_key, stamped_epoch, family_features_hash, ascii, fw);
     let probe = (spec.paragraphs_flow() != Some(Flow::Rtl))
-        .then_some(SingleRowProbe { content: spec.content, ascii, fw });
+        .then_some(SingleRowProbe { content: spec.content, doc_len: new_len, ascii, fw });
     finish_layout_wrap_cache_inner(prev, Some((old_stamp, new_stamp)), Some(edit), staged, probe)
 }

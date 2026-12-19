@@ -178,7 +178,7 @@ fn geometry_caret(
             && !store.is_animating(n.id, P_HOVER_C) && !store.is_animating(n.id, P_PRESS_C)
             && v.fill.a == 0.0 && v.group_fill.is_none() && v.hover_fill.is_none()
             && v.press_fill.is_none() && v.hover().a == 0.0 && v.press().a == 0.0
-            && v.border_width() == 0.0 && v.border_bottom.is_none() && v.group_border.is_none()
+            && v.border_width() == 0.0 && v.border_bottom.is_none() && v.border_linear.is_none() && v.group_border.is_none()
             && v.hover_border.is_none() && v.press_border.is_none();
         return pure_shape.then_some(DirectTurn::Shape);
     }
@@ -186,7 +186,7 @@ fn geometry_caret(
         && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
     if v.slant != 0.0
         || (n.vis_flags.continuous_corners() && (p.radius.0.iter().any(|&r| r > 0.0) || v.cold.get().is_some_and(|c| c.hover_radius.is_some_and(|r| r > 0.0) || c.group_radius.is_some_and(|r| r > 0.0))))
-        || v.border_bottom.is_some() || border_bottom_spring
+        || v.border_bottom.is_some() || v.border_linear.is_some() || border_bottom_spring
         || v.border_sides.is_some() || v.border_dash.is_some()
     {
         return None;
@@ -279,6 +279,7 @@ impl PaintHelpersCoreExt for RuntimeCore {
         let has_border = v.border_width() > 0.0
             && (v.border().a > 0.0
                 || v.border_bottom.is_some()
+                || v.border_linear.is_some()
                 || store.is_animating(n.id, P_BORDER)
                 || (store.has(n.id, P_BORDER_BOTTOM)
                     && store.is_animating(n.id, P_BORDER_BOTTOM))
@@ -415,4 +416,22 @@ impl PaintHelpersCoreExt for RuntimeCore {
     }
     let pat = crate::text::DecoPattern { mode: crate::text::DecoPattern::WAVY, thickness: t, period: (6.0 * k).max(1.0), aux: k, phase: 0.0 };
     out.push(deco_line_inst([start, y.round(), w, 2.0 * k + t], color, pat, clip, fade));
+}
+
+/// Maximum stepped `DotCycle` wake cadence in Hz while rendering on `RendererKind::Cpu`.
+///
+/// GPU renderers (and macOS Core Animation offload) keep the cycle's full `effective_fps()`.
+pub(crate) const CPU_DOT_CYCLE_MAX_HZ: f64 = 10.0;
+
+/// Returns `(hz, interval_s)` for a stepped `DotCycle` wake, capping rates above
+/// `CPU_DOT_CYCLE_MAX_HZ` on `RendererKind::Cpu` while leaving GPU and lower rates unchanged.
+#[inline]
+pub(crate) fn dot_cycle_wake_rate(spec: &crate::DotCycle, cpu: bool) -> Option<(f64, f64)> {
+    let dt = spec.frame_interval()?;
+    let hz = f64::from(spec.effective_fps());
+    if cpu && hz > CPU_DOT_CYCLE_MAX_HZ {
+        Some((CPU_DOT_CYCLE_MAX_HZ, 1.0 / CPU_DOT_CYCLE_MAX_HZ))
+    } else {
+        Some((hz, dt))
+    }
 }

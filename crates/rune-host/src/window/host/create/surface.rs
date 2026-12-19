@@ -25,6 +25,7 @@ impl Host {
             // DX12 surface takes the window's one DirectComposition target
             // (`Dx12SwapchainKind::DxgiFromVisual`), so a replacement can only configure once the
             // old swapchain has let go of it.
+            w.reset_wayland_hdr10(self.app.rt_mut());
             w.alpha = None;
             w.corners = None;
             w.presented = None;
@@ -56,7 +57,10 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         if let Some(w) = self.win.as_mut() {
             #[cfg(target_os = "windows")]
-            w.native.dxgi_present.reset();
+            {
+                w.wait_present_worker();
+                w.native.dxgi_present.reset();
+            }
             #[cfg(target_os = "macos")]
             w.native.slot_wake.detach_surface(w.surface.as_ref());
             #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -72,7 +76,7 @@ impl Host {
         if !self.app.rt().has_pending_present_confirmations()
             && let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref())
         {
-            log.set_after_presented_active(false);
+            log.clear_callbacks();
         }
         if !discarded_after_presented.is_empty() {
             self.deliver_window_after_presented(discarded_after_presented);
@@ -253,6 +257,7 @@ impl Host {
         let wide_color_depth = self.wide_color_depth;
         let vsync = self.vsync;
         let present_mode = self.present_mode;
+        let retain_large_damage = self.retain_large_damage;
         let prewarm_effects = self.prewarm_effects;
         let prewarm_shaders = self.prewarm_shaders.clone();
         let frame_latency = crate::window::window_frame_latency(self.frame_latency, &window);
@@ -267,7 +272,7 @@ impl Host {
             }
             instance.create_surface(window.clone()).map_err(|e| e.to_string())
         };
-        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
+        let params = SurfaceParams { srgb_blend, frame_callback_paced, wide_color, wide_color_blend, wide_color_depth, vsync, present_mode, retain_large_damage, frame_latency, prewarm_effects, prewarm_shaders: &prewarm_shaders };
         let setup_surface = |gpu: &Gpu, surface: &rune_gpu::Surface<'_>, prewarmed: Option<Renderer>| {
             let size = drawable_size(prev, raw_size, max_surface_dim(Some(gpu)));
             let (config, ()) = configure_surface(
@@ -281,13 +286,21 @@ impl Host {
             let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
             Ok((config, renderer))
         };
+        #[cfg(target_os = "macos")]
+        let cpu_first = self.effective_cpu_first();
         let replaced: Result<_, ReattachError> = match mode {
-            crate::gpu::fallback::GpuMode::Hardware => match Gpu::for_surface_setup(
-                features,
-                transparent,
-                make_surface,
-                &setup_surface,
-            ) {
+            crate::gpu::fallback::GpuMode::Hardware => match {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::window::macos::with_intel_deferral(cpu_first, || {
+                        Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                    })
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                }
+            } {
                 Ok((gpu, surface, (config, renderer))) => {
                     #[cfg(target_os = "windows")]
                     if should_fallback_reattach_to_warp_hwnd(
@@ -473,6 +486,7 @@ impl Host {
         }
         // The old surface goes first: a DX12 surface takes the visual's content, and the
         // committed tree keeps showing its last frame until the new one commits.
+        w.wait_present_worker();
         w.native.slot.reset();
         w.native.dxgi_present.reset();
         w.damage.reset();

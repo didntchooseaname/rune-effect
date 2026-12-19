@@ -279,6 +279,20 @@ impl Pixels {
         self.with_rgba(|w, h, bytes| (w, h, bytes.to_vec()))
     }
 
+    pub fn to_png(&self) -> Result<Vec<u8>, crate::ImageError> {
+        match self.with_rgba(|w, h, bytes| crate::encode_png_rgba8(w, h, bytes)) {
+            Some(res) => res,
+            None => Err(crate::ImageError("cannot encode empty pixels as PNG".into())),
+        }
+    }
+
+    pub async fn to_png_async(&self) -> Result<Vec<u8>, crate::ImageError> {
+        match self.to_rgba() {
+            Some((w, h, rgba)) => crate::to_png(w, h, rgba).await,
+            None => Err(crate::ImageError("cannot encode empty pixels as PNG".into())),
+        }
+    }
+
     #[doc(hidden)]
     pub fn with_copy_pixels<R>(&self, f: impl FnOnce(CopyPixels<'_>) -> R) -> Option<R> {
         self.with_rgba(|width, height, bytes| {
@@ -301,6 +315,12 @@ impl Pixels {
             .unwrap_or_else(|e| e.into_inner())
             .bytes
             .gamut()
+    }
+
+    /// Stub handles only carry empty or unscanned raw RGBA buffers, so they report `false`.
+    #[doc(hidden)]
+    pub fn is_opaque(&self) -> bool {
+        false
     }
 
     #[doc(hidden)]

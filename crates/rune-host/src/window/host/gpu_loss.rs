@@ -134,6 +134,7 @@ impl Host {
         if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
             w.backoff_step(BackoffEvent::Lapsed);
+            w.reset_wayland_hdr10(self.app.rt_mut());
             w.alpha = None;
             w.corners = None;
             w.presented = None;
@@ -155,6 +156,7 @@ impl Host {
                 }
                 #[cfg(feature = "media")]
                 w.native.video_layers.release(w.native.mode.handover());
+                w.wait_present_worker();
                 w.native.slot.reset();
                 let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
             }
@@ -243,6 +245,7 @@ impl Host {
             return false;
         }
         let window = w.window.clone();
+        w.reset_wayland_hdr10(self.app.rt_mut());
         w.alpha = None;
         w.corners = None;
         w.presented = None;
@@ -261,6 +264,7 @@ impl Host {
                 #[cfg(feature = "media")]
                 { let native = &mut w.native; native.video_layers.release(native.mode.handover()); }
             }
+            w.wait_present_worker();
             w.native.slot.reset();
             invalid.then(|| w.native.mode.handover().map(crate::platform::win32::dcomp_handover::Handover::topmost)).flatten()
         };
@@ -274,7 +278,7 @@ impl Host {
         if !self.app.rt().has_pending_present_confirmations()
             && let Some(log) = w.native.present_log.as_ref()
         {
-            log.set_after_presented_active(false);
+            log.clear_callbacks();
         }
         #[cfg(target_os = "windows")]
         let visual_res: Result<Option<*mut std::ffi::c_void>, String> = if let Some(topmost) = lost_topmost {
@@ -322,6 +326,7 @@ impl Host {
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             present_mode: self.present_mode,
+            retain_large_damage: self.retain_large_damage,
             frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
             prewarm_shaders: &prewarm_shaders,

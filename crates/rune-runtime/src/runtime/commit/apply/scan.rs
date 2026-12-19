@@ -262,13 +262,22 @@ impl TreeScanSummary {
     }
 }
 
+/// Maximum `above` / portal nodes tracked inline in [`LayerOrderGuard`] before falling back to
+/// a full `update_layer_paint_order` rebuild.
+const LAYER_ORDER_DEP_CAP: usize = 16;
+
+type LayerOrderDeps = [[u32; 4]; LAYER_ORDER_DEP_CAP];
+
 /// Previous commit's `layer_paint_order` structural snapshot, letting `apply` skip rebuilding
-/// `layer_paint_order` on commits whose tree structure and ordering flags did not change.
+/// `layer_paint_order` on commits whose tree structure, ordering flags, and resolved
+/// anchor/boundary/portal-owner indices did not change.
 #[derive(Clone, Copy, Default)]
 #[doc(hidden)] pub struct LayerOrderGuard {
     #[doc(hidden)] pub order_gen: u64,
     #[doc(hidden)] pub flags: u8,
     #[doc(hidden)] pub clean: bool,
+    deps_len: u8,
+    deps: LayerOrderDeps,
 }
 
 #[inline]
@@ -444,6 +453,7 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
 /// recorded in `summary` instead of scanning every `Node`.
 #[doc(hidden)] pub fn any_landing_hold_changing(
     nodes: &[Node],
+    geom: types::NodeGeom<'_>,
     scene: &Scene,
     summary: &TreeScanSummary,
     animated: bool,
@@ -457,17 +467,20 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
         !n.has_live_rect()
             && scene.get(n.id, prop::FRAME).is_some_and(|drawn| {
                 let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
-                (was.w - n.local.w).abs().partial_cmp(&0.5) != Some(std::cmp::Ordering::Less)
+                (was.w - geom.w(n)).abs().partial_cmp(&0.5) != Some(std::cmp::Ordering::Less)
             })
     })
 }
 
 /// Synchronizes `ScrollState` entries for every scroll viewport in `nodes` using the sparse
 /// `summary.scroll` indices instead of scanning all nodes.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn sync_scroll_viewports(
     scrolls: &mut HashMap<NodeId, ScrollState>,
     nodes: &[Node],
     scroll_indices: &[usize],
+    growth_indices: &[usize],
+    has_non_preorder: bool,
     concealed: &[bool],
     viewport: (f32, f32),
     tx: &Tx,
@@ -515,11 +528,33 @@ fn propagate_virtual_mount_at(nodes: &mut [Node], scene: &Scene, i: usize) {
             e.pin();
         }
         let instant_slack = n.instant_changes()
-            || nodes[i + 1..]
-                .iter()
-                .take_while(|m| m.parent() >= Some(i))
-                .find(|m| m.parent() == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
-                .is_some_and(|m| m.instant_changes());
+            || (!growth_indices.is_empty() && {
+                let found = if !has_non_preorder {
+                    let lo = growth_indices.partition_point(|&g| g <= i);
+                    growth_indices[lo..]
+                        .iter()
+                        .copied()
+                        .take_while(|&g| nodes[g].parent() >= Some(i))
+                        .find(|&g| nodes[g].parent() == Some(i))
+                        .is_some_and(|g| nodes[g].instant_changes())
+                } else {
+                    nodes[i + 1..]
+                        .iter()
+                        .take_while(|m| m.parent() >= Some(i))
+                        .find(|m| m.parent() == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
+                        .is_some_and(|m| m.instant_changes())
+                };
+                #[cfg(debug_assertions)]
+                if !has_non_preorder {
+                    let expected = nodes[i + 1..]
+                        .iter()
+                        .take_while(|m| m.parent() >= Some(i))
+                        .find(|m| m.parent() == Some(i) && m.cold.get().is_some_and(|c| c.growth.is_some()))
+                        .is_some_and(|m| m.instant_changes());
+                    debug_assert_eq!(found, expected, "sparse growth lookup diverged for scrollport {i}");
+                }
+                found
+            });
         // A window resize, a settle or an explicit instant change lands the slack: the rows go
         // straight to the bottom, not on a glide a moment later. Internal bookkeeping instant
         // passes (`preserve_scroll_slack`) leave active slack untouched.
@@ -570,7 +605,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
     any_gone: bool,
     has_flying: bool,
     landed: bool,
-    has_scroll_keeps: bool,
+    has_scroll_holds: bool,
     has_exiting: bool,
 ) -> bool {
     if !prev_summary_valid
@@ -580,7 +615,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
         || old_nodes.len() != nodes.len()
         || has_flying
         || landed
-        || has_scroll_keeps
+        || has_scroll_holds
         || has_exiting
     {
         return false;
@@ -616,6 +651,43 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
     }
     true
 }
+
+/// Like [`layer_order_unchanged`] when only a contiguous same-size slice changed in place.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn layer_order_unchanged_slice(
+    old_slice: &[Node],
+    new_slice: &[Node],
+    guard: LayerOrderGuard,
+    paint_order_gen: u64,
+    prev_summary_valid: bool,
+    any_gone: bool,
+    has_flying: bool,
+    landed: bool,
+    has_scroll_holds: bool,
+    has_exiting: bool,
+) -> bool {
+    if !prev_summary_valid
+        || any_gone
+        || !guard.clean
+        || guard.order_gen != paint_order_gen
+        || old_slice.len() != new_slice.len()
+        || has_flying
+        || landed
+        || has_scroll_holds
+        || has_exiting
+    {
+        return false;
+    }
+    old_slice.iter().zip(new_slice).all(|(old, new)| {
+        if old.is_moved_stub() {
+            new.parent() == old.parent()
+        } else {
+            layer_order_node_same(old, new)
+        }
+    })
+}
+
 /// Retires offscreen virtual-culled nodes from `Scene` and `MotionState::grows` immediately so
 /// re-entering historical rows mount settled instead of replaying streaming entrances.
 #[doc(hidden)] pub fn retire_virtual_culled(
@@ -729,6 +801,39 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
         scene.translate_root_y(root.id, fit_shift);
     }
 }
+/// Like [`carry_versioned_shapes`] for a same-size in-place retained splice covering `start..end`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn carry_versioned_shapes_slice(
+    versioned_shape_nodes: &[usize],
+    old_slice: &[Node],
+    start: usize,
+    end: usize,
+    nodes: &[Node],
+    node_index: &NodeIndex,
+    scene: &mut Scene,
+    paint: &mut crate::runtime::paint_state::PaintState,
+) {
+    for &old_i in versioned_shape_nodes {
+        if old_i < start || old_i >= end {
+            continue;
+        }
+        let Some(old) = old_slice.get(old_i - start) else { continue };
+        let Some(old_sb) = old.vis.shape_builder.as_ref() else { continue };
+        let Some(&new_i) = node_index.get(&old.id) else { continue };
+        let new_sb = nodes[new_i].vis.shape_builder.as_ref();
+        if old_sb.link().is_some() && new_sb.is_none_or(|b| b.link().is_none()) {
+            scene.store_mut().remove(old.id, P_SHAPE_MIX);
+        }
+        if let Some(new_sb) = new_sb && new_sb.carry_last_painted_from(old_sb) {
+            let local = crate::runtime::hooks::paint::carry_painted_rev_epoch(paint, old.id, old.epoch, nodes[new_i].epoch);
+            if std::rc::Rc::strong_count(new_sb) == 1 {
+                new_sb.sync_carried_painted_rev(local);
+            }
+        }
+    }
+}
+
 /// Carry paint revisions and retire abandoned morphs on the old versioned shapes only.
 #[doc(hidden)] pub fn carry_versioned_shapes(
     versioned_shape_nodes: &[usize],
@@ -759,6 +864,129 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
 impl RuntimeCore {
     /// Updates `PaintState::layer_paint_order` (or clears it when no ordering feature is active),
     /// skipping the rebuild when `structurally_same` proved every input unchanged.
+    /// Snapshots the sorted `(node_idx, anchor_dep, boundary_dep, owner_dep)` tuples read by
+    /// `PaintState::update_layer_paint_order` for `above` and portal nodes when `prev_summary`
+    /// matches and at most `LAYER_ORDER_DEP_CAP` such nodes exist (with no exiting nodes).
+    fn snapshot_layer_order_deps(&mut self, present_len: usize) -> Option<(LayerOrderDeps, u8)> {
+        const NONE: u32 = u32::MAX;
+        let (overlays_len, backdrops_len, portals_len) = {
+            let summary = &self.commit.apply_scratch.prev_summary;
+            if !summary.matches(
+                self.tree.nodes_gen(),
+                present_len,
+                self.tree.nodes.len(),
+                self.tree.nodes.as_ptr() as usize,
+            ) {
+                return None;
+            }
+            (
+                summary.flags.above_overlays.len(),
+                summary.flags.above_backdrops.len(),
+                summary.flags.portal_roots.len(),
+            )
+        };
+        let mut indices = [0usize; LAYER_ORDER_DEP_CAP];
+        let mut len = 0usize;
+        let mut key_lookups = 0usize;
+        {
+            let f = &self.commit.apply_scratch.prev_summary.flags;
+            let (a, b, c) = (
+                f.above_overlays.as_slice(),
+                f.above_backdrops.as_slice(),
+                f.portal_roots.as_slice(),
+            );
+            let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
+            while ia < overlays_len || ib < backdrops_len || ic < portals_len {
+                let next = [a.get(ia).copied(), b.get(ib).copied(), c.get(ic).copied()]
+                    .into_iter()
+                    .flatten()
+                    .min()?;
+                if a.get(ia) == Some(&next) {
+                    ia += 1;
+                }
+                if b.get(ib) == Some(&next) {
+                    ib += 1;
+                }
+                if c.get(ic) == Some(&next) {
+                    ic += 1;
+                }
+                if len >= LAYER_ORDER_DEP_CAP {
+                    return None;
+                }
+                indices[len] = next;
+                if self.tree.nodes[next]
+                    .above
+                    .as_ref()
+                    .is_some_and(|anc| anc.scope_key().is_some() || anc.rect.is_some())
+                {
+                    key_lookups += 1;
+                }
+                len += 1;
+            }
+        }
+        if key_lookups > crate::runtime::key_index::SCAN_READS {
+            self.tree.prepare_key_index(self.commit.commit_gen(), key_lookups);
+        }
+        let key_index = self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen());
+        let mut deps = [[0u32; 4]; LAYER_ORDER_DEP_CAP];
+        for (slot, &i) in indices[..len].iter().enumerate() {
+            let node = &self.tree.nodes[i];
+            let anchor_dep = node
+                .above
+                .as_ref()
+                .and_then(|anc| {
+                    crate::runtime::anchor::scope_index_live_in(
+                        &self.tree.nodes,
+                        key_index,
+                        i,
+                        anc,
+                        |_| false,
+                    )
+                })
+                .and_then(|j| u32::try_from(j).ok().filter(|&v| v != NONE));
+            let boundary_dep = node
+                .above
+                .as_ref()
+                .filter(|anc| anc.rect.is_some())
+                .and_then(|_| {
+                    crate::runtime::anchor::boundary_index_live(
+                        &self.tree.nodes,
+                        key_index,
+                        i,
+                        |_| false,
+                    )
+                })
+                .and_then(|j| u32::try_from(j).ok().filter(|&v| v != NONE));
+            let owner_dep = node
+                .portal_owner_path()
+                .and_then(|owner| {
+                    self.tree
+                        .index_of_path(owner)
+                        .filter(|&j| j != i && !self.tree.is_descendant(j, i))
+                })
+                .and_then(|j| u32::try_from(j).ok().filter(|&v| v != NONE));
+            deps[slot] = [
+                u32::try_from(i).ok().filter(|&v| v != NONE)?,
+                anchor_dep.unwrap_or(NONE),
+                boundary_dep.unwrap_or(NONE),
+                owner_dep.unwrap_or(NONE),
+            ];
+        }
+        #[cfg(debug_assertions)]
+        {
+            let expected = self.tree.nodes[..present_len]
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.above.is_some() || n.portal_meta().is_some())
+                .map(|(i, _)| i);
+            debug_assert!(
+                indices[..len].iter().copied().eq(expected),
+                "sparse layer-order above/portal list diverged from present nodes",
+            );
+        }
+        Some((deps, len as u8))
+    }
+
     #[doc(hidden)] pub fn sync_layer_paint_order(&mut self, present_len: usize, landed: bool, structurally_same: bool) {
         let need = self.tree.nodes.len() > present_len
             || !self.motion.flying.is_empty()
@@ -770,22 +998,46 @@ impl RuntimeCore {
             || self.tree.has_portal;
         let cur_flags = layer_order_flags(&self.tree);
         if need {
+            let has_deps = self.tree.has_above || self.tree.has_portal;
+            let base_clean = self.tree.nodes.len() == present_len
+                && self.scene.exiting().is_empty()
+                && self.motion.flying.is_empty()
+                && self.tree.exit_slots.is_empty()
+                && !self.scroll.requests.keeps().any(|k| k.hold.is_some());
+            let prev_guard = self.commit.apply_scratch.layer_order_guard;
+            let mut dep_snap: Option<Option<(LayerOrderDeps, u8)>> = None;
             let can_keep = structurally_same
-                && self.tree.nodes.len() == present_len
-                && !self.tree.has_above
-                && !self.tree.has_portal
-                && cur_flags == self.commit.apply_scratch.layer_order_guard.flags;
+                && base_clean
+                && cur_flags == prev_guard.flags
+                && self.paint.layer_order_gen() == prev_guard.order_gen
+                && (!has_deps || {
+                    let snap = self.snapshot_layer_order_deps(present_len);
+                    let matched = snap.is_some_and(|(d, l)| {
+                        l == prev_guard.deps_len
+                            && d[..usize::from(l)] == prev_guard.deps[..usize::from(l)]
+                    });
+                    dep_snap = Some(snap);
+                    matched
+                });
             if !can_keep {
                 self.update_layer_paint_order();
             }
+            let (clean, deps, deps_len) = if !base_clean {
+                (false, [[0u32; 4]; LAYER_ORDER_DEP_CAP], 0)
+            } else if !has_deps {
+                (true, [[0u32; 4]; LAYER_ORDER_DEP_CAP], 0)
+            } else {
+                match dep_snap.unwrap_or_else(|| self.snapshot_layer_order_deps(present_len)) {
+                    Some((d, l)) => (true, d, l),
+                    None => (false, [[0u32; 4]; LAYER_ORDER_DEP_CAP], 0),
+                }
+            };
             self.commit.apply_scratch.layer_order_guard = LayerOrderGuard {
                 order_gen: self.paint.layer_order_gen(),
                 flags: cur_flags,
-                clean: self.tree.nodes.len() == present_len
-                    && self.motion.flying.is_empty()
-                    && !self.scroll.requests.has_keeps()
-                    && !self.tree.has_above
-                    && !self.tree.has_portal,
+                clean,
+                deps_len,
+                deps,
             };
         } else {
             self.paint.clear_layer_paint_order();

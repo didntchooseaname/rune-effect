@@ -5,7 +5,7 @@ pub mod cache;
 #[doc(hidden)]
 pub mod descriptors;
 pub mod fullscreen;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
 
 use super::{
@@ -692,6 +692,7 @@ impl Renderer {
         #[cfg(feature = "media")]
         if let Some(s) = &mut self.surfaces {
             s.set_srgb_blend(self.srgb_blend);
+            s.set_target_format(format);
         }
         if self.layer_format() != old_layer_fmt {
             self.invalidate_layer_format(old_layer_fmt);

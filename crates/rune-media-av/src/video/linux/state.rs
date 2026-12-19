@@ -74,20 +74,24 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
 pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
     let msg = message.trim();
     let base = if msg.is_empty() { "GStreamer playback error" } else { msg };
-    let hint = debug
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .and_then(|d| {
-            if contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin") {
-                Some("missing GStreamer codec plugin")
-            } else {
-                None
-            }
-        });
-    match hint {
-        Some(extra) => format!("{base} ({extra}; {MISSING_GSTREAMER_HINT})"),
-        None => base.to_owned(),
+    let missing = debug.is_some_and(|d| {
+        contains_ascii_ignore_case(d, b"missing") && contains_ascii_ignore_case(d, b"plugin")
+    });
+    if missing {
+        format!("{base} (missing GStreamer codec plugin; {MISSING_GSTREAMER_HINT})")
+    } else {
+        base.to_owned()
     }
+}
+
+/// Returns `true` when a GStreamer error message or debug string reports failed caps negotiation.
+pub(crate) fn is_gst_not_negotiated(message: &str, debug: Option<&str>) -> bool {
+    let has = |s: &str| {
+        [b"not-negotiated".as_slice(), b"could not negotiate", b"failed to negotiate"]
+            .iter()
+            .any(|n| contains_ascii_ignore_case(s, n))
+    };
+    has(message) || debug.is_some_and(has)
 }
 
 /// `playbin`/`playbin3` `flags` property string for a playback session.
@@ -318,14 +322,14 @@ pub(super) fn normalize_duration_ns(dur_ns: Option<i64>) -> f64 {
 /// Cross-platform stand-in payload for [`DecodedFrame::Dmabuf`] so `LinuxMediaHost` turn tests
 /// exercise both delivery variants on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
-pub(super) struct StubDmabuf {
+pub(crate) struct StubDmabuf {
     pub(super) size: [u32; 2],
     pub(super) fourcc: u32,
     pub(super) modifier: u64,
 }
 
 /// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
-pub(super) enum DecodedFrame {
+pub(crate) enum DecodedFrame {
     /// System-memory frame unpacked on CPU (`push_bytes`).
     #[cfg_attr(not(test), allow(dead_code))]
     Bytes(ByteFrame),
@@ -349,14 +353,14 @@ pub(super) trait LinuxMediaHost {
         headers: &[(String, String)],
         kind: Kind,
         video_only: bool,
-        muted: bool,
-        volume: f32,
+        muted: bool, volume: f32, output_device: Option<&str>,
     ) -> Result<(), String>;
     fn stop_worker(&mut self);
     fn item(&self) -> Item;
     fn meta(&self) -> Option<Meta>;
     fn set_muted(&mut self, muted: bool);
     fn set_volume(&mut self, volume: f32);
+    fn set_output_device(&mut self, _device_id: Option<&str>) {}
     fn seek_to(&mut self, at: f64, exact: bool, rate: f32);
     fn set_rate(&mut self, rate: f32);
     fn restart(&mut self, rate: f32);
@@ -617,6 +621,30 @@ pub(super) fn should_wake_on_video_frame(
     !undrawn && !had_queued_frame
 }
 
+/// Whether pausing should discard an unconsumed `latest_frame` (preserves seeks, held first frame, EOS).
+#[inline]
+pub(super) const fn should_drop_queued_frame_on_pause(
+    seeking: bool, has_pending_seek: bool, holding_first_frame: bool, eos: bool,
+) -> bool {
+    !seeking && !has_pending_seek && !holding_first_frame && !eos
+}
+
+/// Whether `AsyncDone` expects a preroll pull (snapshot before clearing `prerolling_unpark`).
+#[inline]
+pub(super) const fn should_finish_preroll_on_async_done(
+    ready: bool, prerolling_unpark: bool, seeking: bool, awaiting_cpu_replacement: bool,
+) -> bool {
+    !ready || prerolling_unpark || seeking || awaiting_cpu_replacement
+}
+
+/// Whether a newly unpacked live sample should be queued and eligible to wake the owner.
+#[inline]
+pub(super) const fn should_keep_live_video_frame(
+    want_playing: bool, seek_cleared: bool, seeking: bool,
+) -> bool {
+    want_playing || seek_cleared || seeking
+}
+
 /// Applies one batch of [`phases::Effect`]s to `host`, converting `SnapForStep` and `StepBy` into
 /// exact seeks (GStreamer `playbin3` steps frame-accurately via `GST_SEEK_FLAG_ACCURATE`).
 fn carry_effects(
@@ -628,9 +656,8 @@ fn carry_effects(
         match effect {
             Effect::AskPoster(..)
             | Effect::ShowPoster
-            | Effect::Orient
-            | Effect::SetOutputDevice
-            | Effect::MakePlayer => {}
+            | Effect::Orient | Effect::MakePlayer => {}
+            Effect::SetOutputDevice => host.set_output_device(c.output_device.as_deref()),
             Effect::DropPlayer => host.stop_worker(),
             Effect::ReadFacts => {
                 if let Some(meta) = host.meta() {
@@ -673,9 +700,8 @@ pub(super) fn run_linux_turn(
     }
 
     if !c.stage.has_player() || !host.has_worker() {
-        if let Err(err) =
-            host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume)
-        {
+        let dev = c.output_device.as_deref();
+        if let Err(err) = host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume, dev) {
             c.fail(err);
             return false;
         }

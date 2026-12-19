@@ -21,14 +21,9 @@ use rune_motion::{NodeId, Scene};
 
 use crate::app_drag::AppDragSourceSpec;
 use crate::color::Color;
-use crate::el::Shadow;
+use crate::el::{Shadow, SubtreeCaptureOptions};
 use crate::flight::TextFlight;
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
-#[cfg(any(
-    feature = "devtools",
-    all(debug_assertions, feature = "json"),
-    any(test, feature = "test-helpers")
-))]
 use crate::runtime::HashMap;
 use crate::runtime::input::action::Action;
 use crate::runtime::input::help::draw::TipRow;
@@ -87,7 +82,8 @@ pub use subtables::{
     clear_retained_pose_chrome_watch, dirty_images_safe_for_pose_only, has_busy_retained_layers,
     has_continuous_pose_blocker, has_pending_present_confirmations,
     has_uncomposited_retained_frame, invalidate_armed_pose_from_host,
-    last_composited_present_frame_id, pre_poll_for_pose, reconcile_retired_pose_frame,
+    last_composited_present_frame_id, pre_poll_for_pose, prepare_pose_arm_staging,
+    reconcile_retired_pose_frame,
     record_pose_gate_rejection, retained_present_animating, retained_present_wake_deadline,
     retire_and_reconcile_failed_pose, step_retained_pose_only_with_driver,
     viewport_allows_pose_only_scroll, wants_pending_pose_arm,
@@ -175,6 +171,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub has_dynamic_or_unowned_element_shader: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub quiet_loop_slots_eligible: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub try_patch_quiet_loops: fn(&mut RuntimeCore, bool) -> Option<bool>,
+    #[doc(hidden)] pub try_patch_direct_live_fills: fn(&mut RuntimeCore) -> bool,
     #[doc(hidden)] pub sync_quiet_idle_upload_prefix: fn(&mut RuntimeCore, &[u32], (u64, usize)),
     #[doc(hidden)] pub upload_prefix_proof: fn(&RuntimeCore, bool) -> Option<UploadPrefixProof>,
     #[doc(hidden)] pub cycle_paint: fn(&RuntimeCore) -> (u64, Vec<u32>),
@@ -201,9 +198,12 @@ pub struct PaintHooks {
     #[doc(hidden)] pub init_app_drag_preview: fn(&mut RuntimeCore, usize, (f32, f32), &AppDragSourceSpec) -> ([f32; 2], [f32; 2], Rc<RefCell<Option<PreparedDragPreview>>>),
     #[doc(hidden)] pub sync_app_drag_preview: fn(&mut RuntimeCore, &dyn ViewDriver, bool),
     #[doc(hidden)] pub paint_at_scale: fn(&mut RuntimeCore, f32) -> Result<ScaledPaint, String>,
+    #[doc(hidden)] pub paint_at_scale_into: fn(&mut RuntimeCore, f32, &mut ScaledPaint) -> Result<(), String>,
     #[doc(hidden)] pub paint_rect_at_scale: fn(&mut RuntimeCore, [f32; 4], f32) -> Result<ScaledPaint, String>,
+    #[doc(hidden)] pub paint_rect_at_scale_into: fn(&mut RuntimeCore, [f32; 4], f32, &mut ScaledPaint) -> Result<(), String>,
     #[doc(hidden)] pub paint_subtree_at_scale: fn(&mut RuntimeCore, &str, f32) -> Result<ScaledPaint, String>,
     #[doc(hidden)] pub prepare_subtree_capture: fn(&mut RuntimeCore, &str) -> Result<SubtreeCapture, String>,
+    #[doc(hidden)] pub prepare_subtree_capture_with: fn(&mut RuntimeCore, &str, SubtreeCaptureOptions) -> Result<SubtreeCapture, String>,
     #[doc(hidden)] pub check_resting_raster: fn(&mut RuntimeCore),
     #[doc(hidden)] pub evict_offscreen_text: fn(&mut RuntimeCore, f32, Duration) -> bool,
     #[doc(hidden)] pub fill_text: fn(&mut RuntimeCore) -> bool,
@@ -225,7 +225,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub scale_settling: fn(&PaintState) -> bool,
     #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &Scene),
     #[doc(hidden)] pub record_static_scale_target: fn(&mut PaintState, NodeId, f32),
-    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &Scene, &mut std::collections::HashMap<u64, u64>),
+    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &Scene, &mut HashMap<u64, u64>),
     #[doc(hidden)] pub begin_frame: fn(&mut PaintState),
     #[doc(hidden)] pub record_moved_one: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub record_moved_slice: fn(&mut PaintState, &[NodeId]),
@@ -242,7 +242,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub record_idle_skip_hits: fn(&mut PaintState, usize),
     #[doc(hidden)] pub note_unresolved_anchor: fn(&mut PaintState, &str, &str) -> bool,
     #[doc(hidden)] pub is_snapshot: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub draw_text_flights: fn(&mut PaintState, &mut Vec<TextFlight>, &[Node], &types::NodeTables, &Scene, &mut TextSystem, &mut crate::pixels::ImageAtlas, &mut Vec<Instance>, f32, f64, bool, (f32, f32)) -> bool,
+    #[doc(hidden)] pub draw_text_flights: fn(&mut PaintState, &mut Vec<TextFlight>, &[Node], types::NodeGeom<'_>, &Scene, &mut TextSystem, &mut crate::pixels::ImageAtlas, &mut Vec<Instance>, f32, f64, bool, (f32, f32)) -> bool,
     #[doc(hidden)] pub has_dirty_versioned_shape: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub repaint_dirty_versioned_shapes: fn(&mut RuntimeCore) -> bool,
     #[doc(hidden)] pub note_upload_prefix_submitted: fn(&mut RuntimeCore, u64, Option<UploadPrefixProof>, usize),
@@ -277,6 +277,7 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     has_dynamic_or_unowned_element_shader: |_| false,
     quiet_loop_slots_eligible: |_| false,
     try_patch_quiet_loops: |_, _| None,
+    try_patch_direct_live_fills: |_| false,
     sync_quiet_idle_upload_prefix: |_, _, _| {},
     upload_prefix_proof: |_, _| None,
     cycle_paint: |_| (0, Vec::new()),
@@ -303,9 +304,12 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     init_app_drag_preview: |_, _, _, _| ([0.0; 2], [0.0; 2], Rc::new(RefCell::new(None))),
     sync_app_drag_preview: |_, _, _| {},
     paint_at_scale: |_, _| Err(String::from("paint hooks not registered")),
+    paint_at_scale_into: |_, _, _| Err(String::from("paint hooks not registered")),
     paint_rect_at_scale: |_, _, _| Err(String::from("paint hooks not registered")),
+    paint_rect_at_scale_into: |_, _, _, _| Err(String::from("paint hooks not registered")),
     paint_subtree_at_scale: |_, _, _| Err(String::from("paint hooks not registered")),
     prepare_subtree_capture: |_, _| Err(String::from("paint hooks not registered")),
+    prepare_subtree_capture_with: |_, _, _| Err(String::from("paint hooks not registered")),
     check_resting_raster: |_| {},
     evict_offscreen_text: |_, _, _| false,
     fill_text: |_| false,
@@ -409,6 +413,7 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn has_dynamic_or_unowned_element_shader(rt: &RuntimeCore) -> bool { (table().has_dynamic_or_unowned_element_shader)(rt) }
 #[inline] #[doc(hidden)] pub fn quiet_loop_slots_eligible(rt: &RuntimeCore) -> bool { (table().quiet_loop_slots_eligible)(rt) }
 #[inline] #[doc(hidden)] pub fn try_patch_quiet_loops(rt: &mut RuntimeCore, has_dirty_shapes: bool) -> Option<bool> { (table().try_patch_quiet_loops)(rt, has_dirty_shapes) }
+#[inline] #[doc(hidden)] pub fn try_patch_direct_live_fills(rt: &mut RuntimeCore) -> bool { (table().try_patch_direct_live_fills)(rt) }
 #[inline] #[doc(hidden)] pub fn sync_quiet_idle_upload_prefix(rt: &mut RuntimeCore, patched: &[u32], pre: (u64, usize)) { (table().sync_quiet_idle_upload_prefix)(rt, patched, pre) }
 #[inline] #[doc(hidden)] pub fn upload_prefix_proof(rt: &RuntimeCore, looped: bool) -> Option<UploadPrefixProof> { (table().upload_prefix_proof)(rt, looped) }
 #[inline] #[doc(hidden)] pub fn cycle_paint(rt: &RuntimeCore) -> (u64, Vec<u32>) { (table().cycle_paint)(rt) }
@@ -436,9 +441,12 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn init_app_drag_preview(rt: &mut RuntimeCore, node_idx: usize, origin: (f32, f32), spec: &AppDragSourceSpec) -> ([f32; 2], [f32; 2], Rc<RefCell<Option<PreparedDragPreview>>>) { (table().init_app_drag_preview)(rt, node_idx, origin, spec) }
 #[inline] #[doc(hidden)] pub fn sync_app_drag_preview(rt: &mut RuntimeCore, app: &dyn ViewDriver, committed: bool) { (table().sync_app_drag_preview)(rt, app, committed) }
 #[inline] #[doc(hidden)] pub fn paint_at_scale(rt: &mut RuntimeCore, scale: f32) -> Result<ScaledPaint, String> { (table().paint_at_scale)(rt, scale) }
+#[inline] #[doc(hidden)] pub fn paint_at_scale_into(rt: &mut RuntimeCore, scale: f32, out: &mut ScaledPaint) -> Result<(), String> { (table().paint_at_scale_into)(rt, scale, out) }
 #[inline] #[doc(hidden)] pub fn paint_rect_at_scale(rt: &mut RuntimeCore, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> { (table().paint_rect_at_scale)(rt, rect, scale) }
+#[inline] #[doc(hidden)] pub fn paint_rect_at_scale_into(rt: &mut RuntimeCore, rect: [f32; 4], scale: f32, out: &mut ScaledPaint) -> Result<(), String> { (table().paint_rect_at_scale_into)(rt, rect, scale, out) }
 #[inline] #[doc(hidden)] pub fn paint_subtree_at_scale(rt: &mut RuntimeCore, key: &str, scale: f32) -> Result<ScaledPaint, String> { (table().paint_subtree_at_scale)(rt, key, scale) }
 #[inline] #[doc(hidden)] pub fn prepare_subtree_capture(rt: &mut RuntimeCore, key: &str) -> Result<SubtreeCapture, String> { (table().prepare_subtree_capture)(rt, key) }
+#[inline] #[doc(hidden)] pub fn prepare_subtree_capture_with(rt: &mut RuntimeCore, key: &str, options: SubtreeCaptureOptions) -> Result<SubtreeCapture, String> { (table().prepare_subtree_capture_with)(rt, key, options) }
 #[inline] #[doc(hidden)] pub fn check_resting_raster(rt: &mut RuntimeCore) { (table().check_resting_raster)(rt) }
 #[inline] #[doc(hidden)] pub fn evict_offscreen_text(rt: &mut RuntimeCore, viewports: f32, budget: Duration) -> bool { (table().evict_offscreen_text)(rt, viewports, budget) }
 #[inline] #[doc(hidden)] pub fn fill_text(rt: &mut RuntimeCore) -> bool { (table().fill_text)(rt) }
@@ -450,8 +458,37 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn sync_scroll_observers_before_build(rt: &mut RuntimeCore, app: &mut dyn AppDriver, completions_queued: bool, observer_snaps: bool, sources: &mut u16, waits: &mut Option<f64>, animating: &mut bool) -> bool { (table().sync_scroll_observers_before_build)(rt, app, completions_queued, observer_snaps, sources, waits, animating) }
 #[inline] #[doc(hidden)] pub fn push_shadow(out: &mut Vec<Instance>, sh: &Shadow, color: Color, cast: &Caster) { (table().push_shadow)(out, sh, color, cast) }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn rest(ps: &mut PaintState, live_nodes: usize, live_inst: usize, live_hits: [usize; 5], live_marks: usize, live_sticky_frames: usize, idle_rest: bool, tree: &types::TreeState) { (table().rest)(ps, live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, tree) }
-#[inline] #[doc(hidden)] pub fn clear_isolated_caches(ps: &mut PaintState) { (table().clear_isolated_caches)(ps) }
+fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
+    #[inline(always)]
+    fn vb<T>(v: &Vec<T>) -> usize {
+        v.capacity().saturating_mul(std::mem::size_of::<T>())
+    }
+    #[cfg(feature = "media")]
+    let surf = vb(&sp.surfaces);
+    #[cfg(not(feature = "media"))]
+    let surf = 0;
+    std::mem::size_of::<ScaledPaint>()
+        .saturating_add(vb(&sp.instances))
+        .saturating_add(vb(&sp.marks))
+        .saturating_add(surf)
+        .saturating_add(vb(&sp.element_shaders))
+        .saturating_add(vb(&sp.layer_masks))
+        .saturating_add(vb(&sp.layer_motion_blurs))
+        .saturating_add(vb(&sp.layer_scroll_fade_blurs))
+        .saturating_add(vb(&sp.layer_drop_shadows))
+        .saturating_add(vb(&sp.backdrop_filters))
+        .saturating_add(vb(&sp.effect_backdrops))
+}
+#[inline] #[doc(hidden)] pub fn rest(ps: &mut PaintState, live_nodes: usize, live_inst: usize, live_hits: [usize; 5], live_marks: usize, live_sticky_frames: usize, idle_rest: bool, tree: &types::TreeState) {
+    if idle_rest || ps.isolated_scaled_paint.as_deref().is_some_and(|sp| sp.instances.capacity() > 64) {
+        ps.isolated_scaled_paint = None;
+    }
+    (table().rest)(ps, live_nodes, live_inst, live_hits, live_marks, live_sticky_frames, idle_rest, tree)
+}
+#[inline] #[doc(hidden)] pub fn clear_isolated_caches(ps: &mut PaintState) {
+    ps.isolated_scaled_paint = None;
+    (table().clear_isolated_caches)(ps)
+}
 #[inline] #[doc(hidden)] pub fn keep_check_mismatches(ps: &PaintState) -> usize { if ps.keep.as_slot().is_none() { return 0; } (table().keep_check_mismatches)(ps) }
 #[inline] #[doc(hidden)] pub fn reset_keep_frame_counts(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (table().reset_keep_frame_counts)(ps); } }
 #[inline] #[doc(hidden)] pub fn keep_frame_counts(ps: &PaintState) -> (u32, u32) { if ps.keep.as_slot().is_none() { return (0, 0); } (table().keep_frame_counts)(ps) }
@@ -462,15 +499,21 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn scale_settling(ps: &PaintState) -> bool { ps.scale_frame.is_some() || (ps.pixel_snap.as_slot().is_some() && (table().scale_settling)(ps)) }
 #[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, scene); } }
 #[inline] #[doc(hidden)] pub fn record_static_scale_target(ps: &mut PaintState, id: NodeId, target: f32) { (table().record_static_scale_target)(ps, id, target) }
-#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, scene: &Scene, resident_caches: &mut std::collections::HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, scene, resident_caches) }
+#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, scene, resident_caches) }
 #[inline] #[doc(hidden)] pub fn begin_frame(ps: &mut PaintState) { (table().begin_frame)(ps) }
 #[inline] #[doc(hidden)] pub fn record_moved_one(ps: &mut PaintState, id: NodeId) { if ps.keep.as_slot().is_some() { (table().record_moved_one)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn record_moved_slice(ps: &mut PaintState, ids: &[NodeId]) { if !ids.is_empty() && ps.keep.as_slot().is_some() { (table().record_moved_slice)(ps, ids); } }
 #[inline] #[doc(hidden)] pub fn note_cycle_other_deadline(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (table().note_cycle_other_deadline)(ps); } }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_clock(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_clock)(ps) }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_t(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_t)(ps) }
-#[inline] #[doc(hidden)] pub fn scratch_retained_bytes(ps: &PaintState) -> usize { (table().scratch_retained_bytes)(ps) }
-#[inline] #[doc(hidden)] pub fn release_hidden(ps: &mut PaintState) { (table().release_hidden)(ps) }
+#[inline] #[doc(hidden)] pub fn scratch_retained_bytes(ps: &PaintState) -> usize {
+    (table().scratch_retained_bytes)(ps)
+        .saturating_add(ps.isolated_scaled_paint.as_deref().map_or(0, scaled_paint_heap_bytes))
+}
+#[inline] #[doc(hidden)] pub fn release_hidden(ps: &mut PaintState) {
+    ps.isolated_scaled_paint = None;
+    (table().release_hidden)(ps)
+}
 #[inline] #[doc(hidden)] pub fn idle_paint_state_ready(ps: &PaintState) -> bool { (table().idle_paint_state_ready)(ps) }
 #[inline] #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(ps: &PaintState) -> bool { (table().idle_paint_state_ready_ignoring_moved)(ps) }
 #[inline] #[doc(hidden)] pub fn material_flags_bits(ps: &PaintState) -> u8 { (table().material_flags_bits)(ps) }
@@ -480,7 +523,7 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn note_unresolved_anchor(ps: &mut PaintState, path: &str, key: &str) -> bool { (table().note_unresolved_anchor)(ps, path, key) }
 #[inline] #[doc(hidden)] pub fn is_snapshot(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (table().is_snapshot)(ps) }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn draw_text_flights(ps: &mut PaintState, flights: &mut Vec<TextFlight>, nodes: &[Node], tables: &types::NodeTables, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { (table().draw_text_flights)(ps, flights, nodes, tables, scene, text, images, instances, s, now, reduced, viewport) }
+#[inline] #[doc(hidden)] pub fn draw_text_flights(ps: &mut PaintState, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { (table().draw_text_flights)(ps, flights, nodes, geom, scene, text, images, instances, s, now, reduced, viewport) }
 #[inline] #[doc(hidden)] pub fn has_dirty_versioned_shape(rt: &RuntimeCore) -> bool { (table().has_dirty_versioned_shape)(rt) }
 #[inline] #[doc(hidden)] pub fn repaint_dirty_versioned_shapes(rt: &mut RuntimeCore) -> bool { (table().repaint_dirty_versioned_shapes)(rt) }
 #[inline] #[doc(hidden)] pub fn note_upload_prefix_submitted(rt: &mut RuntimeCore, paint: u64, proof: Option<UploadPrefixProof>, len: usize) { (table().note_upload_prefix_submitted)(rt, paint, proof, len) }

@@ -21,9 +21,9 @@ use super::table_scroll::{
 };
 use super::util::{
     QueuedEvent, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
-    not_implemented, not_supported, safe_array_from_com_slice,
+    not_supported, safe_array_from_com_slice,
 };
-use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged};
+use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged, value_pattern_forbidden};
 
 /// # Safety
 /// `*this` must be a non-null slot-`SLOT` interface pointer inside a live `PlatformNodeCom` that
@@ -40,9 +40,7 @@ fn read_pattern_prop<T>(
     get: impl FnOnce(&mut NodeWrapper<'_>) -> T,
 ) -> ComResult<T> {
     node.resolve_with_context(|node, context| {
-        if !node.is_root() || pattern_id == UIA_ScrollPatternId {
-            context.mark_tree_traversed();
-        }
+        if !node.is_root() || pattern_id == UIA_ScrollPatternId { context.mark_tree_traversed(); }
         let mut buffer = StringBuffer::acquire();
         let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
         Ok(get(&mut wrapper))
@@ -93,13 +91,11 @@ macro_rules! void_thunk {
 
 impl PlatformNode {
     pub(crate) fn pattern_supported(&self, pattern_id: UIA_PATTERN_ID) -> ComResult<bool> {
-        self.resolve_with_context(|node, context| {
-            if !node.is_root() {
-                context.mark_tree_traversed();
-            }
+        let (supported, wake) = self.resolve_with_context(|node, context| {
+            if !node.is_root() { context.mark_tree_traversed(); }
             let mut buffer = StringBuffer::acquire();
             let wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
-            Ok(match pattern_id {
+            let supported = match pattern_id {
                 UIA_TableItemPatternId => wrapper.is_table_item_pattern_supported(),
                 UIA_TablePatternId => wrapper.is_table_pattern_supported(),
                 UIA_GridItemPatternId => wrapper.is_grid_item_pattern_supported(),
@@ -113,15 +109,23 @@ impl PlatformNode {
                 UIA_SelectionItemPatternId => wrapper.is_selection_item_pattern_supported(),
                 UIA_SelectionPatternId => wrapper.is_selection_pattern_supported(),
                 UIA_TextPatternId | UIA_TextPattern2Id => wrapper.is_text_pattern_supported(),
+                UIA_TextChildPatternId => wrapper.is_text_child_pattern_supported(),
                 UIA_ExpandCollapsePatternId => wrapper.is_expand_collapse_pattern_supported(),
                 UIA_WindowPatternId => wrapper.is_window_pattern_supported(),
                 _ => false,
-            })
-        })
+            };
+            let wake = wrapper.should_wake_text_runs(pattern_id, context).then(|| std::sync::Arc::clone(context));
+            Ok((supported, wake))
+        })?;
+        if let Some(context) = wake { context.note_text_pattern_requested(); }
+        Ok(supported)
     }
 
     pub(super) fn set_value(&self, text: String) -> ComResult<()> {
         self.do_complex_action(move |node, target_node, target_tree| {
+            if value_pattern_forbidden(node.role()) {
+                return Err(not_supported());
+            }
             if node.is_disabled() || node.is_read_only() {
                 return Err(element_not_enabled());
             }
@@ -295,13 +299,26 @@ unsafe extern "system" fn value_get_value(this: *mut c_void, ret_val: *mut BSTR)
             }
             let mut buffer = StringBuffer::acquire();
             let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
+            if !wrapper.is_value_pattern_supported() {
+                return Err(not_supported());
+            }
             Ok(wrapper.value().to_bstr()?.into_raw())
         })
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null(), body) }
 }
-prop_getter!(value_is_read_only, 5, UIA_ValuePatternId, is_read_only, bool);
+unsafe extern "system" fn value_is_read_only(this: *mut c_void, ret_val: *mut BOOL) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 5 of a live `PlatformNodeCom`.
+        read_pattern_prop(unsafe { node_at_slot::<5>(&this) }, UIA_ValuePatternId, |w| {
+            w.is_value_pattern_supported().then(|| i32::from(w.is_read_only()))
+        })?
+        .ok_or_else(not_supported)
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, 0, body) }
+}
 
 // Slot 6: IRangeValueProvider
 pub(crate) static VTBL_RANGE_VALUE: IRangeValueProviderVtbl = IRangeValueProviderVtbl {
@@ -488,17 +505,26 @@ unsafe extern "system" fn text_get_visible_ranges(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
+        unsafe { node_at_slot::<11>(&this) }.text_get_visible_ranges()
+    };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn text_range_from_child(
     this: *mut c_void,
-    _child: *mut c_void,
+    child: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`, and `child` is null or a
+        // live `IRawElementProviderSimple` pointer for the duration of this call.
+        Ok(unsafe { node_at_slot::<11>(&this).text_range_from_child(child) }?.into_raw())
+    };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Err(not_implemented())) }
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn text_range_from_point(

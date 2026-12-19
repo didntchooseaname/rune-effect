@@ -1,18 +1,22 @@
 //! X11 XInput2 focus filtering, scroll valuators, fixed-point decoding, and button mapping.
 
-use std::collections::HashMap;
-
+use rune_core::FxHashMap;
 use rune_x11::xinput::{self, NotifyDetail, NotifyMode};
 
 use crate::event::MouseButton;
 
 use super::connection::XConnection;
 
-/// Filters spurious XI2 `FocusIn`/`FocusOut` notifications caused by passive grabs or pointer
-/// crossings while preserving `Normal` and `WhileGrabbed` transitions.
+/// Filters spurious XI2 `FocusIn`/`FocusOut` notifications caused by active or passive grabs or
+/// pointer crossings while preserving `Normal` and `WhileGrabbed` transitions.
 pub(crate) const fn ignores_xinput2_focus(mode: NotifyMode, detail: NotifyDetail) -> bool {
-    matches!(mode, NotifyMode::GRAB | NotifyMode::UNGRAB)
-        || matches!(detail, NotifyDetail::POINTER)
+    matches!(
+        mode,
+        NotifyMode::GRAB
+            | NotifyMode::UNGRAB
+            | NotifyMode::PASSIVE_GRAB
+            | NotifyMode::PASSIVE_UNGRAB
+    ) || matches!(detail, NotifyDetail::POINTER)
 }
 
 /// Converts an XI2 `Fp1616` fixed-point value to `f64`.
@@ -59,7 +63,7 @@ pub(crate) struct ValuatorInfo {
 /// Per-device XI2 scroll valuator map keyed by `(source_device_id, valuator_number)`.
 #[derive(Debug, Default)]
 pub(crate) struct DeviceValuators {
-    pub(crate) scroll: HashMap<(u16, u16), ValuatorInfo>,
+    pub(crate) scroll: FxHashMap<(u16, u16), ValuatorInfo>,
 }
 
 impl DeviceValuators {

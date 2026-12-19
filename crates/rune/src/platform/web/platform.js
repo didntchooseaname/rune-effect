@@ -677,6 +677,17 @@ export function replaceUrl(url) {
     return updateHistory(url, true);
 }
 
+// Steps back one entry in browser history via `history.back()`.
+export function historyBack() {
+    const hist = globalThis.window?.history ?? globalThis.history;
+    if (!hist || typeof hist.back !== 'function') return;
+    try {
+        hist.back();
+    } catch {
+        // Ignore sandboxed or unavailable history rejections cleanly.
+    }
+}
+
 // Synchronizes active `watchLocation` deduplication state with the current `window.location.href`
 // (e.g. after `App::same_tab_router` mutated `history` directly) and returns it.
 export function syncLocation() {
@@ -685,30 +696,38 @@ export function syncLocation() {
     return href;
 }
 
-// Subscribes to `popstate` and `hashchange` on `window`, deduplicating consecutive identical URLs
-// (such as a browser firing both `popstate` and `hashchange` for one hash navigation). Returns a
-// dispose callback that removes both listeners.
+// Subscribes to `popstate` and `hashchange` on `window`. Every non-empty `popstate` is forwarded
+// with `isPopstate = true` even when the URL string is unchanged (for same-URL modal Back-guards),
+// while `hashchange` is deduplicated against `lastHref` (so a `popstate` + `hashchange` pair for
+// one hash navigation delivers once). Returns a dispose callback that removes both listeners.
 export function watchLocation(callback) {
     let disposed = false;
     let lastHref = currentUrl();
     const sync = href => { lastHref = href; };
     locationWatchers.add(sync);
-    const notify = () => {
+    const onPopstate = () => {
+        if (disposed) return;
+        const href = currentUrl();
+        if (!href) return;
+        lastHref = href;
+        callback(href, true);
+    };
+    const onHashchange = () => {
         if (disposed) return;
         const href = currentUrl();
         if (!href || href === lastHref) return;
         lastHref = href;
-        callback(href);
+        callback(href, false);
     };
     const target = globalThis.window ?? globalThis;
-    target.addEventListener('popstate', notify);
-    target.addEventListener('hashchange', notify);
+    target.addEventListener('popstate', onPopstate);
+    target.addEventListener('hashchange', onHashchange);
     return () => {
         if (disposed) return;
         disposed = true;
         locationWatchers.delete(sync);
-        target.removeEventListener('popstate', notify);
-        target.removeEventListener('hashchange', notify);
+        target.removeEventListener('popstate', onPopstate);
+        target.removeEventListener('hashchange', onHashchange);
     };
 }
 
@@ -888,20 +907,35 @@ export async function fetchBytes(
     const abortPromise = new Promise((_, reject) => {
         abortReject = reject;
     });
-    abortPromise.catch(() => {});
+    const abortSettled = abortPromise.catch(() => {});
+
+    // Avoid hanging on a stuck ReadableStream/body cancel after timeout or external abort.
+    const settleCancel = (cancel) => {
+        let pending;
+        try {
+            pending = cancel();
+        } catch {
+            return Promise.resolve();
+        }
+        const safe = Promise.resolve(pending).catch(() => {});
+        if (aborted) return Promise.resolve();
+        return Promise.race([safe, abortSettled]);
+    };
 
     const triggerAbort = (reason) => {
         if (aborted) return;
         aborted = true;
         const reader = activeReader;
         activeReader = null;
+        // Reject before cancelling/aborting so a native ReadableStream cannot resolve a pending
+        // read() with { done: true } ahead of abortPromise and return truncated bytes.
+        abortReject(reason);
         if (reader) {
-            try { reader.cancel(reason).catch(() => {}); } catch {}
+            try { Promise.resolve(reader.cancel(reason)).catch(() => {}); } catch {}
         }
         if (controller && !controller.signal.aborted) {
             controller.abort(reason);
         }
-        abortReject(reason);
     };
 
     const raceAbort = (promise) => {
@@ -932,14 +966,14 @@ export async function fetchBytes(
         }, () => {});
         const response = await raceAbort(fetchPromise);
         if (!response.ok) {
-            await cancelFetchBody(response.body);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw new Error(`HTTP ${response.status}`);
         }
         const declared = parseFetchContentLength(response.headers);
         if (declared !== null && declared > cap) {
             const err = fetchSizeLimitError(cap);
-            await cancelFetchBody(response.body);
             if (controller && !controller.signal.aborted) controller.abort(err);
+            await settleCancel(() => cancelFetchBody(response.body));
             throw err;
         }
         if (response.body && typeof response.body.getReader === 'function') {
@@ -971,11 +1005,15 @@ export async function fetchBytes(
                     total += chunk.byteLength;
                 }
             } finally {
-                if (activeReader === reader) activeReader = null;
-                if (!completed) {
-                    try { await reader.cancel(); } catch {}
+                const wasActive = activeReader === reader;
+                if (wasActive) activeReader = null;
+                try {
+                    if (!completed && wasActive) {
+                        await settleCancel(() => reader.cancel());
+                    }
+                } finally {
+                    try { reader.releaseLock(); } catch {}
                 }
-                try { reader.releaseLock(); } catch {}
             }
             if (chunks.length === 0) return new Uint8Array(0);
             if (chunks.length === 1) {
@@ -1215,7 +1253,21 @@ export function viewport(canvas, callback, embedded) {
         lastTextScale = next;
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
-    const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    let focusRetry = false;
+    const focus = () => {
+        if (disposed) return;
+        if (callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() })) !== false) {
+            focusRetry = false;
+            return;
+        }
+        if (disposed || focusRetry) return;
+        focusRetry = true;
+        queueMicrotask(() => {
+            if (!focusRetry || disposed) return;
+            focusRetry = false;
+            callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+        });
+    };
     let lastHourCycle = null;
     const languageChange = () => {
         if (disposed) return;
@@ -1384,6 +1436,7 @@ export function viewport(canvas, callback, embedded) {
     const dispose = () => {
         if (disposed) return;
         disposed = true;
+        focusRetry = false;
         cancelVisualRaf();
         activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);

@@ -7,6 +7,13 @@
 pub use rune_present::pose::{
     PoseDirtySubreason, PoseNoArmedReason, PoseRejectReason, PoseTelemetry,
 };
+pub use rune_present::timing::build::{
+    FrameAcquireTiming, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
+    PresentWorkerTiming,
+};
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_present::timing::build::{ObserverSession, push_background_present_worker};
 #[allow(unused_imports)]
 pub use rune_present::timing::encoded::{
     CompletedPresentTime, FrameExecPath, FramePacingCode,
@@ -23,19 +30,18 @@ pub use rune_present::timing::fast_paths::RemountBlockerCounts;
 pub use rune_present::timing::fast_paths::RemountFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadFastPathSnapshot;
 pub use rune_present::timing::fast_paths::UploadRejectCounts;
-pub use rune_present::timing::build::{LayerTargetAllocEvent, PipelineBuildEvent};
 pub use rune_present::timing::gpu::{
     CompletedGpuTime, DamageFastPathSnapshot, DamageWholeReasons, FrameGpuStats, GpuMeta,
     damage_area_pct,
 };
 pub use rune_present::timing::stage::{
-    FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
-    WindowKeyEvent,
+    FrameGate, FrameObservation, FrameStage, FrameStageEvent, PointerHandled, StageBoundary,
+    WindowFocusEvent, WindowKeyEvent, WindowPointerEvent, WindowPointerKind,
 };
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_present::timing::stage::{
     FrameStageScope, HostObservability, ObservationRegistration, ObservationSlot,
-    OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, StageGuard, StageRegistration,
+    OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, OnWindowPointer, SharedWindowPointer, StageGuard, StageRegistration,
     StageScopeGuard, WindowObservability, active, emit, mask_outer_scope, obs_active,
 };
 

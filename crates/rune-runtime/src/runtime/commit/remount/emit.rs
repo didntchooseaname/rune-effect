@@ -10,6 +10,9 @@ use super::*;
     #[doc(hidden)] pub old_list_idx: usize,
     #[doc(hidden)] pub list_subtree_end: usize,
     #[doc(hidden)] pub range: Range<usize>,
+    #[doc(hidden)] pub grid_cols: usize,
+    #[doc(hidden)] pub col_range: Range<usize>,
+    #[doc(hidden)] pub grid_col_style: Option<(usize, f32, f32, f32, bool)>,
     #[doc(hidden)] pub pinned_headers: crate::el::virtual_list::PinnedHeaders,
     #[doc(hidden)] pub pinned_tops: crate::el::virtual_list::PinnedSlot<f32>,
     #[doc(hidden)] pub pad_start: f32,
@@ -51,7 +54,12 @@ use super::*;
 
 impl ListPlan {
     #[doc(hidden)] pub fn mounted_indices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
-        self.pinned_headers.with_window(self.range.clone())
+        crate::el::virtual_list::VirtualList::mounted_indices_of(
+            &self.pinned_headers,
+            self.range.clone(),
+            self.grid_cols,
+            self.col_range.clone(),
+        )
     }
 
     #[doc(hidden)] pub fn can_reuse_row(&self, nodes: &[Node], taffy: &LayoutEngine, key: &str, row_i: usize) -> bool {
@@ -171,8 +179,7 @@ impl Node {
             copy.set_virtual_mount(virtual_mount);
             copy.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             copy.target = [0.0; 4];
-            copy.local = MRect::ZERO;
-            copy.clear_inset();
+            copy.geom_flags = types::NodeGeomFlags::ZERO;
             copy.clear_run_layout();
             copy
         } else {
@@ -187,8 +194,7 @@ impl Node {
             n.set_virtual_mount(virtual_mount);
             n.set_parent(old_parent.map(|p| old_to_new[p] as usize));
             n.target = [0.0; 4];
-            n.local = MRect::ZERO;
-            n.clear_inset();
+            n.geom_flags = types::NodeGeomFlags::ZERO;
             n
         };
         if let Some(b) = boundary.as_deref_mut() {
@@ -213,6 +219,8 @@ impl Node {
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub next_id: &'a mut u64,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
+    #[doc(hidden)] pub prev_overrides: Option<&'a HashMap<NodeId, MRect>>,
+    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
     #[doc(hidden)] pub foreground: Option<Color>,
     #[doc(hidden)] pub frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     #[doc(hidden)] pub scale: f32,
@@ -276,8 +284,7 @@ impl EmitCtx<'_> {
         n.set_virtual_mount(virtual_mount);
         n.set_parent(old_parent.map(|p| self.old_to_new[p] as usize));
         n.target = [0.0; 4];
-        n.local = MRect::ZERO;
-        n.clear_inset();
+        n.geom_flags = types::NodeGeomFlags::ZERO;
         let info = (new_idx, n.id, n.taffy, self.tables.node_motion(&n), n.in_row());
         self.nodes.push(n);
         self.reused.push(memo_reuse::ReusedSpan {
@@ -317,6 +324,8 @@ impl EmitCtx<'_> {
             path_ids: &mut *self.path_ids,
             next_id: &mut *self.next_id,
             tables: &mut *self.tables,
+            prev_overrides: self.prev_overrides,
+            hidden_boxes: self.hidden_boxes,
             foreground: self.foreground,
             live_clock: None,
             lands: false,
@@ -400,13 +409,24 @@ impl EmitCtx<'_> {
                         } else {
                             list_style.set_pad_top(plan.pad_start);
                             list_style.set_pad_bottom(plan.pad_end);
+                            if let Some((cols, cell_w, pad_l, pad_r, update_tracks)) = plan.grid_col_style {
+                                if update_tracks
+                                    && (cfg!(feature = "hot") || crate::el::used::virtual_grid_used())
+                                    && cell_w > 0.0
+                                {
+                                    let tracks = vec![(cell_w, 0.0); cols.max(1)];
+                                    list_style.set_grid_columns(&tracks);
+                                }
+                                list_style.set_pad_left(pad_l);
+                                list_style.set_pad_right(pad_r);
+                            }
                         }
                         let parent_row = matches!(list_style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
 
-                        let mut row_slots = Vec::with_capacity(plan.range.len() + plan.pinned_headers.len());
+                        let mounted_iter = plan.mounted_indices();
+                        let mut row_slots = Vec::with_capacity(mounted_iter.size_hint().0);
                         let mut any_row_dirty = false;
                         let no_built_rows = plan.built_rows.is_empty();
-                        let mounted_iter = plan.mounted_indices();
                         let mut built_iter = plan.built_rows.into_iter().peekable();
                         let keys = &self.virtuals[&plan.path].keys;
                         for (pos, row_i) in mounted_iter.enumerate() {
@@ -490,6 +510,7 @@ impl EmitCtx<'_> {
 #[doc(hidden)] pub fn staying_grid_rows_match_uniform(
     nodes: &[Node],
     layout: &LayoutEngine,
+    geom: types::NodeGeom<'_>,
     v: &crate::el::virtual_list::VirtualList,
     plan: &ListPlan,
     hb: u32,
@@ -503,10 +524,11 @@ impl EmitCtx<'_> {
     for row_i in plan.mounted_indices() {
         let Some(&(rs, _)) = plan.mounted_rows.get(v.keys[row_i].as_str()) else { continue };
         let m = layout.style(nodes[rs].taffy).margin();
-        if nodes[rs].local.h.to_bits() != hb || !zero_len(m.top.into_raw()) || !zero_len(m.bottom.into_raw()) {
+        let rl = geom.local(nodes, rs);
+        if rl.h.to_bits() != hb || !zero_len(m.top.into_raw()) || !zero_len(m.bottom.into_raw()) {
             return false;
         }
-        let (gr, y) = (row_i / cols, nodes[rs].local.y);
+        let (gr, y) = (row_i / cols, rl.y);
         if let Some((pr, py)) = prev_row_y {
             if (y - (py + gr.saturating_sub(pr) as f32 * stride)).abs() > 0.5 {
                 return false;

@@ -67,6 +67,8 @@ fn round_layer(
     #[doc(hidden)] pub shader_isolate: bool,
     #[doc(hidden)] pub blend_mode_isolate: bool,
     #[doc(hidden)] pub own_blend_mode: crate::render::BlendMode,
+    #[doc(hidden)] pub own_layer_filter: crate::render::LayerFilter,
+    #[doc(hidden)] pub own_layer_mips: bool,
     #[doc(hidden)] pub ds_absorbs_opacity: bool,
     #[doc(hidden)] pub open_cache: bool,
 }
@@ -266,6 +268,22 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 *own_round = None;
             } else if rounded_contains(outer, inner) {
                 *rounded = None;
+            } else if self.tree.nodes[i].vis.alpha_cast == 0
+                && self.tree.nodes[i].vis.border_width() == 0.0
+                && !self.motion.has_retreating_shadows(self.tree.nodes[i].id)
+            {
+                let mut trimmed_clip = cut;
+                let mut trimmed_outer = Some(outer);
+                trim_round_mask(&mut trimmed_clip, &mut trimmed_outer, true);
+                let inner_covers = match trimmed_outer {
+                    Some(t) => rounded_contains(inner, t),
+                    None => rounded_contains(inner, (trimmed_clip, [0.0; 4])),
+                };
+                if inner_covers {
+                    *clip = intersect(*clip, trimmed_clip);
+                    *rounded = None;
+                    *own_round = trimmed_outer;
+                }
             }
         }
         if let Some((mask, _)) = rounded.or(*own_round) {
@@ -467,10 +485,12 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         fade_origin: [f32; 4],
     ) -> (bool, bool) {
         let n = &self.tree.nodes[i];
-        // Keep horizontal soft fades on ancestors of stuck columns inside their own `below_sticky`
-        // horizontal viewport so `fade_beside_sticky` can inset the band clip/fade and exempt them.
-        let defers_to_sticky_x = self.defers_soft_fade_to_sticky_x(i, fade);
-        let soft_fade_isolate = !defers_to_sticky_x
+        // Keep soft fades on ancestors of stuck elements inside their own `below_sticky`
+        // viewport so sticky fade exemption and `fade_beside_sticky` / `fade_below_header` run
+        // instead of wrapping the stuck element in an isolated `marker.fade` layer.
+        let defers_to_sticky =
+            self.defers_soft_fade_to_sticky_x(i, fade) || self.defers_soft_fade_to_sticky_y(i, fade);
+        let soft_fade_isolate = !defers_to_sticky
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], clip, fade, fade_origin)
             && {
                 let paints = self.live_own_paints(i, pmod_group)
@@ -554,6 +574,9 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         if a.blend_mode_isolate {
             marker = marker.with_blend_mode(a.own_blend_mode);
         }
+        if !a.own_layer_filter.is_linear() || a.own_layer_mips {
+            marker = marker.with_layer_filter(a.own_layer_filter).with_layer_mips(a.own_layer_mips);
+        }
         let keep_border_round_inside = !a.had_outer_round
             && a.p.blur == 0.0
             && !a.dissolve
@@ -630,6 +653,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 || a.additive_parent
                 || a.shader_isolate
                 || a.blend_mode_isolate
+                || !a.own_layer_filter.is_linear()
+                || a.own_layer_mips
                 || a.is_flight
                 || a.ds_absorbs_opacity,
         });
@@ -660,7 +685,8 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                 h.write_u8(
                     u8::from(a.screen_units.non_scaling_strokes)
                         | (u8::from(a.screen_units.screen_text) << 1)
-                        | (u8::from(a.is_screen_box) << 2),
+                        | (u8::from(a.is_screen_box) << 2)
+                        | (u8::from(a.own_layer_mips) << 3),
                 );
                 if let Some(c) = pcold.press_to {
                     h.write_u8(1);
@@ -683,7 +709,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                     .get(idx)
                     .is_some_and(|inst| inst.params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
             });
-            let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur;
+            let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur && a.own_layer_filter.is_linear() && !a.own_layer_mips;
             let (scale, pass, frame) = if let Some(entry) = self.paint.node_caches.get().and_then(|m| m.get(&node_id)) {
                 let est_edges = [
                     (a.r[0] + entry.rel_bounds[0]).floor(),

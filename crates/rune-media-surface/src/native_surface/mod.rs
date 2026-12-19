@@ -43,11 +43,7 @@ pub mod linux;
 pub mod lock;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
-    test
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod metal;
 #[cfg(test)]
 mod metal_tests;
@@ -64,11 +60,7 @@ mod release;
 mod read_worker_tests;
 #[cfg(test)]
 mod release_tests;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
-    test
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod spv;
 #[cfg(test)]
 mod spv_tests;
@@ -81,7 +73,7 @@ mod video_source;
 
 /// Lazily registers `rune-media-surface`'s precompiled native-surface shader archives (Metal, DXBC,
 /// SPIR-V) so standalone video pipelines resolve without `wgsl-compiler`.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 pub(crate) fn register_builtin_libraries() {
     metal::register_builtin_library();
     spv::register_builtin_library();
@@ -131,6 +123,7 @@ pub use pipeline::{
 pub use reference::{gamut_to_linear_srgb, matrix_kr_kb};
 pub use reference::{linear, nv12_reference, p010_reference, synthetic};
 pub(crate) use release::replace as replace_release;
+pub use rune_core::hosted_surface::{NativeSurfaceId, SampledSurfaceFrame};
 pub use rune_image::ColorGamut;
 #[doc(hidden)]
 pub use rune_image::place;
@@ -142,11 +135,9 @@ pub use types::Frame;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(crate) use types::WebVideoFrame;
 pub use types::{
-    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
+    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, PlaneRecycler,
+    StridedByteFrame, Transfer,
 };
-#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)]
-pub use types::PlaneRecycler;
 pub(crate) use types::Source;
 #[doc(hidden)]
 pub use types::validate_orient;
@@ -167,19 +158,6 @@ fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 
-fn validate_byte_frame(frame: &ByteFrame) -> Result<(), String> {
-    let size = [frame.width, frame.height];
-    gpu_frame::validate_gpu_size(size)?;
-    gpu_frame::validate_biplanar_size(frame.format, size)?;
-    let sizes = frame
-        .format
-        .plane_byte_sizes(size[0] as usize, size[1] as usize);
-    if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
-        return Err("video plane length does not match dimensions".into());
-    }
-    Ok(())
-}
-
 /// Submit is a CPU monotonic timestamp. Completion is callback-observed CPU time;
 /// GPU start/end are render-pass timestamp-query seconds on the GPU clock, not `Instant`
 /// or display time. Their difference is GPU duration; the epoch is backend-specific.
@@ -198,6 +176,7 @@ pub struct FrameTiming {
 pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
 
 struct State {
+    id: NativeSurfaceId,
     latest: Option<Arc<Frame>>,
     /// Owned incremental delta bound to `latest` under the mailbox lock (zero global registry).
     latest_byte_delta: Option<ByteFrameDelta>,
@@ -216,6 +195,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            id: NativeSurfaceId::next(),
             latest: None,
             latest_byte_delta: None,
             revision: next_revision(),
@@ -349,38 +329,20 @@ impl NativeSurface {
     }
 
     pub fn push_bytes(&self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, None)
     }
 
-    /// Like [`Self::push_bytes`], returning the owned plane buffers to `recycler` once the last
-    /// handle to the published [`Frame`] drops (or immediately if validation rejects the frame).
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
-    #[doc(hidden)]
+    /// Like [`Self::push_bytes`], returning `frame.planes` to `recycler` once the last internal
+    /// handle to the published frame drops (after it is replaced, cleared, or the surface drops
+    /// and any importer/GPU upload handle is released), or immediately if validation rejects it.
+    /// `recycle` runs outside the surface mailbox lock and may be invoked from any thread.
     pub fn push_bytes_with_recycler(
         &self,
         frame: ByteFrame,
         frame_id: u64,
         recycler: Arc<dyn PlaneRecycler>,
     ) -> Result<(), String> {
-        if let Err(err) = validate_byte_frame(&frame) {
-            recycler.recycle(frame.planes);
-            return Err(err);
-        }
-        let size = [frame.width, frame.height];
-        let (format, color) = (frame.format, frame.color);
-        let mut published = Frame::from_source(
-            frame_id,
-            Source::Bytes(frame),
-            size,
-            format,
-            color,
-            None,
-            Orient::UP,
-            crate::frame::FrameStorageKind::Cpu,
-        );
-        published.recycler = Some(recycler);
-        self.replace_with_delta(published, None);
-        Ok(())
+        self.push_bytes_inner(frame, None, None, frame_id, Orient::UP, None, Some(recycler))
     }
 
     /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
@@ -408,7 +370,7 @@ impl NativeSurface {
         orient: Orient,
     ) -> Result<(), String> {
         let opt = (!delta.is_none()).then_some(delta);
-        self.push_bytes_oriented_with_peak(frame, opt, frame_id, orient, None)
+        self.push_bytes_inner(frame, None, opt, frame_id, orient, None, None)
     }
 
     /// Like [`Self::push_bytes`], attaching an explicit HDR content peak luminance in `cd/m²`
@@ -419,12 +381,14 @@ impl NativeSurface {
         frame_id: u64,
         peak_nits: f32,
     ) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(
+        self.push_bytes_inner(
             frame,
+            None,
             None,
             frame_id,
             Orient::UP,
             Some(hdr::sanitize_peak_nits(peak_nits)),
+            None,
         )
     }
 
@@ -436,34 +400,48 @@ impl NativeSurface {
         frame_id: u64,
         orient: Orient,
     ) -> Result<(), String> {
-        self.push_bytes_oriented_with_peak(frame, None, frame_id, orient, None)
+        self.push_bytes_inner(frame, None, None, frame_id, orient, None, None)
     }
 
-    fn push_bytes_oriented_with_peak(
+    pub(super) fn push_bytes_inner(
         &self,
         frame: ByteFrame,
+        stride_bytes: Option<usize>,
         delta: Option<ByteFrameDelta>,
         frame_id: u64,
         orient: Orient,
         hdr_peak_nits: Option<f32>,
+        recycler: Option<Arc<dyn PlaneRecycler>>,
     ) -> Result<(), String> {
-        validate_orient(orient)?;
-        validate_byte_frame(&frame)?;
+        let validation = validate_orient(orient).and_then(|()| match stride_bytes {
+            Some(stride) => types::validate_strided_byte_frame(&frame, stride).map(|_| ()),
+            None => types::validate_byte_frame(&frame),
+        });
+        if let Err(err) = validation {
+            if let Some(recycler) = recycler {
+                types::recycle_planes_guarded(recycler, frame.planes);
+            }
+            return Err(err);
+        }
         let size = [frame.width, frame.height];
         let (format, color) = (frame.format, frame.color);
-        self.replace_with_delta(
-            Frame::from_source(
-                frame_id,
-                Source::Bytes(frame),
-                size,
-                format,
-                color,
-                hdr_peak_nits,
-                orient,
-                crate::frame::FrameStorageKind::Cpu,
-            ),
-            delta,
+        let cpu_bytes = (frame.planes[0].len() as u64).saturating_add(frame.planes[1].len() as u64);
+        let mut published = Frame::from_source(
+            frame_id,
+            Source::Bytes(frame),
+            size,
+            format,
+            color,
+            hdr_peak_nits,
+            orient,
+            crate::frame::FrameStorageKind::Cpu,
         );
+        if stride_bytes.is_some() {
+            published.meta.memory = crate::frame::FrameMemory::cpu(cpu_bytes);
+            published.plane0_stride = stride_bytes.and_then(std::num::NonZeroUsize::new);
+        }
+        published.recycler = recycler;
+        self.replace_with_delta(published, delta);
         Ok(())
     }
 
@@ -666,12 +644,23 @@ impl NativeSurface {
         self.state().latest.clone()
     }
 
+    /// Returns the latest pushed frame's transfer function and upright display size without
+    /// cloning the frame handle.
+    #[inline]
+    #[doc(hidden)]
+    pub fn latest_transfer_and_display_size(&self) -> Option<(Transfer, [u32; 2])> {
+        self.state()
+            .latest
+            .as_ref()
+            .map(|f| (f.color.transfer, f.meta.display.display_size()))
+    }
+
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
         let s = self.state();
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
     }
 
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
     pub(crate) fn latest_draw_snapshot(
         &self,
     ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDelta>)> {
@@ -684,6 +673,14 @@ impl NativeSurface {
     #[doc(hidden)]
     pub fn set_error(&self, error: Option<String>) {
         self.state().error = error;
+    }
+
+    /// Stable, monotonic identifier for this surface, shared by all clones and never reused after
+    /// drop.
+    #[inline]
+    #[must_use]
+    pub fn id(&self) -> NativeSurfaceId {
+        self.state().id
     }
 
     #[doc(hidden)]
@@ -708,10 +705,7 @@ impl NativeSurface {
         self.state().revision
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
-    ))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     fn report(&self, timing: FrameTiming) {
         let (observer, submitted_video) = {
             // Called from wgpu's work-done callbacks, where a panic could abort the process.

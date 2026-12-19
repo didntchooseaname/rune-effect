@@ -302,7 +302,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     return;
                 }
                 WakeEvent::DisplaysChanged => {
-                    this.display_watch.refresh(event_loop);
+                    let events = this.display_watch.refresh(event_loop);
+                    this.on_display_events(event_loop, &events);
+                    this.mark_placements_dirty();
                     #[cfg(target_os = "windows")]
                     {
                         crate::platform::win32::compositor_clock::notify_display_change();
@@ -312,6 +314,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                             }
                         }
                     }
+                    this.cleanup(event_loop);
+                    return;
+                }
+                WakeEvent::ActiveSpaceChanged => {
+                    this.active_space_changed(event_loop);
                     this.cleanup(event_loop);
                     return;
                 }
@@ -335,8 +342,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
-                WakeEvent::NetworkStatus(status) => {
-                    this.network_status(event_loop, *status);
+                WakeEvent::NetworkStatus(status, watch_gen) => {
+                    this.network_status(event_loop, *status, *watch_gen);
                     this.cleanup(event_loop);
                     return;
                 }
@@ -528,6 +535,43 @@ impl ApplicationHandler<WakeEvent> for Windows {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.finish_event_loop_turn(event_loop);
+    }
+
+    fn macos_quit_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        phase: winit::platform::macos::QuitKeyPhase,
+    ) -> bool {
+        let event = match phase {
+            winit::platform::macos::QuitKeyPhase::Pressed => crate::QuitKeyEvent::Pressed,
+            winit::platform::macos::QuitKeyPhase::Released => crate::QuitKeyEvent::Released,
+            winit::platform::macos::QuitKeyPhase::Cancelled => crate::QuitKeyEvent::Cancelled,
+        };
+        let mut consumed = false;
+        self.guard(event_loop, |this| {
+            let _handling = crate::quit::handling();
+            let target = this
+                .hosts
+                .iter_mut()
+                .flatten()
+                .find(|h| h.owns(id) && !h.finished() && h.has_quit_key());
+            let response = if let Some(host) = target {
+                host.quit_key_hook(event_loop, event)
+            } else if let Some(host) = this
+                .hosts
+                .iter_mut()
+                .flatten()
+                .find(|h| !h.finished() && h.has_quit_key())
+            {
+                host.quit_key_hook(event_loop, event)
+            } else {
+                None
+            };
+            consumed = response == Some(crate::QuitKeyResponse::Consume);
+            this.cleanup(event_loop);
+        });
+        consumed
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {

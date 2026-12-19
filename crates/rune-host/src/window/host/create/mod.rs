@@ -169,6 +169,15 @@ impl Host {
             crate::platform::win32::apply_window_frame(&window, None, None, min, true, self.resize_anchor, self.aspect_ratio);
         }
         crate::marks::mark("window.frame_installed");
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        if !cfg!(feature = "cpu-boot") && !self.is_terminal_gpu_policy() {
+            let env = crate::env::var("RUNE_CPU_FIRST");
+            let _ = crate::window::cpu_first::warn_missing_cpu_boot(
+                self.cpu_first,
+                "RUNE_CPU_FIRST",
+                env.as_deref(),
+            );
+        }
         #[cfg(target_os = "windows")]
         let cloak = crate::platform::win32::Cloak::default();
         // Its first frame on the CPU renderer, painted before it shows (`cpu_frame`).
@@ -178,7 +187,7 @@ impl Host {
         if visible && !cpu_first {
             // Unfocused (`App::open_inactive` or `WindowsWindowOptions::no_activate`), it never activates.
             let until = crate::time::now() + win::READY_FALLBACK;
-            if open_as.full_screens() || self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
+            if open_as.full_screens() { cloak.hold_fullscreen(&window, until, focus); } else if self.recreating_for_transparency { cloak.hold_without_transitions(&window, until, focus); } else { cloak.hold(&window, until, focus); }
             window.set_visible(true);
             chrome::open_as(&window, open_as);
             if open_as != crate::windows::OpenAs::Normal {
@@ -415,7 +424,42 @@ impl Host {
                 return Err(err);
             }
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(target_os = "macos", feature = "cpu-boot"))]
+        let had_gpu = self.gpu.is_some() || self.initial_gpu.is_some();
+        #[cfg(target_os = "macos")]
+        let gpu_parts = match self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend) {
+            Ok(parts) => parts,
+            Err(err) => {
+                #[cfg(feature = "cpu-boot")]
+                if !self.is_terminal_gpu_policy()
+                    && self.effective_cpu_first().macos_opens_on_cpu(
+                        crate::gpu::pick::env_policy(),
+                        had_gpu,
+                        false,
+                    )
+                    && self.open_on_cpu(
+                        event_loop,
+                        window,
+                        a11y,
+                        panel,
+                        crate::window::macos::OpenStage { built, visible, launcher, focus, a11y_start },
+                    ).is_ok()
+                {
+                    let msg = format!("GPU setup failed for this window ({err}); using the CPU renderer");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                        Some(self.native_handle.key()),
+                        &msg,
+                    );
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let gpu_parts = self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend)?;
         let Some(parts) = gpu_parts else {
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -569,6 +613,8 @@ impl Host {
             launch_drawables,
             demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            hidden_drawable_drain: Default::default(),
+            system_cover_shrink_at: None,
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
             metal_alpha: crate::window::MetalAlpha::Opaque,
             slot_wake,
@@ -631,6 +677,9 @@ impl Host {
                 #[cfg(feature = "media")]
                 video_layers,
                 native_views,
+                tooltip: crate::platform::win32::tooltip::HelpTooltip::with_owner_excluded(
+                    self.windows_window.effective_exclude_from_capture(self.exclude_from_capture).unwrap_or(false),
+                ),
                 ..Default::default()
             }
         };

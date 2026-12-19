@@ -13,14 +13,16 @@
 //!   and reuses `"last frame"` across all partial-damage areas (no `<= 20%` TBDR small-area
 //!   rejection, avoiding double whole-frame overdraw on immediate-mode GPUs), and releases
 //!   `Behind` for `>= 4 MiB` viewports via [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames).
-//! - **Discrete GPUs and modern Iris Xe / Arc** (`RetainedDamagePolicy::Standard`): keep the
-//!   standard two-frame priming path and `16`-frame `Behind` release across all target sizes.
+//! - **Discrete GPUs** (`RetainedDamagePolicy::Disabled`): disable retained `"last frame"`
+//!   partial-damage diffing/allocation and CPU occlusion culling across all target sizes so every
+//!   frame redraws whole directly on the GPU without burning CPU cycles on a GPU-idle pipeline.
+//! - **Modern integrated GPUs (Iris Xe / Arc) and other adapters**
+//!   (`RetainedDamagePolicy::Standard`): keep the standard two-frame priming path and `16`-frame
+//!   `Behind` release across all target sizes.
 
 #![forbid(unsafe_code)]
 
-use super::{
-    APPLE_TBDR_GATE_MIN_BYTES, MOBILE_TBDR_RETAINED_MAX_BYTES, RetainedSpec, USE_TBDR_RETAINED_GATE,
-};
+use super::RetainedSpec;
 
 /// Logical byte size floor (`4 MiB`) at or above which low-fill-rate UMA GPUs select
 /// [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames) via
@@ -126,9 +128,12 @@ pub fn is_low_fill_rate_uma(info: &rune_gpu::AdapterInfo) -> bool {
 /// Runtime gating policy for the full-window `"last frame"` partial-damage texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedDamagePolicy {
-    /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and `16`-frame `Behind`
+    /// Standard desktop/modern-integrated policy: 2-frame priming and `16`-frame `Behind`
     /// release with no viewport-size small-area gate.
     Standard,
+    /// Discrete GPU policy: skips retained `"last frame"` partial-damage diffing/allocation and
+    /// CPU occlusion culling across all target sizes so frames draw whole directly on the GPU.
+    Disabled,
     /// Apple Silicon TBDR and `wasm32` policy: skips `> 8 MiB` targets (keeping `<= 8 MiB`
     /// popups/aux windows on 2-frame priming) and releases `Behind` textures after `16` whole
     /// frames.
@@ -208,8 +213,32 @@ impl RetainedDamagePolicy {
             Self::MobileTbdr
         } else if is_low_fill_rate_uma(info) {
             Self::LowFillRateUma
+        } else if info.device_type == rune_gpu::DeviceType::DiscreteGpu {
+            Self::Disabled
         } else {
             Self::Standard
+        }
+    }
+
+    /// Whether this policy disables retained partial damage and CPU occlusion culling entirely.
+    #[inline]
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// Lifts [`Self::AppleTbdr`]'s `8 MiB` surface-size cap to [`Self::Standard`] when a window
+    /// explicitly opts into retaining partial-damage backing textures on large surfaces.
+    ///
+    /// Returns `self` unchanged when `opt_in` is `false` or for every other policy
+    /// (`Standard`, `Disabled`, `MobileTbdr`, `LowFillRateUma`). Adapter correctness guards (Windows 10
+    /// `< 19041`, DX12 WARP, legacy Intel DX12) and `RUNE_WHOLE_FRAMES=1` still take precedence
+    /// during frame preparation.
+    #[inline]
+    pub const fn with_large_damage_opt_in(self, opt_in: bool) -> Self {
+        if opt_in && matches!(self, Self::AppleTbdr) {
+            Self::Standard
+        } else {
+            self
         }
     }
 
@@ -217,6 +246,7 @@ impl RetainedDamagePolicy {
     #[inline]
     pub fn exceeds_cap_for(self, size: (u32, u32), format: rune_gpu::TextureFormat) -> bool {
         match self {
+            Self::Disabled => true,
             Self::AppleTbdr => RetainedSpec::exceeds_apple_tbdr_cap_for(size, format),
             Self::MobileTbdr => {
                 RetainedSpec::logical_bytes_for(size, format) > MOBILE_TBDR_RETAINED_MAX_BYTES
@@ -247,7 +277,7 @@ impl RetainedDamagePolicy {
     ) -> bool {
         let bytes = RetainedSpec::logical_bytes_for(size, format);
         match self {
-            Self::Standard => false,
+            Self::Standard | Self::Disabled => false,
             Self::AppleTbdr | Self::MobileTbdr => bytes > APPLE_TBDR_GATE_MIN_BYTES,
             Self::LowFillRateUma => bytes >= LOW_FILL_RATE_UMA_GATE_MIN_BYTES,
         }
@@ -257,6 +287,7 @@ impl RetainedDamagePolicy {
     #[inline]
     pub const fn reject_reason(self, exceeded_cap: bool) -> &'static str {
         match (self, exceeded_cap) {
+            (Self::Disabled, _) => "discrete gpu",
             (Self::AppleTbdr, true) => "apple tbdr size",
             (Self::AppleTbdr, false) => "apple tbdr area",
             (Self::MobileTbdr, true) => "mobile tbdr size",
@@ -279,5 +310,111 @@ impl RetainedDamagePolicy {
         } else {
             self.reject_reason(exceeded_cap)
         }
+    }
+}
+
+/// Whether this build targets an Apple Silicon TBDR GPU (`aarch64` macOS/iOS, excluding
+/// `x86_64` Intel/AMD Macs).
+pub const IS_APPLE_SILICON_TBDR: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
+
+/// Whether this build enables the Apple Silicon TBDR / `wasm32` retained-damage policy
+/// (`> 8 MiB` bypass and 16-frame `Behind` release).
+pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
+    all(target_vendor = "apple", target_arch = "aarch64"),
+    target_arch = "wasm32"
+));
+const _: () = assert!(!IS_APPLE_SILICON_TBDR || USE_TBDR_RETAINED_GATE);
+
+/// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
+/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`8 MiB`).
+///
+/// Keeps `<= 8 MiB` popups/panels on 2-frame priming while full Retina windows (`> 8 MiB`) draw
+/// whole directly in Apple TBDR tile SRAM with `0 B` retained-damage VRAM.
+pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 8 << 20;
+
+/// Maximum logical byte size allowed on mobile Vulkan/GLES TBDR GPUs (`32 MiB`).
+pub const MOBILE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
+
+/// Logical byte size floor (`8 MiB`) above which mobile TBDR GPUs gate `"last frame"`
+/// allocation behind [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames.
+pub const APPLE_TBDR_GATE_MIN_BYTES: u64 = 8 << 20;
+const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES <= APPLE_TBDR_RETAINED_MAX_BYTES);
+const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES < MOBILE_TBDR_RETAINED_MAX_BYTES);
+
+/// Consecutive small-area (`<= 20%` viewport) armed frames required on Apple Silicon TBDR
+/// viewports above [`APPLE_TBDR_GATE_MIN_BYTES`] before allocating `"last frame"`.
+pub const APPLE_TBDR_SMALL_AREA_FRAMES: u32 = 8;
+const _: () = assert!(APPLE_TBDR_SMALL_AREA_FRAMES >= 2);
+
+/// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps a gated
+/// `"last frame"` texture warm on Apple Silicon TBDR / low-fill-rate UMA before releasing it.
+pub const APPLE_TBDR_BEHIND_RELEASE_FRAMES: u32 = 16;
+const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES >= 2);
+const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES);
+
+/// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps the full-window
+/// `"last frame"` texture warm before releasing it and returning to `RetainedState::Cold`
+/// across all target sizes.
+pub const BEHIND_RELEASE_FRAMES: u32 = 16;
+const _: () = assert!(BEHIND_RELEASE_FRAMES >= 2);
+
+/// Drawn frames without a `KeptDraw::Partial` draw before periodic active soft trim
+/// (`Renderer::trim_unused`) releases `RetainedState::Current`/`Behind`.
+pub const ACTIVE_TRIM_RELEASE_FRAMES: u32 = BEHIND_RELEASE_FRAMES;
+const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
+
+/// Maximum monotonic age without a `KeptDraw::Partial` draw before active soft trim releases
+/// `RetainedState::Current` (shortened from `4 s` -> `2 s` to align with idle rest).
+pub const ACTIVE_TRIM_CURRENT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum monotonic age in `RetainedState::Behind` before active soft trim releases it.
+pub const ACTIVE_TRIM_BEHIND_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Sustained window unfocus duration after which `retained_damage` is released and suppressed
+/// until focus returns (`2 s`).
+pub const UNFOCUSED_RETAINED_RELEASE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum interval between consecutive partial draws (`>= 4 Hz`) that extends an active
+/// unfocused window's dedicated `cadence_keep_until` deadline for `retained_damage` without
+/// altering `unfocused_since`, so slow 1–2 Hz carets and unrelated spare layers still reclaim
+/// after [`UNFOCUSED_RETAINED_RELEASE_AFTER`] (`2 s`).
+pub const UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+const _: () = assert!(
+    UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL.as_millis()
+        < UNFOCUSED_RETAINED_RELEASE_AFTER.as_millis()
+);
+
+/// Returns `true` when an unfocused window has crossed `release_after` since `unfocused_since`
+/// and is no longer covered by an active `cadence_keep_until` deadline.
+#[inline]
+pub(super) fn is_unfocused_retained_expired(
+    unfocused_since: Option<rune_core::time::Instant>,
+    cadence_keep_until: Option<rune_core::time::Instant>,
+    now: rune_core::time::Instant,
+    release_after: std::time::Duration,
+) -> bool {
+    unfocused_since.is_some_and(|since| now.saturating_duration_since(since) >= release_after)
+        && !cadence_keep_until.is_some_and(|until| now < until)
+}
+
+/// Advances `cadence_keep_until` to `now + release_after` when an unexpired unfocused window
+/// completes two consecutive partial draws within [`UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL`].
+/// Never alters `unfocused_since` and never revives an already-expired state.
+#[inline]
+pub(super) fn refresh_unfocused_cadence_until(
+    unfocused_since: Option<rune_core::time::Instant>,
+    cadence_keep_until: Option<rune_core::time::Instant>,
+    frames_since_partial: u32,
+    last_partial_at: rune_core::time::Instant,
+    now: rune_core::time::Instant,
+    release_after: std::time::Duration,
+) -> Option<rune_core::time::Instant> {
+    unfocused_since?;
+    if !is_unfocused_retained_expired(unfocused_since, cadence_keep_until, now, release_after)
+        && frames_since_partial == 0
+        && now.saturating_duration_since(last_partial_at) <= UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL
+    {
+        Some(now + release_after)
+    } else {
+        cadence_keep_until
     }
 }

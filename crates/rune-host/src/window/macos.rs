@@ -28,6 +28,32 @@ use crate::window::CpuFirst;
     mode.macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 
+/// Whether a resolved macOS `CpuFirst` mode defers Intel GPUs on `macOS >= 13` to `CpuPainter`
+/// (`macOS < 13` stays unchanged).
+///
+/// Only `CpuFirst::Auto` applies the fallback: `CpuFirst::Gpu` (`RUNE_CPU_FIRST=gpu` /
+/// `prefer-gpu`) and `CpuFirst::Off` (`RUNE_CPU_FIRST=off` / `0`) stay on Metal, while
+/// `CpuFirst::Only` opens on `CpuPainter` unconditionally without probing Metal.
+#[doc(hidden)] pub const fn defers_intel_macos(mode: CpuFirst) -> bool {
+    matches!(mode, CpuFirst::Auto)
+}
+
+/// Runs `f` with the resolved `macOS >= 13` Intel GPU deferral policy for `mode` active during
+/// native Metal adapter selection on the current thread (only `CpuFirst::Auto` defers Intel).
+#[cfg(target_os = "macos")]
+#[doc(hidden)] pub fn with_intel_deferral<R>(mode: CpuFirst, f: impl FnOnce() -> R) -> R {
+    let defer = defers_intel_macos(mode);
+    #[cfg(feature = "metal-backend")]
+    {
+        crate::gpu::metal::with_defer_intel_macos(defer, f)
+    }
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        let _ = defer;
+        f()
+    }
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use crate::window::cpu_first::monitor_frame_interval as frame_interval;
 
@@ -122,21 +148,24 @@ mod live {
 
     /// Whether `host` should open its macOS window on `CpuPainter` instead of Metal.
     #[doc(hidden)] pub fn opens_on_cpu(host: &Host) -> bool {
-        host.effective_cpu_first().macos_opens_on_cpu_lazy(
+        let mode = host.effective_cpu_first();
+        mode.macos_opens_on_cpu_lazy(
             crate::gpu::pick::env_policy(),
             host.gpu.is_some() || host.initial_gpu.is_some(),
-            crate::platform::macos::has_metal_device,
+            || crate::platform::macos::has_metal_device_for(mode),
         )
     }
 
     /// Whether `run_configured` should skip `prewarm_gpu()` on macOS for this launch's `CpuFirst`.
     #[doc(hidden)] pub fn skip_prewarm(mode: CpuFirst) -> bool {
-        cfg!(feature = "cpu-boot")
-            && should_skip_prewarm_lazy(
-                mode.effective(),
+        cfg!(feature = "cpu-boot") && {
+            let resolved = mode.effective();
+            should_skip_prewarm_lazy(
+                resolved,
                 crate::gpu::pick::env_policy(),
-                crate::platform::macos::has_metal_device,
+                || crate::platform::macos::has_metal_device_for(resolved),
             )
+        }
     }
 
     impl Host {
@@ -220,6 +249,8 @@ mod live {
                 launch_drawables: LaunchDrawables::Steady,
                 demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
                 hidden_drawable: HiddenDrawable::Full,
+                hidden_drawable_drain: Default::default(),
+                system_cover_shrink_at: None,
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
                 metal_alpha: crate::window::MetalAlpha::Opaque,
                 slot_wake,
@@ -272,14 +303,15 @@ mod live {
             let hidden = launcher && !host.life.shown();
             let covered = (!launcher && !host.life.uncovered()) || l.minimized();
             if covered { return state.skip_covered(host); }
-            if !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
+            let now = crate::time::now();
+            if !state.resizing && l.backing_off(now) { return Gate::Skip; }
             let Some(l) = host.win.as_mut() else { return Gate::Skip };
             l.timer_frame.drawn();
             let mut presumed_shown = false;
             if !hidden {
                 if !l.natively_occluded() {
                     l.native.prime.stop();
-                } else if !l.native.prime.presumes() {
+                } else if !l.native.prime.presumes_at(now) {
                     host.meter.skipped();
                     state.frame_scope.end();
                     host.missed_frame(Missed::Occluded, false);
@@ -401,6 +433,7 @@ mod live {
             let upload = plan.upload_plan(size, cpu.frames.stride());
             let put = Put::from_plan(upload, state.owed);
             let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
+            let _present_wd = crate::watchdog::enter_present();
             let sent = native.native_views.present_cpu(win_ref, nv_draws, nv_scale, || {
                 native.materials.present(mat_draws, mat_scale, || cpu.frames.present(put))
             });

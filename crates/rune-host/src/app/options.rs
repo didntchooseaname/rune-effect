@@ -48,11 +48,28 @@ impl<S: 'static> App<S> {
         /// backgrounds, as CoreText does. On by default. With a `Compositor`, `Frame::srgb_blend`
         /// says which encoding its passes must match.
         srgb_blend(enabled: bool) => runtime.srgb_blend;
+        /// Opts this window into retaining a full-window `"last frame"` partial-damage texture
+        /// above Apple Silicon's default `8 MiB` cap (default `false`).
+        ///
+        /// Useful for large Retina windows with continuous small-area updates (such as a moving
+        /// playback head) where spending the extra framebuffer memory avoids redrawing the whole
+        /// scene every frame. Leaves other adapter policies unchanged, still releases on idle rest
+        /// and sustained whole-frame bursts, and remains overridden by `RUNE_WHOLE_FRAMES=1` and
+        /// adapter correctness guards (Windows 10 `< 19041`, DX12 WARP, legacy Intel DX12).
+        retain_large_damage(enabled: bool) => retain_large_damage;
         /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
         /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
         /// navigation off it visits only text fields and lists (and Option-Tab every control, with
         /// [`Cx::option_tab`](crate::Cx::option_tab)).
         tab_visits_controls(on: bool) => runtime.tab_visits_controls;
+        /// Built-in text drag-and-drop for `text_input` fields across windows: dragging a selection
+        /// out and dropping plain text in. On by default (`true`); override per window with
+        /// [`WindowOptions::text_drag_and_drop`](crate::WindowOptions::text_drag_and_drop). When
+        /// `false`, text fields neither start selection drags nor accept built-in plain-text drops
+        /// and no longer count as drop targets or drag sources, so Rune binds no Wayland
+        /// `wl_data_device` for them (explicit `on_drop_files`, `on_drop_text`, `on_file_drag`,
+        /// and `drag_out` handlers still apply).
+        text_drag_and_drop(on: bool) => runtime.text_drag_and_drop;
         /// Controls CPU-first startup and GPU handover for this app's window ([`crate::CpuFirst`]).
         ///
         /// Defaults to [`crate::CpuFirst::Auto`], which opens opaque Windows/Linux windows and
@@ -78,6 +95,11 @@ impl<S: 'static> App<S> {
         ///
         /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
         /// rebuild (`0`/`off`, `only`, `auto`, `gpu`/`prefer-gpu`), matching `RUNE_GPU_BACKEND`.
+        ///
+        /// Requires the default-on `cpu-boot` Cargo feature on `rune`. Without `cpu-boot`, windows
+        /// open directly on the GPU, and explicitly requesting CPU-first rendering emits a
+        /// once-per-process warning (default `Auto` with no env override and resolved `Off` stay
+        /// silent).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, CpuFirst, el};
@@ -247,6 +269,18 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         max_native_materials(max: usize) => runtime.max_native_materials = rune_el::runtime_pods::system_material::clamp_max_native_materials(max);
+        /// Controls when multi-pass blur effects (`El::blur`, `El::live_blur`, `El::backdrop_blur`,
+        /// `Transition::blur`, `Transition::blur_replace`, and `ScrollFade::blur`) are emitted
+        /// (defaults to [`BlurPolicy::Always`](crate::BlurPolicy::Always)).
+        ///
+        /// Pass [`BlurPolicy::Auto`](crate::BlurPolicy::Auto) to disable blur automatically on CPU
+        /// rendering, software GPU tiers, WebGL2/GL, and OS Reduce Transparency while keeping
+        /// native hardware GPU backends and WebGPU enabled, or
+        /// [`BlurPolicy::Disabled`](crate::BlurPolicy::Disabled) to turn blur off unconditionally.
+        /// Override per window with
+        /// [`WindowOptions::blur_policy`](crate::WindowOptions::blur_policy), and query the
+        /// resolved state inside views via [`Cx::blur_allowed`](crate::Cx::blur_allowed).
+        blur_policy(policy: crate::BlurPolicy) => runtime.blur_policy = policy;
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
         /// (`0.0`, default = full display rate; positive finite values clamp to at least `1.0` Hz,
         /// non-positive or non-finite values normalize to `0.0`).

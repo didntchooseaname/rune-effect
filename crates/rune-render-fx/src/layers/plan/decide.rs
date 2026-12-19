@@ -24,6 +24,17 @@ fn clamped_bucket_of(bounds: [f32; 4], max_target: u32) -> ([u32; 2], u32, u32) 
     ([raw[0].min(max_target), raw[1].min(max_target)], width, height)
 }
 
+#[inline]
+fn target_mipped(size: [u32; 2], mips: bool) -> bool {
+    mips && crate::layer_mip_level_count(size[0], size[1]) > 1
+}
+
+#[inline]
+fn target_base_bytes(size: [u32; 2], bpp: u64, mipped: bool) -> u64 {
+    let levels = if mipped { crate::layer_mip_level_count(size[0], size[1]) } else { 1 };
+    crate::mip_chain_bytes(size[0], size[1], levels, 1, bpp)
+}
+
 fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool {
     size[0] >= width
         && size[1] >= height
@@ -32,6 +43,74 @@ fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool 
                 <= u64::from(width.max(BUCKET))
                     .saturating_mul(u64::from(height.max(BUCKET)))
                     .saturating_mul(2))
+}
+
+/// Picks the replacement allocation size when an uncached, unmipped slot target `prev` is replaced.
+/// Returns the tight 64-pixel `bucket` on shrinks and aspect-ratio flips (one axis shrinking while
+/// the other grows). On pure growth (`prev[0] <= bucket[0] && prev[1] <= bucket[1]` with at least
+/// one axis larger), scales each overflowing axis to `1.5×` rounded up to `BUCKET`, clamped to
+/// `max_target`, the `size_fits` 2× area ceiling (so the next frame keeps it), and `spare_cap`
+/// whenever `bucket` itself fits in the spare pool (so headroom never turns a parkable target into
+/// an unparkable drop).
+fn grow_target_size(
+    prev: [u32; 2],
+    extent: [u32; 2],
+    bucket: [u32; 2],
+    max_target: u32,
+    spare_cap: u64,
+    bpp: u64,
+) -> [u32; 2] {
+    if prev[0] > bucket[0] || prev[1] > bucket[1] || prev == bucket {
+        return bucket;
+    }
+    let [width, height] = extent;
+    let bucket_64 = u64::from(BUCKET);
+    let max_area = u64::from(width.max(BUCKET))
+        .saturating_mul(u64::from(height.max(BUCKET)))
+        .saturating_mul(2);
+    let fits_spare = |c: [u32; 2]| {
+        bpp > 0
+            && u64::from(c[0])
+                .saturating_mul(u64::from(c[1]))
+                .checked_mul(bpp)
+                .is_some_and(|b| b <= spare_cap)
+    };
+    let keep_parkable = fits_spare(bucket);
+    let ok = |c: [u32; 2]| size_fits(c, width, height, bucket) && (!keep_parkable || fits_spare(c));
+    let mut cand = bucket;
+    for k in 0..2 {
+        if prev[k] < bucket[k] {
+            let scaled = u64::from(prev[k]).saturating_add(u64::from(prev[k]) / 2);
+            let aligned = scaled.div_ceil(bucket_64).saturating_mul(bucket_64);
+            let grown = u32::try_from(aligned).unwrap_or(u32::MAX);
+            cand[k] = grown.max(bucket[k]).min(max_target);
+        }
+    }
+    if ok(cand) {
+        return cand;
+    }
+    // Single-axis growth can slightly exceed the 2× area ceiling (when the fixed axis was rounded
+    // up to a 64 px bucket) or `spare_cap`; clamp that axis down to the largest fitting bucket.
+    let gx = prev[0] < bucket[0];
+    let gy = prev[1] < bucket[1];
+    if gx != gy {
+        let k = usize::from(gy);
+        let other = u64::from(cand[1 - k]);
+        if other > 0 {
+            let mut limit = max_area / other;
+            if keep_parkable {
+                let spare_limit = other.checked_mul(bpp).map_or(0, |row| spare_cap / row);
+                limit = limit.min(spare_limit);
+            }
+            let aligned = (limit / bucket_64) * bucket_64;
+            let clamped = u32::try_from(aligned).unwrap_or(u32::MAX);
+            cand[k] = clamped.max(bucket[k]).min(max_target);
+            if ok(cand) {
+                return cand;
+            }
+        }
+    }
+    bucket
 }
 
 impl Planner {
@@ -107,7 +186,8 @@ impl Planner {
             if bucket[0] == 0 || bucket[1] == 0 || bucket[0] > max_dim || bucket[1] > max_dim {
                 continue;
             }
-            let Some(at) = self.kept.position(pools, |t| t.cache == Some(cache)) else {
+            let want_mipped = target_mipped(bucket, layer.mips);
+            let Some(at) = self.kept.position(pools, |t| t.cache == Some(cache) && t.mipped == want_mipped) else {
                 continue;
             };
             let bytes = self.kept.held(at, pools).bytes;
@@ -229,9 +309,8 @@ impl Planner {
                 // that missed `retained` (e.g. elided after a layer-format switch): leaving
                 // `cache = None` clears it from `resident_caches` so children re-emit next frame.
                 let has_contents = layer.begin + 1 < layer.end;
-                let needed = u64::from(bucket[0])
-                    .saturating_mul(u64::from(bucket[1]))
-                    .saturating_mul(bpp);
+                let want_mipped = target_mipped(bucket, layer.mips);
+                let needed = target_base_bytes(bucket, bpp, want_mipped);
                 if has_contents
                     && bucket[0] > 0
                     && bucket[1] > 0
@@ -250,11 +329,11 @@ impl Planner {
                         Some(at) => {
                             let prev = self.kept.held(at, pools);
                             let prev_kept_bytes = if layer.blur == 0.0 && layer.shader.is_none() {
-                                u64::from(prev.size[0]).saturating_mul(u64::from(prev.size[1])).saturating_mul(bpp)
+                                target_base_bytes(prev.size, bpp, prev.mipped)
                             } else {
                                 prev.bytes
                             };
-                            let prev_fits = size_fits(prev.size, width, height, bucket)
+                            let prev_fits = prev.mipped == want_mipped && size_fits(prev.size, width, height, bucket)
                                 && (prev.size == bucket
                                     || prev_kept_bytes
                                         <= needed.saturating_add(budget.saturating_sub(active)));
@@ -392,8 +471,9 @@ impl Planner {
                 Disposition::Render { rect, cache } => (rect, cache.is_some()),
             };
             let (bucket, width, height) = clamped_bucket_of(bounds, max_target);
+            let want_mipped = target_mipped(bucket, layer.mips);
             let reserved_cache_bytes = if is_cached {
-                u64::from(bucket[0]).saturating_mul(u64::from(bucket[1])).saturating_mul(bpp)
+                target_base_bytes(bucket, bpp, want_mipped)
             } else {
                 0
             };
@@ -405,7 +485,7 @@ impl Planner {
             // Retained bytes that remain attached after `Move::Unblur` / `Move::Unshader`.
             let kept_bytes_of = |t: &super::Held| {
                 if layer.blur == 0.0 && layer.shader.is_none() {
-                    u64::from(t.size[0]).saturating_mul(u64::from(t.size[1])).saturating_mul(bpp)
+                    target_base_bytes(t.size, bpp, t.mipped)
                 } else {
                     t.bytes
                 }
@@ -413,18 +493,19 @@ impl Planner {
             let fits_cache_budget =
                 |t: &super::Held| !is_cached || kept_bytes_of(t) <= max_target_bytes;
             let spare_fits =
-                |t: &super::Held| size_fits(t.size, width, height, bucket) && fits_cache_budget(t);
+                |t: &super::Held| t.mipped == want_mipped && size_fits(t.size, width, height, bucket) && fits_cache_budget(t);
             // An exact-bucket blurred/shaded target cannot be shrunk by `Move::Create` (which
             // allocates the same `bucket` and attaches the same scratch), so accept it as a
             // fallback; when another active cache is already committed (`active_caches > 1`),
             // decline cache retention on this layer so `active` never exceeds `budget`.
             let exact_bucket_fallback = |t: &super::Held| {
-                is_cached && t.size == bucket && kept_bytes_of(t) > max_target_bytes
+                is_cached && t.mipped == want_mipped && t.size == bucket && kept_bytes_of(t) > max_target_bytes
             };
             let mut spare_missed = false;
+            let mut prev_size: Option<[u32; 2]> = None;
             while let Some(source) = self.slots[index] {
                 let held = pools.held(source);
-                if size_fits(held.size, width, height, bucket)
+                if held.mipped == want_mipped && size_fits(held.size, width, height, bucket)
                     && (fits_cache_budget(&held) || exact_bucket_fallback(&held))
                 {
                     if is_cached {
@@ -443,7 +524,7 @@ impl Planner {
                     }
                     break;
                 }
-                if let Some(later) = self.later_taker(index, held.size, max_target, pools) {
+                if let Some(later) = self.later_taker(index, held.size, held.mipped, max_target, plan, pools) {
                     self.slots.swap(index, later);
                     self.moves.push(Move::Swap(index, later));
                     if plan[later].blur == 0.0 {
@@ -453,6 +534,9 @@ impl Planner {
                         self.moves.push(Move::Unshader(later));
                     }
                 } else {
+                    if held.mipped == want_mipped {
+                        prev_size = Some(held.size);
+                    }
                     // Check for a fitting spare BEFORE trimming `self.parked` so parking `source`
                     // cannot LRU-evict the exact spare this layer is about to claim (e.g. two
                     // oscillating targets whose combined size exceeds `spare_cap`, while each
@@ -544,10 +628,25 @@ impl Planner {
                             self.trim_parked(spare_cap, max_spare_targets, pools);
                             parked_needs_trim = false;
                         }
-                        self.slots[index] = Some(Source::New(bucket));
+                        let create_size = match prev_size {
+                            Some(prev) if !is_cached && !want_mipped => grow_target_size(
+                                prev,
+                                [width, height],
+                                bucket,
+                                max_target,
+                                spare_cap,
+                                bpp,
+                            ),
+                            _ => bucket,
+                        };
+                        self.slots[index] = Some(if want_mipped {
+                            Source::NewMipped(create_size)
+                        } else {
+                            Source::New(create_size)
+                        });
                         self.moves.push(Move::Create {
                             slot: index,
-                            size: bucket,
+                            size: create_size,
                         });
                     }
                 }
@@ -572,10 +671,13 @@ impl Planner {
         width: u32,
         height: u32,
         bucket: [u32; 2],
+        want_mipped: bool,
         pools: &Pools<'_, T>,
     ) -> bool {
-        self.slots[index]
-            .is_some_and(|source| size_fits(pools.held(source).size, width, height, bucket))
+        self.slots[index].is_some_and(|source| {
+            let held = pools.held(source);
+            held.mipped == want_mipped && size_fits(held.size, width, height, bucket)
+        })
     }
 
     /// The first later layer in this frame that renders offscreen, does not already hold a fitting
@@ -584,7 +686,9 @@ impl Planner {
         &self,
         after: usize,
         size: [u32; 2],
+        mipped: bool,
         max_target: u32,
+        plan: &[Layer],
         pools: &Pools<'_, T>,
     ) -> Option<usize> {
         ((after + 1)..self.dispositions.len()).find(|&later| {
@@ -592,7 +696,9 @@ impl Planner {
                 return false;
             };
             let (bucket, width, height) = clamped_bucket_of(rect, max_target);
-            !self.slot_fits(later, width, height, bucket, pools)
+            let later_mipped = target_mipped(bucket, plan[later].mips);
+            later_mipped == mipped
+                && !self.slot_fits(later, width, height, bucket, later_mipped, pools)
                 && size_fits(size, width, height, bucket)
         })
     }
@@ -670,3 +776,7 @@ impl Planner {
 #[cfg(test)]
 #[path = "decide_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "grow_tests.rs"]
+mod grow_tests;

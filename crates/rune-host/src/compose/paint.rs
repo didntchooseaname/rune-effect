@@ -53,27 +53,59 @@ impl AtlasPrepareBefore {
     retained: &[Instance],
     suffix: &[Instance],
 ) -> Result<(), PoseRejectReason> {
-    let mut depth = 0usize;
-    for inst in prefix {
-        match inst.kind() {
-            Some(Kind::Effect | Kind::BackdropBlur) => {
-                return Err(PoseRejectReason::CompositorOrEffectPass);
+    precheck_pose_arm_stream_for_scissor(prefix, retained, suffix, None)
+}
+
+/// Like [`precheck_pose_arm_stream`], allowing root-pass `Kind::BackdropBlur` markers in `prefix`
+/// and `suffix` whose expanded blur reach stays strictly disjoint from `scissor_px`.
+#[doc(hidden)] pub fn precheck_pose_arm_stream_for_scissor(
+    prefix: &[Instance],
+    retained: &[Instance],
+    suffix: &[Instance],
+    scissor_px: Option<[u32; 4]>,
+) -> Result<(), PoseRejectReason> {
+    let scissor = scissor_px.map(|s| {
+        [
+            s[0] as f32,
+            s[1] as f32,
+            s[0].saturating_add(s[2]) as f32,
+            s[1].saturating_add(s[3]) as f32,
+        ]
+    });
+    let check_chrome_slice = |slice: &[Instance], unclosed: PoseRejectReason| {
+        let mut depth = 0usize;
+        for inst in slice {
+            match inst.kind() {
+                Some(Kind::Effect) => return Err(PoseRejectReason::CompositorOrEffectPass),
+                Some(Kind::BackdropBlur) => {
+                    let disjoint = depth == 0
+                        && scissor.zip(rune_paint::backdrop_math::blur_source_reach(inst)).is_some_and(
+                            |(sc, reach)| {
+                                reach[2] <= sc[0]
+                                    || reach[0] >= sc[2]
+                                    || reach[3] <= sc[1]
+                                    || reach[1] >= sc[3]
+                            },
+                        );
+                    if !disjoint {
+                        return Err(PoseRejectReason::CompositorOrEffectPass);
+                    }
+                }
+                Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => {
+                    return Err(PoseRejectReason::CompositorOrEffectPass);
+                }
+                Some(Kind::Layer) => depth += 1,
+                Some(Kind::LayerEnd) => {
+                    depth = depth
+                        .checked_sub(1)
+                        .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
+                }
+                _ => {}
             }
-            Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => {
-                return Err(PoseRejectReason::CompositorOrEffectPass);
-            }
-            Some(Kind::Layer) => depth += 1,
-            Some(Kind::LayerEnd) => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
-            }
-            _ => {}
         }
-    }
-    if depth != 0 {
-        return Err(PoseRejectReason::EnclosingLayer);
-    }
+        if depth != 0 { Err(unclosed) } else { Ok(()) }
+    };
+    check_chrome_slice(prefix, PoseRejectReason::EnclosingLayer)?;
     for inst in retained {
         match inst.kind() {
             Some(Kind::Effect | Kind::BackdropBlur) => {
@@ -85,27 +117,7 @@ impl AtlasPrepareBefore {
             _ => {}
         }
     }
-    for inst in suffix {
-        match inst.kind() {
-            Some(Kind::Effect | Kind::BackdropBlur) => {
-                return Err(PoseRejectReason::CompositorOrEffectPass);
-            }
-            Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => {
-                return Err(PoseRejectReason::CompositorOrEffectPass);
-            }
-            Some(Kind::Layer) => depth += 1,
-            Some(Kind::LayerEnd) => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or(PoseRejectReason::CompositorOrEffectPass)?;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(PoseRejectReason::CompositorOrEffectPass);
-    }
-    Ok(())
+    check_chrome_slice(suffix, PoseRejectReason::CompositorOrEffectPass)
 }
 
 /// Reconciled default UI render pass shared by [`Frame::draw_ui`] and host `draw_ui`: consumes any
@@ -204,7 +216,7 @@ impl AtlasPrepareBefore {
                     && bridge.contents.len() == 1
                 {
                     let z_slot = bridge.contents[0].z_slot.min(bridge.base_instances.len());
-                    renderer.arm_and_draw_pose_if_latched(
+                    renderer.arm_and_draw_pose_with_backdrop_filters_if_latched(
                         device,
                         queue,
                         encoder,
@@ -224,6 +236,7 @@ impl AtlasPrepareBefore {
                             plan,
                             base_stream_rev,
                         },
+                        paint.backdrop_filters(),
                     )
                 } else {
                     renderer.disarm_pose();
@@ -256,18 +269,24 @@ impl AtlasPrepareBefore {
 }
 
 impl<S: 'static> Frame<'_, S> {
-    /// Syncs [`Self::fade_stops`] and uploads this frame's laid-out UI instances and glyph atlas
-    /// into [`Self::ui`] via [`Renderer::prepare`](crate::render::Renderer::prepare).
+    /// Syncs [`Self::fade_stops`] and `effect_backdrops`, and uploads this frame's laid-out UI
+    /// instances and glyph atlas into [`Self::ui`] via [`Renderer::prepare`](crate::render::Renderer::prepare).
     ///
-    /// Use this before [`Renderer::draw`](crate::render::Renderer::draw),
-    /// [`Renderer::draw_with`](crate::render::Renderer::draw_with), or
-    /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop) in custom
-    /// [`Compositor::render`](crate::Compositor::render) implementations instead of splitting
-    /// `&mut f.rt.text.atlas` and `&f.rt.instances` directly.
+    /// Every host (including native, web, overlay, mobile, and headless) syncs the frame's effect
+    /// slices (element shaders, layer masks, layer motion blurs, scroll-fade blurs, drop shadows,
+    /// backdrop filters, presence blur cohort, and effect backdrops) into [`Self::ui`] before
+    /// invoking [`Compositor::render`](crate::Compositor::render). Calling `f.prepare_ui()`
+    /// followed by [`Renderer::draw_with`](crate::render::Renderer::draw_with) or
+    /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop) is therefore
+    /// the supported way to paint `El::effect` slots while keeping `El::shader` and other layer
+    /// effects active across platforms without reading `#[doc(hidden)]` slices from [`Self::rt`].
     ///
-    /// Unlike [`Self::draw_ui`], this does not sync element shaders, layer masks, or layer motion
-    /// blurs, does not run the default-pass `Renderer::prepare_ui` path, and does not encode a
-    /// render pass; call [`Self::draw_ui`] when you want Rune's full default pass.
+    /// Unlike [`Self::draw_ui`], `prepare_ui` itself does not re-sync element shaders, layer
+    /// masks, or layer motion blurs (preserving any explicit override set on [`Self::ui`] inside
+    /// [`Compositor::render`](crate::Compositor::render)), does not run the default-pass
+    /// `Renderer::prepare_ui` path, and does not encode a render pass. Call [`Self::draw_ui`] when
+    /// you want Rune's full default pass (or after mutating [`Self::rt`] inside
+    /// [`Compositor::render`](crate::Compositor::render) or constructing a [`Frame`] directly).
     ///
     /// When you also need simultaneous access to `f.rt.state`, `marks`, `surfaces`, or `images`
     /// alongside `f.ui` or `f.encoder`, call

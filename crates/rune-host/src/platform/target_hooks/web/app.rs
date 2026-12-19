@@ -1,17 +1,18 @@
 //! Non-generic web application and island erasure boundary decoupling `app/run.rs` and
 //! `window/spec/erased.rs` (and the future `rune-host` crate) from `platform::web`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::app::shell_hooks::{MenuGuard, ShortcutsGuard};
 use crate::app::{IslandControl, IslandHandle, OnWindow, Shared, SharedCore, WebIsland};
 use crate::compose::Compositor;
-use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+use crate::runtime::{AppDriver, RuntimeCore, shared_state::SplitRuntime};
 use crate::{App, Env, Waker};
 
 use super::islands::{
     SharedIslandDefaults, SharedIslandRuntime, app_uses_shared_islands, check_pending_web_app,
-    drain_runtime_island_updates_checked, fail_pending_web_islands, reject_queued_web_islands,
+    drain_split_runtime_island_updates_checked, fail_pending_web_islands, reject_queued_web_islands,
     unsupported_islands_reason,
 };
 use super::overlay::{PendingWebOverlay, WebOverlayDefaults};
@@ -19,7 +20,7 @@ use super::overlay::{PendingWebOverlay, WebOverlayDefaults};
 use super::runtime_start::start_web_runtime;
 #[cfg(debug_assertions)]
 use super::runtime_start::start_web_runtime_with_dev_state;
-use super::runtime_start::drain_runtime_updates_checked;
+use super::runtime_start::drain_split_runtime_updates_checked;
 
 /// Non-generic arguments passed to [`WebApp::render_compositor`].
 #[doc(hidden)] pub type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'a>;
@@ -53,6 +54,7 @@ use super::runtime_start::drain_runtime_updates_checked;
     #[doc(hidden)] pub keep_awake: bool,
     #[doc(hidden)] pub inhibit_shortcuts: bool,
     #[doc(hidden)] pub web_idle_surface_reconfigure: Option<std::time::Duration>,
+    #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub on_ready: Option<OnWindow>,
     #[doc(hidden)] pub on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -98,6 +100,9 @@ use super::runtime_start::drain_runtime_updates_checked;
         }
     }
     fn release_compositor_gpu(&mut self);
+    fn trim_compositor_caches(&mut self, _trim: crate::compose::CacheTrim) -> bool {
+        false
+    }
     fn inspect_frame(&mut self);
     fn state_group(&self) -> Option<u64> {
         None
@@ -128,6 +133,7 @@ use super::runtime_start::drain_runtime_updates_checked;
 
 trait ErasedWebAppLauncherTrait {
     fn check(&mut self) -> Result<(), String>;
+    fn pending_shared_island_targets(&self) -> Vec<String>;
     fn fail_pending_islands(&mut self, err: &str);
     fn into_start(
         self: Box<Self>,
@@ -142,10 +148,12 @@ trait ErasedWebAppLauncherTrait {
 struct TypedWebAppLauncher<S: 'static>(App<S>);
 
 impl<S: 'static> ErasedWebAppLauncherTrait for TypedWebAppLauncher<S> {
-    fn check(&mut self) -> Result<(), String> {
-        check_pending_web_app(&mut self.0)
+    fn check(&mut self) -> Result<(), String> { check_pending_web_app(&mut self.0) }
+    fn pending_shared_island_targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.0.web_islands.iter().map(|(i, _)| i.canvas_id.clone()).collect();
+        out.extend(self.0.shared.web_island_canvas_ids());
+        out
     }
-
     fn fail_pending_islands(&mut self, err: &str) {
         fail_pending_web_islands(&mut self.0, err);
     }
@@ -174,6 +182,7 @@ impl<S: 'static> ErasedWebAppLauncherTrait for TypedWebAppLauncher<S> {
 #[doc(hidden)] pub struct WebAppLauncher(Box<dyn ErasedWebAppLauncherTrait>);
 
 impl WebAppLauncher {
+    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) { self.0.fail_pending_islands(err); }
     #[doc(hidden)] pub fn into_start(
         self,
         window_key: Option<String>,
@@ -195,7 +204,7 @@ impl WebAppLauncher {
 
 /// Type-erased unstarted web `App<S>` carrying all non-generic metadata needed by `platform::web`.
 #[doc(hidden)] pub struct ErasedWebApp {
-    #[doc(hidden)] pub title: &'static str,
+    #[doc(hidden)] pub title: Cow<'static, str>,
     #[doc(hidden)] pub size: (f32, f32),
     #[doc(hidden)] pub primary_window_key: String,
     #[doc(hidden)] pub explicit_window_key: Option<String>,
@@ -216,6 +225,7 @@ impl WebAppLauncher {
     #[doc(hidden)] pub unfocused_period: Option<std::time::Duration>,
     #[doc(hidden)] pub rest_after: std::time::Duration,
     #[doc(hidden)] pub web_idle_surface_reconfigure: Option<std::time::Duration>,
+    #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub gpu_loss_policy: crate::GpuLossPolicy,
     #[doc(hidden)] pub font_urls: Vec<String>,
@@ -256,7 +266,7 @@ impl ErasedWebApp {
         let shared = app.shared.core.clone();
         #[cfg(debug_assertions)]
         let has_dev_state = app.dev_state.is_some();
-        let title = app.spec.title;
+        let title = app.spec.title.clone();
         let size = app.spec.size;
         let document = app.web_document;
         let web_automation = app.web_automation;
@@ -271,6 +281,7 @@ impl ErasedWebApp {
         let ambient_period = app.ambient_period;
         let unfocused_period = app.unfocused_period;
         let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
+        let whole_frames = app.window_options.is_whole_frames();
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -305,6 +316,7 @@ impl ErasedWebApp {
             unfocused_period,
             rest_after,
             web_idle_surface_reconfigure,
+            whole_frames,
             cpu_first,
             gpu_loss_policy,
             font_urls,
@@ -330,9 +342,8 @@ impl ErasedWebApp {
         self.launcher.0.check()
     }
 
-    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) {
-        self.launcher.0.fail_pending_islands(err);
-    }
+    #[doc(hidden)] pub fn pending_shared_island_targets(&self) -> Vec<String> { self.launcher.0.pending_shared_island_targets() }
+    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) { self.launcher.0.fail_pending_islands(err); }
 }
 
 fn with_fonts(mut fonts: &'static [&'static [u8]], extra: Vec<Vec<u8>>) -> &'static [&'static [u8]] {
@@ -344,7 +355,7 @@ fn with_fonts(mut fonts: &'static [&'static [u8]], extra: Vec<Vec<u8>>) -> &'sta
 
 /// The only per-state-type structure owned by a standalone running web host.
 #[doc(hidden)] pub struct TypedWebApp<S: 'static> {
-    rt: Runtime<S>,
+    rt: SplitRuntime<S>,
     shared: Arc<Shared<S>>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
@@ -386,6 +397,7 @@ fn build_start<S: 'static>(
     );
     let cpu_first = app.cpu_first;
     let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
+    let whole_frames = app.window_options.is_whole_frames();
     let test_id_attribute = app.runtime.test_id_attribute.clone();
     let on_quit_request = app.on_quit_request;
     let on_quit = app.on_quit;
@@ -430,6 +442,7 @@ fn build_start<S: 'static>(
                 inhibit_shortcuts,
                 cpu_first,
                 web_idle_surface_reconfigure,
+                whole_frames,
                 prewarm_effects,
             };
             let shared_rt = SharedIslandRuntime::from_primary(
@@ -452,7 +465,7 @@ fn build_start<S: 'static>(
             })
         } else {
             Box::new(TypedWebApp {
-                rt,
+                rt: SplitRuntime::from_runtime(rt),
                 shared,
                 compositor,
                 on_frame_drawn,
@@ -484,7 +497,9 @@ fn queued_from_shared<S: 'static>(
 ) -> QueuedWebIsland {
     let (state, defaults) = parent.sibling_blueprint();
     let shared_typed = parent.shared_handle();
-    let canvas_id = island.canvas_id.clone();
+    let display_id = island.canvas_id().to_owned();
+    let canvas_id = std::mem::replace(&mut island.canvas_id, display_id);
+    crate::app::web_island::rebind_direct_canvas_to_island(&canvas_id, handle.inner.id());
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
@@ -496,6 +511,7 @@ fn queued_from_shared<S: 'static>(
     let inhibit_shortcuts = defaults.inhibit_shortcuts;
     let web_idle_surface_reconfigure =
         island.web_idle_surface_reconfigure.unwrap_or(defaults.web_idle_surface_reconfigure);
+    let whole_frames = defaults.whole_frames;
     let cpu_first = island.cpu_first.unwrap_or(defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
@@ -545,6 +561,7 @@ fn queued_from_shared<S: 'static>(
         keep_awake,
         inhibit_shortcuts,
         web_idle_surface_reconfigure,
+        whole_frames,
         cpu_first,
         on_ready,
         on_frame_encoded,
@@ -568,7 +585,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn drain_updates_checked(&mut self) -> (bool, bool) {
-        drain_runtime_updates_checked(&mut self.rt, &self.shared)
+        drain_split_runtime_updates_checked(&mut self.rt, &self.shared)
     }
 
     fn drain_island_updates_checked(
@@ -576,7 +593,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         island_id: u64,
         is_alive: &dyn Fn() -> bool,
     ) -> (bool, bool) {
-        drain_runtime_island_updates_checked(&mut self.rt, &self.shared, island_id, is_alive)
+        drain_split_runtime_island_updates_checked(&mut self.rt, &self.shared, island_id, is_alive)
     }
 
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
@@ -603,7 +620,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn compositor_animating(&self) -> bool {
         self.compositor.as_ref().is_some_and(|c| c.animating())
-            || self.rt.frame.compositor_redraw_requested()
+            || self.rt.core().frame.compositor_redraw_requested()
     }
 
     fn compositor_draws_own(&self) -> bool {
@@ -611,16 +628,18 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        let compositor = self.compositor.as_deref_mut();
-        self.rt.in_turn_scope(|rt| crate::frame::compositor::render(compositor, rt, args))
+        let Some(c) = self.compositor.as_deref_mut() else { return false };
+        self.rt.with_runtime_temporarily(|rt| crate::frame::compositor::render(Some(c), rt, args))
     }
 
     fn render_cpu_compositor(
         &mut self,
         args: crate::frame::compositor::CpuCompositorArgs<'_>,
     ) -> crate::frame::compositor::CpuCompositorOutcome {
-        let compositor = self.compositor.as_deref_mut();
-        self.rt.in_turn_scope(|rt| crate::frame::compositor::render_cpu(compositor, rt, args))
+        let Some(c) = self.compositor.as_deref_mut() else {
+            return crate::frame::compositor::CpuCompositorOutcome { painted: Err(crate::render::cpu_boot::NeedsGpu::Effect), animating: false };
+        };
+        self.rt.with_runtime_temporarily(|rt| crate::frame::compositor::render_cpu(Some(c), rt, args))
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -629,9 +648,13 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         }
     }
 
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool {
+        self.compositor.as_mut().is_some_and(|c| c.trim_caches(trim))
+    }
+
     fn inspect_frame(&mut self) {
         if let Some(hook) = self.on_frame_drawn.as_mut() {
-            self.rt.in_turn_scope(|rt| hook(rt));
+            self.rt.with_runtime_temporarily(|rt| hook(rt));
         }
     }
 
@@ -685,7 +708,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     #[cfg(debug_assertions)]
     fn save_dev_state(&mut self) -> Option<Vec<u8>> {
         let ds = self.dev_state.as_ref()?;
-        self.rt.in_turn_scope(|rt| Some(ds.save(&rt.state)))
+        self.rt.in_turn_scope_state(|state| Some(ds.save(state)))
     }
 }
 

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune_motion::NodeId;
 
 use super::super::{A11yItem, MirrorAria, is_anchor_id};
-use crate::a11y::{node as a11y_node, roles};
+use crate::a11y::{actions as a11y_actions, node as a11y_node, roles};
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use crate::runtime::NodeKey;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -566,6 +566,17 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
         let n = &self.tree.nodes[i];
         let secure = self.mirror_in_secure_subtree(i);
         let mut aria = MirrorAria::default();
+        // Match `a11y/node.rs`: only unscoped modal `dialog` / `alertdialog` containers (or an
+        // explicit `El::a11y_modal`) emit `aria-modal="true"`; popup widgets (`menu`, `listbox`, ...) do not.
+        let has_modal = n.handlers.get().is_some_and(|h| h.modal.is_some());
+        let proxy_modal = n.a11y.more.as_deref().is_some_and(|m| m.proxy.modal);
+        if proxy_modal
+            || (has_modal
+                && !self.is_scoped_modal(i)
+                && matches!(self.a11y_role(i), Some(crate::a11y::Role::Dialog | crate::a11y::Role::AlertDialog)))
+        {
+            aria.set_modal(true);
+        }
         if let Some(m) = n.a11y.more.as_deref() {
             aria.set_multiselectable(m.multiselectable());
             aria.set_required(m.required());
@@ -607,7 +618,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
         }
         if let Some(inp) = n.input.as_deref() {
             aria.set_multiline(!inp.single_line && !secure);
-            if inp.access.is_none() || self.is_node_read_only(i) {
+            if (inp.access.is_none() && !a11y_actions::delegates_text_edit(self.semantic_view(), i)) || self.is_node_read_only(i) {
                 aria.set_read_only(true);
             }
             if !inp.placeholder.is_empty() { aria.placeholder = Some(inp.placeholder.clone()); }

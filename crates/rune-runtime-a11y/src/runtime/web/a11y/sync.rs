@@ -1,15 +1,13 @@
 //! Web accessibility mirror dirty tracking, scroll digests, schedule events, and patch/snapshot sync.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+mod events;
+
 use rune_json::Value;
 
 use super::{A11yMirror, FrameStamp, RuntimeCore, schedule};
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
-use crate::runtime::{
-    AnimSource, P_GROUP_SCALE, P_H_FRAC, P_HOVER_SCALE, P_LIVE_H, P_LIVE_W, P_PRESS_OX, P_PRESS_OY,
-    P_PRESS_SCALE, P_PRESS_SCALE_Y, P_SCALE, P_W_FRAC,
-};
 
 /// While spatial motion runs (a sheet sliding in, a panel opening, a growth stack expanding, a
 /// spatial loop, or a live spatial binding), how often the mirror follows what's drawn. Its boxes
@@ -20,34 +18,13 @@ use crate::runtime::{
 const MOVING_EVERY: f64 = 0.1;
 
 #[inline]
-fn mix64(mut x: u64) -> u64 {
+pub(super) fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
 
-/// Whether `prop_id` can move, resize, or rescale an element's drawn bounds.
-#[inline]
-#[doc(hidden)] pub fn is_spatial_prop(prop_id: rune_motion::PropId) -> bool {
-    use rune_motion::prop;
-    prop_id == prop::FRAME.id
-        || prop_id == prop::OFFSET.id
-        || prop_id == prop::SCALE.id
-        || prop_id == prop::SCROLL.id
-        || prop_id == prop::PRESENCE.id
-        || prop_id == prop::TRAVEL.id
-        || prop_id == P_PRESS_SCALE.id
-        || prop_id == P_PRESS_SCALE_Y.id
-        || prop_id == P_HOVER_SCALE.id
-        || prop_id == P_GROUP_SCALE.id
-        || prop_id == P_PRESS_OX.id
-        || prop_id == P_PRESS_OY.id
-        || prop_id == P_SCALE.id
-        || prop_id == P_W_FRAC.id
-        || prop_id == P_H_FRAC.id
-        || prop_id == P_LIVE_W.id
-        || prop_id == P_LIVE_H.id
-}
+#[doc(hidden)] pub use crate::runtime::motion::props::is_spatial_prop;
 
 /// O(1) stamp covering every input that can affect `copy_text()` (selection revision, commits,
 /// live text/layout, scene geometry/exits, viewport, zoom, and scroll positions).
@@ -131,45 +108,11 @@ impl WebA11ySyncCoreExt for RuntimeCore {
     }
 
     fn has_any_spatial_loop(&self) -> bool {
-        !self.motion.loops_is_empty() && self.tree.nodes.iter().any(|n| self.node_has_spatial_loop(n))
+        events::has_any_spatial_loop(self)
     }
 
-    /// Whether active motion can move, resize, or rescale any element's drawn box.
-    ///
-    /// Covers spatial `AnimSource` bits (`GROWTH`, `SCROLL`, `SCALE_SETTLE`, `TEXT_FLIGHT`),
-    /// spatial loops (`Slide`, `Scale`, translating `Sequence`), spatial live bindings
-    /// (`live_size_springs`, `drawn_rect_wrote`, direct spatial scene mutations), and all spatial
-    /// built-in + custom motion tracks (`FRAME`, `OFFSET`, `SCALE`, `SCROLL`, `PRESENCE`, `TRAVEL`,
-    /// `P_PRESS_SCALE`, `P_PRESS_SCALE_Y`, `P_HOVER_SCALE`, `P_GROUP_SCALE`, `P_PRESS_OX`, `P_PRESS_OY`, `P_SCALE`,
-    /// `P_W_FRAC`, `P_H_FRAC`, `P_LIVE_W`, `P_LIVE_H`).
-    ///
-    /// Purely visual motion (opacity shimmers, rotation spinners, opacity fades, word reveals,
-    /// pulsing carets, animated icons, shader clocks, video) returns `false` so ambient indicators
-    /// trigger zero a11y rebuilds.
     fn web_a11y_spatial_moving(&self, mirror: &A11yMirror) -> bool {
-        if !self.animating {
-            return false;
-        }
-        let sources = self.motion.anim_sources();
-        const ALWAYS_SPATIAL: u16 =
-            AnimSource::GROWTH | AnimSource::SCROLL | AnimSource::SCALE_SETTLE | AnimSource::TEXT_FLIGHT;
-        if (sources & ALWAYS_SPATIAL) != 0 {
-            return true;
-        }
-        if (sources & AnimSource::LOOP) != 0 && self.has_spatial_loop(mirror) {
-            return true;
-        }
-        if (sources & AnimSource::LIVE) != 0
-            && (self.frame.live_size_springs
-                || self.paint.drawn_rect_wrote
-                || self.scene.store().touched().any(|(_, p)| is_spatial_prop(p)))
-        {
-            return true;
-        }
-        if (sources & AnimSource::TRACKS) != 0 && self.scene.store().active().any(|(_, p)| is_spatial_prop(p)) {
-            return true;
-        }
-        false
+        events::spatial_moving(self, Some(mirror))
     }
 
     /// O(1) stamp covering every input that can affect `copy_text()`: returns `None` when no text
@@ -202,62 +145,29 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         self.a11y_scroll_active()
     }
 
-    /// Builds the [`schedule::ScheduleEvent::Frame`] input for the web host and tests alike.
     fn web_a11y_frame_event(
         &self,
         mirror: &mut A11yMirror,
         now: crate::time::Instant,
         document: bool,
     ) -> schedule::ScheduleEvent {
-        self.refresh_mirror_caches(mirror);
-        let sd = self.scroll_digest();
-        let pd = self.positioned_digest_for(mirror);
-        let lsd = self.live_spatial_digest_for(mirror);
-        let moving = self.web_a11y_spatial_moving(mirror);
-        let dirty = self.web_a11y_needs_sync_with_live(mirror, sd, pd, lsd, moving) || !patch_is_current(mirror);
-        let cur = FrameStamp {
-            commits: self.commit.commits,
-            non_virtual_commits: self.commit.non_virtual_commits,
-            scroll_digest: sd,
-        };
-        let prev = mirror.last_frame.replace(cur);
-        let frame_scroll_moved = prev.is_some_and(|p| {
-            p.scroll_digest != cur.scroll_digest
-                || (p.commits != cur.commits && p.non_virtual_commits == cur.non_virtual_commits)
-        });
-        schedule::ScheduleEvent::Frame {
-            now,
-            document,
-            dirty,
-            scrolling: self.web_a11y_scroll_active() || frame_scroll_moved,
-            non_virtual_commit: cur.non_virtual_commits != mirror.non_virtual_commits,
-        }
+        events::frame_event(self, mirror, now, document)
     }
 
-    /// Builds the [`schedule::ScheduleEvent::SettleDue`] input for the web host and tests alike.
     fn web_a11y_settle_event(
         &self,
         attempt: crate::machine::Attempt,
         now: crate::time::Instant,
     ) -> schedule::ScheduleEvent {
-        schedule::ScheduleEvent::SettleDue {
-            attempt,
-            now,
-            scrolling: self.web_a11y_scroll_active(),
-        }
+        events::settle_event(self, attempt, now)
     }
 
-    /// Builds the [`schedule::ScheduleEvent::IdleDue`] input for the web host and tests alike.
     fn web_a11y_idle_event(
         &self,
         attempt: crate::machine::Attempt,
         now: crate::time::Instant,
     ) -> schedule::ScheduleEvent {
-        schedule::ScheduleEvent::IdleDue {
-            attempt,
-            now,
-            scrolling: self.web_a11y_scroll_active(),
-        }
+        events::idle_event(self, attempt, now)
     }
 
     /// Builds and diffs the mirror against what was previously sent, returning a compact
@@ -276,6 +186,7 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         let root_lang = self.web_a11y_root_lang();
         self.sync_mirror_tree_if_needed(mirror, needs_sync, sd, pd, lsd, moving, root_dir, root_lang);
         mirror.non_virtual_commits = self.commit.non_virtual_commits;
+        mirror.live_region_digest = events::live_region_digest(self, mirror);
         mirror.last_frame = Some(FrameStamp {
             commits: self.commit.commits,
             non_virtual_commits: self.commit.non_virtual_commits,
@@ -283,11 +194,16 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         });
         let lang_str = root_lang.map(|l| l.to_string());
         let (text_label, password_label) = super::patch::resolved_field_labels();
-        let patch = mirror.patch.diff_cached(
+        let masked_paths = (mirror.tree_cache.cur_buf().modal_active && mirror.patch.has_sent())
+            .then(|| self.a11y_modal_mask())
+            .flatten()
+            .map(|mask| collect_modal_masked_paths(self, &mask));
+        let patch = mirror.patch.diff_cached_with_mask(
             &mirror.tree_cache,
             root_dir,
             lang_str.as_deref(),
             (&text_label, &password_label),
+            masked_paths.as_ref(),
         );
         mirror.tree_cache.release_oversized_prev();
         let patch = patch?;
@@ -344,8 +260,7 @@ impl WebA11ySyncCoreExt for RuntimeCore {
     }
 }
 
-trait WebA11ySyncHelpers {
-    fn retained_pose_digest(&self) -> u64;
+pub(super) trait WebA11ySyncHelpers {
     fn scroll_digest(&self) -> u64;
     fn tree_cache_stamp(&self) -> (u64, u64, usize);
     fn refresh_mirror_caches(&self, mirror: &mut A11yMirror);
@@ -353,8 +268,6 @@ trait WebA11ySyncHelpers {
     fn live_spatial_digest_for(&self, mirror: &A11yMirror) -> u64;
     fn positioned_entry_hash(&self, i: usize, n: &super::Node, pt_id: u64) -> u64;
     fn positioned_digest_for(&self, mirror: &A11yMirror) -> u64;
-    fn node_has_spatial_loop(&self, n: &super::Node) -> bool;
-    fn has_spatial_loop(&self, mirror: &A11yMirror) -> bool;
     fn mirror_viewport(&self) -> (u32, u32);
     fn web_a11y_needs_sync_with_live(
         &self,
@@ -378,64 +291,13 @@ trait WebA11ySyncHelpers {
 }
 
 impl WebA11ySyncHelpers for RuntimeCore {
-    /// Zero-allocation, order-independent digest of active `PresentBridge` retained-layer scroll
-    /// and translation poses (`0` when no retained layers are active).
-    fn retained_pose_digest(&self) -> u64 {
-        let Some(bridge) = self.paint.present.as_deref() else {
-            return 0;
-        };
-        let Some(frame) = self.retained_selected_frame(bridge) else {
-            return 0;
-        };
-        let pack = |x: f32, y: f32| (u64::from((x + 0.0).to_bits()) << 32) | u64::from((y + 0.0).to_bits());
-        let (mut sum, mut xor, mut count) = (0u64, 0u64, 0u64);
-        for content in &bridge.contents {
-            let Some(sample) = frame.layer(content.layer_id) else {
-                continue;
-            };
-            let mut h = mix64(content.root_node.0 ^ content.layer_id.0.rotate_left(19) ^ 0xd6e8_feb8_6659_fd93);
-            h = mix64(h ^ pack(sample.snapped_translation.x, sample.snapped_translation.y));
-            if sample.populated_scroll.is_some() {
-                h = mix64(h ^ pack(sample.snapped_scroll_offset.x, sample.snapped_scroll_offset.y));
-                h = mix64(h ^ pack(content.base_scroll_offset.x, content.base_scroll_offset.y) ^ 1);
-            }
-            sum = sum.wrapping_add(h);
-            xor ^= h.rotate_left(13);
-            count += 1;
-        }
-        if count == 0 { 0 } else { mix64(sum ^ xor ^ count.wrapping_mul(0x94d0_49bb_1331_11eb)) }
-    }
-
-    /// Zero-allocation, order-independent digest of active scroll viewports and retained-layer
-    /// scroll/translation poses.
     fn scroll_digest(&self) -> u64 {
-        let retained = self.retained_pose_digest();
-        if self.scroll.scrolls.is_empty() {
-            return retained;
-        }
-        // A page hands horizontal scrolling to the DOM, whose container scrolls its own children:
-        // its offset changes nothing in the mirror, and hashing it would rewrite the whole page's
-        // items on every frame of a horizontal flick.
-        let is_page = self.host.page.is_some();
-        let mut sum = 0u64;
-        let mut xor = 0u64;
-        for (id, s) in &self.scroll.scrolls {
-            let mut h = mix64(id.0 ^ 0x9e37_79b9_7f4a_7c15);
-            h = mix64(h ^ s.offset.to_bits());
-            h = mix64(h ^ s.drawn.y().to_bits());
-            if !is_page {
-                h = mix64(h ^ s.x.offset.to_bits());
-                h = mix64(h ^ u64::from(s.drawn_x.to_bits()));
-            }
-            sum = sum.wrapping_add(h);
-            xor ^= h.rotate_left(17);
-        }
-        mix64(sum ^ xor ^ retained ^ (self.scroll.scrolls.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+        events::scroll_digest(self)
     }
 
     #[inline]
     fn tree_cache_stamp(&self) -> (u64, u64, usize) {
-        (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len())
+        events::tree_cache_stamp(self)
     }
 
     /// Refreshes `mirror.positioned_nodes`, `mirror.loop_nodes`, and `mirror.live_spatial_nodes`
@@ -460,8 +322,10 @@ impl WebA11ySyncHelpers for RuntimeCore {
                 let old_pos = std::mem::take(&mut mirror.positioned_nodes);
                 let old_loop = std::mem::take(&mut mirror.loop_nodes);
                 let old_live = std::mem::take(&mut mirror.live_spatial_nodes);
-                let (mut new_pos, mut new_loop, mut new_live) = (Vec::new(), Vec::new(), Vec::new());
-                let scan_one = |i: usize, np: &mut Vec<usize>, nl: &mut Vec<usize>, nls: &mut Vec<usize>| {
+                let old_lr = std::mem::take(&mut mirror.live_region_nodes);
+                let (mut new_pos, mut new_loop, mut new_live, mut new_lr) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let scan_one = |i: usize, np: &mut Vec<usize>, nl: &mut Vec<usize>, nls: &mut Vec<usize>, nlr: &mut Vec<usize>| {
                     let n = &nodes[i];
                     if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
                         np.push(i);
@@ -472,6 +336,9 @@ impl WebA11ySyncHelpers for RuntimeCore {
                     if n.has_live_geometry() {
                         nls.push(i);
                     }
+                    if events::is_active_live_region(n) {
+                        nlr.push(i);
+                    }
                 };
                 let mut cur = 0usize;
                 for sp in spans.iter() {
@@ -479,7 +346,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
                     let (ns, os, len) = (sp.new_start as usize, sp.old_start as usize, sp.len as usize);
                     if ns < cur || ns + len > n_nodes { continue; }
                     for i in cur..ns {
-                        scan_one(i, &mut new_pos, &mut new_loop, &mut new_live);
+                        scan_one(i, &mut new_pos, &mut new_loop, &mut new_live, &mut new_lr);
                         #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
                     }
                     copy_reused_indices(&old_pos, os, os + len, ns, &mut new_pos, |_| true);
@@ -487,19 +354,22 @@ impl WebA11ySyncHelpers for RuntimeCore {
                         copy_reused_indices(&old_loop, os, os + len, ns, &mut new_loop, |ni| self.motion.has_loop(nodes[ni].id));
                     }
                     copy_reused_indices(&old_live, os, os + len, ns, &mut new_live, |_| true);
+                    copy_reused_indices(&old_lr, os, os + len, ns, &mut new_lr, |_| true);
                     cur = ns + len;
                 }
                 for i in cur..n_nodes {
-                    scan_one(i, &mut new_pos, &mut new_loop, &mut new_live);
+                    scan_one(i, &mut new_pos, &mut new_loop, &mut new_live, &mut new_lr);
                     #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
                 }
                 mirror.positioned_nodes = new_pos;
                 mirror.loop_nodes = new_loop;
                 mirror.live_spatial_nodes = new_live;
+                mirror.live_region_nodes = new_lr;
             } else {
                 mirror.positioned_nodes.clear();
                 mirror.loop_nodes.clear();
                 mirror.live_spatial_nodes.clear();
+                mirror.live_region_nodes.clear();
                 for (i, n) in nodes.iter().enumerate() {
                     if !n.is_secure() && n.text_spec().and_then(crate::el::TextSpec::positioned).is_some() {
                         mirror.positioned_nodes.push(i);
@@ -510,6 +380,9 @@ impl WebA11ySyncHelpers for RuntimeCore {
                     if n.has_live_geometry() {
                         mirror.live_spatial_nodes.push(i);
                     }
+                    if events::is_active_live_region(n) {
+                        mirror.live_region_nodes.push(i);
+                    }
                 }
                 #[cfg(any(test, feature = "test-helpers"))] { scanned = n_nodes; }
             }
@@ -518,7 +391,22 @@ impl WebA11ySyncHelpers for RuntimeCore {
         } else {
             #[cfg(any(test, feature = "test-helpers"))] { mirror.last_refresh_scanned = 0; }
         }
-        if self.scene.store().touched().any(|(_, p)| is_spatial_prop(p)) {
+        let store = self.scene.store();
+        let cur_seq = store.touch_seq();
+        let had_touched = store.touched().any(|(_, p)| is_spatial_prop(p));
+        let had_logged = mirror.built && {
+            let since = mirror.spatial_touch_seq;
+            let saw = since != cur_seq && match store.touches_since(since) {
+                Some((a, b)) => a.iter().chain(b).any(|&(_, p)| is_spatial_prop(p)),
+                None => true,
+            };
+            if !saw && mirror.tree_cache.last_touch_seq == since {
+                mirror.tree_cache.last_touch_seq = cur_seq;
+            }
+            mirror.spatial_touch_seq = cur_seq;
+            saw
+        };
+        if had_touched || had_logged {
             mirror.spatial_rev = mirror.spatial_rev.wrapping_add(1);
         }
     }
@@ -601,36 +489,6 @@ impl WebA11ySyncHelpers for RuntimeCore {
     }
 
     #[inline]
-    fn node_has_spatial_loop(&self, n: &super::Node) -> bool {
-        if n.hidden() {
-            return false;
-        }
-        let Some(track) = self.motion.loop_track(n.id) else {
-            return false;
-        };
-        let reduced = self.reduced_motion;
-        let now = self.scene.store().node_time(n.id);
-        if track.held_still(now, reduced) || !track.active(now) {
-            return false;
-        }
-        track.offset(now, reduced).is_some()
-            || track.scale(now, reduced).is_some()
-            || track.motion(now, reduced).is_some()
-    }
-
-    /// Whether any active loop drives spatial motion (`Slide`, `Scale`, or translating `Sequence`).
-    fn has_spatial_loop(&self, mirror: &A11yMirror) -> bool {
-        if self.motion.loops_is_empty() {
-            return false;
-        }
-        if mirror.positioned_nodes_stamp == Some(self.tree_cache_stamp()) {
-            mirror.loop_nodes.iter().any(|&i| self.tree.nodes.get(i).is_some_and(|n| self.node_has_spatial_loop(n)))
-        } else {
-            self.tree.nodes.iter().any(|n| self.node_has_spatial_loop(n))
-        }
-    }
-
-    #[inline]
     fn mirror_viewport(&self) -> (u32, u32) {
         (self.viewport.0.to_bits(), if self.host.page.is_some() { 0 } else { self.viewport.1.to_bits() })
     }
@@ -650,9 +508,17 @@ impl WebA11ySyncHelpers for RuntimeCore {
         let zoom = self.zoom().to_bits();
         // Follow spatial motion while it runs (MOVING_EVERY) AND once more when it settles
         // (`moving != mirror.moving`), plus any direct zero-spring spatial property write.
+        let store = self.scene.store();
+        let since = mirror.spatial_touch_seq;
+        let deferred_spatial = since != store.touch_seq()
+            && match store.touches_since(since) {
+                Some((a, b)) => a.iter().chain(b).any(|&(_, p)| is_spatial_prop(p)),
+                None => true,
+            };
         let follow = moving != mirror.moving
             || (moving && self.clock - mirror.built_at >= MOVING_EVERY)
-            || mirror.built_spatial_rev != mirror.spatial_rev;
+            || mirror.built_spatial_rev != mirror.spatial_rev
+            || deferred_spatial;
         let root_dir = self.web_a11y_root_dir();
         let root_lang = self.web_a11y_root_lang();
         let focused = self.kbd.focus.path().unwrap_or_default();
@@ -723,6 +589,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
         mirror.focused_idx = self.focused_index();
         mirror.built = true;
         self.sync_web_a11y_cache_with(&mut mirror.tree_cache, Some((pd, lsd)));
+        mirror.spatial_touch_seq = mirror.tree_cache.last_touch_seq;
     }
 }
 
@@ -744,8 +611,52 @@ fn copy_reused_indices(
     }
 }
 
+/// Collects node paths that are live and unpruned except for being hidden by `mask`.
+fn collect_modal_masked_paths<'a>(
+    core: &'a RuntimeCore,
+    mask: &crate::runtime::semantic::hooks::A11yModalMask,
+) -> crate::runtime::HashSet<&'a str> {
+    let nodes = &core.tree.nodes;
+    let n_len = nodes.len();
+    let mut status = vec![0u8; n_len];
+    let mut chain = Vec::new();
+    let mut out = crate::runtime::HashSet::default();
+    for i in 0..n_len {
+        if i >= mask.included.len() || mask.included[i] || mask.outer_modal[i] {
+            continue;
+        }
+        let mut cur = i;
+        chain.clear();
+        let resolved = loop {
+            if status[cur] != 0 {
+                break status[cur];
+            }
+            let n = &nodes[cur];
+            if n.is_moved_stub() || !core.scene.contains(n.id) || core.node_prunes_a11y_subtree(cur, n) {
+                status[cur] = 2;
+                break 2;
+            }
+            chain.push(cur);
+            match n.parent() {
+                Some(p) if p < n_len && p != cur && chain.len() <= n_len => cur = p,
+                _ => break 1,
+            }
+        };
+        for &idx in &chain {
+            status[idx] = resolved;
+        }
+        if resolved == 1 {
+            let path = nodes[i].path.as_str();
+            if !path.is_empty() {
+                out.insert(path);
+            }
+        }
+    }
+    out
+}
+
 #[inline]
-fn patch_is_current(mirror: &A11yMirror) -> bool {
+pub(super) fn patch_is_current(mirror: &A11yMirror) -> bool {
     let id = mirror.tree_cache.cur_buf().build_id;
     id != 0 && mirror.patch.synced_build_id() == Some(id)
 }

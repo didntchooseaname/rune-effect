@@ -9,7 +9,7 @@
 use std::num::NonZeroU8;
 use std::ops::ControlFlow;
 
-use super::super::{Alignment, Family, TextInput};
+use super::super::{Alignment, Family, Flow, TextInput};
 use super::{AsciiLine, AsciiPairCache, Lazy, advance_waiting_y, printable_or_tab, tab_advance};
 
 /// Maximum source-paragraph byte length deferred via proportional `AsciiShapeTable` wrapping.
@@ -68,7 +68,7 @@ struct BreakPoint {
 }
 
 #[inline]
-fn printable_ascii_mask(bytes: &[u8]) -> Option<u128> {
+pub(super) fn printable_ascii_mask(bytes: &[u8]) -> Option<u128> {
     let mut mask = 0_u128;
     for &b in bytes {
         if !(0x20..0x7f).contains(&b) {
@@ -101,7 +101,9 @@ pub(super) const fn is_soft_wrap_before(bytes: &[u8], i: usize) -> bool {
 
 impl FixedWrapCfg {
     /// Whether `spec` qualifies at the input/layout level for fixed-pitch wrapped waiting deferral.
-    /// Scoped to editable inputs so read-only `by_line` layouts keep single-line-only waiting runs.
+    /// Editable inputs retain full eligibility; read-only `by_line` blocks qualify strictly for
+    /// start-aligned LTR monospace with `wrap_anywhere`, greedy wrapping, no letter spacing, and
+    /// no redaction (line-clamp and ellipsis are already excluded by `TextSpec::by_paragraph_for`).
     #[inline]
     pub(in crate::paragraphs) fn input_eligible(
         input: bool,
@@ -109,7 +111,16 @@ impl FixedWrapCfg {
         align: Alignment,
         can_defer: bool,
     ) -> bool {
-        input
+        let mode_ok = input
+            || (spec.by_line
+                && matches!(spec.style.family, Family::Mono | Family::SystemMono)
+                && align == Alignment::Start
+                && spec.paragraphs_flow().unwrap_or(spec.plaintext_flow()) == Flow::Ltr
+                && spec.wrap_anywhere
+                && !spec.pretty
+                && !spec.redacted
+                && spec.style.tracking == 0.0);
+        mode_ok
             && can_defer
             && spec.hanging_indent.is_none()
             && !spec.total_fit
@@ -288,7 +299,6 @@ impl FixedWrapCfg {
         let bytes = words.as_bytes();
         let has_tab = self.validate_line_bytes(ascii, bytes, eligible_known)?;
         if !has_tab
-            && !self.wrap_anywhere
             && bytes.len() >= super::GROUP_MIN_BYTES
             && let Some(plan) = group_plan
             && super::encode_break_groups(plan, self, ascii, bytes, super::super::Flow::Ltr, false, true, pairs, group_buf)
@@ -298,6 +308,46 @@ impl FixedWrapCfg {
         }
         group_buf.clear();
         Some((self.measure_validated_bytes(ascii, bytes, has_tab, pairs), false))
+    }
+
+    /// Like [`Self::measure_or_encode_groups`], returning `(metrics, has_groups, exact)` and, when
+    /// `allow_bounded` is `true`, falling back to [`Self::measure_bounded_line`] (`exact = false`)
+    /// for genuinely wrapping proportional ASCII rows whose wrap breaks are certified exact.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn measure_for_keying(
+        self,
+        ascii: &AsciiLine,
+        words: &str,
+        eligible_known: bool,
+        allow_bounded: bool,
+        require_exact_width: bool,
+        pairs: Option<&AsciiPairCache>,
+        group_plan: Option<super::BreakGroupPlan>,
+        group_buf: &mut Vec<u16>,
+        mono_sums: &mut super::MonoCellSums,
+    ) -> Option<(FixedWrapMetrics, bool, bool)> {
+        if let Some((m, has_g)) = self.measure_or_encode_groups(
+            ascii,
+            words,
+            eligible_known,
+            pairs,
+            group_plan,
+            group_buf,
+            mono_sums,
+        ) {
+            return Some((m, has_g, true));
+        }
+        group_buf.clear();
+        allow_bounded
+            .then(|| {
+                if require_exact_width {
+                    self.measure_bounded_line_exact_width(ascii, words, pairs)
+                } else {
+                    self.measure_bounded_line(ascii, words, pairs)
+                }
+            })
+            .flatten()
+            .map(|m| (m, false, false))
     }
 
     /// Measures a pre-validated printable-ASCII (plus `\t` when fixed-pitch) source line `bytes`
@@ -366,6 +416,9 @@ impl FixedWrapCfg {
                 soft_wrap_end: false,
             });
             return (cf, f32::INFINITY, 0.0);
+        }
+        if self.proportional && !has_tab && !bytes.is_ascii() {
+            return (super::latin1::for_each_visual_line_latin1(self, ascii, bytes, f), f32::INFINITY, 0.0);
         }
         let avail = self.max_width;
         if !TRACK_BOUNDS && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {

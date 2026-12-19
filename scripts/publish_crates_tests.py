@@ -19,12 +19,14 @@ TEST_VERSION = "0.0.0-dev.99"
 
 EXPECTED_CRATES = [
     ("crates/rune-wgsl", "rune-wgsl", "rune-ui-wgsl", "rune_ui_wgsl", "MIT"),
+    ("crates/rune-alloc", "rune-alloc", "rune-ui-alloc", "rune_ui_alloc", "MIT"),
     ("crates/rune-motion", "rune-motion", "rune-ui-motion", "rune_ui_motion", "MIT"),
     ("crates/rune-justify", "rune-justify", "rune-ui-justify", "rune_ui_justify", "MIT"),
     ("crates/rune-json", "rune-json", "rune-ui-json", "rune_ui_json", "MIT"),
     ("crates/procwatch", "procwatch", "rune-ui-procwatch", "rune_ui_procwatch", "MIT"),
     ("crates/rune-layout", "rune-layout", "rune-ui-layout", "rune_ui_layout", "MIT"),
     ("crates/rune-deflate", "rune-deflate", "rune-ui-deflate", "rune_ui_deflate", "MIT"),
+    ("crates/rune-sha", "rune-sha", "rune-ui-sha", "rune_ui_sha", "MIT"),
     ("crates/rune-codecs", "rune-codecs", "rune-ui-codecs", "rune_ui_codecs", "MIT"),
     ("crates/rune-avif-parse", "rune-avif-parse", "rune-ui-avif-parse", "rune_ui_avif_parse", "MIT"),
     ("crates/rune-exr", "rune-exr", "rune-ui-exr", "rune_ui_exr", "MIT"),
@@ -34,7 +36,6 @@ EXPECTED_CRATES = [
     ("crates/rune-unicode", "rune-unicode", "rune-ui-unicode", "rune_ui_unicode", "MIT AND Unicode-3.0"),
     ("crates/rune-win32", "rune-win32", "rune-ui-win32", "rune_ui_win32", "MIT"),
     ("crates/rune-objc", "rune-objc", "rune-ui-objc", "rune_ui_objc", "MIT"),
-    ("crates/rune-alloc", "rune-alloc", "rune-ui-alloc", "rune_ui_alloc", "MIT"),
     ("crates/rune-time", "rune-time", "rune-ui-time", "rune_ui_time", "MIT"),
     ("crates/rune-markdown", "rune-markdown", "rune-ui-markdown", "rune_ui_markdown", "MIT"),
     ("crates/rune-core", "rune-core", "rune-ui-core", "rune_ui_core", "MIT"),
@@ -55,6 +56,7 @@ EXPECTED_CRATES = [
     ("crates/rune-vk-ffi", "rune-vk-ffi", "rune-ui-vk-ffi", "rune_ui_vk_ffi", "MIT"),
     ("crates/rune-win-com", "rune-win-com", "rune-ui-win-com", "rune_ui_win_com", "MIT"),
     ("crates/rune-gpu", "rune-gpu", "rune-ui-gpu", "rune_ui_gpu", "MIT"),
+    ("crates/rune-wgsl-gpu", "rune-wgsl-gpu", "rune-ui-wgsl-gpu", "rune_ui_wgsl_gpu", "MIT"),
     ("crates/rune-staging", "rune-staging", "rune-ui-staging", "rune_ui_staging", "MIT"),
     ("crates/rune-image", "rune-image", "rune-ui-image", "rune_ui_image", "MIT"),
     ("crates/rune-hunspell", "rune-hunspell", "rune-ui-hunspell", "rune_ui_hunspell", "MIT"),
@@ -77,6 +79,8 @@ EXPECTED_CRATES = [
     ("crates/rune-runtime-paint", "rune-runtime-paint", "rune-ui-runtime-paint", "rune_ui_runtime_paint", "MIT"),
     ("crates/rune-runtime-a11y", "rune-runtime-a11y", "rune-ui-runtime-a11y", "rune_ui_runtime_a11y", "MIT"),
     ("crates/rune-host", "rune-host", "rune-ui-host", "rune_ui_host", "MIT"),
+    ("crates/rune-shell", "rune-shell", "rune-ui-shell", "rune_ui_shell", "MIT"),
+    ("crates/rune-devtools", "rune-devtools", "rune-ui-devtools", "rune_ui_devtools", "MIT"),
     ("crates/rune-split-macro", "rune-split-macro", "rune-ui-split-macro", "rune_split_macro", "MIT"),
     ("crates/rune", "rune", "rune-ui", "rune", "MIT"),
     ("crates/rune-register", "rune-register", "rune-ui-register", "rune_register", "MIT"),
@@ -93,7 +97,7 @@ EXPECTED_CRATES = [
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[61:]
+COMPANIONS = EXPECTED_CRATES[65:]
 
 FAKE_CARGO_PY = """\
 import io
@@ -215,10 +219,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_67_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_71_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 67)
+        self.assertEqual(len(expected_dirs), 71)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 

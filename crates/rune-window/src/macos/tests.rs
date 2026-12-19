@@ -297,6 +297,30 @@ fn device_events_and_activation_hack_gating() {
     assert!(!should_activate_window_on_launch(true, false, false, true));
     assert!(!should_activate_window_on_launch(true, false, true, false));
 }
+
+#[test]
+fn cleared_wake_deadline_wakes_immediately_for_pending_redraw() {
+    use std::time::Duration;
+
+    use rune_core::time;
+
+    use super::app::cleared_wake_deadline;
+    use crate::event_loop::ControlFlow;
+
+    let past = time::now();
+    let now = past + Duration::from_millis(5);
+    let future = now + Duration::from_millis(25);
+
+    assert_eq!(cleared_wake_deadline(ControlFlow::Wait, now, false), None);
+    assert_eq!(cleared_wake_deadline(ControlFlow::Poll, now, false), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(future), now, false), Some(future));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(past), now, false), Some(past));
+
+    assert_eq!(cleared_wake_deadline(ControlFlow::Wait, now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::Poll, now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(future), now, true), Some(now));
+    assert_eq!(cleared_wake_deadline(ControlFlow::WaitUntil(past), now, true), Some(now));
+}
 #[test]
 fn event_loop_singleton_guard_rejects_second_creation() {
     use std::sync::atomic::AtomicBool;
@@ -527,13 +551,10 @@ fn event_loop_proxy_send_sync_requires_send_payload() {
     assert_send_sync::<super::event_loop::MacOsProxy<u32>>();
 }
 
-#[test]
 #[allow(unsafe_code)]
-fn rune_view_declares_native_accessibility_selectors() {
-    use std::ffi::CStr;
+fn rune_view_declared_methods() -> Vec<*mut rune_objc::Method> {
     use std::ptr;
     use std::slice;
-    use rune_objc::sel;
     use super::ffi;
     use super::view::RuneView;
 
@@ -541,15 +562,24 @@ fn rune_view_declares_native_accessibility_selectors() {
     // SAFETY: `RuneView::class()` is a registered Objective-C class; `class_copyMethodList`
     // returns a `malloc`-allocated array of `count` `Method` pointers freed below.
     let list = unsafe { ffi::class_copyMethodList(ptr::from_ref(RuneView::class()), &raw mut count) };
-    let methods: Vec<_> = if list.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
-        let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
-        // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
-        unsafe { ffi::free(list.cast()) };
-        copied
-    };
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `list` points to `count` valid `*mut Method` entries allocated by libobjc.
+    let copied = unsafe { slice::from_raw_parts(list, count as usize) }.to_vec();
+    // SAFETY: `list` was allocated by `class_copyMethodList` and must be freed via `free`.
+    unsafe { ffi::free(list.cast()) };
+    copied
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_native_accessibility_selectors() {
+    use std::ffi::CStr;
+    use rune_objc::sel;
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
     let bool_enc = if cfg!(target_arch = "aarch64") { "B@:" } else { "c@:" };
     let hit_test_enc = "@@:{CGPoint=dd}";
 
@@ -582,6 +612,36 @@ fn rune_view_declares_native_accessibility_selectors() {
             "RuneView::{name} Objective-C type encoding mismatch",
         );
     }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn rune_view_declares_keyboard_selectors_and_gates_private_key_down() {
+    use rune_objc::{Sel, sel};
+    use super::ffi;
+
+    let methods = rune_view_declared_methods();
+    let declares = |selector: Sel| {
+        methods.iter().copied().any(|m| {
+            // SAFETY: `m` is a live Objective-C `Method` returned by `class_copyMethodList`.
+            unsafe { ffi::method_getName(m) == selector }
+        })
+    };
+
+    for (name, selector) in [
+        ("acceptsFirstResponder", sel!(acceptsFirstResponder)),
+        ("keyDown:", sel!(keyDown:)),
+        ("keyUp:", sel!(keyUp:)),
+        ("flagsChanged:", sel!(flagsChanged:)),
+    ] {
+        assert!(declares(selector), "RuneView must directly declare public selector {name}");
+    }
+
+    assert_eq!(
+        declares(sel!(_wantsKeyDownForEvent:)),
+        cfg!(feature = "apple-private-apis"),
+        "RuneView must declare _wantsKeyDownForEvent: only when apple-private-apis is enabled",
+    );
 }
 
 #[test]

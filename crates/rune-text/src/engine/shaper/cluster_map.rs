@@ -185,7 +185,7 @@ impl GraphemeCluster {
 }
 
 pub use super::face_select::{face_covers_ascii, select_face_for_cluster};
-pub(super) use super::face_select::{FaceBucketCache, select_face_for_cluster_cached};
+pub(super) use super::face_select::{FaceBucketCache, face_covers_ascii_or_punct, select_face_for_cluster_cached};
 
 /// Emits a `rune-font`-shaped run into `builder`, splitting multi-grapheme ligatures in both LTR
 /// and RTL (cluster `0` owns glyphs; clusters `0..g` share `1/g` advance; `1..g` carry
@@ -429,7 +429,9 @@ fn emit_shaped_slice(
                 gi > 0,
                 true,
             ));
-            builder.cluster_style_indices.push(c_style);
+            if !char_style_indices.is_empty() {
+                builder.cluster_style_indices.push(c_style);
+            }
             gs_c = ge_c;
         }
     };
@@ -565,20 +567,29 @@ pub fn emit_ascii_run(
     let run_idx = builder.runs.len() as u32;
     let (coords_start, coords_len) = builder.push_coords(run_idx, table.normalized_coords());
     let scale = style.font_size / units_per_em;
-    let has_kern = table.has_kerning_for(used_mask);
+    let has_kern = table.has_kerning_for_or_punct(used_mask);
     let cluster_start = builder.clusters.len() as u32;
     let glyph_start = builder.glyphs.len() as u32;
     let mut run_advance = 0.0_f32;
     let mut run_multi_span = false;
+    let char_len = char_range.len();
 
-    builder.clusters.reserve(bytes.len());
-    builder.cluster_style_indices.reserve(bytes.len());
-
-    emit_clean_ascii_slice(
-        builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
-        char_style_indices, style, run_style_idx, scale, table, has_kern,
-        &mut run_advance, &mut run_multi_span,
-    );
+    builder.clusters.reserve(char_len);
+    if !char_style_indices.is_empty() {
+        builder.cluster_style_indices.reserve(char_len);
+    }
+    if bytes.len() == char_len {
+        emit_clean_ascii_slice(
+            builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos,
+            char_style_indices, style, run_style_idx, scale, table, has_kern,
+            &mut run_advance, &mut run_multi_span,
+        );
+    } else {
+        super::emit_punct::emit_clean_ascii_punct_slice(
+            builder, bytes, byte_range.start, char_range.start, infos, char_style_indices, style,
+            run_style_idx, scale, table, has_kern, &mut run_advance, &mut run_multi_span,
+        );
+    }
 
     let flags = if run_multi_span { RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
     builder.run_style_indices.push(run_style_idx);
@@ -621,11 +632,12 @@ fn emit_clean_ascii_slice(
     run_advance: &mut f32,
     run_multi_span: &mut bool,
 ) {
+    let track_styles = !char_style_indices.is_empty();
     let mut i = clean_start;
     while i < clean_end {
         let b = bytes[i];
         let info = infos[char_base + i];
-        let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_base + i] };
+        let c_style = if track_styles { char_style_indices[char_base + i] } else { 0 };
         if c_style != run_style_idx {
             *run_multi_span = true;
             builder.has_multi_span_cluster = true;
@@ -635,7 +647,9 @@ fn emit_clean_ascii_slice(
                 (byte_base + i) as u32, 2, 0.0, builder.glyphs.len() as u32, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
-            builder.cluster_style_indices.push(c_style);
+            if track_styles {
+                builder.cluster_style_indices.push(c_style);
+            }
             i += 2;
             continue;
         }
@@ -644,7 +658,9 @@ fn emit_clean_ascii_slice(
                 (byte_base + i) as u32, 1, 0.0, builder.glyphs.len() as u32, 0, false,
                 Whitespace::Newline, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
             ));
-            builder.cluster_style_indices.push(c_style);
+            if track_styles {
+                builder.cluster_style_indices.push(c_style);
+            }
             i += 1;
             continue;
         }
@@ -666,7 +682,9 @@ fn emit_clean_ascii_slice(
             (byte_base + i) as u32, 1, adv, gid, 1, true,
             info.whitespace, info.is_soft_wrap_before(), info.is_word_boundary(), false, true,
         ));
-        builder.cluster_style_indices.push(c_style);
+        if track_styles {
+            builder.cluster_style_indices.push(c_style);
+        }
         i += 1;
     }
 }
@@ -705,7 +723,9 @@ pub fn emit_segmented_ascii_run(
     let mut run_multi_span = false;
 
     builder.clusters.reserve(bytes.len());
-    builder.cluster_style_indices.reserve(bytes.len());
+    if !char_style_indices.is_empty() {
+        builder.cluster_style_indices.reserve(bytes.len());
+    }
 
     let mut cursor = 0_usize;
     let mut glyph_cursor = 0_usize;

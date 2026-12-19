@@ -23,6 +23,8 @@ use crate::runtime::rect::intersect;
 #[doc(hidden)] pub mod latch;
 #[doc(hidden)] pub mod passthrough;
 #[doc(hidden)] pub mod pose;
+#[doc(hidden)] pub mod scroll_fade;
+#[doc(hidden)] pub mod stationary;
 #[doc(hidden)] pub mod touch_pose;
 #[doc(hidden)] pub mod virtual_window;
 #[doc(hidden)] pub mod wheel_pose;
@@ -30,6 +32,98 @@ use crate::runtime::rect::intersect;
 #[doc(hidden)] pub use fallback::BakedRetainedFallback;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use fallback::repack_fade_for_clip;
+
+/// Converts viewport-space hit edges `[left, top, right, bottom]` into retained-layer
+/// content-local points, accumulating in `f64` and quantizing onto the `1/64 pt` grid so `f32`
+/// cancellation across fractional-DPI scroll offsets does not churn
+/// `CommittedLayerMeta::hit_regions`. Positive spans narrower than `1/64 pt` (or collapsed by
+/// quantization) keep unquantized `f32` edges so tiny hit rects are neither dropped nor inflated.
+#[inline]
+#[doc(hidden)]
+pub fn retained_local_rect(
+    rect: [f32; 4],
+    base_bounds: PresentRect,
+    base_scroll_offset: rune_motion::Vec2,
+) -> PresentRect {
+    let axis = |lo: f32, hi: f32, base: f32, offset: f32| {
+        let base = f64::from(base);
+        let offset = f64::from(offset);
+        let raw0 = (f64::from(lo) - base) + offset;
+        let raw1 = (f64::from(hi) - base) + offset;
+        let q0 = crate::runtime::paint::inh::quantize_px_f64(raw0);
+        let q1 = crate::runtime::paint::inh::quantize_px_f64(raw1);
+        if hi > lo
+            && lo.is_finite()
+            && hi.is_finite()
+            && raw0.is_finite()
+            && raw1.is_finite()
+            && (q1 <= q0 || raw1 - raw0 < 1.0 / 64.0)
+        {
+            let f0 = raw0 as f32 + 0.0;
+            let raw1_f32 = raw1 as f32 + 0.0;
+            let f1 = if raw1_f32 > f0 || !f0.is_finite() || f0 == f32::MAX {
+                raw1_f32
+            } else {
+                f0.next_up()
+            };
+            (f0, f1)
+        } else {
+            (q0, q1)
+        }
+    };
+    let (l, r) = axis(rect[0], rect[2], base_bounds.x, base_scroll_offset.x);
+    let (t, b) = axis(rect[1], rect[3], base_bounds.y, base_scroll_offset.y);
+    PresentRect::from_edges(l, t, r, b)
+}
+
+/// Returns the vertical offset evaluated against `stick_bottom`'s `AT_BOTTOM` cutoff, or `None`
+/// when an active `WheelEase` aims at the end (`ends_at_end()`) or carries a non-finite target.
+///
+/// Only `ScrollMode::Wheel` evaluates `WheelEase::target()` so a first upward notch leaving
+/// `stick_bottom` is checked against its aim before `st.offset` crosses `st.max - AT_BOTTOM`.
+/// `Rest`, `Pinned`, `Momentum`, and `Glide` continue to evaluate raw `st.offset`.
+#[inline]
+#[doc(hidden)]
+pub fn stick_bottom_eval_y(st: &crate::runtime::ScrollState) -> Option<f64> {
+    match st.mode.wheel() {
+        Some(c) if c.ends_at_end() || !c.target().is_finite() => None,
+        Some(c) => Some(c.target()),
+        None => Some(st.offset),
+    }
+}
+
+/// Returns `true` when a `stick_bottom` scrollport must stay off `PoseOnly` (pinned, active
+/// slack, non-finite `offset`/`max`, end-aimed or non-finite active `WheelEase`, or an evaluated
+/// offset not strictly above `st.max - AT_BOTTOM`).
+#[inline]
+#[doc(hidden)]
+pub fn stick_bottom_blocks_pose(st: &crate::runtime::ScrollState) -> bool {
+    stick_bottom_blocks_pose_at(st, None)
+}
+
+/// Like [`stick_bottom_blocks_pose`], substituting an explicit candidate `target_y` (such as a
+/// pre-arm `aim_y`) while still failing closed on pinned, slack, non-finite state, or an
+/// end-aimed / non-finite active `WheelEase`.
+#[inline]
+#[doc(hidden)]
+pub fn stick_bottom_blocks_pose_at(
+    st: &crate::runtime::ScrollState,
+    target_y: Option<f64>,
+) -> bool {
+    if st.pinned()
+        || st.slack.height() != 0.0
+        || st.slack.moving()
+        || !st.offset.is_finite()
+        || !st.max.is_finite()
+    {
+        return true;
+    }
+    let Some(wheel_or_offset) = stick_bottom_eval_y(st) else {
+        return true;
+    };
+    let eval_y = target_y.unwrap_or(wheel_or_offset);
+    !(eval_y.is_finite() && eval_y < st.max - crate::runtime::scroll::bottom::AT_BOTTOM)
+}
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
@@ -56,7 +150,9 @@ impl PaintRetainedCoreExt for RuntimeCore {
     /// (`Runtime::present_send_property`, `Runtime::present_apply_patch`), latching
     /// `RETAINED_LAYER` so consumer paths in `rune` and `rune-render` stay active.
     fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge {
-        rune_core::render_used::mark_retained_layer();
+        if PresentBridge::ENABLED {
+            rune_core::render_used::mark_retained_layer();
+        }
         self.ensure_present_bridge_inner(prefer_threaded)
     }
 
@@ -67,7 +163,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
         prefer_threaded: bool,
     ) -> &mut PresentBridge {
         debug_assert!(
-            rune_core::render_used::retained_layer_used(),
+            !PresentBridge::ENABLED || rune_core::render_used::retained_layer_used(),
             "ensure_present_bridge_inner called without mark_retained_layer()"
         );
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
@@ -94,6 +190,10 @@ impl PaintRetainedCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn begin_retained_paint_impl(&mut self) {
+        if !PresentBridge::ENABLED {
+            return;
+        }
+        self.clear_lazy_chrome_arm_slot();
         self.paint.keep.or_insert().retained.clear_drawn_rects();
         self.record_retained_upload_prefix_baseline();
         self.sync_auto_pose_scrollport_for_paint();
@@ -133,7 +233,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
         rounded: &mut Option<([f32; 4], [f32; 4])>,
         visible: &mut bool,
     ) {
-        if self.paint.is_snapshot() {
+        if !PresentBridge::ENABLED || self.paint.is_snapshot() {
             return;
         }
         let i = args.node_index;
@@ -346,6 +446,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
             has_pose_blocking_descendants,
             early_fallback,
             duplicate_id,
+            stationary: crate::present::StationaryCapture::default(),
+            scroll_fade: None,
         });
     }
 
@@ -354,7 +456,10 @@ impl PaintRetainedCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn close_open_retained_capture_impl(&mut self) {
-        let Some(cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
+        if !PresentBridge::ENABLED {
+            return;
+        }
+        let Some(mut cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
             return;
         };
         self.close_retained_capture_slide(&cap);
@@ -414,7 +519,22 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
             }
         }
+        if cap.scroll_fade.is_none()
+            && !cap.fixed_viewport_box
+            && self
+                .tree
+                .nodes
+                .get(cap.node_index)
+                .is_some_and(scroll_fade::is_certifiable_root_scroll_fade)
+        {
+            traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
+        }
         if let Some(reason) = traits.first_unsupported() {
+            if cap.scroll_fade.is_some() {
+                let memoize = cap.fixed_viewport_box;
+                self.abort_scroll_fade_capture_and_retry(cap, traits, reason, memoize, true);
+                return;
+            }
             if cap.fixed_viewport_box && self.retained_presenter_scroll_idle(&cap.spec) {
                 self.close_passthrough_ineligible_scrollport(cap, traits, reason, true);
                 return;
@@ -427,6 +547,8 @@ impl PaintRetainedCoreExt for RuntimeCore {
             return;
         }
 
+        let (stationary_spans, stationary_span_count, stationary_targets) =
+            self.finalize_retained_stationary_spans(&mut cap, inst_start);
         // Outer ancestor clip entered as NO_CLIP, so every closed clip edge here is a real inner
         // rectangular clip authored inside the subtree — keep all inner clips intact!
         let base_scroll_offset = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
@@ -439,6 +561,16 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 || painted_coverage.enclosing_layer_depth > 0
                 || painted_coverage.clip_provenance
                     != crate::present::ClipProvenance::ProvenFixedRect;
+            if cap.scroll_fade.is_some() {
+                self.abort_scroll_fade_capture_and_retry(
+                    cap,
+                    LayerTraits::SUPPORTED_2D,
+                    crate::present::FallbackReason::StickyOverlap,
+                    memoize,
+                    true,
+                );
+                return;
+            }
             self.close_passthrough_ineligible_scrollport(
                 cap,
                 LayerTraits::SUPPORTED_2D,
@@ -447,25 +579,43 @@ impl PaintRetainedCoreExt for RuntimeCore {
             );
             return;
         }
+        let scroll_fade = match cap.scroll_fade {
+            Some(sf_cap) => match self.certify_retained_scroll_fade(
+                &cap,
+                sf_cap,
+                inst_start,
+                &mut painted_coverage,
+            ) {
+                Ok(spec) => spec,
+                Err((reason, memoize)) => {
+                    let fail_traits = if reason == crate::present::FallbackReason::NonRectangularClip
+                    {
+                        LayerTraits::SUPPORTED_2D.with_non_rectangular_clip()
+                    } else {
+                        LayerTraits::SUPPORTED_2D
+                    };
+                    self.abort_scroll_fade_capture_and_retry(cap, fail_traits, reason, memoize, false);
+                    return;
+                }
+            },
+            None => None,
+        };
         if cap.cycles_active {
             self.paint.keep.or_insert().cycles.end_retained_capture(true);
         }
+        let active_stationary = &stationary_spans[..stationary_span_count as usize];
         let (content_hash, pages_mask) = rune_present::content::hash_and_scan_retained_content(
             cap.dpi_scale,
             cap.base_bounds,
             cap.base_clip,
             base_scroll_offset,
             &self.instances[inst_start..],
+            active_stationary,
+            scroll_fade.as_ref(),
         );
 
-        let to_local_rect = |rect: [f32; 4]| {
-            PresentRect::from_edges(
-                rect[0] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[1] - cap.base_bounds.y + base_scroll_offset.y,
-                rect[2] - cap.base_bounds.x + base_scroll_offset.x,
-                rect[3] - cap.base_bounds.y + base_scroll_offset.y,
-            )
-        };
+        let to_local_rect =
+            |rect: [f32; 4]| retained_local_rect(rect, cap.base_bounds, base_scroll_offset);
         let hit_start = cap.hit_start.min(self.hit.hits.len());
         let wheel_start = cap.wheel_start.min(self.hit.wheel_hits.len());
         let help_start = cap.help_start.min(self.hit.help_hits.len());
@@ -482,6 +632,12 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 .prev_content(cap.spec.id)
                 .filter(|prev| {
                     prev.content_hash == content_hash
+                        && prev.stationary_span_count == stationary_span_count
+                        && prev.stationary_spans() == active_stationary
+                        && crate::present::RetainedScrollFadeSpec::opt_bit_eq(
+                            prev.scroll_fade.as_ref(),
+                            scroll_fade.as_ref(),
+                        )
                         && instances_bytes_eq(&prev.instances, &self.instances[inst_start..])
                         && prev.marks.as_deref().map(Vec::as_slice) == marks_slice
                 })
@@ -525,53 +681,46 @@ impl PaintRetainedCoreExt for RuntimeCore {
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
+        let to_stationary_rect =
+            |rect: [f32; 4]| retained_local_rect(rect, cap.base_bounds, rune_motion::Vec2::ZERO);
+        let mut has_stationary_targets = false;
         let mut targets = bridge.take_pooled_targets(self.hit.hits.len() - hit_start);
-        for (node_id, rect) in self.hit.hits.drain(hit_start..) {
+        for (rel_idx, (node_id, rect)) in self.hit.hits.drain(hit_start..).enumerate() {
             let target = TargetId(node_id.0);
             let generation = bridge.target_generation_for(target);
-            targets.push(RetainedTargetBinding {
-                target,
-                generation,
-                node_id,
-                local_rect: to_local_rect(rect),
-            });
+            let stationary = cap.stationary.contains_hit(rel_idx as u32);
+            has_stationary_targets |= stationary;
+            let local_rect = if stationary { to_stationary_rect(rect) } else { to_local_rect(rect) };
+            targets.push(RetainedTargetBinding { target, generation, node_id, local_rect, stationary });
         }
         let mut wheel_targets =
             bridge.take_pooled_wheel_targets(self.hit.wheel_hits.len() - wheel_start);
-        wheel_targets.extend(
-            self.hit
-                .wheel_hits
-                .drain(wheel_start..)
-                .map(|(id, r)| (id, to_local_rect(r))),
-        );
+        wheel_targets.extend(self.hit.wheel_hits.drain(wheel_start..).enumerate().map(|(i, (id, r))| {
+            (id, if cap.stationary.contains_wheel(i as u32) { to_stationary_rect(r) } else { to_local_rect(r) })
+        }));
         let mut help_targets =
             bridge.take_pooled_help_targets(self.hit.help_hits.len() - help_start);
-        help_targets.extend(
-            self.hit
-                .help_hits
-                .drain(help_start..)
-                .map(|(id, r, seq, link)| {
-                    (id, to_local_rect(r), seq.saturating_sub(hit_start), link)
-                }),
-        );
+        help_targets.extend(self.hit.help_hits.drain(help_start..).enumerate().map(|(i, (id, r, seq, link))| {
+            let lr = if cap.stationary.contains_help(i as u32) { to_stationary_rect(r) } else { to_local_rect(r) };
+            (id, lr, seq.saturating_sub(hit_start), link)
+        }));
         let mut overlay_local_rects =
             bridge.take_pooled_overlay_local_rects(self.hit.overlay_hits.len() - overlay_start);
-        overlay_local_rects.extend(
-            self.hit
-                .overlay_hits
-                .drain(overlay_start..)
-                .map(to_local_rect),
-        );
+        overlay_local_rects.extend(self.hit.overlay_hits.drain(overlay_start..).enumerate().map(|(i, r)| {
+            if cap.stationary.contains_overlay(i as u32) { to_stationary_rect(r) } else { to_local_rect(r) }
+        }));
         let overlay_occluders = bridge.take_pooled_overlay_occluders();
         self.hit.invalidate_grids();
 
         if !instances.is_empty() {
             bridge.drained_z_slots.push(inst_start);
         }
+        let arm_lazy_chrome = cap.fixed_viewport_box && cap.spec.scroll.is_some();
+        let cap_node_index = cap.node_index;
         let layer_id = cap.spec.id;
         bridge.frame_captures.push(CapturedLayer::Eligible {
-            spec: Box::new(cap.spec),
-            content: Box::new(RetainedLayerContent {
+            spec: cap.spec,
+            content: RetainedLayerContent {
                 key,
                 layer_id,
                 root_node: cap.root_node,
@@ -598,9 +747,17 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 painted_coverage,
                 virtual_window,
                 scroll_chrome: None,
+                scroll_fade,
+                stationary_span_count,
+                stationary_spans,
+                stationary_targets,
+                has_stationary_targets,
                 content_hash,
-            }),
+            },
         });
+        if arm_lazy_chrome {
+            self.arm_lazy_chrome_thumb_slot(cap_node_index);
+        }
     }
 }
 

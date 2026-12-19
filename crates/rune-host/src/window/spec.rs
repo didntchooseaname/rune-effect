@@ -25,7 +25,7 @@ pub use transient::{TransientOutcome, TransientParent};
 
 #[doc(hidden)] pub use display::{OpenAs, PlaceRequest};
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-#[doc(hidden)] pub use display::macos_visible_frame_to_work_area;
+#[doc(hidden)] pub use display::{macos_appkit_rect_to_top_down_points, macos_safe_area_insets, macos_visible_frame_to_work_area};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use display::native_bounds_for;
 #[cfg(any(test, feature = "test-hooks", not(target_arch = "wasm32")))]
@@ -126,6 +126,9 @@ impl<S: 'static> WindowSpec<S> {
         /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), like
         /// [`App::max_native_materials`].
         max_native_materials(max: usize);
+        /// Per-window `(max_bytes, max_entries)` cold memo cap for offscreen `virtual_rows`
+        /// entries, like [`App::virtual_row_cold_budget`].
+        virtual_row_cold_budget(max_bytes: u64, max_entries: usize);
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
         /// in this window (`0.0`, default = full display rate; `30.0` divides 60 Hz and 120 Hz
         /// displays cleanly), like [`App::reveal_fps`].
@@ -272,6 +275,8 @@ impl<S: 'static> WindowSpec<S> {
         /// ```
         gpu_loss_policy(policy: crate::GpuLossPolicy);
         /// Configure CPU-first startup and handover for this window, like [`App::cpu_first`].
+        /// Requires the default-on `cpu-boot` feature on `rune`; without it, windows open directly
+        /// on the GPU and explicit CPU-first requests warn once per process.
         ///
         /// ```no_run
         /// use rune::{AppSpec, CpuFirst, WindowSpec, el};
@@ -418,6 +423,8 @@ impl<S: 'static> WindowSpec<S> {
         ///     });
         /// ```
         on_quit_request_with_reason(f: fn(&mut S, crate::QuitReason, &mut crate::Tx) -> crate::QuitResponse);
+        /// Like [`App::on_quit_key`](crate::App::on_quit_key).
+        on_quit_key(f: fn(&mut S, crate::QuitKeyEvent, &mut crate::Tx) -> crate::QuitKeyResponse);
         /// Runs once with the failure reason when initial native creation fails and the host
         /// finishes, immediately before `on_close`, like [`App::on_open_failed`].
         on_open_failed(f: fn(&mut S, &str, &mut crate::Tx));
@@ -446,6 +453,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`].
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut crate::Tx));
+        /// macOS: runs when the active Space changes, like [`App::on_active_space`].
+        on_active_space(f: fn(&mut S, &mut crate::Tx));
         /// Runs when the OS clipboard changes, like [`App::on_clipboard_change`].
         on_clipboard_change(f: fn(&mut S, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.
@@ -634,6 +643,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Requests an explicit swap-chain presentation mode (`wgpu::PresentMode`), like
         /// [`App::present_mode`].
         present_mode(mode: rune_gpu::PresentMode);
+        /// Opts into retaining partial-damage backing above Apple Silicon's `8 MiB` cap, like [`App::retain_large_damage`].
+        retain_large_damage(enabled: bool);
         /// Keep this window's layout reads across launches, like `App::layout_seed`.
         layout_seed(seed: Option<crate::LayoutSeed>, keep: impl FnMut(crate::LayoutSeed) + 'static);
         /// Render this window on an app-owned `Gpu`, like [`App::with_gpu`].

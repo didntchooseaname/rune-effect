@@ -8,14 +8,52 @@ use crate::types::{ClearState, DetailedGridInfo, DetailedLayoutInfo, Display, La
 
 use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotChildIter, SlotId};
 use super::{
-    CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent,
-    invalidate_uniform_grid_ancestor,
+    CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
+    UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
 };
 
 impl LayoutStore {
+    /// Number of currently mounted slots (excludes detached `PARKED` / `PARKED_STAGED` slots).
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn live_count(&self) -> usize {
+        let resident = self.resident_count();
+        let detached = self.parked_count + self.staged_parked_count;
+        debug_assert!(resident >= detached);
+        resident.saturating_sub(detached)
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn parked_count(&self) -> usize {
+        self.parked_count
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn staged_parked_count(&self) -> usize {
+        self.staged_parked_count
+    }
+
+    /// Total resident slots (mounted plus `PARKED` and `PARKED_STAGED`).
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn resident_count(&self) -> usize {
         self.dense_live + self.sparse_by_key.len()
+    }
+
+    #[inline]
+    pub fn is_slot_parked(&self, key: u64, slot: SlotId) -> bool {
+        self.slot_owns_key(key, slot) && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED)
+    }
+
+    #[inline]
+    pub fn is_slot_staged_parked(&self, key: u64, slot: SlotId) -> bool {
+        self.slot_owns_key(key, slot)
+            && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED_STAGED)
+    }
+
+    /// Returns and clears whether any `PARKED` slot was adopted or displaced by a normal
+    /// `sync_node` or `rekey_and_reuse_batch` since the last call.
+    #[inline]
+    pub fn take_adopted_parked(&mut self) -> bool {
+        core::mem::replace(&mut self.adopted_parked, false)
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -45,7 +83,7 @@ impl LayoutStore {
     pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&LayoutStyle> {
         let idx = id.0 as usize;
         if self.slot_owns_key(key, id)
-            && self.node_idx.get(idx).copied().is_some_and(|n| n != UNMOUNTED)
+            && self.node_idx.get(idx).copied().is_some_and(is_mounted)
         {
             debug_assert_eq!(self.key_get(key), Some(id.0));
             self.styles.get(idx)
@@ -55,7 +93,7 @@ impl LayoutStore {
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
-    pub(super) fn mark_box_written(&mut self, idx: usize) {
+    pub(super) fn mark_new_box_written(&mut self, idx: usize) {
         if !self.boxes_clean_since_apply {
             return;
         }
@@ -63,18 +101,151 @@ impl LayoutStore {
         if word >= self.box_written_slots.len() {
             self.box_written_slots.resize(word + 1, 0);
         }
-        self.box_written_slots[word] |= 1u64 << (idx & 63);
+        let bit = 1u64 << (idx & 63);
+        if (self.box_written_slots[word] & bit) == 0 {
+            if self.phase == CommitPhase::PartialFlattening
+                && word < self.partial.saved_box_written_len
+            {
+                self.partial.box_written_undo.push((word, self.box_written_slots[word]));
+            }
+            self.box_written_slots[word] |= bit;
+        }
+    }
+
+    /// Marks `idx` written since the last `clear_box_written`, saving its prior `BoxLayout`
+    /// into `prev_boxes` on the first write so old-vs-new diffing can recover committed geometry.
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn mark_box_written(&mut self, idx: usize) {
+        if !self.boxes_clean_since_apply {
+            return;
+        }
+        let word = idx >> 6;
+        if word >= self.box_written_slots.len() {
+            self.box_written_slots.resize(word + 1, 0);
+        }
+        let bit = 1u64 << (idx & 63);
+        if (self.box_written_slots[word] & bit) == 0 {
+            if self.phase == CommitPhase::PartialFlattening
+                && word < self.partial.saved_box_written_len
+            {
+                self.partial.box_written_undo.push((word, self.box_written_slots[word]));
+            }
+            self.box_written_slots[word] |= bit;
+            if let Some(&old) = self.boxes.get(idx) {
+                let prev = self.prev_boxes.get_mut();
+                if prev.is_empty() {
+                    *self.prev_boxes_sorted.get_mut() = true;
+                } else if prev.last().is_some_and(|&(last_idx, _)| last_idx >= idx as u32) {
+                    *self.prev_boxes_sorted.get_mut() = false;
+                }
+                prev.push((idx as u32, old));
+            }
+        }
+    }
+
+    /// Snapshots a retiring slot's pre-commit `BoxLayout` keyed by `key` before clearing it.
+    pub(super) fn record_retired_slot(&mut self, key: u64, slot_id: u32) {
+        if !self.boxes_clean_since_apply {
+            return;
+        }
+        let prev = self.prev_box_layout(SlotId(slot_id));
+        self.mark_box_written(slot_id as usize);
+        if key != 0 {
+            let retired = self.retired_boxes.get_mut();
+            if retired.is_empty() {
+                *self.retired_boxes_sorted.get_mut() = true;
+            } else if retired.last().is_some_and(|&(last_key, _)| last_key >= key) {
+                *self.retired_boxes_sorted.get_mut() = false;
+            }
+            retired.push((key, prev));
+        }
     }
 
     #[inline]
     pub fn clear_box_written(&mut self) {
         self.box_written_slots.fill(0);
         self.boxes_clean_since_apply = true;
+        self.prev_boxes.get_mut().clear();
+        *self.prev_boxes_sorted.get_mut() = true;
+        self.retired_boxes.get_mut().clear();
+        *self.retired_boxes_sorted.get_mut() = true;
+    }
+
+    /// Restores every slot overwritten since the last `clear_box_written` back to its saved
+    /// pre-commit `BoxLayout` and resets the dirty bitset (used for in-place reflow rollback).
+    pub fn restore_prev_boxes(&mut self) {
+        let prev = self.prev_boxes.get_mut();
+        for &(idx, old_box) in prev.iter() {
+            if let Some(slot) = self.boxes.get_mut(idx as usize) {
+                *slot = old_box;
+            }
+        }
+        self.clear_box_written();
+    }
+
+    #[inline]
+    pub fn prev_box_layout(&self, slot: SlotId) -> BoxLayout {
+        let idx = slot.0 as usize;
+        if !self.boxes_clean_since_apply || !self.is_box_written(slot) {
+            return self.boxes.get(idx).copied().unwrap_or(BoxLayout::ZERO);
+        }
+        let prev = self.prev_boxes.borrow();
+        if prev.is_empty() {
+            return BoxLayout::ZERO;
+        }
+        let target = slot.0;
+        if self.prev_boxes_sorted.get() {
+            return prev
+                .binary_search_by_key(&target, |&(k, _)| k)
+                .map_or(BoxLayout::ZERO, |i| prev[i].1);
+        }
+        if prev.len() <= 16 || self.phase == CommitPhase::PartialFlattening {
+            return prev.iter().find(|&&(k, _)| k == target).map_or(BoxLayout::ZERO, |&(_, b)| b);
+        }
+        drop(prev);
+        let mut prev = self.prev_boxes.borrow_mut();
+        prev.sort_unstable_by_key(|&(k, _)| k);
+        self.prev_boxes_sorted.set(true);
+        prev.binary_search_by_key(&target, |&(k, _)| k)
+            .map_or(BoxLayout::ZERO, |i| prev[i].1)
+    }
+
+    #[inline]
+    pub fn retired_box(&self, key: u64) -> Option<BoxLayout> {
+        if key == 0 {
+            return None;
+        }
+        let retired = self.retired_boxes.borrow();
+        if retired.is_empty() {
+            return None;
+        }
+        if self.retired_boxes_sorted.get() {
+            return retired.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| retired[i].1);
+        }
+        if retired.len() <= 16 || self.phase == CommitPhase::PartialFlattening {
+            return retired.iter().find(|&&(k, _)| k == key).map(|&(_, b)| b);
+        }
+        drop(retired);
+        let mut retired = self.retired_boxes.borrow_mut();
+        retired.sort_by_key(|&(k, _)| k);
+        retired.dedup_by_key(|(k, _)| *k);
+        self.retired_boxes_sorted.set(true);
+        retired.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| retired[i].1)
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn try_box_layout(&self, id: SlotId) -> BoxLayout {
+        self.boxes.get(id.0 as usize).copied().unwrap_or(BoxLayout::ZERO)
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub fn boxes_clean_since_apply(&self) -> bool {
         self.boxes_clean_since_apply
+    }
+
+    #[inline]
+    pub fn has_any_box_written(&self) -> bool {
+        self.box_written_slots.iter().any(|&w| w != 0)
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -90,19 +261,27 @@ impl LayoutStore {
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn clear_box_layout(&mut self, idx: usize) {
+        self.mark_box_written(idx);
         self.boxes[idx] = BoxLayout::ZERO;
         if !self.uniform_grids.is_empty() {
             self.uniform_grids.remove(&(idx as u64));
         }
-        self.mark_box_written(idx);
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
     pub(crate) fn set_box_layout(&mut self, idx: usize, l: &Layout) {
         let next = BoxLayout::from_layout(l);
         if !self.boxes[idx].bit_eq(&next) {
-            self.boxes[idx] = next;
             self.mark_box_written(idx);
+            self.boxes[idx] = next;
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn set_box_x(&mut self, idx: usize, next_x: f32) {
+        if self.boxes[idx].x.to_bits() != next_x.to_bits() {
+            self.mark_box_written(idx);
+            self.boxes[idx].x = next_x;
         }
     }
 
@@ -194,13 +373,31 @@ impl LayoutStore {
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
         let s = self.key_get(key)?;
         let idx = *self.node_idx.get(s as usize)?;
-        (idx != UNMOUNTED).then_some(idx as usize)
+        is_mounted(idx).then_some(idx as usize)
     }
 
     #[inline]
     pub fn measure_hash(&self, key: u64) -> Option<Option<u64>> {
         let s = self.key_get(key)? as usize;
         Some(self.meta[s].has_context().then_some(self.leaf_hashes[s]))
+    }
+
+    #[inline]
+    pub fn clear_leaf_hash(&mut self, slot: SlotId) -> u64 {
+        let idx = slot.0 as usize;
+        if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_partial_slot_undo(slot.0);
+        }
+        self.leaf_hashes.get_mut(idx).map_or(0, |h| core::mem::replace(h, 0))
+    }
+
+    #[inline]
+    pub fn set_leaf_hash(&mut self, slot: SlotId, hash: u64) {
+        let idx = slot.0 as usize;
+        if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_partial_slot_undo(slot.0);
+        }
+        if let Some(h) = self.leaf_hashes.get_mut(idx) { *h = hash; }
     }
 
     #[inline]
@@ -311,18 +508,14 @@ impl LayoutStore {
         }
         let Self {
             meta,
-            node_idx,
-            prev_children,
             curr_children,
             uniform_grids,
             scratch,
-            phase,
             ..
         } = self;
         if meta[idx].child_len() == 0 {
             return;
         }
-        let is_flattening = *phase == CommitPhase::Flattening;
         let stack = &mut scratch.hidden_stack;
         let base = stack.len();
         let mut cur = sub;
@@ -334,13 +527,8 @@ impl LayoutStore {
             };
             let start = m.child_start as usize;
             let len = m.child_len() as usize;
-            let arena = if is_flattening && node_idx.get(cur as usize).copied() == Some(UNMOUNTED) {
-                prev_children.as_slice()
-            } else {
-                curr_children.as_slice()
-            };
             if let Some(end) = start.checked_add(len)
-                && let Some(kids) = arena.get(start..end)
+                && let Some(kids) = curr_children.get(start..end)
             {
                 for &child in kids {
                     if child != sub

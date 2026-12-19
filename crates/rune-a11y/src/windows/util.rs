@@ -22,9 +22,10 @@ use rune_win32::Win32::{
     },
     UI::{
         Accessibility::{
-            NotificationKind, NotificationProcessing, UIA_E_ELEMENTNOTAVAILABLE,
-            UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EVENT_ID,
-            UIA_PROPERTY_ID, UiaGetReservedMixedAttributeValue, UiaGetReservedNotSupportedValue,
+            NotificationKind, NotificationProcessing, StructureChangeType,
+            UIA_E_ELEMENTNOTAVAILABLE, UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION,
+            UIA_E_NOTSUPPORTED, UIA_EVENT_ID, UIA_PROPERTY_ID, UiaGetReservedMixedAttributeValue,
+            UiaGetReservedNotSupportedValue,
         },
         WindowsAndMessaging::{DefWindowProcW, WM_GETTEXT, WM_GETTEXTLENGTH},
     },
@@ -35,6 +36,7 @@ use crate::{A11yTree, Point};
 
 use super::com::IRawElementProviderSimple;
 use super::context::WindowHandle;
+use super::node::RUNTIME_ID_SIZE;
 
 thread_local! {
     static STRING_SCRATCH: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
@@ -255,12 +257,10 @@ impl From<LocaleName<'_>> for Variant {
     }
 }
 
-pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
-    let Some(tag) = value else {
-        return Variant::empty();
-    };
+pub(crate) fn locale_lcid(value: Option<&str>) -> Option<i32> {
+    let tag = value?;
     if tag.is_empty() || tag.bytes().any(|b| b == 0) {
-        return Variant::empty();
+        return None;
     }
     let mut buf = StringBuffer::acquire();
     buf.clear();
@@ -268,7 +268,11 @@ pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
     buf.push(0);
     // SAFETY: `buf` is a NUL-terminated UTF-16 string valid for the duration of the call.
     let lcid = unsafe { LocaleNameToLCID(buf.as_ptr(), LOCALE_ALLOW_NEUTRAL_NAMES) };
-    (lcid != 0).then_some(lcid.cast_signed()).into()
+    (lcid != 0).then_some(lcid.cast_signed())
+}
+
+pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
+    locale_lcid(value).into()
 }
 
 pub(crate) fn range_culture_variant(value: TextRangePropertyValue<Option<&str>>) -> Variant {
@@ -398,6 +402,12 @@ pub(crate) enum QueuedEvent {
         processing: NotificationProcessing,
         display_string: BStr,
         activity_id: BStr,
+    },
+    StructureChanged {
+        element: ComPtr<IRawElementProviderSimple>,
+        change_type: StructureChangeType,
+        /// Child runtime ID for `ChildAdded` / `ChildRemoved`; `None` for `ChildrenInvalidated`.
+        runtime_id: Option<[i32; RUNTIME_ID_SIZE]>,
     },
 }
 
@@ -537,4 +547,58 @@ impl<W: Write> AriaProperties<W> {
     pub(crate) fn has_properties(&self) -> bool {
         self.need_separator
     }
+}
+
+/// Temporary compatibility bridge (`RUNE_UIA_CHROME_DOCUMENT`, default on) reporting
+/// `FrameworkId = "Chrome"` strictly on `Role::Document` / `Role::RootWebArea` subtrees (stopping
+/// at `Role::Terminal`) so stock NVDA attaches `UIAWebTreeInterceptor` Browse mode until upstream
+/// NVDA recognizes `"Rune"` natively. Outer controls (window, toolbar, composer, sidebar, menus,
+/// dialogs) and `Role::Terminal` subtrees remain on `"Rune"`.
+///
+/// Disable with `RUNE_UIA_CHROME_DOCUMENT=0` (or `false`, `no`, `off`, ASCII case-insensitive,
+/// trimmed).
+pub(crate) fn chrome_document_framework_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_chrome_document_env(std::env::var_os("RUNE_UIA_CHROME_DOCUMENT").as_deref())
+    })
+}
+
+pub(crate) fn parse_chrome_document_env(raw: Option<&std::ffi::OsStr>) -> bool {
+    let Some(s) = raw.and_then(std::ffi::OsStr::to_str) else {
+        return true;
+    };
+    let trimmed = s.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off"))
+}
+
+pub(crate) fn framework_id_for<'a>(
+    node: &crate::NodeRef<'_>,
+    toolkit: &'a str,
+    chrome_doc: bool,
+) -> &'a str {
+    if chrome_doc && in_chrome_document_subtree(node) {
+        "Chrome"
+    } else {
+        toolkit
+    }
+}
+
+fn in_chrome_document_subtree(node: &crate::NodeRef<'_>) -> bool {
+    const MAX_DEPTH: usize = 4096;
+    let mut cur = Some(*node);
+    for _ in 0..MAX_DEPTH {
+        let Some(n) = cur else {
+            return false;
+        };
+        match n.role() {
+            crate::Role::Terminal => return false,
+            crate::Role::Document | crate::Role::RootWebArea => return true,
+            _ => cur = n.parent(),
+        }
+    }
+    false
 }

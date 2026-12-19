@@ -91,6 +91,8 @@ pub mod paint_ext {
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::PaintBuildSnapshotCoreExt;
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::grid::PaintBuildSnapshotGridCoreExt;
+    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt;
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::layers::PaintBuildSnapshotLayersCoreExt;
@@ -124,6 +126,8 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::content::clip::PaintContentClipCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::PaintContentCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::icon::PaintContentIconCoreExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub use crate::runtime::paint::content::live_fill::PaintContentLiveFillCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::shape::PaintContentShapeCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::shape_patch::PaintContentShapePatchCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::shape_patch::splice::PaintContentShapePatchSpliceCoreExt;
@@ -138,6 +142,8 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::fast::PaintCycleFastCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::layers::PaintCycleLayersCoreExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::offset::PaintCycleOffsetCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::quiet::PaintCycleQuietCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -189,6 +195,8 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::retained::latch::PaintRetainedLatchCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::passthrough::PaintRetainedPassthroughCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::pose::PaintRetainedPoseCoreExt;
+    #[doc(hidden)] pub use crate::runtime::paint::retained::scroll_fade::PaintRetainedScrollFadeCoreExt;
+    #[doc(hidden)] pub use crate::runtime::paint::retained::stationary::PaintRetainedStationaryCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::touch_pose::PaintRetainedTouchPoseCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::virtual_window::auto_pose::PaintRetainedVirtualWindowAutoPoseCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::virtual_window::PaintRetainedVirtualWindowCoreExt;
@@ -224,6 +232,7 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::retained::coverage::PaintStateRetainedCoverageExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::fallback::PaintStateRetainedFallbackExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::latch::PaintStateRetainedLatchExt;
+    #[doc(hidden)] pub use crate::runtime::paint::retained::stationary::PaintStateRetainedStationaryExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::keep::slide::PaintStateSlideExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]

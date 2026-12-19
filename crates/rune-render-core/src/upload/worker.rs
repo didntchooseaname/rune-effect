@@ -14,7 +14,7 @@ mod encode;
 mod guard;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,15 +45,19 @@ pub(crate) use counters::{
     note_texture_write, note_upload_page_visited,
 };
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted};
+pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted, set_disabled_compression_features};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-use counters::lookup_half_write_hook;
+use counters::{lookup_half_write_hook, worker_disabled_compression_features};
+#[cfg(all(not(any(test, feature = "test-hooks")), not(target_arch = "wasm32")))] #[inline] fn worker_disabled_compression_features(_: u64) -> rune_gpu::Features { rune_gpu::Features::empty() }
 
 /// Completed multi-mip GPU texture published atomically by [`ImageUploadWorker`] into an image's
 /// [`rune_image::GpuResidentSlot`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct UploadedImageTexture {
     pub(crate) texture: rune_gpu::Texture,
+    /// Per-mip 1-level native block textures when `native_ok && !multi_mip_ok` (empty for
+    /// single-texture multi-mip uploads). `texture` holds the first mip handle for consistency.
+    pub(crate) per_mip: Vec<(u32, rune_gpu::Texture)>,
     pub(crate) device_key: u64,
     pub(crate) generation: u64,
     pub(crate) format: rune_gpu::TextureFormat,
@@ -62,6 +66,23 @@ pub(crate) struct UploadedImageTexture {
     pub(crate) base_mip: u32,
     pub(crate) mip_count: u32,
     pub(crate) is_block_native: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UploadedImageTexture {
+    #[inline]
+    pub(crate) fn is_per_mip(&self) -> bool {
+        !self.per_mip.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn mip_texture(&self, mip_level: u32) -> Option<(rune_gpu::Texture, u32)> {
+        if self.per_mip.is_empty() {
+            Some((self.texture.clone(), mip_level.checked_sub(self.base_mip)?))
+        } else {
+            self.per_mip.iter().find(|(lv, _)| *lv == mip_level).map(|(_, t)| (t.clone(), 0))
+        }
+    }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
@@ -115,12 +136,12 @@ struct GenEntry { latest: u64, active: usize }
 #[cfg(not(target_arch = "wasm32"))]
 struct UploadJobQueue<J> {
     jobs: VecDeque<J>,
-    tracked: HashMap<(u64, Option<usize>), GenEntry>,
+    tracked: rune_core::fx::FxHashMap<(u64, Option<usize>), GenEntry>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<J> Default for UploadJobQueue<J> {
-    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: HashMap::new() } }
+    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: rune_core::fx::FxHashMap::default() } }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -289,7 +310,7 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
 #[inline(never)]
 pub(super) fn touch_active_for_device_cold(
     device_key: u64,
-    active_slot_ptrs: &std::collections::HashSet<usize>,
+    active_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
 ) {
     let worker = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner()).iter()
@@ -311,7 +332,7 @@ pub(super) fn touch_active_for_device_cold(
 #[inline(never)]
 pub(super) fn evict_stale_for_device_cold(
     device_key: u64,
-    keep_slot_ptrs: &std::collections::HashSet<usize>,
+    keep_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
     min_age: std::time::Duration,
 ) -> bool {
@@ -350,7 +371,7 @@ pub(super) fn evict_stale_for_device_cold(
 pub fn evict_all_resident(device_key: u64) {
     let _ = evict_stale_for_device(
         device_key,
-        &std::collections::HashSet::new(),
+        &Default::default(),
         rune_core::time::now(),
         std::time::Duration::ZERO,
     );
@@ -526,6 +547,7 @@ impl ImageUploadWorker {
 impl Drop for ImageUploadWorker {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        #[cfg(any(test, feature = "test-hooks"))] set_disabled_compression_features(self.device_key, rune_gpu::Features::empty());
     }
 }
 

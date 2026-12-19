@@ -81,12 +81,13 @@ enum AfterLayout {
     let scroll_idx = input.scroll_idx;
     let scroll_id = nodes[scroll_idx].id;
     let overscroll = nodes[scroll_idx].scroll_edges.overscroll(v.horizontal);
-    let (held, anchor_owned) = (input.held, input.anchor_owned);
+    let (held, anchor_owned, fallback_offset) = (input.held, input.anchor_owned, input.fallback_offset);
     let mode = crate::runtime::virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
         tx: input.tx,
         first: input.first,
         reduced_motion: input.reduced_motion,
         viewport: input.viewport,
+        geom: input.geom,
     };
     let motion = input.motion;
     let outcome = if proportions.is_empty() {
@@ -103,7 +104,7 @@ enum AfterLayout {
                     proportions.note_anchor_shift(scroll_id, st.offset - before);
                 }
             }
-            let off = scrolls.get(&scroll_id).map_or(0.0, |st| {
+            let off = scrolls.get(&scroll_id).map_or(fallback_offset, |st| {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
@@ -208,6 +209,7 @@ fn needs_resized_window_retry(
 #[doc(hidden)] pub struct ConfirmInput<'a> {
     pub committing: bool,
     pub nodes: &'a [Node],
+    pub geom: super::types::NodeGeom<'a>,
     pub list_idx: usize,
     pub scroll_idx: usize,
     pub list_path: &'a str,
@@ -223,6 +225,7 @@ fn needs_resized_window_retry(
     pub windowed_pass: bool,
     pub hold_windows: bool,
     pub prev_geom: PreMeasureScrollGeom,
+    pub fallback_offset: f64,
 }
 
 impl ResizeProportions {
@@ -409,8 +412,9 @@ impl ResizeProportions {
             entry.phase = Phase::Yielded;
             return AfterLayout::Inactive;
         }
-        let resized = (scroll.local.w - entry.old_size.0).abs() > SIZE_EPS
-            || (scroll.local.h - entry.old_size.1).abs() > SIZE_EPS;
+        let (sw, sh) = input.geom.size(scroll);
+        let resized = (sw - entry.old_size.0).abs() > SIZE_EPS
+            || (sh - entry.old_size.1).abs() > SIZE_EPS;
         if !resized {
             if entry.phase == Phase::Predicted {
                 if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -517,7 +521,7 @@ impl RuntimeCore {
                     idx,
                     Entry {
                         id: n.id,
-                        old_size: (n.local.w, n.local.h),
+                        old_size: self.tree.geom(&self.commit.layout).size(n),
                         old_offset: st.offset,
                         old_max: st.max,
                         proportion,

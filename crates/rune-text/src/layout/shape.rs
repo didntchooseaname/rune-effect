@@ -160,6 +160,7 @@ fn dw_nearest_weight(wanted: f32, weights: impl Iterator<Item = f32>) -> Option<
     })
 }
 
+/// `sys_ids` must be sorted in ascending `FamilyId` order.
 fn predict_stack_dw_face(
     fonts: &Collection,
     sys_ids: &[FamilyId],
@@ -173,7 +174,7 @@ fn predict_stack_dw_face(
         let Some(fid) = fonts.family_id(name.as_ref()) else { continue };
         let Some(family) = fonts.family(fid) else { continue };
         if family.fonts().is_empty() { continue; }
-        if !sys_ids.contains(&fid) || family.fonts().iter().any(|f| f.has_weight_axis()) {
+        if sys_ids.binary_search(&fid).is_err() || family.fonts().iter().any(|f| f.has_weight_axis()) {
             return (None, false);
         }
         let has_italic = italic
@@ -203,10 +204,11 @@ fn predict_stack_dw_face(
     (None, false)
 }
 
+/// `sys_ids` must be sorted in ascending `FamilyId` order.
 #[allow(clippy::too_many_arguments)]
 fn predict_windows_weights_and_bold(
     fonts: &Collection,
-    font_files: &crate::fonts::system_fonts::LoadedFiles,
+    sys_ids: &[FamilyId],
     text: &str,
     spans: &[Span],
     weight_map: &SpanMap<f32>,
@@ -217,12 +219,9 @@ fn predict_windows_weights_and_bold(
     style: TextStyle,
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
+    cuts: &mut Vec<usize>,
 ) -> (Vec<(Range<usize>, f32)>, Vec<Range<usize>>) {
-    if text.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let sys_ids = font_files.family_ids();
-    if sys_ids.is_empty() {
+    if text.is_empty() || sys_ids.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let mut pre_weights: Vec<(Range<usize>, f32)> = Vec::new();
@@ -235,7 +234,7 @@ fn predict_windows_weights_and_bold(
         && routed.is_empty()
         && pua_routed.is_empty();
     if simple {
-        let (w_ov, needs_bold) = predict_stack_dw_face(fonts, &sys_ids, sans, style.weight, style.italic);
+        let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, sans, style.weight, style.italic);
         if let Some(w) = w_ov { pre_weights.push((0..text.len(), w)); }
         if needs_bold { pre_bold_ranges.push(0..text.len()); }
     } else {
@@ -251,7 +250,8 @@ fn predict_windows_weights_and_bold(
         } else {
             SpanMap::new(spans.iter().filter(|s| s.italic && s.start < s.end).map(|s| ((s.start as usize).min(len)..(s.end as usize).min(len), ())))
         };
-        let mut cuts = Vec::with_capacity(2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2);
+        cuts.clear();
+        cuts.reserve(2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2);
         cuts.push(0);
         cuts.push(len);
         for s in spans {
@@ -263,7 +263,7 @@ fn predict_windows_weights_and_bold(
         for (r, _) in resolved_families { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in resolved_scripts { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in routed.iter().chain(pua_routed.iter()) { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
-        rune_core::sort::sort_usize(&mut cuts);
+        rune_core::sort::sort_usize(cuts);
         cuts.dedup();
         for win in cuts.windows(2) {
             let (a, b) = (win[0], win[1]);
@@ -275,7 +275,7 @@ fn predict_windows_weights_and_bold(
                 .unwrap_or_else(|| if mono_map.get(a).is_some() { mono } else { sans });
             let wanted = weight_map.get(a).unwrap_or(style.weight);
             let italic = style.italic || italic_map.get(a).is_some();
-            let (w_ov, needs_bold) = predict_stack_dw_face(fonts, &sys_ids, stack, wanted, italic);
+            let (w_ov, needs_bold) = predict_stack_dw_face(fonts, sys_ids, stack, wanted, italic);
             if let Some(w) = w_ov {
                 match pre_weights.last_mut() {
                     Some((last, prev)) if last.end == a && *prev == w => last.end = b,
@@ -468,6 +468,9 @@ impl TextSystem {
         };
         let g = self.generation;
         if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            if spec.redacted {
+                l.redacted.set(true);
+            }
             self.layouts.remove_culled_shape(shape_key);
             if self.shape_index.evict_debt() > 0 {
                 self.shape_index.entry(shape_key).or_insert(key);
@@ -547,9 +550,13 @@ impl TextSystem {
             Pooled(bool, usize, usize),
         }
         // 1. Check plain single-line width-widening reuse and existing Stage-1 `Arc<ShapedParagraph>` via `shape_index`.
+        let mut removed = None;
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
             && let Some(entry) = self.layouts.get_mut(&prev)
         {
+            if spec.redacted {
+                entry.value.redacted.set(true);
+            }
             if plain_single && entry.fits_single_line(max_width) {
                 let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
                 entry.touch(g);
@@ -590,17 +597,29 @@ impl TextSystem {
             if let Some(sk_remove) = source_key
                 && let Some(old) = self.layouts.remove(&sk_remove)
             {
+                if spec.redacted {
+                    old.value.redacted.set(true);
+                }
+                removed = Some((sk_remove, crate::layout::id::of(&old.value)));
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
                 let (stage2_floor, owned_s1) = self.layouts.split_moved_stage1(&old, &shaped);
                 let repeat_probe = max_width.is_none() && old.used != g;
                 (shaped, old.value, Source::Moved(pass, promoted, stage2_floor, owned_s1, repeat_probe))
             } else {
-                let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+                let (recycled, cap, _) = if spec.redacted {
+                    (Rc::new(BrokenParagraph::default()), 0, false)
+                } else {
+                    self.layouts.take_recycled(spec.content.len(), false)
+                };
                 (shaped, recycled, Source::Pooled(promoted_prev, cap, 0))
             }
         } else if let Some(shaped) = self.layouts.take_culled_shape(shape_key) {
-            let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            let (recycled, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
             (shaped, recycled, Source::Culled(cap))
         } else {
             let probe_key = hash::break_key(shape_key, None, align, None, 0.0, crate::HangingIndent::None);
@@ -619,7 +638,11 @@ impl TextSystem {
                 Source::Culled(_) => (true, 0),
                 Source::Intrinsic => (false, 0),
             };
-            let (mut fresh, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            let (mut fresh, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
             if Rc::get_mut(&mut fresh).is_none() {
                 fresh = Rc::new(BrokenParagraph::default());
             }
@@ -631,14 +654,17 @@ impl TextSystem {
             };
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
-        let same_commit_rebreak = if !fit
+        if spec.redacted {
+            target.redacted.set(true);
+        }
+        let eligible_for_rebreak = !fit
             && !pretty
             && !indented
             && !has_indented_blocks
             && spec.line_layouts.is_empty()
             && no_wrap.is_empty()
-            && max_width.is_some_and(|w| w > 0.0)
-        {
+            && max_width.is_some_and(|w| w > 0.0);
+        let same_commit_rebreak = if eligible_for_rebreak {
             self.try_rebreak_incremental_same_commit(
                 g, shape_key, spec, scale, max_width, align, &shaped, target,
             )
@@ -672,6 +698,8 @@ impl TextSystem {
         let new_id = crate::layout::id::stamp(&l);
         if let Some((slot_idx, top2)) = same_commit_rebreak {
             self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+        } else if let Some((old_key, Some(old_id))) = removed {
+            self.rebind_moved_rebreak(old_key, old_id, key, new_id, eligible_for_rebreak);
         }
         let adv = super::cache::single_line_advance(&l, spec.content, plain_single);
         let entry = match source {
@@ -702,7 +730,10 @@ impl TextSystem {
 mod cold;
 pub(crate) mod compose;
 pub(crate) mod incremental;
+mod min_content;
 pub(crate) use cold::printable_ascii_fully_covered_rune;
+#[cfg(test)]
+pub(crate) use cold::take_plain_ascii_fast_hits;
 pub(crate) mod prepare;
 
 #[cfg(test)]

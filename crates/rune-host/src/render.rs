@@ -152,6 +152,7 @@ pub use rune_render_core::MAX_BACKDROP_BLURS;
 #[doc(hidden)]
 pub use rune_render_core::PINNED_KINDS;
 pub use rune_render_core::PrewarmEffects;
+pub use rune_render_core::BlurPolicy;
 pub use rune_render_core::RenderTier;
 pub use rune_render_core::RendererKind;
 #[cfg(not(target_arch = "wasm32"))]
@@ -165,11 +166,11 @@ pub use rune_render_core::builtin_wgsl_hash;
     CopyRingTarget, ScrollBlit, damage_restore_via_copy, damage_supports_scroll_blit,
     scroll_blit_fits,
 };
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 #[doc(hidden)] pub use rune_render_core::flush_pipeline_cache_async;
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[doc(hidden)] pub type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
-#[cfg(not(feature = "media"))]
+#[cfg(not(feature = "native-surface"))]
 #[doc(hidden)] pub use rune_render_core::PaintSurfaceDraw;
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
@@ -234,7 +235,7 @@ pub use layers::scroll_fade_blur::{
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render_core::uber_shader_identity;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_render_core::vulkan_shader_fingerprint;
 #[cfg(target_arch = "wasm32")]
@@ -246,10 +247,10 @@ pub use rune_render_core::{
     GlyphPackRejectReasons, GlyphPackStats, GpuResourceBytes, GpuResourceClass, GpuResourceKind,
     GpuResourceUsage, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
-    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LedgerSummary, LogicalGlyphStats,
+    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerFilter, LayerSpec, LedgerSummary, LogicalGlyphStats,
     MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
     SharedAllocation, SharedHandleKey, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
-    WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, mip_chain_bytes,
+    WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, layer_mip_level_count, mip_chain_bytes,
     pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
     set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
     window_residency_snapshot,
@@ -267,7 +268,7 @@ pub use rune_render_core::{
     perspective_bounds, shader_consts, supports_clear, unpack_u64_f32,
     unturn_point_2x3, unturn_point_3x3, wgpu_pipeline_cache, word,
 };
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[inline]
 #[doc(hidden)] pub fn end_layer(
     instances: &mut Vec<Instance>,
@@ -278,7 +279,7 @@ pub use rune_render_core::{
 ) {
     rune_render_core::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
 }
-#[cfg(not(feature = "media"))]
+#[cfg(not(feature = "native-surface"))]
 #[doc(hidden)] pub use rune_render_core::end_layer;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use rune_render_core::{

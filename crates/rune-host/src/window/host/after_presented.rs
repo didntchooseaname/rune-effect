@@ -208,7 +208,12 @@ impl Host {
         } else {
             self.after_presented.recycle_raw_callbacks_scratch(raw);
         }
+        // Match `maybe_detach_macos_launch_hook`: keep the callback log active while a callback
+        // delivered above queued another `Tx::after_presented` or active retained layers still
+        // want presentation feedback.
         if !self.after_presented.has_pending_drawable()
+            && !self.app.rt().has_pending_after_presented()
+            && !self.app.rt().wants_present_feedback()
             && !self.app.rt().has_pending_present_confirmations()
             && !self.has_metal_pose_lease_or_undrained()
         {
@@ -238,7 +243,7 @@ impl Host {
         self.after_presented.clear();
         #[cfg(target_os = "macos")]
         if let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref()) {
-            log.set_after_presented_active(false);
+            log.clear_callbacks();
         }
         self.app.driver(|rt, app| rt.cancel_after_presented(app));
         #[cfg(target_os = "macos")]
@@ -296,6 +301,11 @@ impl Host {
             self.collect_waiting_retained_drawables(&mut retained_drawables);
         }
         let Some(w) = self.win.as_mut() else { return };
+        if w.native.present.is_in_flight() {
+            let hz = super::draw::display_hz(w);
+            w.native.dxgi_present.defer_poll_while_in_flight(crate::time::now(), hz);
+            return;
+        }
         let Some(surface) = w.surface.as_ref() else { return };
         let hz = super::draw::display_hz(w);
         let mut after_comps = Vec::new();

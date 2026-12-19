@@ -3,6 +3,7 @@
 use super::*;
 
 #[doc(hidden)] pub mod inspect;
+mod layout_visit;
 #[doc(hidden)] pub mod occluders;
 #[doc(hidden)] pub mod overflow;
 #[doc(hidden)] pub mod queries;
@@ -17,7 +18,7 @@ pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
-pub use rune_el::runtime::elements::{ElementInfo, ResolvedTextStyle};
+pub use rune_el::runtime::elements::{ElementInfo, LayoutNode, ResolvedTextStyle};
 
 /// One `El::matched` handover completed on the last frame: `from` left the tree at `from_rect`
 /// as `to` took over on the same frame at `to_rect`.
@@ -60,6 +61,46 @@ impl Pose {
     /// A spring or decorative loop still moves its rect, scale, rotation, icon turn or shadows,
     /// or an ancestor's. An active repeating loop does not settle.
     pub fn moving(&self) -> bool { self.moving }
+}
+
+/// Extended display, border-gradient, and scroll/accessibility details for a presented element
+/// ([`Runtime::element_details`]).
+///
+/// Kept separate from [`ElementInfo`] so downstream `ElementInfo` struct literals stay intact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementDetails {
+    displayed_text: Option<String>,
+    border_bottom: Option<Color>,
+    keyboard_dismiss_mode: crate::el::KeyboardDismissMode,
+    ignores_invert_colors: Option<bool>,
+    scroll_snap_type: crate::el::ScrollSnapType,
+    scroll_snap_align: [crate::el::ScrollSnapAlign; 2],
+    scroll_snap_stop: crate::el::ScrollSnapStop,
+    scroll_snap_margin: [f32; 4],
+    scroll_padding: Option<[f32; 4]>,
+}
+
+impl ElementDetails {
+    /// Text actually drawn after truncation or line-clamp elision (`None` for non-text elements
+    /// and secure fields). Matches the display string when unelided.
+    #[inline] pub fn displayed_text(&self) -> Option<&str> { self.displayed_text.as_deref() }
+    /// Presented bottom stop of a vertical [`El::border_gradient`](crate::el::El::border_gradient),
+    /// when the element has a non-zero border width and a vertical border gradient.
+    #[inline] pub fn border_bottom(&self) -> Option<Color> { self.border_bottom }
+    /// Soft-keyboard dismissal policy on touch drags.
+    #[inline] pub fn keyboard_dismiss_mode(&self) -> crate::el::KeyboardDismissMode { self.keyboard_dismiss_mode }
+    /// Explicit Smart Invert exemption override, or `None` when automatic.
+    #[inline] pub fn ignores_invert_colors(&self) -> Option<bool> { self.ignores_invert_colors }
+    /// Scroll-snap viewport policy.
+    #[inline] pub fn scroll_snap_type(&self) -> crate::el::ScrollSnapType { self.scroll_snap_type }
+    /// Scroll-snap item alignment `[x, y]`.
+    #[inline] pub fn scroll_snap_align(&self) -> [crate::el::ScrollSnapAlign; 2] { self.scroll_snap_align }
+    /// Scroll-snap item stop rule.
+    #[inline] pub fn scroll_snap_stop(&self) -> crate::el::ScrollSnapStop { self.scroll_snap_stop }
+    /// Scroll-snap item margin `[top, right, bottom, left]` in points.
+    #[inline] pub fn scroll_snap_margin(&self) -> [f32; 4] { self.scroll_snap_margin }
+    /// Explicit scroll-snap viewport padding `[top, right, bottom, left]` in points, or `None`.
+    #[inline] pub fn scroll_padding(&self) -> Option<[f32; 4]> { self.scroll_padding }
 }
 
 impl RuntimeCore {
@@ -280,7 +321,7 @@ impl RuntimeCore {
                             && self.commit.layout.mounted_node_index(n.id.0).is_some()
                         {
                             let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
-                            inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, &self.tree.tables, self.viewport.0)
+                            inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.geom(), self.viewport.0)
                         } else {
                             ([0.0; 4], None)
                         };
@@ -314,8 +355,8 @@ impl RuntimeCore {
                             opacity: flight.map_or_else(|| self.paint.inh_scratch.get(i).map_or(p.opacity, |h| h.opacity), |f| f.target_alpha),
                             layer_opacity: if flight.is_some() { 1.0 } else { self.tree.effective_layer_opacity(i) },
                             scale: if flight.is_some() { 1.0 } else { self.effective_element_scale(i, p.transform.scale.x) },
-                            blur: if flight.is_some() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
-                            backdrop_blur: if flight.is_some() || self.host.system_reduced_transparency { 0.0 } else { n.vis.backdrop_blur },
+                            blur: if flight.is_some() || !self.host.blur_allowed() { 0.0 } else { self.paint.inh_scratch.get(i).map_or(p.blur, |h| self.paint.inh_cold_of(h).blur) },
+                            backdrop_blur: if flight.is_some() || !self.host.backdrop_blur_allowed() { 0.0 } else { n.vis.backdrop_blur },
                             radius: p.radius.0[0],
                             fill: self.color(n.id, P_FILL, n.vis.fill),
                             effective_fill: self.effective_surface_fill(i),
@@ -339,14 +380,14 @@ impl RuntimeCore {
                                     italic: spec.style.italic,
                                 }
                             }),
-                            inset: self.tree.tables.node_inset(n),
+                            inset: self.node_inset(n),
                             margin: layout_info.0,
                             layout: layout_info.1,
                             memo: inspect::innermost_memo(&self.tree.nodes, i),
                             text_size,
                             wrap: n.text().is_some_and(|t| t.wrap),
                             truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
-                            text_cut: !secure && n.text_cut(&self.tree.tables, s),
+                            text_cut: !secure && n.text_cut(self.geom(), s),
                             clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
                             scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                             raised: n.vis_flags.raise(),
@@ -462,7 +503,7 @@ impl RuntimeCore {
                     P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
                     P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
-                    P::Elements { f } => if let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::Elements { f } => if (cfg!(feature = "hot") || crate::el::used::elements_read_used()) && let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
                     P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
@@ -556,12 +597,38 @@ impl RuntimeCore {
                     let flow = n.text_layout()?.view();
                     let base_px = flow.first_baseline()?;
                     let th = commit::text_layout::text_height(spec, flow, s) / s;
-                    let ins = self.tree.tables.node_inset(n);
-                    let oy = commit::text_layout::text_y(spec, ins[1], n.local.h - ins[3], th);
+                    let ins = self.node_inset(n);
+                    let oy = commit::text_layout::text_y(spec, ins[1], self.node_h(n) - ins[3], th);
                     let b = oy + base_px / s;
                     b.is_finite().then_some(b)
                 })?;
             Some((n.path.to_string(), local_b))
+        }).collect()
+    }
+
+    /// Unscaled local laid-out text bounds `[x, y, w, h]` (layout points from the element's
+    /// top-left border edge) for each presented, non-secure, non-empty text node whose bounds are
+    /// finite and non-degenerate, keyed by element path, for `--tree` JSON.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)]
+    pub fn presented_ink_bounds_by_path(&self) -> HashMap<String, [f32; 4]> {
+        let s = self.env.scale;
+        self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
+            if self.tree.node_is_secure(i) {
+                return None;
+            }
+            self.scene.presented(n.id)?;
+            let spec = n.text_spec()?;
+            if spec.display_str(n.input.as_deref()).is_empty() && spec.cold.inline_boxes.is_empty() {
+                return None;
+            }
+            let flow = n.text_layout()?.view();
+            let ins = self.node_inset(n);
+            let (nw, nh) = self.node_size(n);
+            let (rect, _) = commit::text_layout::text_extent(ins, spec, flow, [0.0, 0.0, nw, nh], s);
+            let out = [rect.x, rect.y, rect.w, rect.h];
+            (out.into_iter().all(f32::is_finite) && rect.w > 0.0 && rect.h > 0.0)
+                .then(|| (n.path.to_string(), out))
         }).collect()
     }
 
@@ -583,6 +650,37 @@ impl RuntimeCore {
             scale: self.paint.inh_mod_of(self.paint.inh_scratch.get(i)?).scale,
             shadows,
             moving,
+        })
+    }
+
+    /// Extended display, border-gradient, and scroll/accessibility details for the presented
+    /// element keyed `key` (or key path / suffix, matching [`Self::presented_pose`]).
+    ///
+    /// Returns `None` when no presented element matches (including synthetic link, mark, and
+    /// flight entries).
+    pub fn element_details(&self, key: &str) -> Option<ElementDetails> {
+        let i = self.presented_index(key)?;
+        let n = &self.tree.nodes[i];
+        let secure = self.tree.node_is_secure(i);
+        let snap = n.cold.get().and_then(|c| c.scroll_snap.as_deref());
+        Some(ElementDetails {
+            displayed_text: match n.text() {
+                Some(t) => (!secure).then(|| {
+                    let content = t.display_str(n.input.as_deref());
+                    n.elided.map_or_else(|| content.to_owned(), |e| e.drawn_text(t, content))
+                }),
+                None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
+            },
+            border_bottom: (n.vis.border_width() > 0.0)
+                .then(|| n.vis.border_bottom.map(|b| self.color(n.id, P_BORDER_BOTTOM, b)))
+                .flatten(),
+            keyboard_dismiss_mode: n.scroll_edges.keyboard_dismiss,
+            ignores_invert_colors: n.vis.cold.get().and_then(|c| c.ignores_invert_colors),
+            scroll_snap_type: snap.map_or_else(Default::default, |s| s.snap_type),
+            scroll_snap_align: snap.map_or_else(Default::default, |s| [s.align_x, s.align_y]),
+            scroll_snap_stop: snap.map_or_else(Default::default, |s| s.stop),
+            scroll_snap_margin: snap.map_or([0.0; 4], |s| s.margin),
+            scroll_padding: snap.and_then(|s| s.padding),
         })
     }
 

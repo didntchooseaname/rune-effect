@@ -17,6 +17,19 @@ use crate::window::host::Win;
         && rt.effect_backdrops().is_empty()
 }
 
+/// Clears synthetic partial-present state when `UnchangedPresentBlit` falls back to an unarmed
+/// full-frame draw (`renderer.draw` / `draw_ui`) so `Present1` presents the whole frame even if a
+/// prior frame left `damage_drawn() == Ok(KeptDraw::Partial)` or `preserve_present` armed.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+#[doc(hidden)] pub fn reset_unchanged_blit_fallback_present(
+    part: &mut Option<crate::window::surface::damage::RectList<[i32; 4]>>,
+    synthetic_present: &mut bool,
+) {
+    *part = None;
+    *synthetic_present = false;
+}
+
 /// Fail-closed pre-lock soundness gate for the empty-damage unchanged-instances cached blit path.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug)]
@@ -72,7 +85,7 @@ impl EmptyDamageBlitGate {
     let rt = app.rt();
     let surface = crate::window::surface::PresentedSurface {
         swap: l.swap_generation(),
-        has_alpha: l.alpha.is_some(),
+        has_alpha: l.has_offscreen_pass(),
         corners,
     };
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);

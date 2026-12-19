@@ -285,6 +285,14 @@ macro_rules! common_field_setters {
             self.read_only = read_only;
             self
         }
+        /// Opt into coalescing consecutive same-frame plain text edits when this field's binding
+        /// and edit policy stay stable without callbacks ([`El::coalesce_edits`](rune::El::coalesce_edits)).
+        /// May borrow `on_edit` once across a contiguous plain-text burst (so `on_edit` must stay a
+        /// side-effect-free accessor). Off by default (`false`).
+        pub fn coalesce_edits(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.coalesce_edits(on));
+            self
+        }
         crate::controls::state_setters!();
     };
 }
@@ -394,6 +402,12 @@ macro_rules! rich_forwarders {
             /// leaving pointer clicks to place the caret where clicked
             /// ([`El::select_all_on_focus`](rune::El::select_all_on_focus)). Off by default (`false`).
             [vis] select_all_on_focus(on: bool);
+            /// Whether dragging inside a non-empty selection starts a built-in text drag
+            /// ([`El::drag_selection`](rune::El::drag_selection)). On by default (`true`).
+            [vis] drag_selection(on: bool);
+            /// Whether dropping plain text inserts it into this field
+            /// ([`El::accepts_text_drop`](rune::El::accepts_text_drop)). On by default (`true`).
+            [vis] accepts_text_drop(on: bool);
         }
     };
 }

@@ -95,7 +95,7 @@ pub use input::arena as gesture_arena;
 pub use input::LargeContentItem;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use input::paste::MAX_PENDING_PASTES;
-pub use input::paste::PasteRequest;
+pub use input::paste::{PasteCompletion, PasteRequest};
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use input::PointerTarget;
@@ -153,6 +153,7 @@ use virtual_list::items_stub as virtual_items;
 #[path = "runtime/virtual_list/stub.rs"]
 #[doc(hidden)] pub mod virtual_list;
 #[doc(hidden)] pub mod visible;
+#[doc(hidden)] pub mod watchdog;
 #[doc(hidden)] pub mod web;
 #[doc(hidden)] pub mod window_requests;
 #[doc(hidden)] pub mod zoom;
@@ -186,7 +187,7 @@ pub use input::help_look::HelpLook;
 #[doc(hidden)] pub use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
-#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy};
+#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy, TouchPanPose};
 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
 use input::primary_selection;
 use input::{
@@ -284,19 +285,19 @@ use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_liv
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
-pub use cx::keyboard_inset::KeyboardCurve;
+pub use cx::keyboard_inset::{KeyboardCurve, KeyboardShift};
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use cx::keyboard_inset::sanitize_duration as sanitize_keyboard_anim_duration;
 pub use cx::provided::{Provided, provided};
 #[doc(hidden)] pub use cx::provided::with_provided;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};
-pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
+pub use input::focus::access_keys::{focus_target_key_matches, has_native_menubar, keyboard_cues_visible};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use frame::scene_setup::push_scene_window_any;
 #[doc(hidden)] pub use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
-pub use panic_recovery::{PanicPhase, PanicReport};
+pub use elements::{ClickError, ElementDetails, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, LayoutNode, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
+pub use panic_recovery::{PanicPhase, PanicReport, panic_boundary};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
@@ -533,7 +534,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// As with [`Self::core_mut`], mutate fields on the returned `&mut RuntimeCore` rather than
     /// replacing the whole value.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn split_mut(&mut self) -> (&mut RuntimeCore, AppRefMut<'_, S>) {
         assert_prefix_layout::<S>();
