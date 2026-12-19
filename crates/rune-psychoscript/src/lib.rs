@@ -65,6 +65,8 @@ mod require;
 mod script;
 #[cfg(feature = "runtime")]
 mod scroll;
+#[cfg(feature = "runtime")]
+mod signal;
 mod sources;
 #[cfg(feature = "runtime")]
 mod task;
@@ -115,6 +117,8 @@ pub use handle::Record;
 pub use options::EventRouter;
 #[cfg(feature = "runtime")]
 pub use options::RoutedEvent;
+#[cfg(feature = "runtime")]
+pub use options::PollBudget;
 #[cfg(feature = "runtime")]
 pub use options::ScriptOptions;
 #[cfg(feature = "runtime")]

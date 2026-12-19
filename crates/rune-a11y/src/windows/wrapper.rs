@@ -11,12 +11,14 @@ use rune_win32::Win32::UI::Accessibility::*;
 
 use crate::long_text::long_text;
 use crate::{
-    Action, AriaCurrent, FilterResult, HasPopup, Live, NodeRef, Orientation, Role, SortDirection,
-    Toggled, common_filter as filter,
+    Action, AriaCurrent, FilterResult, HasPopup, Live, NodeId, NodeRef, Orientation, Role,
+    SortDirection, Toggled, common_filter as filter,
 };
 
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
+use super::document::{VisibleClip, visible_clip_rect};
+use super::node::PlatformNodeHandle;
 use super::util::{AriaProperties, LocaleName, QueuedEvent, StrWrapper, Variant, WideString};
 
 pub(crate) struct NodeWrapper<'a> {
@@ -28,10 +30,11 @@ impl NodeWrapper<'_> {
     pub(crate) fn control_type(&self) -> UIA_CONTROLTYPE_ID {
         match self.node.role() {
             Role::Unknown | Role::TextRun => UIA_CustomControlTypeId,
-            Role::Cell | Role::GridCell | Role::Row | Role::RowHeader | Role::ColumnHeader => {
-                UIA_DataItemControlTypeId
+            Role::Cell | Role::GridCell | Role::Row => UIA_DataItemControlTypeId,
+            Role::RowHeader | Role::ColumnHeader => UIA_HeaderItemControlTypeId,
+            Role::Label | Role::Alert | Role::Code | Role::Heading | Role::ListMarker => {
+                UIA_TextControlTypeId
             }
-            Role::Label | Role::Alert | Role::Code | Role::Heading => UIA_TextControlTypeId,
             Role::Image | Role::Canvas | Role::SvgRoot => UIA_ImageControlTypeId,
             Role::Link => UIA_HyperlinkControlTypeId,
             Role::ListItem | Role::ListBoxOption | Role::MenuListOption | Role::Term => {
@@ -70,7 +73,13 @@ impl NodeWrapper<'_> {
             Role::ScrollBar => UIA_ScrollBarControlTypeId,
             Role::Slider => UIA_SliderControlTypeId,
             Role::SpinButton => UIA_SpinnerControlTypeId,
-            Role::Splitter => UIA_SeparatorControlTypeId,
+            Role::Splitter => {
+                if self.is_focusable() {
+                    UIA_ThumbControlTypeId
+                } else {
+                    UIA_SeparatorControlTypeId
+                }
+            }
             Role::Status => UIA_StatusBarControlTypeId,
             Role::Tab => UIA_TabItemControlTypeId,
             Role::TabList => UIA_TabControlTypeId,
@@ -112,7 +121,7 @@ impl NodeWrapper<'_> {
             Role::GenericContainer => Some("generic"),
             Role::Grid => Some("grid"),
             Role::GridCell => Some("gridcell"),
-            Role::Group | Role::Details | Role::ListMarker => Some("group"),
+            Role::Group | Role::Details => Some("group"),
             Role::Heading => Some("heading"),
             Role::Image | Role::Canvas => Some("img"),
             Role::Link => Some("link"),
@@ -194,6 +203,31 @@ impl NodeWrapper<'_> {
         wrote.then_some(result)
     }
 
+    /// UIA `Name` property value: strips trailing `U+200B` parity markers appended by Rune's
+    /// `Announcement::words()` on live regions while leaving raw [`Self::name`] intact so
+    /// `changes.rs` still detects repeated identical announcements and raises notifications.
+    fn exposed_name(&mut self) -> Option<WideString<'_>> {
+        if self.node.live() == Live::Off {
+            return self.name();
+        }
+        let mut raw = String::new();
+        let wrote = if self.node.label_comes_from_value() {
+            self.node.write_value(&mut raw).unwrap()
+        } else {
+            self.node.write_label(&mut raw).unwrap()
+        };
+        if !wrote {
+            return None;
+        }
+        let trimmed = raw.trim_end_matches('\u{200B}');
+        if trimmed.is_empty() && !raw.is_empty() {
+            return None;
+        }
+        let mut result = WideString::new(self.string_buffer);
+        result.write_str(trimmed).unwrap();
+        Some(result)
+    }
+
     pub(crate) fn description(&mut self) -> Option<WideString<'_>> {
         self.node.description().map(|s| {
             let mut result = WideString::new(self.string_buffer);
@@ -255,7 +289,7 @@ impl NodeWrapper<'_> {
                 )
                 .unwrap();
         }
-        if let Some(level) = self.node.level() {
+        if let Some(level) = self.node.level().and_then(|l| l.checked_add(1)) {
             properties.write_usize_property("level", level).unwrap();
         }
         if self.node.is_multiline() {
@@ -342,6 +376,9 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_value_pattern_supported(&self) -> bool {
+        if value_pattern_forbidden(self.node.role()) {
+            return false;
+        }
         self.node.supports_url() || (self.node.has_value() && !self.node.label_comes_from_value())
     }
 
@@ -415,6 +452,45 @@ impl NodeWrapper<'_> {
         self.node.supports_text_ranges() || long_text(self.node).is_some()
     }
 
+    pub(crate) fn is_text_child_pattern_supported(&self) -> bool {
+        super::document::enclosing_text_container(self.node).is_some()
+    }
+
+    /// Whether querying `pattern_id` on this node should trigger lazy `Role::TextRun` expansion
+    /// for non-editable static selectable text when no OS screen reader (`SPI_GETSCREENREADER`)
+    /// is active. Editable text inputs and non-selectable labels never wake expansion.
+    pub(crate) fn should_wake_text_runs(
+        &self,
+        pattern_id: UIA_PATTERN_ID,
+        context: &Context,
+    ) -> bool {
+        if !matches!(pattern_id, UIA_TextPatternId | UIA_TextPattern2Id | UIA_TextChildPatternId)
+            || super::context::in_uia_raise()
+            || context.is_text_pattern_requested()
+        {
+            return false;
+        }
+        let awaiting = context.is_awaiting_snapshot();
+        if pattern_id == UIA_TextChildPatternId {
+            if self.node.is_text_input()
+                || long_text(self.node).is_some()
+                || (self.node.role() == Role::Label
+                    && !static_text_node_needs_runs(self.node, awaiting))
+            {
+                return false;
+            }
+            let mut cur = self.node.parent();
+            while let Some(ancestor) = cur {
+                if super::document::is_text_boundary(&ancestor) {
+                    return static_text_container_needs_runs(&ancestor, awaiting);
+                }
+                cur = ancestor.parent();
+            }
+            return false;
+        }
+        static_text_node_needs_runs(self.node, awaiting)
+    }
+
     pub(crate) fn is_expand_collapse_pattern_supported(&self) -> bool {
         self.node.supports_expand_collapse()
     }
@@ -481,6 +557,10 @@ impl NodeWrapper<'_> {
         self.node.is_modal()
     }
 
+    pub(crate) fn is_offscreen(&self) -> bool {
+        matches!(visible_clip_rect(self.node), VisibleClip::Hidden)
+    }
+
     pub(crate) fn enqueue_property_changes(
         &mut self,
         queue: &mut Vec<QueuedEvent>,
@@ -509,6 +589,63 @@ impl NodeWrapper<'_> {
             });
         }
     }
+}
+
+fn static_text_container_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool) -> bool {
+    if node.is_text_input()
+        || !matches!(node.role(), Role::Document | Role::RootWebArea | Role::Terminal)
+        || long_text(node).is_some()
+    {
+        return false;
+    }
+    if node.is_text_runs_suppressed() { return true; }
+    if !node.tree.has_suppressed_text_runs()
+        && (!awaiting_snapshot || !node.tree.has_text_runs())
+    {
+        return false;
+    }
+    node.filtered_children(|child| {
+        if super::document::is_text_boundary(child) {
+            FilterResult::ExcludeSubtree
+        } else if child.is_text_runs_suppressed()
+            || (awaiting_snapshot && child.role() == Role::TextRun)
+        {
+            FilterResult::Include
+        } else {
+            FilterResult::ExcludeNode
+        }
+    })
+    .next()
+    .is_some()
+}
+
+fn static_text_node_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool) -> bool {
+    if node.is_text_input() || long_text(node).is_some() {
+        return false;
+    }
+    match node.role() {
+        Role::Label => {
+            node.is_text_runs_suppressed() || (awaiting_snapshot && node.supports_text_ranges())
+        }
+        Role::Document | Role::RootWebArea | Role::Terminal => {
+            static_text_container_needs_runs(node, awaiting_snapshot)
+        }
+        _ => false,
+    }
+}
+
+/// Roles whose text lives solely in `TextPattern` and must never expose `ValuePattern` (or
+/// synthesize `document_range().write_text()` inline on focus / `NVDA+Tab`).
+#[inline]
+pub(crate) fn value_pattern_forbidden(role: Role) -> bool {
+    matches!(role, Role::Document | Role::RootWebArea | Role::Terminal)
+}
+
+/// Returns the first included `labelled_by` target node ID for `UIA_LabeledByPropertyId`.
+pub(crate) fn labeled_by_id(node: &NodeRef<'_>) -> Option<NodeId> {
+    node.labelled_by()
+        .find(|label| filter(label) == FilterResult::Include)
+        .map(|label| label.id())
 }
 
 pub(crate) fn long_value_unchanged(new: &NodeRef<'_>, old: &NodeRef<'_>) -> bool {
@@ -607,6 +744,22 @@ macro_rules! properties {
                         controls.into(),
                     );
                 }
+
+                let old_labeled_by = labeled_by_id(old.node);
+                let new_labeled_by = labeled_by_id(self.node);
+                if old_labeled_by != new_labeled_by {
+                    let new_value = new_labeled_by
+                        .and_then(|id| context.get_or_create_platform_node(id).ok())
+                        .map(PlatformNodeHandle::into_unknown)
+                        .into();
+                    enqueue_property_change(
+                        queue,
+                        element,
+                        UIA_LabeledByPropertyId,
+                        Variant::empty(),
+                        new_value,
+                    );
+                }
             }
         }
     };
@@ -616,7 +769,7 @@ properties! {
     (UIA_ControlTypePropertyId, control_type),
     (UIA_LocalizedControlTypePropertyId, localized_control_type),
     (UIA_AriaRolePropertyId, aria_role),
-    (UIA_NamePropertyId, name),
+    (UIA_NamePropertyId, exposed_name),
     (UIA_FullDescriptionPropertyId, description),
     (UIA_CulturePropertyId, culture),
     (UIA_HelpTextPropertyId, placeholder),
@@ -624,6 +777,7 @@ properties! {
     (UIA_IsControlElementPropertyId, is_content_element),
     (UIA_IsEnabledPropertyId, is_enabled),
     (UIA_IsKeyboardFocusablePropertyId, is_focusable),
+    (UIA_IsOffscreenPropertyId, is_offscreen),
     (UIA_HasKeyboardFocusPropertyId, is_focused),
     (UIA_LiveSettingPropertyId, live_setting),
     (UIA_AutomationIdPropertyId, automation_id),

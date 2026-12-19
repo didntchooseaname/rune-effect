@@ -212,6 +212,11 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             // scroll offsets, and input_scroll fold strictly into the cached subtrees that read
             // them so unrelated interactions preserve `RasterPass::Elide`.
             self.commit.defaults.force_focus_rings.hash(&mut h);
+            self.commit
+                .defaults
+                .foreground
+                .map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits))
+                .hash(&mut h);
             let ring = self.default_focus_ring();
             let c = ring.color;
             [ring.width, ring.offset, c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);
@@ -221,6 +226,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                 self.text.families(),
                 crate::text::icon::swap_id(),
                 self.host.system_reduced_transparency,
+                self.host.blur_allowed(),
                 self.host.system_invert_colors,
                 self.env.system_dark,
             )
@@ -266,7 +272,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                         vc.shader.as_ref().is_some_and(|s| s.uses_clock() || s.has_live() || s.has_textures())
                             || (desc && vc.clip_in_scroll)
                             || (vc.backdrop_blur > 0.0
-                                && !self.host.system_reduced_transparency
+                                && self.host.backdrop_blur_allowed()
                                 && (desc || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id)))
                     })
                     || self.motion.loop_runs(n.id, store.node_time(n.id), self.reduced_motion)
@@ -316,7 +322,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.handlers.get().is_some_and(|h| h.has_press_scale() || h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.has_press_scale() || n.handlers.get().is_some_and(|h| h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let raw = tagged_hash(CACHE_TAG_NODE, n.id.0, |ph| {
                         for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_SCALE_Y, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
                             ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
@@ -373,6 +379,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             .phase
             .selection()
             .is_some_and(|sel| sel.far.is_none() && sel.anchor == sel.focus)
+            && self.caret_browsing_focused_host().is_some_and(|h| self.caret_browse_caret_visible(h))
             && let Some((fi, byte, aff)) = self.caret_browse_focus_in(&self.tree.nodes)
             && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
         {

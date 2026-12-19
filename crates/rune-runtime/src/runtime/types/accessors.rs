@@ -120,6 +120,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn virtual_items(&self) -> bool { self.flags.has(NodeFlags::VIRTUAL_ITEMS) }
     #[inline(always)] #[doc(hidden)] pub const fn selection_group(&self) -> bool { self.flags.has(NodeFlags::SELECTION_GROUP) }
     #[inline(always)] #[doc(hidden)] pub fn window_drag(&self) -> crate::el::WindowDrag { self.cold.window_drag }
+    #[inline(always)] #[doc(hidden)] pub fn modal_exempt(&self) -> bool { self.cold.modal_exempt }
     #[inline(always)] #[doc(hidden)] pub const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] #[doc(hidden)] pub const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
@@ -137,42 +138,7 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn has_table_overflow(&self) -> bool {
         self.motion_idx == NodeTables::OVERFLOW
             || self.hover_within_idx == NodeTables::OVERFLOW
-            || self.inset_idx == NodeTables::OVERFLOW
             || self.lang_idx == NodeTables::OVERFLOW
-    }
-    #[inline(always)] #[doc(hidden)] pub const fn has_zero_inset(&self) -> bool {
-        self.inset_idx == NodeTables::ZERO_INSET
-    }
-    #[inline] #[doc(hidden)] pub fn clear_inset(&mut self) {
-        if self.inset_idx == NodeTables::OVERFLOW
-            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            r.inset_overflow = None;
-        }
-        self.inset_idx = NodeTables::ZERO_INSET;
-    }
-    #[inline] #[doc(hidden)] pub fn copy_inset_from(&mut self, other: &Self) {
-        if other.inset_idx == NodeTables::OVERFLOW {
-            let val = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow);
-            self.cold_mut().rare_mut().inset_overflow = val;
-        } else if self.inset_idx == NodeTables::OVERFLOW
-            && let Some(r) = self.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-        {
-            r.inset_overflow = None;
-        }
-        self.inset_idx = other.inset_idx;
-    }
-    #[inline] #[doc(hidden)] pub fn same_inset_bits(&self, other: &Self) -> bool {
-        if self.inset_idx != other.inset_idx {
-            return false;
-        }
-        if self.inset_idx == NodeTables::OVERFLOW {
-            let a = self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
-            let b = other.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.inset_overflow).unwrap_or([0.0; 4]);
-            a.map(f32::to_bits) == b.map(f32::to_bits)
-        } else {
-            true
-        }
     }
     #[inline] #[doc(hidden)] pub fn same_motion(&self, other: &Self) -> bool {
         if self.motion_idx != other.motion_idx {
@@ -277,7 +243,6 @@ impl Node {
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),
             target: old.target,
-            local: old.local,
             taffy: old.taffy,
             epoch: old.epoch,
             flags: NodeFlags::moved_stub(old.flags),
@@ -286,7 +251,7 @@ impl Node {
             vis_flags: crate::el::VisualFlags::default(),
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
             motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
-            inset_idx: if old.inset_idx == NodeTables::OVERFLOW { NodeTables::ZERO_INSET } else { old.inset_idx },
+            geom_flags: old.geom_flags,
             layout_flags: old.layout_flags,
             lang_idx: NodeTables::NO_LANG,
         }
@@ -360,6 +325,34 @@ impl Node {
         })
     }
 
+    /// Declared delegated accessibility text-action bitmask (`El::a11y_text_actions`).
+    #[inline]
+    #[doc(hidden)] pub fn a11y_text_actions(&self) -> crate::a11y::A11yTextActions {
+        self.cold.get().and_then(|c| c.a11y.more.as_deref()).map_or(crate::a11y::A11yTextActions::EMPTY, |m| m.proxy.text_actions)
+    }
+
+    /// Whether this node attaches a per-element `El::on_a11y_text_action` handler.
+    #[inline]
+    #[doc(hidden)] pub fn has_a11y_text_action(&self) -> bool {
+        self.handlers.get().and_then(|h| h.rare_get()).is_some_and(|r| r.on_a11y_text_action.is_some())
+    }
+
+    /// Whether this node is an unbound `text_input` opted into delegated accessibility text actions.
+    #[inline]
+    #[doc(hidden)] pub fn is_delegated_text_provider(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && (self.a11y_text_actions().is_set() || self.has_a11y_text_action())
+    }
+
+    /// Whether this unbound `text_input` delegates at least one editing action (`ReplaceSelectedText`
+    /// or `SetValue`) to `El::on_a11y_text_action`, clearing implicit read-only state.
+    #[inline]
+    #[doc(hidden)] pub fn delegates_a11y_text_edit(&self) -> bool {
+        self.input.as_deref().is_some_and(|inp| inp.access.is_none())
+            && self.a11y_text_actions().allows_edit()
+            && self.has_a11y_text_action()
+    }
+
     /// Whether its text is a secret: marked secure, redacted, or a secure field.
     #[doc(hidden)] pub fn is_secure(&self) -> bool {
         self.cold.get().is_some_and(|c| c.a11y.secure)
@@ -390,6 +383,65 @@ impl Node {
     /// Whether a press, hover or drag can go to this node itself.
     #[doc(hidden)] pub fn has_primary_handler(&self) -> bool {
         self.handlers.get().is_some_and(crate::el::Handlers::has_primary)
+    }
+    #[inline]
+    fn cold_data(&self) -> &[crate::el::data::ElData] {
+        self.cold.get().map_or(&[], |c| c.data.as_slice())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn focus_extra(&self) -> Option<&crate::el::data::FocusExtra> {
+        crate::el::data::focus_extra(self.cold_data())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn press_visual_extra(&self) -> Option<crate::el::data::PressVisualExtra> {
+        crate::el::data::press_visual_extra(self.cold_data())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn is_press_group(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.press_group)
+    }
+    #[inline]
+    #[doc(hidden)] pub fn is_group_press(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.group_press)
+    }
+    #[inline]
+    #[doc(hidden)] pub fn pressing_tracks_bounds(&self) -> bool {
+        crate::el::data::has_pressing_tracks_bounds(self.cold_data())
+    }
+    /// Effective `[sx, sy]` press scale for this node, preferring dynamic `El::press_scale_inset`
+    /// computed against the node's laid-out target box over static `El::press_scale_xy`.
+    /// Rejects non-finite or non-positive dimensions (including `NaN` and `+INFINITY`).
+    #[inline]
+    #[doc(hidden)] pub fn press_scale_opt(&self) -> Option<[f32; 2]> {
+        if let Some([dx, dy]) = self.press_visual_extra().and_then(|p| p.press_inset()) {
+            let w = self.target[2] - self.target[0];
+            let h = self.target[3] - self.target[1];
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && dx.is_finite() && dy.is_finite() {
+                let rx = 1.0 - (2.0 * dx) / w;
+                let ry = 1.0 - (2.0 * dy) / h;
+                if rx.is_finite() && ry.is_finite() {
+                    let sx = rx.clamp(0.01, 4.0);
+                    let sy = ry.clamp(0.01, 4.0);
+                    if sx != 1.0 || sy != 1.0 {
+                        return Some([sx, sy]);
+                    }
+                }
+            }
+            return None;
+        }
+        self.handlers.get().and_then(crate::el::Handlers::press_scale_opt)
+    }
+    /// Whether this node has either static `El::press_scale` / `press_scale_xy` or dynamic
+    /// `El::press_scale_inset`.
+    #[inline]
+    #[doc(hidden)] pub fn has_press_scale(&self) -> bool {
+        self.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
+            || self.press_visual_extra().is_some_and(|p| p.press_inset_bits.is_some())
+    }
+    /// Whether `El::press_scale_snap_reduced_motion(true)` is active on this node.
+    #[inline]
+    #[doc(hidden)] pub fn press_snap_reduced(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.press_snap_reduced)
     }
     /// Whether `selector` names this node, as `Cx::layout` reads it: its key, its full path, or
     /// a key path such as `msg-42/body` (see `flight::selects`).

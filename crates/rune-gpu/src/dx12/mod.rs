@@ -43,7 +43,8 @@ pub use device::{
 pub use pipeline::{
     BindGroupRootInfo, Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupEntry,
     Dx12BindGroupLayout, Dx12BindingResource, Dx12BufferBinding, Dx12ComputePipeline,
-    Dx12ComputePipelineDescriptor, Dx12PipelineLayout, Dx12PipelineLayoutDescriptor,
+    Dx12ComputePipelineDescriptor, Dx12PipelineCache, Dx12PipelineLayout,
+    Dx12PipelineLayoutDescriptor, PipelineCacheIdentity,
     Dx12RenderPipeline, Dx12RenderPipelineDescriptor, Dx12VertexState, Dx12FragmentState,
 };
 pub use readback::{
@@ -146,6 +147,33 @@ pub(crate) unsafe fn borrow_interface_temporarily<I: DxWrapper>(
     src: &I,
 ) -> ManuallyDrop<Option<I>> {
     // SAFETY: `I` is a transparent non-null COM pointer with niche layout matching `Option<I>`.
+    unsafe { mem::transmute_copy(src) }
+}
+
+/// Borrows a live [`ID3D12GraphicsCommandList`] as its base [`ID3D12CommandList`] without calling
+/// `QueryInterface`, `AddRef`, or `Release`, for synchronous `ExecuteCommandLists` submission. The
+/// returned `ManuallyDrop` must never be dropped.
+///
+/// # Safety
+/// `src` must outlive any use of the returned `ManuallyDrop<Option<ID3D12CommandList>>`.
+#[inline]
+pub(crate) unsafe fn borrow_command_list_temporarily(
+    src: &ID3D12GraphicsCommandList,
+) -> ManuallyDrop<Option<ID3D12CommandList>> {
+    const {
+        assert!(
+            mem::size_of::<ID3D12GraphicsCommandList>()
+                == mem::size_of::<ManuallyDrop<Option<ID3D12CommandList>>>()
+        );
+        assert!(
+            mem::align_of::<ID3D12GraphicsCommandList>()
+                == mem::align_of::<ManuallyDrop<Option<ID3D12CommandList>>>()
+        );
+    }
+    // SAFETY: Both `ID3D12GraphicsCommandList` and `ID3D12CommandList` are `#[repr(transparent)]`
+    // over `ComPtr` (`NonNull<*const Vtbl>`). `ID3D12GraphicsCommandListVtbl` is `#[repr(C)]` with
+    // `base: ID3D12CommandListVtbl` at offset 0 (single-inheritance COM prefix), `Option` uses the
+    // null-pointer niche, and `ManuallyDrop` suppresses `Release`.
     unsafe { mem::transmute_copy(src) }
 }
 

@@ -115,6 +115,8 @@ impl Renderer {
             || self.has_backdrop_blur()
             || self.has_active_surfaces()
             || pose.chrome_resident.iter().any(Option::is_some)
+            || armed.fade_count != 0
+            || pose.fade_resident.iter().any(Option::is_some)
         {
             return None;
         }
@@ -273,7 +275,7 @@ impl PoseLeaseEncoder {
     #[cold]
     #[inline(never)]
     fn encode_to_view_cold(&self, view: &rune_gpu::TextureView, plan: &PosePlan) -> bool {
-        if plan.chrome_count != 0
+        if plan.chrome_count != 0 || plan.fade_count != 0 || self.armed.fade_count != 0
             || plan.layer_id != self.armed.layer_id
             || plan.content_key != self.armed.content_key
             || plan.prefix_end != self.armed.prefix_end
@@ -282,6 +284,7 @@ impl PoseLeaseEncoder {
             || plan.total_instances != self.armed.total_instances
             || !plan.projection.iter().all(|v| v.is_finite())
             || plan.projection[2] != 0.0
+            || !plan.has_valid_stationary_spans()
         {
             return false;
         }
@@ -360,11 +363,13 @@ impl PoseLeaseEncoder {
                 let y1 = sy.saturating_add(sh).min(ch);
                 if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
                     pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                    self.draw_span(
-                        &mut pass,
-                        plan.retained_start..plan.retained_end,
-                        PoseBindMode::RetainedPose,
+                    super::encode::for_each_retained_subspan(
+                        plan,
                         opaque_safe_pose,
+                        unscaled_viewport,
+                        |range, mode, opaque_safe| {
+                            self.draw_span(&mut pass, range, mode, opaque_safe);
+                        },
                     );
                     pass.set_scissor_rect(0, 0, cw, ch);
                 }

@@ -130,3 +130,78 @@ use super::*;
         i += span_len;
     }
 }
+
+fn cull_viewports_unchanged(
+    prev: &[eager_scroll_cull::EagerCullViewport],
+    next: &[eager_scroll_cull::EagerCullViewport],
+) -> bool {
+    prev.len() == next.len()
+        && prev.iter().zip(next).all(|(a, b)| {
+            a.vp_id == b.vp_id
+                && a.list_id == b.list_id
+                && a.list_top.to_bits() == b.list_top.to_bits()
+                && a.viewport_h.to_bits() == b.viewport_h.to_bits()
+                && a.content_h.to_bits() == b.content_h.to_bits()
+                && a.active_start == b.active_start
+                && a.active_end == b.active_end
+                && a.pinned_bottom == b.pinned_bottom
+                && a.has_deferred == b.has_deferred
+                && a.overscan_incomplete == b.overscan_incomplete
+                && a.pinned_children == b.pinned_children
+                && a.revealed_rows == b.revealed_rows
+        })
+}
+
+/// Re-places only clamped `anchored_fit` subtrees when `!force_full` (no auto line widgets or
+/// width-clamped `content_sizing` root), no `span_y_of` nodes exist, and eager scroll culls did
+/// not change during the refit pass; otherwise falls back to full `place`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn remount_boundary_env(
+    this: &mut RuntimeCore,
+    selection: &[layout_read::SelectedRange],
+    inject_bump: bool,
+) -> commit::remount::RemountBoundaryEnv {
+    let _ = inject_bump;
+    commit::remount::RemountBoundaryEnv {
+        selection_paths: this.remount_selection_paths(selection),
+        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+            || this.kbd.pending_virtual_focus.is_some()
+            || this.edit.caret_follow
+            || this.edit.caret_follow_check.is_some()
+            || this.edit.app_ime_owner.is_some(),
+        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
+        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
+        has_active_live_sizes: this.frame.live_size_springs
+            || !this.frame.live_size_patches.is_empty(),
+        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
+        #[cfg(any(test, feature = "test-helpers"))]
+        force_full_solve: this.commit.reuse.force_full_remount_solve,
+        #[cfg(any(test, feature = "test-helpers"))]
+        inject_mid_pass_epoch_bump: if inject_bump {
+            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
+        } else {
+            false
+        },
+    }
+}
+
+pub(super) fn replace_after_fit(
+    m: &mut Measurement<'_>,
+    taffy: &LayoutEngine,
+    nodes: &mut [Node],
+    fitted: &[(usize, CompactStyle)],
+    summary: &anchor::layout::PlaceSummary,
+    force_full: bool,
+    prev_culls: &[eager_scroll_cull::EagerCullViewport],
+    next_culls: &[eager_scroll_cull::EagerCullViewport],
+) -> usize {
+    if !force_full
+        && !summary.has_span_y
+        && cull_viewports_unchanged(prev_culls, next_culls)
+        && let Some(count) = m.place_fitted_overlays(taffy, nodes, fitted, summary.above_count)
+    {
+        return count;
+    }
+    m.place(taffy, nodes);
+    nodes.len()
+}

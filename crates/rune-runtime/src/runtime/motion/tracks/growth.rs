@@ -226,7 +226,7 @@ impl RuntimeCore {
                     {
                         self.frame
                             .queue
-                            .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
+                            .push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
                     }
                 }
                 g.was_moving = now_moving;
@@ -339,6 +339,7 @@ impl RuntimeCore {
                 &mut self.motion.grows,
                 &mut self.scene,
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 &self.tree.node_index,
                 &mut self.scroll.scrolls,
             );

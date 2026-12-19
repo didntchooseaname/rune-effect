@@ -3,6 +3,148 @@
 use super::*;
 use super::fill::{FillEffect, FillEvent};
 
+/// Returns the active main-axis scroll velocity (`pt/s`; positive increases offset) for `st`,
+/// or `0.0` once stationary.
+#[inline]
+#[doc(hidden)] pub fn scroll_axis_velocity(
+    st: Option<&crate::runtime::types::ScrollState>,
+    horizontal: bool,
+) -> f32 {
+    let Some(st) = st.filter(|s| s.moving()) else {
+        return 0.0;
+    };
+    if horizontal {
+        match st.x.motion {
+            crate::runtime::types::XMotion::Momentum(v)
+            | crate::runtime::types::XMotion::Glide { v, .. } => v,
+            crate::runtime::types::XMotion::Wheel(curve) => curve.velocity() as f32,
+            crate::runtime::types::XMotion::Rest => 0.0,
+        }
+    } else {
+        match st.mode {
+            crate::runtime::scroll::mode::ScrollMode::Momentum { v, .. }
+            | crate::runtime::scroll::mode::ScrollMode::Glide { v, .. } => v,
+            crate::runtime::scroll::mode::ScrollMode::Wheel { curve, .. } => curve.velocity() as f32,
+            crate::runtime::scroll::mode::ScrollMode::Rest(_)
+            | crate::runtime::scroll::mode::ScrollMode::Pinned(_) => 0.0,
+        }
+    }
+}
+
+/// Extends `v`'s trailing mounted window when actively expanding `.growth(...)` / `El::fold_glide`
+/// rows inside `v.range` still leave following rows inside the presented viewport plus overscan,
+/// even though settled target layout heights pushed them past `overscan(offset)`.
+///
+/// Returns immediately with zero allocations when pinned, non-growth (horizontal or grid), empty,
+/// already mounted through `row_count()`, or when no growth stack is actively moving or growing.
+#[inline]
+#[doc(hidden)]
+pub fn extend_for_active_growth(
+    v: &mut crate::el::virtual_list::VirtualList,
+    list: Option<usize>,
+    nodes: &[Node],
+    node_index: &NodeIndex,
+    motion: Option<&tracks::MotionState>,
+    offset: f64,
+    pinned: bool,
+) {
+    let rows = v.row_count();
+    let (start, end) = (v.range.start, v.range.end);
+    if pinned
+        || !v.uses_growth_rows()
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+        || !offset.is_finite()
+        || start >= end
+        || end >= rows
+        || (v.keep_mounted_up_to != 0 && v.keeps_all_mounted())
+    {
+        return;
+    }
+    let Some(motion) = motion.filter(|m| !m.stacks.is_empty() && !m.grows.is_empty()) else {
+        return;
+    };
+    let Some(stack) = list
+        .and_then(|li| nodes.get(li))
+        .and_then(|n| motion.stacks.get(&n.id))
+        .filter(|s| s.moving || s.growing || !s.nested_deficits.is_empty())
+    else {
+        return;
+    };
+    // `node_index` can describe a provisional retried pass after `recycle_pass()`, so fall back to
+    // scanning committed `nodes` by `NodeId` when the indexed slot misses.
+    let committed_node = |id: &NodeId| {
+        node_index
+            .get(id)
+            .and_then(|&ri| nodes.get(ri))
+            .filter(|n| n.id == *id)
+            .or_else(|| nodes.iter().find(|n| n.id == *id))
+    };
+    let presented_h = |id: &NodeId| {
+        let g = motion.grows.get(id)?;
+        let nested = if stack.nested_deficits.is_empty() {
+            0.0
+        } else {
+            stack.nested_deficits.get(id).copied().unwrap_or(0.0)
+        };
+        Some((f64::from(g.h) - nested).max(0.0))
+    };
+    let mut deficit = 0.0_f64;
+    for id in &stack.order {
+        if stack.closing.contains_key(id) {
+            continue;
+        }
+        let Some(key) = committed_node(id).and_then(|n| n.key.as_deref()) else {
+            continue;
+        };
+        let Some(idx) = v.index_of(key).filter(|&idx| idx >= start && idx < end) else {
+            continue;
+        };
+        if let Some(ph) = presented_h(id) {
+            deficit += v.item_extent_f64(idx) - ph;
+        }
+    }
+    if deficit <= 0.5 || !deficit.is_finite() {
+        return;
+    }
+    let clamped = if v.nested && v.passed() {
+        offset
+    } else {
+        offset.min(v.camera_max_offset())
+    };
+    let limit = clamped + f64::from(v.viewport) * (1.0 + f64::from(v.overscan_vp()));
+    let gap = f64::from(v.gap_val());
+    let mut y = f64::from(v.pad_start()) + v.prefix(end) - deficit;
+    if !limit.is_finite() || !y.is_finite() {
+        return;
+    }
+    let mut hi = end;
+    while hi < rows && y < limit {
+        let row_h = v
+            .keys
+            .get(hi)
+            .and_then(|key| {
+                stack.order.iter().find_map(|id| {
+                    if stack.closing.contains_key(id) {
+                        return None;
+                    }
+                    let node = committed_node(id)?;
+                    if node.key.as_deref() == Some(key.as_str()) {
+                        presented_h(id)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| v.item_extent_f64(hi));
+        y += row_h + gap;
+        hi += 1;
+    }
+    if hi > end {
+        v.place(start..hi);
+    }
+}
+
 impl types::TreeState {
     /// Notes each list's rows drawn inside its viewport on the last frame, so the next window
     /// keeps them mounted while they're still on screen.
@@ -67,6 +209,31 @@ impl types::TreeState {
             v.at(raw, held)
         }
     }
+
+    /// Resolves `(local_scroll_x, viewport_w)` for a 2D column-windowed `virtual_grid`, or `None`
+    /// when column windowing is inactive or its horizontal scroll/clip viewport is missing/hidden.
+    #[inline]
+    #[doc(hidden)] pub fn virtual_grid_scroll_x(
+        &self,
+        layout: &LayoutEngine,
+        scrolls: &HashMap<NodeId, ScrollState>,
+        v: &crate::el::virtual_list::VirtualList,
+    ) -> Option<(f64, f32)> {
+        if !v.grid_col_window_ok || v.grid_cols <= 1 || v.keys.is_empty() {
+            return None;
+        }
+        let sxi = self.index_of_path(v.grid_scroll_x_path())?;
+        let sn = &self.nodes[sxi];
+        if sn.hidden() {
+            return None;
+        }
+        let raw_x = if sn.scroll_axes.x() {
+            scrolls.get(&sn.id).map_or(0.0, |s| s.x.offset)
+        } else {
+            0.0
+        };
+        Some((raw_x - v.grid_left, self.geom(layout).w(sn)))
+    }
 }
 
 impl RuntimeCore {
@@ -97,6 +264,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.viewport_uncovered(offset, pinned)
+            || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.col_window_uncovered(sx, vw))
     }
 
     /// Scans live, non-exiting virtual lists with `on_visible_rows` whose visible range changed
@@ -161,15 +329,15 @@ impl RuntimeCore {
                 let mut cancelled_full = false;
                 let mut cancelled_detail = false;
                 self.frame.queue.retain(|a| match a {
-                    Action::VisibleRows(q, _) if q.as_str() == path.as_str() => {
+                    Action::VisibleRows(q, _) if *q == path => {
                         cancelled_ov = true;
                         false
                     }
-                    Action::FullyVisibleRows(q, _) if q.as_str() == path.as_str() => {
+                    Action::FullyVisibleRows(q, _) if *q == path => {
                         cancelled_full = true;
                         false
                     }
-                    Action::VisibleRowsDetail(q, _) if q.as_str() == path.as_str() => {
+                    Action::VisibleRowsDetail(q, _) if *q == path => {
                         cancelled_detail = true;
                         false
                     }
@@ -185,10 +353,9 @@ impl RuntimeCore {
                 let range = v.visible_range(offset, pinned);
                 if v.reported_visible.as_ref() != Some(&range) {
                     v.reported_visible = Some(range.clone());
-                    let p = path.to_string();
-                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == path));
                     if !quiet {
-                        reports.push(Action::VisibleRows(p, range));
+                        reports.push(Action::VisibleRows(path.clone(), range));
                     }
                 }
             }
@@ -198,18 +365,16 @@ impl RuntimeCore {
                 let detail = v.visible_rows_with_inset(raw_scroll, raw_pinned, lead, trail);
                 if want_full && v.reported_fully_visible.as_ref() != Some(&detail.fully_visible) {
                     v.reported_fully_visible = Some(detail.fully_visible.clone());
-                    let p = path.to_string();
-                    self.frame.queue.retain(|a| !matches!(a, Action::FullyVisibleRows(q, _) if *q == p));
+                    self.frame.queue.retain(|a| !matches!(a, Action::FullyVisibleRows(q, _) if *q == path));
                     if !quiet {
-                        reports.push(Action::FullyVisibleRows(p, detail.fully_visible.clone()));
+                        reports.push(Action::FullyVisibleRows(path.clone(), detail.fully_visible.clone()));
                     }
                 }
                 if want_detail && v.reported_visible_detail.as_ref() != Some(&detail) {
                     v.reported_visible_detail = Some(detail.clone());
-                    let p = path.to_string();
-                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRowsDetail(q, _) if *q == p));
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRowsDetail(q, _) if *q == path));
                     if !quiet {
-                        reports.push(Action::VisibleRowsDetail(p, detail));
+                        reports.push(Action::VisibleRowsDetail(path, detail));
                     }
                 }
             }
@@ -301,11 +466,31 @@ impl RuntimeCore {
         self.tree.note_drawn_rows(&self.paint.drawn, &mut self.commit.virtuals);
     }
 
-    #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+    fn wants_window_raw(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
         if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
         let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
+            || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw))
+    }
+
+    #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
+        let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
+        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
+        if self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw)) {
+            return true;
+        }
+        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        if !v.needs_window(offset, pinned) {
+            return false;
+        }
+        if self.commit.virtual_fill.is_idle_waiting_before(self.clock)
+            && !v.needs_mounted_window(offset, pinned)
+            && v.idle_overscan_covered(offset, pinned)
+        {
+            return false;
+        }
+        true
     }
 
     /// Whether any live virtual list still holds an unhydrated Frame-0 prefix key subset.
@@ -317,28 +502,74 @@ impl RuntimeCore {
             .any(crate::el::virtual_list::VirtualList::has_unhydrated_prefix)
     }
 
-    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
-    /// keyed scroll requests (`scroll_key_to`, `scroll_key_center_at`) that may target rows beyond
-    /// the initial prefix.
+    /// Extends a single virtual list's unhydrated prefix to at least `target_items` in place.
+    #[doc(hidden)] pub fn hydrate_virtual_prefix_to(
+        &mut self,
+        app: &dyn crate::runtime::ViewDriver,
+        list_path: &str,
+        target_items: usize,
+    ) {
+        let Some(v) = self.commit.virtuals.get_mut(list_path) else {
+            return;
+        };
+        if !v.has_unhydrated_prefix() || target_items <= v.keys.len() {
+            return;
+        }
+        let renamed = v.ensure_prefix_hydrated_to(target_items, app.states_ref());
+        let count = v.keys.len();
+        self.commit
+            .key_diagnostics
+            .record_virtual_duplicates(list_path, count, &renamed);
+        self.commit.sync_virtuals_gauge();
+    }
+
+    /// Hydrates all live virtual lists with an unhydrated prefix to their full key tables in place.
+    #[doc(hidden)] pub fn hydrate_all_virtual_prefixes(&mut self, app: &dyn crate::runtime::ViewDriver) {
+        let mut hydrated = false;
+        for (path, v) in &mut self.commit.virtuals {
+            if !v.has_unhydrated_prefix() {
+                continue;
+            }
+            let renamed = v.ensure_all_keys_hydrated(app.states_ref());
+            let count = v.keys.len();
+            self.commit
+                .key_diagnostics
+                .record_virtual_duplicates(path, count, &renamed);
+            hydrated = true;
+        }
+        if hydrated {
+            self.commit.sync_virtuals_gauge();
+        }
+    }
+
+    /// Hydrates prefix-bootstrapped virtual lists only when a keyed scroll request
+    /// (`scroll_key_to`, `scroll_key_center_at`, `scroll_to_anchor`) misses the loaded prefix.
     #[doc(hidden)] pub fn hydrate_virtual_prefixes_for_offsets(
         &mut self,
         app: &mut dyn AppDriver,
         requests: &[crate::runtime::scroll::offset::ScrollRequest],
     ) {
-        if self.has_unhydrated_virtual_prefix()
-            && requests
-                .iter()
-                .any(|r| r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None)
-        {
-            let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
-            hydrate_tx.cold_mut().scroll_offsets.extend_from_slice(requests);
-            self.commit_virtual_scroll(app, &hydrate_tx);
+        if !self.has_unhydrated_virtual_prefix() {
+            return;
+        }
+        let needs_hydrate = requests.iter().any(|r| {
+            r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None
+                && r.y.unwrap_or(0.0).is_finite()
+                && !self.has_mounted_anchor_target(&r.key, r.anchor)
+                && !self.has_direct_virtual_row_unshadowed(
+                    None,
+                    &r.key,
+                    r.anchor == crate::runtime::scroll::offset::ScrollKeyAnchor::Anchor,
+                )
+        });
+        if needs_hydrate {
+            self.hydrate_all_virtual_prefixes(app);
         }
     }
 
-    /// Hydrates any Frame-0 prefix-bootstrapped virtual list to its full key set before resolving
-    /// a `scroll_into_view` / `scroll_center` reveal whose target is not yet mounted or present in
-    /// the initial prefix key subset.
+    /// Hydrates prefix-bootstrapped virtual lists only when a `scroll_into_view` /
+    /// `scroll_center` reveal target is not yet mounted or an unshadowed direct row match in
+    /// the loaded prefix (so descendant fallbacks like `a/b` -> `a` do not mask off-prefix keys).
     #[doc(hidden)] pub fn hydrate_virtual_prefixes_for_reveal(
         &mut self,
         app: &mut dyn AppDriver,
@@ -349,39 +580,45 @@ impl RuntimeCore {
         }
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         if self.resolve_reveal_target(scope, key, highlight).is_some()
-            || self.resolve_virtual_row(scope, key).is_some()
+            || self.has_direct_virtual_row_unshadowed(scope, key, false)
         {
             return;
         }
-        let mut hydrate_tx = Tx { commit: Commit::Instant, ..Tx::default() };
-        hydrate_tx.cold_mut().scroll_to.push(r.clone());
-        self.commit_virtual_scroll(app, &hydrate_tx);
+        self.hydrate_all_virtual_prefixes(app);
     }
 
     /// Whether an index-built list should schedule a follow-up `VIRTUAL_FILL` frame:
-    /// an unhydrated Frame-0 prefix always wakes Frame 1 to finish key hydration (even on
-    /// `VirtualFill::Lazy`); once hydrated, `Lazy` only wakes when its viewport is uncovered.
+    /// `VirtualFill::Lazy` only wakes when its viewport is uncovered.
     fn wants_fill_frame(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
-        if v.has_unhydrated_prefix() {
-            return self.wants_window(path, v);
-        }
         if v.fill_mode() == crate::el::VirtualFill::Lazy {
             self.viewport_uncovered(path, v)
         } else {
-            self.wants_window(path, v)
+            self.wants_window_raw(path, v)
         }
     }
 
-    /// Whether an index-built list wants its window moved, and whether one of those lists' own
-    /// viewports moved this frame. Another viewport's motion invalidates nothing here.
-    fn virtual_demand(&self) -> (bool, bool) {
-        let (mut wanted, mut moved) = (false, false);
+    /// Whether an index-built list wants its window moved, whether any demanding list's viewport
+    /// moved this frame, and whether every demanding list already covers its immediate idle band
+    /// (so only the deferred offscreen overscan tail remains).
+    fn virtual_demand(&self) -> (bool, bool, bool) {
+        let (mut wanted, mut moved, mut tail_only) = (false, false, true);
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             wanted = true;
-            moved |= self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
+            let is_moving = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving())
+                || v.grid_scroll_x_path.as_deref().and_then(|p| self.tree.id_of_path(p)).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
+            moved |= is_moving;
+            if tail_only {
+                let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+                let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
+                tail_only = !is_moving
+                    && !col_need
+                    && v.fill_mode() == crate::el::VirtualFill::Budgeted
+                    && !v.needs_mounted_window(offset, pinned)
+                    && v.idle_overscan_covered(offset, pinned);
+            }
         }
-        (wanted, moved)
+        (wanted, moved, wanted && tail_only)
     }
 
     /// Rows an index-built list still has to mount across the lists that want a window moved;
@@ -391,7 +628,8 @@ impl RuntimeCore {
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
-            unfilled += v.unfilled(offset, pinned).max(usize::from(v.has_unhydrated_prefix()));
+            let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
+            unfilled += v.unfilled(offset, pinned).max(usize::from(col_need));
         }
         unfilled
     }
@@ -402,8 +640,14 @@ impl RuntimeCore {
     /// the unfilled range stops shrinking.
     #[doc(hidden)] pub fn virtual_filling_impl(&mut self) -> bool {
         let now = self.clock;
+        for v in self.commit.virtuals.values_mut() {
+            if v.overscan_override.is_none() {
+                let st = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id));
+                v.set_scroll_vel(scroll_axis_velocity(st, v.horizontal));
+            }
+        }
         let rows_draw = {
-            let (wanted, moved) = self.virtual_demand();
+            let (wanted, moved, tail_only) = self.virtual_demand();
             if !wanted {
                 self.commit.virtual_fill.step(FillEvent::Frame { now, wanted: false, missing: 0, moved: false });
                 false
@@ -411,8 +655,13 @@ impl RuntimeCore {
                 !self.commit.virtual_fill.step(FillEvent::Due { attempt, now }).is_empty()
             } else {
                 let missing = if self.commit.virtual_fill.at_bound() { self.virtual_unfilled() } else { 0 };
+                let event = if tail_only {
+                    FillEvent::IdleTail { now, missing }
+                } else {
+                    FillEvent::Frame { now, wanted, missing, moved }
+                };
                 let mut draw = false;
-                for effect in self.commit.virtual_fill.step(FillEvent::Frame { now, wanted, missing, moved }) {
+                for effect in self.commit.virtual_fill.step(event) {
                     match effect {
                         FillEffect::Draw => draw = true,
                         FillEffect::WakeAt(due) => self.wake_at(due),

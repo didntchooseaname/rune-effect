@@ -76,6 +76,7 @@ impl OverlayCore {
         self.poll_pending_layer(app);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
+            self.sync_layer_drop_interest(app.rt());
             let closed = match self.surface.live_mut().map(|l| &mut l.backing) {
                 Some(Backing::Layer(layer)) => layer.drain().map(|kind| (kind, layer.close_reason().map(str::to_owned))),
                 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -156,9 +157,9 @@ impl OverlayCore {
             }
             Input::Focus(focused) => {
                 let was_focused = app.rt().window_has_focus();
-                app.window_focus(focused);
+                app.driver(|rt, app| rt.window_focus_keep_hover(app, focused));
                 if !focused {
-                    self.finish_blur(app, was_focused);
+                    self.finish_blur(app, was_focused, true);
                     if self.options.keys.takes_keys() {
                         self.ime.clear();
                         if let Some(Live { backing: Backing::Layer(layer), .. }) = self.surface.live_mut()
@@ -286,6 +287,47 @@ impl OverlayCore {
         }
     }
 
+    /// Snapshot key gating `RuntimeCore::drop_target_kinds()` scans for a Wayland layer surface.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn layer_drop_sync_key(
+        rt: &RuntimeCore,
+    ) -> crate::platform::wayland::drop::binding::SyncKey {
+        crate::platform::wayland::drop::binding::SyncKey {
+            commit: rt.commit_generation(),
+            modal: rt.active_modal(),
+            active_drag: false,
+            text_drag_and_drop: rt.text_drag_and_drop(),
+        }
+    }
+
+    /// Computes incoming `DropInterest` for a Wayland layer surface from `rt`'s live view tree.
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn layer_drop_interest(
+        rt: &RuntimeCore,
+    ) -> crate::platform::wayland::drop::types::DropInterest {
+        let (files, text) = rt.drop_target_kinds();
+        crate::platform::wayland::drop::types::DropInterest { files, text }
+    }
+
+    /// Syncs the overlay's computed `DropInterest` to its live or pending Wayland layer surface
+    /// whenever `SyncKey` changes (zero tree scans on steady frames).
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[doc(hidden)] pub fn sync_layer_drop_interest(&mut self, rt: &RuntimeCore) {
+        if self.active_layer().is_none() {
+            self.layer_drop_sync = None;
+            return;
+        }
+        let key = Self::layer_drop_sync_key(rt);
+        if self.layer_drop_sync == Some(key) {
+            return;
+        }
+        let interest = Self::layer_drop_interest(rt);
+        if let Some(layer) = self.active_layer_mut() {
+            layer.set_drop_interest(interest);
+            self.layer_drop_sync = Some(key);
+        }
+    }
+
     /// Syncs OS IME allowance and cursor area for overlays that accept on-demand keyboard focus.
     /// Returns true when the sync queued an immediate IME state event for the runtime.
     #[doc(hidden)] pub fn sync_ime(&mut self, app: &mut dyn OverlayApp) -> bool {
@@ -352,6 +394,9 @@ impl OverlayCore {
                 self.clipboard.flush_core(app.rt_mut());
             }
             crate::haptics::flush_live(app.rt_mut(), false);
+            if !prewarm {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
+            }
             self.surface_refused(app, "its GPU surface refused a new configuration".into());
             return;
         }
@@ -359,6 +404,7 @@ impl OverlayCore {
             #[cfg(target_os = "macos")]
             if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
             self.missed(app, missed, paced, built);
+            self.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
             if self.after_committed.has_waiting_commit()
                 && (missed == crate::window::Missed::Occluded
                     || (self.awaiting_layer_frame() && missed == crate::window::Missed::Timeout))

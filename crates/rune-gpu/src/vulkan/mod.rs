@@ -14,6 +14,7 @@ pub mod buffer;
 pub mod command;
 pub(crate) mod copy_check;
 pub mod descriptors;
+pub(crate) mod display_timing;
 pub mod device;
 pub mod instance;
 pub mod exports;
@@ -26,6 +27,12 @@ mod command_query_tests;
 #[cfg(test)]
 mod pass_state_tests;
 pub mod pipeline;
+pub(crate) mod shader_f16;
+#[cfg(test)]
+mod shader_f16_tests;
+pub(crate) mod spv_entry;
+#[cfg(test)]
+mod spv_entry_tests;
 pub mod query;
 pub mod readback;
 pub mod surface;
@@ -401,6 +408,7 @@ pub fn texture_usage_to_vk(usage: TextureUsages, format: TextureFormat) -> vk::I
             vk::ImageUsageFlags::COLOR_ATTACHMENT
         };
     }
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) { flags |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT; }
     flags
 }
 

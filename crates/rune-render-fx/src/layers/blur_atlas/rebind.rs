@@ -4,6 +4,8 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
+use rune_alloc::{SmallBuf, SmallVec};
+
 use super::super::*;
 use super::{
     ATLAS_PARENT_ID, AtlasCaptureSlot, AtlasPage, BlurAtlasQuad, BlurPassUniform, PageCaptureMode,
@@ -38,8 +40,9 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
         let work_gen = fx.blur_pool.work_gen();
         let active_pages = fx.blur_atlas.active_pages;
 
+        let mut needed_parents: SmallVec<(u64, u32), 8> = SmallVec::new();
         for page_idx in 0..active_pages {
-            let mut needed_parents: Vec<(u64, u32)> = Vec::new();
+            needed_parents.clear();
             let tile_count = fx.blur_atlas.pages[page_idx].tiles.len();
             for ti in 0..tile_count {
                 let layer_idx = fx.blur_atlas.pages[page_idx].tiles[ti].layer_index;
@@ -165,7 +168,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                         page.direct_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add: Vec<_> = {
+                let to_add = {
                     let dtex = if exclusive {
                         fx.blur_pool.primary_texture()
                     } else {
@@ -174,7 +177,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                             .as_ref()
                             .map(|(t, _)| t.as_ref())
                     };
-                    let mut out = Vec::new();
+                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = dtex {
                         for &key in &needed_parents {
                             if !fx.blur_atlas.pages[page_idx]
@@ -257,7 +260,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                         page.reduced_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add: Vec<_> = {
+                let to_add = {
                     let rtex = if exclusive {
                         fx.blur_pool.work_texture()
                     } else {
@@ -266,7 +269,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                             .as_ref()
                             .map(|(t, _)| t.as_ref())
                     };
-                    let mut out = Vec::new();
+                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = rtex {
                         for &key in &needed_parents {
                             if !fx.blur_atlas.pages[page_idx]
@@ -344,13 +347,13 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
         let slab_slot = fx.slabs.alloc_slot(device);
         let slab_gen = fx.slabs.generation();
         let proj = fx.slabs.projection_binding(slab_slot.index());
-        let base = slab::bind_group(
+        let base = bindings::base_bind_group(
             device,
             &self.bind_layout,
             &self.globals,
             self.uber.outlines(),
             &self.atlas,
-            &self.atlas,
+            &self.stand_in,
             &self.image_sampler,
             proj,
         );
@@ -393,13 +396,13 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
         let slab_slot = fx.slabs.alloc_slot(device);
         let slab_gen = fx.slabs.generation();
         let proj = fx.slabs.projection_binding(slab_slot.index());
-        let capture_base = slab::bind_group(
+        let capture_base = bindings::base_bind_group(
             device,
             &self.bind_layout,
             &self.globals,
             self.uber.outlines(),
             &self.atlas,
-            &self.atlas,
+            &self.stand_in,
             &self.image_sampler,
             proj,
         );
@@ -544,7 +547,7 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
-pub(super) trait LayersBlurAtlasRebindSuperFxExt {
+pub(crate) trait LayersBlurAtlasRebindSuperFxExt {
     fn make_blur_scratch_tex(p0: &rune_gpu::Device, p1: &'static str, p2: [u32; 2], p3: rune_gpu::TextureFormat) -> (rune_staging::OwnedTexture, rune_gpu::TextureView);
     fn make_tile_capture_slot(&mut self, p0: &rune_gpu::Device) -> TileCaptureSlot;
     fn make_atlas_page(&mut self, p0: &rune_gpu::Device, p1: u16, p2: [u32; 2], p3: [u32; 2], p4: rune_gpu::TextureFormat, p5: usize) -> AtlasPage;

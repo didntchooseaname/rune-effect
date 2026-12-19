@@ -1121,6 +1121,9 @@ pub mod host {
             #[cfg(test)]
             #[path = "host/lifecycle/close_tests.rs"]
             mod tests;
+            #[cfg(all(test, feature = "png"))]
+            #[path = "host/lifecycle/close_budget_tests.rs"]
+            mod budget_tests;
         }
         #[cfg(test)]
         #[doc(hidden)]
@@ -1638,6 +1641,9 @@ pub mod retire {
     #[cfg(test)]
     #[path = "retire_tests.rs"]
     pub(crate) mod tests;
+    #[cfg(test)]
+    #[path = "retire_staging_tests.rs"]
+    mod staging_tests;
 }
 #[cfg(test)]
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

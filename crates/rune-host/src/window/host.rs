@@ -1,5 +1,6 @@
 //! Non-generic native window host, wrapping a type-erased [`WindowApp`].
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
@@ -49,9 +50,9 @@ use crate::windows::WindowOptions;
 use init::{HostInit, HostWaker};
 
 /// The only parts of `AppSpec<S>` the window host reads after construction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[doc(hidden)] pub struct SpecGeometry {
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     pub size: (f32, f32),
     pub min_size: Option<(f32, f32)>,
 }
@@ -113,6 +114,8 @@ use init::{HostInit, HostWaker};
     #[doc(hidden)] pub vsync: bool,
     /// Explicit swap-chain presentation mode override (`App::present_mode`, default `None`).
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    /// Per-window opt-in lifting Apple Silicon's default `8 MiB` retained-damage cap.
+    #[doc(hidden)] pub retain_large_damage: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.
     #[doc(hidden)] pub applied_theme: Option<winit::window::Theme>,
     #[doc(hidden)] pub native_handle: WindowHandle,

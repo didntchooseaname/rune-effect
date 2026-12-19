@@ -89,13 +89,13 @@ fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, labe
         assert_eq!(eg.advance.to_bits(), ag.advance.to_bits(), "{label}: glyph {i} advance");
     }
     assert_eq!(expected.run_style_indices, actual.run_style_indices, "{label}: run_style_indices");
-    assert_eq!(expected.cluster_style_indices, actual.cluster_style_indices, "{label}: cluster_style_indices");
-    assert_eq!(expected.ligature_advances.len(), actual.ligature_advances.len(), "{label}: ligature_advances len");
-    for (i, (el, al)) in expected.ligature_advances.iter().zip(actual.ligature_advances.iter()).enumerate() {
+    assert_eq!(expected.cluster_style_indices(), actual.cluster_style_indices(), "{label}: cluster_style_indices");
+    assert_eq!(expected.ligature_advances().len(), actual.ligature_advances().len(), "{label}: ligature_advances len");
+    for (i, (el, al)) in expected.ligature_advances().iter().zip(actual.ligature_advances().iter()).enumerate() {
         assert_eq!(el.0, al.0, "{label}: ligature {i} cluster");
         assert_eq!(el.1.to_bits(), al.1.to_bits(), "{label}: ligature {i} advance");
     }
-    assert_eq!(expected.l1_resettable_clusters, actual.l1_resettable_clusters, "{label}: l1_resettable");
+    assert_eq!(expected.l1_resettable_clusters(), actual.l1_resettable_clusters(), "{label}: l1_resettable");
     assert_eq!(expected.isolate_events, actual.isolate_events, "{label}: isolate_events");
     assert_eq!(expected.normalized_coords, actual.normalized_coords, "{label}: normalized_coords");
 }
@@ -310,8 +310,8 @@ fn mixed_16_step_seam_kerning_ligatures_styles_crlf_spacing_and_context_parity()
     let (hm, _, _, _, shaped_multi) = de.check_span(&multi_text, &base_span, &[ov], "multi-span ligature");
     assert_eq!(hm, 1, "multi-span segmented ASCII run must hit segmented path");
     assert!(shaped_multi.runs.iter().any(|r| r.has_multi_span()), "RUN_FLAG_HAS_MULTI_SPAN must be set");
-    assert!(!shaped_multi.cluster_style_indices.is_empty(), "cluster_style_indices must populate");
-    assert!(shaped_multi.cluster_style_indices.contains(&1), "override style index must propagate");
+    assert!(!shaped_multi.cluster_style_indices().is_empty(), "cluster_style_indices must populate");
+    assert!(shaped_multi.cluster_style_indices().contains(&1), "override style index must propagate");
 
     // 3. CRLF / LF / CR mixed with dirty spans.
     let crlf_text = format!(
@@ -664,4 +664,51 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
     drop(de);
     sync_shaper_gauge();
     assert!(SHAPER_GAUGE.get() >= 0);
+}
+
+#[test]
+fn single_span_numbered_lines_reuse_across_old_16_byte_clean_threshold() {
+    // 66-byte prefix + 3-digit suffix = 69 bytes; under `Inter-Regular`, the single merged dirty
+    // span is `1..59` (58 bytes), so 69- and 73-byte rows have 11 and 15 clean bytes (previously
+    // rejected by the 16-byte threshold), while 74-byte rows have 16 clean bytes.
+    let prefix = "fn example(x: u32) -> u32 { let y = x * 2 + 1; y } // pasted code ";
+    let mut expected_bytes = None;
+    for extra in [0_usize, 4, 5] {
+        let mut de = DualEngine::new();
+        de.warm_inter();
+        let pad = "a".repeat(extra);
+        let (mut calls, mut reused, mut bytes) = (0_usize, 0_usize, 0_usize);
+        for i in 0..8 {
+            let line = format!("{prefix}{pad}{:03}", (i * 137) % 1000);
+            let (hits, c, r, b) = de.check_inter(&line, &line);
+            assert_eq!(
+                hits,
+                1,
+                "expected segmented ASCII hit for len {}",
+                line.len()
+            );
+            calls += c;
+            reused += r;
+            bytes += b;
+        }
+        assert_eq!(
+            (calls, reused),
+            (1, 7),
+            "extra={extra}: expected 1 segmented call and 7 reused spans",
+        );
+        let first = *expected_bytes.get_or_insert(bytes);
+        assert_eq!(
+            bytes, first,
+            "extra={extra}: expected identical single-span byte count",
+        );
+        assert!(
+            bytes > 0 && bytes < prefix.len() + 3,
+            "expected partial dirty span, got {bytes}",
+        );
+
+        // Editing inside the dirty span must reshape instead of reusing, keeping 0-ULP parity.
+        let edited = format!("{}{pad}999", prefix.replacen("2 + 1", "2 + 2", 1));
+        let (hits, c, r, b) = de.check_inter(&edited, "edited dirty span");
+        assert_eq!((hits, c, r, b), (1, 1, 0, first));
+    }
 }

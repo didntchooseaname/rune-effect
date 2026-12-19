@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune::{DragItem, DragPayload, El, GrowthSpec, Key, KeyEvent, PointerPress, ScrollSpec, Tx, col, el};
 
-use crate::containers::table::{ViewportScrollBar, scroll_bar_setters};
+use crate::containers::{ViewportScrollBar, scroll_bar_setters};
 use crate::list_nav::allows_list_mods;
 use crate::overlays::combobox::builder_setters;
 use crate::{Checkbox, Kit};
@@ -119,15 +119,20 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             let id = r.id.to_owned();
             let openable = r.expanded.is_some();
             let is_branch = m.is_branch(&id);
+            let is_disabled = r.is_disabled();
             let check_state = if let Some((get_chk, set_chk)) = &checkboxes {
                 let state = get_chk(s, &id);
-                let (pick, get_chk, set_chk) = (id.clone(), get_chk.clone(), set_chk.clone());
-                let checkbox = Checkbox::new(state == Some(true))
+                let mut cb_builder = Checkbox::new(state == Some(true))
                     .indeterminate(state.is_none())
-                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    .disabled(is_disabled);
+                if !is_disabled {
+                    let (pick, get_chk, set_chk) = (id.clone(), get_chk.clone(), set_chk.clone());
+                    cb_builder = cb_builder.on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
                         let next = get_chk(s, &pick) != Some(true);
                         set_chk(s, &pick, next, tx);
-                    })
+                    });
+                }
+                let checkbox = cb_builder
                     .build_with_tokens(checkbox_tokens)
                     .key("checkbox")
                     .focusable(false)
@@ -151,7 +156,9 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
                     None => e.checked_mixed(),
                 };
             }
-            if editing_editor.is_some() {
+            if is_disabled {
+                e = e.disabled(true);
+            } else if editing_editor.is_some() {
                 // Outer editing row skips click/double-press/drag/row-menu, preserves editor focus
                 // if the user clicks the row's own indent/icon margin, and swallows secondary
                 // presses so they never leak through to `on_background_menu`.
@@ -267,7 +274,7 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
                     m.cursor().filter(|id| m.visible_row(id).is_some()).map(str::to_owned)
                 };
                 let Some(id) = cursor else { return false };
-                if tx.key_repeat() {
+                if get(s).is_disabled(&id) || tx.key_repeat() {
                     return true;
                 }
                 let next = get_chk(s, &id) != Some(true);
@@ -330,6 +337,7 @@ impl TreeCore {
         self,
         tree_key: String,
         count: usize,
+        visible_version: u64,
         cursor: Option<String>,
         editing_id: Option<String>,
         k: &Kit,
@@ -337,15 +345,17 @@ impl TreeCore {
     ) -> El {
         let style = self.style.unwrap_or_else(|| TreeStyle::from_kit(k));
         let edit_kit = editing_id.is_some().then(|| Rc::new(k.clone()));
-        let rows = bind.bind_virtual_rows(
-            &tree_key,
-            col().key("rows").w_full().growth(GrowthSpec::default()),
-            count,
-            style,
-            TreeRowTokens::from_kit(k),
-            crate::controls::checkbox::CheckboxTokens::from_kit(k),
-            edit_kit,
-        );
+        let rows = bind
+            .bind_virtual_rows(
+                &tree_key,
+                col().key("rows").w_full().growth(GrowthSpec::default()),
+                count,
+                style,
+                TreeRowTokens::from_kit(k),
+                crate::controls::checkbox::CheckboxTokens::from_kit(k),
+                edit_kit,
+            )
+            .virtual_rows_version(visible_version);
         let mut viewport = bind
             .bind_viewport_layout(
                 col().key("viewport").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }),
@@ -393,8 +403,8 @@ impl TreeCore {
 
 /// A virtualised tree over a [`TreeModel`] in the app's state `S`.
 ///
-/// Inside a [`crate::Sidebar`], pass the built tree to [`crate::Sidebar::body`] (or mount it
-/// directly in [`crate::shell::SplitView::sidebar`]) instead of [`crate::Sidebar::child`], whose
+/// Inside a `Sidebar`, pass the built tree to `Sidebar::body` (or mount it
+/// directly in `shell::SplitView::sidebar`) instead of `Sidebar::child`, whose
 /// outer scroll column collapses the tree's viewport.
 pub struct Tree<S, T> {
     core: TreeCore,
@@ -465,7 +475,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
         [rc] on_toggle(f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) => handlers.on_toggle;
         /// A row's context menu was asked for: a secondary press on it, the Menu key or Shift+F10
         /// on the cursor row, or an assistive `ShowContextMenu` action on it. `point` is in window
-        /// points; store it with the id and build a [`crate::context_menu`] there.
+        /// points; store it with the id and build a `context_menu` there.
         ///
         /// ```
         /// # use rune::PointerPress;
@@ -541,15 +551,16 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     }
 
     /// The tree, filling the height its parent gives it (set one with `.h(..)`, `.grow(..)`,
-    /// or [`crate::Sidebar::body`]).
+    /// or `Sidebar::body`).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
-        let (key, count, cursor, editing_id) = (
+        let (key, count, visible_version, cursor, editing_id) = (
             model.meta.key_str().to_owned(),
             model.visible_len(),
+            model.meta.visible_version(),
             model.cursor().map(str::to_owned),
             model.editing().map(str::to_owned),
         );
-        self.core.build(key, count, cursor, editing_id, k, &self.handlers)
+        self.core.build(key, count, visible_version, cursor, editing_id, k, &self.handlers)
     }
 }

@@ -16,6 +16,8 @@ struct SharedWindowCoreParams<'a> {
     key: &'a str,
     title: &'a str,
     srgb_blend: Option<bool>,
+    blur_policy: Option<crate::BlurPolicy>,
+    text_drag_and_drop: Option<bool>,
     font_smoothing: Option<crate::FontSmoothing>,
     defaults: &'a SharedWindowDefaults,
     size: (f32, f32),
@@ -64,6 +66,12 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     core.set_in_window_popup_menus(p.defaults.in_window_popup_menus);
     core.set_tab_visits_controls(p.defaults.tab_visits_controls);
     core.set_max_native_materials(p.defaults.max_native_materials);
+    core.set_blur_policy(p.blur_policy.unwrap_or(p.defaults.blur_policy));
+    core.set_text_drag_and_drop(p.text_drag_and_drop.unwrap_or(p.defaults.text_drag_and_drop));
+    core.set_virtual_row_cold_budget(
+        p.defaults.virtual_row_cold_budget.0,
+        p.defaults.virtual_row_cold_budget.1,
+    );
     core.set_reveal_fps(p.defaults.reveal_fps);
     core.commit.panic.set_enabled(p.defaults.recover_panics);
     core.commit
@@ -89,6 +97,8 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
         key: &spec.key,
         title: &spec.title,
         srgb_blend: spec.srgb_blend,
+        blur_policy: spec.options.blur_policy_override(),
+        text_drag_and_drop: spec.options.text_drag_and_drop_override(),
         font_smoothing: spec.font_smoothing,
         defaults,
         size,
@@ -118,6 +128,9 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     hooks.on_ime = spec.on_ime;
     hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
+    if let Some(hook) = spec.options.window_pointer_hook() {
+        core.set_window_pointer_hook(Some(hook.to_shared()));
+    }
 
     (core, hooks)
 }

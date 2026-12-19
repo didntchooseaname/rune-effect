@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 mod bind_group;
+mod cache;
 mod pso;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,11 @@ pub(crate) use bind_group::DynamicBufferEntry;
 pub use bind_group::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindGroupLayout,
     Dx12BindingResource, Dx12BufferBinding,
+};
+pub use cache::{
+    CacheHeaderError, DX12_PIPELINE_CACHE_FORMAT_VERSION, DX12_PIPELINE_CACHE_HEADER_LEN,
+    DX12_PIPELINE_CACHE_MAGIC, Dx12PipelineCache, MAX_PIPELINE_CACHE_BYTES, PipelineCacheIdentity,
+    decode_cache_blob, encode_cache_blob,
 };
 pub use pso::{
     DX12_PSO_LOCK, Dx12ComputePipeline, Dx12ComputePipelineDescriptor, Dx12FragmentState,
@@ -59,6 +65,7 @@ pub struct Dx12PipelineLayout {
     pub sampler_heap_root: Option<u32>,
     pub special_constants_root: u32,
     pub bindings: RootSignatureBindings,
+    pub(crate) root_signature_hash: [u8; 32],
 }
 
 fn map_range_type(ty: &types::BindingType) -> Option<D3D12_DESCRIPTOR_RANGE_TYPE> {
@@ -127,7 +134,7 @@ fn checked_root_signature_dwords(desc: &Dx12PipelineLayoutDescriptor<'_>) -> Res
         let mut sampler_count = 0u32;
         let mut dyn_ubo_count = 0u32;
         let mut dyn_storage_count = 0u32;
-        for entry in &bgl.entries {
+        for entry in bgl.entries.iter() {
             let count = entry.count.map_or(1, NonZeroU32::get);
             match entry.ty {
                 types::BindingType::Buffer {
@@ -236,7 +243,7 @@ impl Dx12PipelineLayout {
         let mut sampler_in_any_group = false;
         for bgl in desc.bind_group_layouts.iter().flatten() {
             let mut has_sampler = false;
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 match entry.ty {
                     types::BindingType::Buffer {
                         ty: types::BufferBindingType::Uniform,
@@ -270,7 +277,7 @@ impl Dx12PipelineLayout {
             let mut sampler_count = 0u32;
             let mut dyn_storage_count = 0u32;
 
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 match entry.ty {
                     types::BindingType::Sampler(_) => {
                         vis_static |= types::ShaderStages::all();
@@ -301,7 +308,7 @@ impl Dx12PipelineLayout {
             }
 
             let range_base = ranges.len();
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 let count = entry.count.map_or(1, NonZeroU32::get);
                 if matches!(entry.ty, types::BindingType::ExternalTexture) {
                     for _ in 0..3 {
@@ -387,7 +394,7 @@ impl Dx12PipelineLayout {
             let dynamic_uniform_base_root = parameters.len() as u32;
             let mut dynamic_uniform_count = 0u32;
             let dyn_ubo_vis = map_shader_visibility(vis_dyn_ubo);
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 if !matches!(
                     entry.ty,
                     types::BindingType::Buffer {
@@ -443,7 +450,7 @@ impl Dx12PipelineLayout {
                 dynamic_uniform_count,
                 dynamic_storage_offsets_root,
             });
-            group_layouts[group_idx] = Some(Arc::clone(&bgl.sig));
+            group_layouts[group_idx] = Some(Arc::clone(&bgl.entries));
         }
 
         // 3. Global 2048+2048 sampler descriptor table (s0..s2047 & s2048..s4095).
@@ -508,6 +515,7 @@ impl Dx12PipelineLayout {
         };
         // SAFETY: `parameters` and pre-sized `ranges` outlive `serialize_root_signature`.
         let blob = unsafe { lib.serialize_root_signature(&root_desc)? };
+        let root_signature_hash = *rune_core::blake3::hash(&blob).as_bytes();
         // SAFETY: `blob` is a freshly serialized valid D3D12 v1.0 root signature.
         let raw: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &blob) }
             .map_err(|e| Dx12Error::from_win("CreateRootSignature", &e))?;
@@ -521,6 +529,7 @@ impl Dx12PipelineLayout {
             sampler_heap_root,
             special_constants_root,
             bindings,
+            root_signature_hash,
         })
     }
 }

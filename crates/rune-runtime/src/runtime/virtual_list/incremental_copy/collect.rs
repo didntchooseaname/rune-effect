@@ -144,8 +144,7 @@ impl RuntimeCore {
                 }
             } else {
                 prev_mounted = None;
-                let row_key = &v.keys[r];
-                let capped = if v.selection.pins.has_text_row(row_key) {
+                let capped = if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
                     push_offscreen_texts(
                         v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
                         &st.group_path,
@@ -279,7 +278,7 @@ impl RuntimeCore {
                 && !inner_v.selection.scope.inert
             {
                 let inner_end = self.tree.subtree_end(j);
-                if !inner_v.keys.is_empty()
+                if inner_v.logical_item_count() > 0
                     && let Some((ir0, ir1)) = self.list_row_span_in_range(j, inner_v, first_ord, last_ord)
                 {
                     let anc = self.list_ancestor_steps(j);
@@ -299,8 +298,7 @@ impl RuntimeCore {
                             }
                         } else {
                             *prev_mounted = None;
-                            let row_key = &inner_v.keys[ir];
-                            if inner_v.selection.pins.has_text_row(row_key) {
+                            if let Some(row_key) = inner_v.keys.get(ir).filter(|rk| inner_v.selection.pins.has_text_row(rk)) {
                                 if push_offscreen_texts(
                                     inner_v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
                                     &st.group_path,
@@ -455,8 +453,7 @@ impl RuntimeCore {
                         }
                     } else {
                         prev_mounted = None;
-                        let row_key = &v.keys[r];
-                        if v.selection.pins.has_text_row(row_key) {
+                        if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
                             if push_offscreen_texts(
                                 v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
                                 &st.group_path,
@@ -591,7 +588,7 @@ impl RuntimeCore {
         if drawn.is_empty() && !byte_limit_reached { return None; }
         if let Some(ranges) = mounted_provider_ranges
             && let (Some(&(first_i, ..)), Some(&(last_i, ..))) = (ranges.first(), ranges.last())
-            && let Some((p, _)) = self.tree.selection_copy_provider(first_i, last_i)
+            && let Some(p) = self.tree.selection_copy_provider(first_i, last_i)
         {
             let g = self.group_of(first_i);
             texts = (p..self.tree.nodes.len())
@@ -621,21 +618,14 @@ impl RuntimeCore {
             EndRef::Offscreen(vi, ti) => self.selection_live(&self.offscreen_text(vi, ti).list_path),
         };
         let (text, html) = if let (Some(n0), Some(n1)) = (node_for(h), node_for(f))
-            && let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1)
+            && let Some(p) = self.tree.selection_copy_provider(n0, n1)
         {
             let base = self.tree.nodes[p].path.as_str();
             for piece in &mut sel.texts {
                 strip_base_in_place(&mut piece.path, base);
             }
-            if let Some(custom_text) = copy_fn(&sel) {
-                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                    Some(h_fn) => h_fn(&sel),
-                    None => self.copy_html(),
-                };
-                (custom_text, html)
-            } else {
-                (sel.text.clone(), self.copy_html())
-            }
+            self.run_selection_copy_hooks(p, &sel)
+                .unwrap_or_else(|| (sel.text.clone(), self.copy_html()))
         } else {
             (sel.text.clone(), self.copy_html())
         };

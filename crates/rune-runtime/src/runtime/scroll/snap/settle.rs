@@ -82,7 +82,7 @@ impl RuntimeCore {
             if self.subtree_exiting(i) { continue; }
             let Some(sp) = self.tree.nodes[i].scroll else { continue };
             let (id, axes) = (self.tree.nodes[i].id, self.tree.nodes[i].scroll_axes);
-            let view = [self.tree.nodes[i].local.w, self.tree.nodes[i].local.h];
+            let (vw, vh) = self.node_size(&self.tree.nodes[i]); let view = [vw, vh];
             let snap_type = self.snap_spec(i).map_or(ScrollSnapType::None, |s| s.snap_type);
             if !snap_type.is_active() {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.clear_targets(); st.snap.initialized = true; }
@@ -302,7 +302,7 @@ impl RuntimeCore {
             let key_rc: Option<Rc<str>> = current_key.map(Rc::from);
             let path = self.tree.nodes[i].path.clone();
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.reported = Some(key_rc.clone()); }
-            self.frame.queue.push(Action::ScrollSnap(path.to_string(), key_rc));
+            self.frame.queue.push(Action::ScrollSnap(path, key_rc));
             queued = true;
         }
         queued

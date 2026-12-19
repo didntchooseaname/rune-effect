@@ -348,8 +348,8 @@ impl RuntimeCore {
     /// Wheel or trackpad delta in points (positive `dy` moves content down, like a browser's
     /// negative deltaY). Applied 1:1: the platform supplies its own momentum phases. A run of
     /// deltas keeps to the viewport it began on (`WheelLock::vertical_run`), even at its end.
-    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) {
-        if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) { if x.is_finite() && y.is_finite() && dy.is_finite() { self.observe_pointer_scroll(x, y, |rt| rt.wheel_inner(x, y, dy)); } }
+    fn wheel_inner(&mut self, x: f32, y: f32, dy: f32) {
         if !self.pointer.is_touch_input() { self.sync_primary_pointer(cx::PrimaryPointer::Hover); }
         let (x, y) = self.locked_point(x, y);
         let phased = self.scroll.wheel_phased();
@@ -665,13 +665,13 @@ impl RuntimeCore {
     /// a notch that comes while it moves sending it on from where it is. A run of notches keeps
     /// to the viewport it began on, as `Self::wheel`'s deltas do. With reduced motion, it jumps.
     #[doc(hidden)] pub fn wheel_notch(
-        &mut self,
-        x: f32,
-        y: f32,
-        dy: f32,
-        mods: crate::Mods,
-        phased: bool,
-        start: crate::runtime::gesture_dispatch::WheelStart,
+        &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
+        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart,
+    ) { self.wheel_notch_with(x, y, dy, mods, phased, start, self.scroll.wheel_curve()); }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn wheel_notch_with(
+        &mut self, x: f32, y: f32, dy: f32, mods: crate::Mods,
+        phased: bool, start: crate::runtime::gesture_dispatch::WheelStart, curve_cfg: crate::WheelCurve,
     ) {
         if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
         if !self.wheel_glides() { self.wheel_from_inner(x, y, dy, mods, phased, false, start, true); return; }
@@ -696,7 +696,6 @@ impl RuntimeCore {
         // The ease's time follows the distance in device pixels (`env.scale = window_scale * zoom`),
         // as Chromium measures it.
         let scale = f64::from(self.env.scale);
-        let curve_cfg = self.scroll.wheel_curve();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
         let offset_bad = !st.offset.is_finite();
         let max = fold_slack_sanitized(st);
@@ -793,6 +792,6 @@ impl RuntimeCore {
     }
 
     pub fn has_pending_input(&self) -> bool {
-        !self.frame.queue.is_empty()
+        !self.frame.queue.is_empty() || self.pointer.touch.state.has_pending_two_finger_move()
     }
 }

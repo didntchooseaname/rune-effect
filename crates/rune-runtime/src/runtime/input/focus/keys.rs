@@ -317,9 +317,9 @@ impl RuntimeCore {
             let redirected = (cb_asked_focus || self.kbd.focus_request != prev_req)
                 && match &self.kbd.focus_request {
                     Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => true,
-                    Some(focus_machine::FocusRequest::Focus(scope, to, ..)) => {
+                    Some(focus_machine::FocusRequest::Focus(scope, to, _, ask)) => {
                         let out_of_scope = scope.as_deref().is_some_and(|s| {
-                            s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| crate::runtime::element_path::in_scope(&self.tree.nodes[p].path, Some(s)))
+                            s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| super::focus_scope_matches(&self.tree.nodes[p].path, s, *ask))
                         });
                         out_of_scope || (to != &path && key.as_deref() != Some(to.as_str()))
                     }
@@ -369,7 +369,7 @@ impl RuntimeCore {
         if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
-            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
+            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, self.geom(), i) && !self.subtree_exiting(i))
             .filter_map(|i| {
                 let first = order
                     .iter()
@@ -509,8 +509,11 @@ impl RuntimeCore {
                 .filter(|&g| layer_scope.is_none_or(|l| self.node_inside_layer(g, l)))
         {
             let items: Vec<_> = (0..self.tree.nodes.len()).filter(|&j| self.can_focus(j) && self.focus_group(j) == Some(g)).collect();
-            if let Some(handled) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, physical_key, tx) {
-                if handled { return Handled; }
+            if let Some(outcome) = self.virtual_focus_group_key(app, ev, shown, i, g, &items, physical_key, tx) {
+                if outcome != Ignored {
+                    let cur_is_input = self.focused_index().is_some_and(|fi| self.tree.nodes[fi].input.is_some());
+                    return if outcome == Local && cur_is_input { Handled } else { outcome };
+                }
             } else if !items.is_empty() {
                 let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
                 let clamped = focus_group_clamped(&self.tree.nodes[g]);
@@ -608,7 +611,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
         let at = &self.tree.nodes[items[pos]];
         let page = std::iter::successors(at.parent(), |&p| self.tree.nodes[p].parent())
-            .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.tree.nodes[v].local.h);
+            .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.node_h(&self.tree.nodes[v]));
         let within = |j: &usize| {
             let n = &self.tree.nodes[items[*j]];
             if down { n.target[3] - at.target[1] <= page + 0.5 } else { at.target[3] - n.target[1] <= page + 0.5 }

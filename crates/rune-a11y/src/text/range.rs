@@ -111,6 +111,9 @@ impl<'a> TextRange<'a> {
         let is_masked = self.node.text_runs_need_masking();
         let mut masked = String::new();
         self.walk(|node| {
+            if node.role() != Role::TextRun {
+                return None;
+            }
             let lengths = node.data().character_lengths();
             let start_idx = if node.id() == self.start.node.id() {
                 self.start.character_index.min(lengths.len())
@@ -166,6 +169,9 @@ impl<'a> TextRange<'a> {
         let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let mut result = Vec::new();
         self.walk(|node| {
+            if node.role() != Role::TextRun {
+                return None;
+            }
             let mut rect = match node.data().bounds() {
                 Some(r) if rect_is_finite(r) => r,
                 _ => return Some(Vec::new()),
@@ -358,7 +364,7 @@ impl WeakRange {
 pub(super) fn text_node_filter(root_id: NodeId, node: &NodeRef<'_>) -> FilterResult {
     if node.id() == root_id || node.role() == Role::TextRun {
         FilterResult::Include
-    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::Terminal) {
+    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::RootWebArea | Role::Terminal) {
         FilterResult::ExcludeSubtree
     } else {
         FilterResult::ExcludeNode

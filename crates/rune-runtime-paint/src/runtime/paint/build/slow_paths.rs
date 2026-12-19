@@ -243,9 +243,12 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             gpu_presence_k.unwrap_or(1.0),
         );
         let node_id = self.tree.nodes[i].id;
+        let own_layer_filter = self.tree.nodes[i].vis.layer_filter();
+        let own_layer_mips = self.tree.nodes[i].vis.layer_mips();
+        let has_layer_sampling = !own_layer_filter.is_linear() || own_layer_mips;
         let direct_turn = match own_turn {
             Some(crate::render::LayerTransform::Rotate { angle, pivot })
-                if !self.motion.has_retreating_shadows(node_id) =>
+                if !has_layer_sampling && !self.motion.has_retreating_shadows(node_id) =>
             {
                 can_direct_rotate_leaf(
                     &self.tree.nodes,
@@ -309,6 +312,9 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                     (clip, fade, fade_origin, rounded),
                     s,
                 );
+                if has_layer_sampling && let Some(t_idx) = turned_layer_idx {
+                    self.instances[t_idx] = self.instances[t_idx].with_layer_filter(own_layer_filter).with_layer_mips(own_layer_mips);
+                }
                 if gpu_presence_k.is_some()
                     && let Some(t_idx) = turned_layer_idx
                 {
@@ -418,7 +424,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             .and_then(|_| {
                 input_caret(
                     n,
-                    self.tree.tables.node_inset(n),
+                    self.tree.geom(&self.commit.layout).inset(n),
                     r,
                     sc,
                     s,
@@ -443,9 +449,36 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             && self.allowed(i)
             && !self.subtree_exiting(i)
         {
-            self.ime_area = Some(transform_ime_px(r, node_turn, s));
-            self.edit.ime_option_as_alt = n.ime_option_as_alt();
-            self.edit.ime_purpose = n.ime_purpose();
+            let ime_rect = if let Some(g) = n.vis.grid.as_deref() {
+                if g.cols == 0 || g.rows.is_empty() {
+                    None
+                } else if let Some((col, row)) = g.caret {
+                    if col < g.cols
+                        && usize::from(row) < g.rows.len()
+                        && g.cell[0].is_finite()
+                        && g.cell[1].is_finite()
+                        && g.cell[0] > 0.0
+                        && g.cell[1] > 0.0
+                    {
+                        let cw_px = g.cell[0] * sc * s;
+                        let ch_px = g.cell[1] * sc * s;
+                        let x0 = r[0] + f32::from(col) * cw_px;
+                        let y0 = r[1] + f32::from(row) * ch_px;
+                        Some([x0, y0, x0 + cw_px, y0 + ch_px])
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(r)
+                }
+            } else {
+                Some(r)
+            };
+            if let Some(ime_rect) = ime_rect {
+                self.ime_area = Some(transform_ime_px(ime_rect, node_turn, s));
+                self.edit.ime_option_as_alt = n.ime_option_as_alt();
+                self.edit.ime_purpose = n.ime_purpose();
+            }
         }
         caret
     }

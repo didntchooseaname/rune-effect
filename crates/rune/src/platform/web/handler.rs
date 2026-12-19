@@ -2,7 +2,6 @@
 
 use crate::platform::web::app::WebAppExt as _;
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
-use wasm_bindgen::JsCast;
 use rune_window::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -118,30 +117,31 @@ impl ApplicationHandler<Wake> for Browser {
         self.click_through_empty = web_math::click_through::resolve_click_through_empty(app.click_through_empty, self.document);
         self.preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, self.document);
         self.gpu_loss_policy = app.gpu_loss_policy;
-        let existing = match &app.canvas_id {
-            Some(id) => {
-                let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(id)) else {
-                    error(&format!("canvas #{id} not found in document"), None, true, self.document);
+        let existing = match (&app.canvas, &app.canvas_id) {
+            (Some(canvas), _) => match super::canvas::validate_direct(canvas) {
+                Ok(()) => Some(canvas.clone()),
+                Err(msg) => {
+                    error(&msg, Some(canvas), self.embedded, self.document);
                     self.end(event_loop);
                     return;
-                };
-                match el.dyn_into::<web_sys::HtmlCanvasElement>() {
-                    Ok(canvas) => Some(canvas),
-                    Err(_) => {
-                        error(&format!("element #{id} is not a <canvas>"), None, true, self.document);
-                        self.end(event_loop);
-                        return;
-                    }
                 }
-            }
-            None => None,
+            },
+            (None, Some(id)) => match super::canvas::resolve_by_id(id) {
+                Ok(canvas) => Some(canvas),
+                Err(msg) => {
+                    error(&msg, None, self.embedded, self.document);
+                    self.end(event_loop);
+                    return;
+                }
+            },
+            (None, None) => None,
         };
         self.owns_canvas = existing.is_none();
         if let Some(canvas) = &existing { self.borrowed.canvas(canvas); }
         // Not `active`: winit would focus the canvas before it's styled, and a browser scrolls a
         // focused element into view, so a page landed at its foot. The bridge focuses a
         // full-window canvas itself, without scrolling.
-        let mut attrs = Window::default_attributes().with_title(app.title).with_prevent_default(false).with_active(false);
+        let mut attrs = Window::default_attributes().with_title(app.title.as_ref()).with_prevent_default(false).with_active(false);
         attrs = match &existing {
             Some(c) => attrs.with_html_canvas(Some(c.clone())).with_append(false),
             None => attrs.with_append(true),
@@ -152,6 +152,7 @@ impl ApplicationHandler<Wake> for Browser {
         };
         crate::window::displays::track(&window);
         let canvas = window.html_canvas().expect("winit web canvas");
+        self.islands.set_primary_canvas(canvas.clone());
         // The app's own canvas, for pages and tests to find beside the CPU-first one (`data-rune-cpu`).
         canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
         canvas.remove_attribute(web_math::panic::PANIC_SOURCE_DOM_ATTR).ok();
@@ -161,13 +162,13 @@ impl ApplicationHandler<Wake> for Browser {
             canvas.set_attribute("tabindex", "0").ok();
         }
         if self.document {
-            self.borrowed.style_document_canvas(&canvas, app.title);
+            self.borrowed.style_document_canvas(&canvas, &app.title);
         } else if self.embedded {
             platform::style_inline_canvas(&canvas, app.size.1, app.fit_height);
         } else if self.click_through_empty {
             page::style_overlay_canvas(&canvas);
         } else {
-            self.borrowed.style_fullscreen_canvas(&canvas, app.title);
+            self.borrowed.style_fullscreen_canvas(&canvas, &app.title);
         }
         // A full-window app starts on the CPU, under the GPU's canvas, which stays see-through
         // (and takes the input) until the GPU's first frame is done; one with a compositor too:
@@ -179,6 +180,13 @@ impl ApplicationHandler<Wake> for Browser {
         let (web_cpu_first, web_asked) = if cfg!(feature = "cpu-boot") {
             (app.cpu_first, asked.as_deref())
         } else {
+            if let Some(msg) = crate::window::cpu_first::warn_missing_cpu_boot(
+                app.cpu_first,
+                "globalThis.RUNE_CPU_FIRST",
+                asked.as_deref(),
+            ) {
+                web_sys::console::warn_1(&format!("rune: {msg}").into());
+            }
             (crate::CpuFirst::Off, None)
         };
         self.start = web_math::cpu_canvas::resolve_web_start(
@@ -218,10 +226,10 @@ impl ApplicationHandler<Wake> for Browser {
         } else {
             *self.fonts.borrow_mut() = Some(Vec::new());
         }
-        // When WebGPU compiles pipelines asynchronously (`browser_compiles_async`), start the
-        // async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode; if it lands
-        // before `start_app`, the page starts directly in `Draw::Gpu` and skips `CpuCanvas`
-        // allocation completely. Synchronous WebGPU/WebGL2 still waits until after CPU Frame 0.
+        // On desktop when WebGPU compiles pipelines asynchronously (`browser_compiles_async`),
+        // start the async WebGPU probe now in parallel with pre-Frame-0 font fetch/decode; if it
+        // lands before `start_app`, the page starts in `Draw::Gpu` and skips `CpuCanvas`.
+        // Mobile and synchronous WebGPU/WebGL2 wait until after CPU Frame 0 (or `NeedsGpu`).
         if let Some(adopted) = self.app.as_mut().and_then(|a| a.gpu.take()) {
             *self.pending.borrow_mut() = Some(gpu::adopt_canvas_gpu(adopted, &canvas));
             if !fonts_empty {
@@ -346,6 +354,7 @@ impl ApplicationHandler<Wake> for Browser {
                 return;
             }
             Wake::HandoverBuilt => { self.on_handover_built(); return; }
+            Wake::HandoverBuiltTimeout(device_key) => { self.on_handover_built_timeout(device_key); return; }
             Wake::HandoverDone(attempt) => { self.on_handover_done(attempt); return; }
             Wake::HandoverTimeout(attempt) => { self.on_handover_timeout(attempt); return; }
             Wake::App => {
@@ -424,6 +433,12 @@ impl ApplicationHandler<Wake> for Browser {
                         r.app.drain_updates_checked()
                     };
                     if r.app.rt_mut().take_urgent_frame() {
+                        r.frame_cap.arm_urgent();
+                        urgent_redraw = true;
+                    }
+                    if r.draw.cpu_mut().is_some_and(|c| c.is_gl_lost()) {
+                        r.last_presented = None;
+                        r.frame_touch.mark_full();
                         r.frame_cap.arm_urgent();
                         urgent_redraw = true;
                     }

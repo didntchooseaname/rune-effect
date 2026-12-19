@@ -47,6 +47,12 @@ pub struct Uploads {
     pub frame_writes: Option<Staging>,
     /// CPU tracking state for what the GPU instance buffer currently holds.
     pub baseline: Baseline,
+    /// Parallel per-[`block_hash::BLOCK`] `BLOCK_FLAG_*` bitmask for `Baseline::Hashes`
+    /// (`1 B` / 64 instances, keeping `BlockDigest` tightly packed at `24 B`).
+    pub(super) block_flags: Vec<u8>,
+    /// Adaptive streak and 2-block liveness probe for bypassing per-block hashing during
+    /// sustained `> 50%` dirty `Baseline::Hashes` frames.
+    pub(super) bulk_dirty: block_hash::BulkDirtyState,
     /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
     pub buffer_gen: u64,
     /// Monotonic sequence bumped on every `prepare*`, `forget_instances`, and
@@ -82,12 +88,19 @@ pub struct Uploads {
     /// `Atlas::global_clock` as last seen by `prepare`, so real atlas evictions/resets
     /// advance `atlas_structural_gen` while pure overflow-page appends stay non-evicting.
     pub atlas_clock: u64,
-    /// `(paint, patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
-    pub next: Option<(u64, Option<Vec<u32>>, (usize, usize))>,
+    /// `(paint, has_patched, (ptr, len))` of the next live UI frame (`Renderer::next_instances`).
+    pub next: Option<(u64, bool, (usize, usize))>,
+    /// Reusable slot-index buffer populated when `next`'s `has_patched` flag is `true`.
+    pub next_patched: Vec<u32>,
     /// Certified unchanged same-offset prefix/span proof paired with `(ptr, len)` for the next UI frame.
     pub next_prefix: Option<(prefix::UploadPrefixProof, (usize, usize))>,
     /// Renderer-side epoch stamp recorded when the active UI `Baseline::Shadow` was installed.
     pub shadow_stamp: Option<prefix::ShadowPrefixStamp>,
+    /// Consecutive active `Baseline::Shadow` frames with `len * 4 < capacity` (above
+    /// `SHADOW_SHRINK_MIN_CAP`).
+    pub(super) shadow_small_frames: u8,
+    /// Peak live instance count seen across the current `shadow_small_frames` streak.
+    pub(super) shadow_small_peak: usize,
     /// Cumulative prefix/span-skip, scanned-instance, comparison, upload-byte, and fallback telemetry.
     pub prefix_stats: prefix::UploadPrefixStats,
     /// Monotonic epoch identifying the active cumulative `prefix_stats` interval.
@@ -127,6 +140,9 @@ pub struct Uploads {
     pub run_bounds: Vec<draw::runs::RunBound>,
     pub run_bounds_len: usize,
     pub run_bounds_valid: bool,
+    /// `true` when the last `sync_run_bounds` proved `kinds[..run_bounds_len]` has at most one
+    /// hoistable run so `run_bounds` was intentionally left empty without scanning instances.
+    pub(crate) run_bounds_trivial: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub hoist_disjoint_runs: bool,
     /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
@@ -140,6 +156,12 @@ pub struct Uploads {
     pub batch_runs: u64,
     #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
     pub surface_format_compiles: u64,
+    /// Whether the active frame's native-surface draws record sampled `(surface_id, frame_id)`s.
+    #[cfg(feature = "media")]
+    pub(crate) collect_sampled_surfaces: bool,
+    /// Active sanitized display EDR headroom multiplier (`>= 1.0`, default `1.0`) forwarded to
+    /// the native-surface renderer.
+    pub(crate) edr_headroom: f32,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
     #[doc(hidden)]
     pub block_images: compressed::BlockImageState,
@@ -164,6 +186,8 @@ impl Default for Uploads {
             device: None,
             frame_writes: None,
             baseline: Baseline::Empty,
+            block_flags: Vec::new(),
+            bulk_dirty: block_hash::BulkDirtyState::default(),
             buffer_gen: 1,
             prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
@@ -179,8 +203,11 @@ impl Default for Uploads {
             atlas_resets: 0,
             atlas_clock: 0,
             next: None,
+            next_patched: Vec::new(),
             next_prefix: None,
             shadow_stamp: None,
+            shadow_small_frames: 0,
+            shadow_small_peak: 0,
             prefix_stats: prefix::UploadPrefixStats::new(),
             stats_epoch: prefix::next_upload_stats_epoch(),
             strict_prefix_check: false,
@@ -198,6 +225,7 @@ impl Default for Uploads {
             run_bounds: Vec::new(),
             run_bounds_len: 0,
             run_bounds_valid: false,
+            run_bounds_trivial: false,
             #[cfg(any(test, feature = "test-hooks"))]
             hoist_disjoint_runs: true,
             glyph_pack: draw::GlyphPackRecorder::default(),
@@ -210,6 +238,9 @@ impl Default for Uploads {
             batch_runs: 0,
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
             surface_format_compiles: 0,
+            #[cfg(feature = "media")]
+            collect_sampled_surfaces: false,
+            edr_headroom: 1.0,
             block_images: compressed::BlockImageState::default(),
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             retain_cpu_for_handover: false,
@@ -220,6 +251,24 @@ impl Default for Uploads {
 }
 
 impl Uploads {
+    /// Arms `(paint, patched, id)` for the next live UI `prepare`, reusing [`Self::next_patched`]
+    /// backing capacity across `loop_only` frames.
+    pub(crate) fn set_next(&mut self, paint: u64, patched: Option<&[u32]>, id: (usize, usize)) {
+        let has_patched = if let Some(slots) = patched {
+            let prev_cap = self.next_patched.capacity();
+            self.next_patched.clear();
+            self.next_patched.extend_from_slice(slots);
+            if self.next_patched.capacity() != prev_cap {
+                self.sync_gauge();
+            }
+            true
+        } else {
+            self.next_patched.clear();
+            false
+        };
+        self.next = Some((paint, has_patched, id));
+    }
+
     /// Advances the monotonic prepare sequence (wrapping past zero so armed latches stay non-zero).
     #[inline]
     pub fn bump_prepare_seq(&mut self) {
@@ -230,9 +279,12 @@ impl Uploads {
     pub fn forget_instances(&mut self) {
         let had = self.baseline.heap_bytes() > 0;
         self.baseline = Baseline::Empty;
+        self.block_flags.clear();
+        self.bulk_dirty.reset();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.bump_prepare_seq();
         self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
         self.batched = false;
         self.first_layer = None;
         self.occlusion.invalidate();
@@ -247,6 +299,7 @@ impl Uploads {
         self.run_bounds.clear();
         self.run_bounds_len = 0;
         self.run_bounds_valid = false;
+        self.run_bounds_trivial = false;
     }
 
     #[inline]
@@ -256,12 +309,16 @@ impl Uploads {
 
     pub fn invalidate_ui_baseline(&mut self) {
         self.next = None;
+        self.next_patched.clear();
         self.next_prefix = None;
         self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.bump_prepare_seq();
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
+        self.block_flags.clear();
+        self.bulk_dirty.reset();
         self.invalidate_run_bounds();
         if self.baseline.heap_bytes() != prev {
             self.sync_gauge();
@@ -321,7 +378,9 @@ impl Uploads {
                     * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>()
                 + self.orphaned_wide_skipped.capacity()
                     * std::mem::size_of::<std::ops::Range<u32>>()
-                + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>();
+                + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>()
+                + self.block_flags.capacity()
+                + self.next_patched.capacity() * std::mem::size_of::<u32>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
@@ -334,9 +393,15 @@ impl Uploads {
         self.dirty_spans = Vec::new();
         self.orphaned_wide_skipped = Vec::new();
         self.occlusion.give_back();
+        self.block_flags = Vec::new();
+        self.bulk_dirty.reset();
         self.run_bounds = Vec::new();
         self.run_bounds_len = 0;
         self.run_bounds_valid = false;
+        self.run_bounds_trivial = false;
+        if self.next.is_none() {
+            self.next_patched = Vec::new();
+        }
         self.sync_gauge();
     }
 
@@ -364,12 +429,74 @@ impl Uploads {
                 self.run_bounds.shrink_to(target);
             }
         }
+        if self.block_flags.is_empty() || !matches!(self.baseline, Baseline::Hashes { .. }) {
+            self.block_flags = Vec::new();
+        } else {
+            let target = self.block_flags.len().max(16);
+            if self.block_flags.capacity() > target.saturating_add(target >> 1) {
+                self.block_flags.shrink_to(target);
+            }
+        }
+        if self.next.is_none() {
+            self.next_patched = Vec::new();
+        }
         self.sync_gauge();
     }
+    /// Resets the active `Baseline::Shadow` shrink-hysteresis streak.
+    #[inline]
+    pub(super) fn reset_shadow_hysteresis(&mut self) {
+        self.shadow_small_frames = 0;
+        self.shadow_small_peak = 0;
+    }
+
+    /// Tracks active `Baseline::Shadow` occupancy after a UI upload and shrinks oversized
+    /// capacity in place once `len * 4 < capacity` (above `SHADOW_SHRINK_MIN_CAP`) holds for
+    /// `SHADOW_SHRINK_FRAMES` consecutive frames, mirroring `Damage::Scratch::record_usage`.
+    ///
+    /// Targeting `(peak * 2).max(SHADOW_SHRINK_MIN_CAP / 2)` preserves a 2× hysteresis band below
+    /// the `len * 4 < capacity` trigger (even under power-of-two allocator rounding), keeps live
+    /// instances, `held_paint`, and `shadow_stamp` intact (no baseline invalidation), and syncs
+    /// `rune.render.uploads` when capacity strictly decreases.
+    #[inline]
+    pub(super) fn record_shadow_usage(&mut self, len: usize) -> bool {
+        let cap = match &self.baseline {
+            Baseline::Shadow { instances, .. } => instances.capacity(),
+            Baseline::Empty | Baseline::Hashes { .. } => {
+                self.reset_shadow_hysteresis();
+                return false;
+            }
+        };
+        let limit = len
+            .saturating_mul(4)
+            .max(block_hash::SHADOW_SHRINK_MIN_CAP);
+        if cap <= limit {
+            self.reset_shadow_hysteresis();
+            return false;
+        }
+        self.shadow_small_peak = self.shadow_small_peak.max(len);
+        self.shadow_small_frames = self.shadow_small_frames.saturating_add(1);
+        if self.shadow_small_frames < block_hash::SHADOW_SHRINK_FRAMES {
+            return false;
+        }
+        let target = self
+            .shadow_small_peak
+            .saturating_mul(2)
+            .max(block_hash::SHADOW_SHRINK_MIN_CAP / 2);
+        self.reset_shadow_hysteresis();
+        let shrunk = self.baseline.shrink_shadow_to(target);
+        if shrunk {
+            self.sync_gauge();
+        }
+        shrunk
+    }
+
     /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
+        self.bulk_dirty.reset();
         if self.baseline.demote_to_hashes() {
+            self.block_flags.clear();
             self.invalidate_run_bounds();
         } else {
             self.baseline.shrink_digests();
@@ -384,9 +511,12 @@ impl Uploads {
         let demoted = self.baseline.demote_if_quiet(now);
         if demoted {
             self.shadow_stamp = None;
+            self.reset_shadow_hysteresis();
+            self.block_flags.clear();
+            self.bulk_dirty.reset();
             self.invalidate_run_bounds();
-        } else {
-            self.baseline.shrink_if_oversized();
+        } else if self.baseline.shrink_if_oversized() {
+            self.reset_shadow_hysteresis();
         }
         self.clear_transient_scratch();
         demoted

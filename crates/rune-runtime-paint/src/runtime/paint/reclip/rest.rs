@@ -206,6 +206,11 @@ impl PaintKeep {
         self.prev_nodes_gen = None;
         self.old_identity_len = None;
         self.end_nodes_gen = None;
+        self.pending_direct_fill = None;
+        if idle_rest {
+            self.direct_fill_slots.clear();
+            shrink_tight_map(&mut self.direct_fill_slots, 0);
+        }
         self.by_id.clear();
         shrink_tight_map(&mut self.by_id, if idle_rest { 0 } else { 64 });
         self.retained.rest(idle_rest);
@@ -243,6 +248,12 @@ impl PaintKeep {
             + vb(&self.moved) + self.prev_focus.as_ref().map_or(0, String::capacity)
             + vb(&self.old) + vb(&self.end) + vb(&self.scan_flags) + vb(&self.own_at)
             + vb(&self.open) + vb(&self.open_starts)
+            + self.direct_fill_slots.capacity().saturating_mul(
+                std::mem::size_of::<(
+                    rune_motion::NodeId,
+                    crate::runtime::paint::content::live_fill::DirectFillSlot,
+                )>() + 1,
+            )
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
             + self.retained.retained_bytes()
             + self.cycles.retained_bytes()
@@ -317,7 +328,8 @@ impl PaintStateReclipRestExt for PaintState {
             + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks)
             + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
             + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch)
-            + vb(&self.piece_spans_scratch) + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
+            + vb(&self.piece_spans_scratch) + vb(&self.piece_pills_scratch) + vb(&self.piece_span_boxes_scratch)
+            + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
             + vb(&self.bare_scratch) + vb(&self.bare_all_scratch) + vb(&self.pages_scratch)
             + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.selection_rect_indices) + vb(&self.layer_scratch)
             + vb(&self.isolated_node_scratch) + vb(&self.isolated_inh_scratch) + vb(&self.isolated_layers_scratch)
@@ -418,6 +430,8 @@ impl PaintStateReclipRestExt for PaintState {
         self.glyph_scratch = Vec::new();
         self.deco_scratch = Vec::new();
         self.piece_spans_scratch = Vec::new();
+        self.piece_pills_scratch = Vec::new();
+        self.piece_span_boxes_scratch = Vec::new();
         self.pill_icons_scratch = Vec::new();
         self.pill_images_scratch = Vec::new();
         self.bare_scratch = Vec::new();
@@ -509,6 +523,8 @@ impl PaintStateReclipRestExt for PaintState {
     shrink_tight_clear(&mut ps.glyph_scratch, 64);
     shrink_tight_clear(&mut ps.deco_scratch, 32);
     shrink_tight_clear(&mut ps.piece_spans_scratch, 32);
+    shrink_tight_clear(&mut ps.piece_pills_scratch, 16);
+    shrink_tight_clear(&mut ps.piece_span_boxes_scratch, 16);
     shrink_tight_clear(&mut ps.pill_icons_scratch, 16);
     shrink_tight_clear(&mut ps.pill_images_scratch, 16);
     for v in [&mut ps.bare_scratch, &mut ps.bare_all_scratch] {

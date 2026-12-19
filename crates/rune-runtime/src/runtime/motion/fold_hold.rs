@@ -22,11 +22,11 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
 /// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
 /// nested scroll/growth/clipping/partial-height container or preceding non-ancestor block sits
 /// between row `j` and the header.
-#[doc(hidden)] pub fn fold_leading_top_header(nodes: &[Node], tables: &types::NodeTables, j: usize, end: usize) -> Option<(usize, f32)> {
+#[doc(hidden)] pub fn fold_leading_top_header(nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, end: usize) -> Option<(usize, f32)> {
     let h = (j + 1..end).find(|&i| {
         nodes[i].in_flow() && nodes[i].sticky.as_ref().is_some_and(|st| st.is_top())
     })?;
-    let row_content_bottom = nodes[j].target[3] - tables.node_inset(&nodes[j])[3] - 0.5;
+    let row_content_bottom = nodes[j].target[3] - geom.inset(&nodes[j])[3] - 0.5;
     let valid_chain = std::iter::successors(nodes[h].parent(), |&p| nodes[p].parent())
         .take_while(|&p| p > j)
         .all(|p| {
@@ -60,7 +60,11 @@ impl RuntimeCore {
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
     /// than that header shows.
     #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], j: usize, to: f32) -> Option<(f32, String)> {
-        if !self.scroll.requests.has_keeps() || !self.tree.built || self.scroll.stuck.len() != self.tree.nodes.len() { return None; }
+        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.nodes.len();
+        let stuck_matches_built = !self.tree.built
+            && !self.scroll.stuck.is_empty()
+            && self.tree.built_ids.len() == self.scroll.stuck.len();
+        if !self.scroll.requests.has_keeps() || (!stuck_matches_nodes && !stuck_matches_built) { return None; }
         let row = &nodes[j].path;
         let within = |path: &str| path.starts_with(row.as_str()) && path.as_bytes().get(row.len()) == Some(&b'/');
         let hold = self.scroll.requests.keeps().filter_map(|k| k.hold.as_ref()).find(|h| within(&h.path))?;
@@ -93,9 +97,13 @@ impl RuntimeCore {
             return None;
         }
         let header_id = nodes[header].id;
-        let was = self.tree.nodes.iter().position(|n| n.id == header_id)
-            .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?;
-        Some((self.scroll.stuck[was][1], hold.path.clone())).filter(|&(s, _)| s > 0.5)
+        let was = if stuck_matches_nodes {
+            self.tree.nodes.iter().position(|n| n.id == header_id)
+                .or_else(|| (self.tree.built_ids.len() == self.scroll.stuck.len()).then(|| self.tree.built_ids.iter().position(|&id| id == header_id)).flatten())?
+        } else {
+            self.tree.built_ids.iter().position(|&id| id == header_id)?
+        };
+        let s = self.scroll.stuck[was][1]; (s > 0.5).then(|| (s, hold.path.as_str().to_owned()))
     }
 
     /// A nested fold in growth stack `c` dropped the part hidden below the viewport
@@ -235,7 +243,7 @@ impl RuntimeCore {
             }
             let fold_doc_y = f64::from(self.tree.nodes[fi].target[1] - self.tree.nodes[i].target[1])
                 + self.virtual_layout_origin_between(fi, i);
-            let hdr_h = f64::from(self.tree.nodes[hi].local.h);
+            let hdr_h = f64::from(self.node_h(&self.tree.nodes[hi]));
             if fold_doc_y + f64::from(g.h) <= st.offset + f64::from(h.inset) + hdr_h + 1e-3 {
                 let end = st.laid().unwrap_or(st.max).max(0.0);
                 return Some((hdr_doc_y - f64::from(h.inset)).clamp(0.0, end));
@@ -313,7 +321,7 @@ impl RuntimeCore {
     /// its folds grow (points), matching `scroll_overflow`: present direct in-flow children of `s`
     /// use `stack_h` for `c`, `stack_extent` for already-applied outer/sibling stacks, and
     /// `target[3]` otherwise, compared against `nodes[s].target[3]`.
-    #[doc(hidden)] pub fn viewport_spare(&self, nodes: &[Node], c: usize, stack_h: f32) -> f32 {
+    #[doc(hidden)] pub fn viewport_spare(&self, nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, stack_h: f32) -> f32 {
         let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let content_bottom = (s + 1..nodes.len())
@@ -330,7 +338,7 @@ impl RuntimeCore {
             })
             .reduce(f32::max)
             .unwrap_or(nodes[c].target[1] + stack_h);
-        (nodes[s].target[3] - self.tree.tables.node_inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
+        (nodes[s].target[3] - geom.inset(&nodes[s])[3].max(0.0) - content_bottom).max(0.0)
     }
 
     /// Row `j` of the commit's `nodes`, a fold opening from rest or again while its contents
@@ -342,7 +350,8 @@ impl RuntimeCore {
     /// or any row at or above it unpins the viewport instead of letting go. `spare` is the empty
     /// room remaining below the viewport's presented content; returns how much of `spare` this
     /// fold consumes.
-    #[doc(hidden)] pub fn ride_from_end(&mut self, nodes: &[Node], c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn ride_from_end(&mut self, nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, j: usize, giving: bool, lifted: bool, spare: f32) -> f32 {
         let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
             .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y()) else { return 0.0 };
         let viewport = &nodes[s].path;
@@ -355,7 +364,7 @@ impl RuntimeCore {
                 && (nodes.iter().position(|n| n.path == k.path).is_some_and(|i| i < end)
                     || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
                         *vp == nodes[c].path
-                            && self.commit.virtuals.get(vp).is_some_and(|v| {
+                            && self.commit.virtuals.get(vp.as_str()).is_some_and(|v| {
                                 match (v.index_of(key), nodes[j].key.as_deref().and_then(|rk| v.index_of(rk))) {
                                     (Some(ki), Some(ji)) => ki <= ji,
                                     _ => false,
@@ -377,8 +386,8 @@ impl RuntimeCore {
         {
             let was = sticky::keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, v);
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(sticky::Keep {
-                path: below.path.to_string(),
-                viewport: viewport.to_string(),
+                path: below.path.clone(),
+                viewport: viewport.clone(),
                 was,
                 virtual_row: None,
                 hold: None,
@@ -396,7 +405,7 @@ impl RuntimeCore {
             Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
         }).flatten();
         let shown = raw_row_y.unwrap_or(0.0).max(0.0);
-        let leading_hdr = fold_leading_top_header(nodes, &self.tree.tables, j, end);
+        let leading_hdr = fold_leading_top_header(nodes, geom, j, end);
         let hdr_shown = match (raw_row_y, leading_hdr) {
             (Some(ry), Some((h, inset))) => {
                 (ry + (nodes[h].target[1] - nodes[j].target[1]).max(0.0) - inset).max(shown)

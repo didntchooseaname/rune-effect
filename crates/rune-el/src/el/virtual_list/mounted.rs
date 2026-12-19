@@ -156,7 +156,7 @@ impl VirtualList {
     fn unmounted_rows_in(&self, full_start: usize, full_end: usize, shown: &HashSet<RowKey>) -> usize {
         (full_start..full_end)
             .filter(|&r| {
-                let first_k = self.first_item_of_row(r);
+                let first_k = self.first_windowed_item_of_row(r);
                 first_k >= self.keys.len() || !shown.contains(self.keys[first_k].as_str())
             })
             .count()
@@ -237,6 +237,16 @@ impl VirtualList {
     #[doc(hidden)] pub fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
         let max = self.camera_max_offset();
         let offset = if pinned { max } else if self.nested && self.passed { offset } else { offset.min(max) };
+        if self.keep_mounted_up_to != 0 && self.keeps_all_mounted() {
+            let disable = pinned || self.passed || !self.anchors_at(offset);
+            self.anchor_offset = (!disable).then_some(offset);
+            self.anchor = if disable { None } else { self.anchor_at(offset) };
+            if committing {
+                self.overscan_fill = OverscanFill::Settled;
+            }
+            self.place(0..self.row_count());
+            return;
+        }
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (mut full_start, full_end) = self.overscan(offset);
         if pinned {
@@ -259,7 +269,7 @@ impl VirtualList {
                 let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
                 let uncovered = self.viewport_uncovered(offset, false)
                     || (first..last).any(|r| {
-                        let first_k = self.first_item_of_row(r);
+                        let first_k = self.first_windowed_item_of_row(r);
                         first_k < self.keys.len() && !shown.contains(self.keys[first_k].as_str())
                     });
                 let buffer_floor = vp * f64::from((self.edge_vp() * 0.5).min(1.0));
@@ -364,7 +374,7 @@ impl VirtualList {
                 matches!(budget, SelectBudget::UnpinnedFirst(_) | SelectBudget::LazyStationary(_)) && !instant_unpinned_first;
             let in_fill = pinned || unpinned_first_deferred || scroll_filling;
             let has_more = start > full_start || end < full_end;
-            let can_expand = start < end && (start > 0 || (!pinned && end < self.row_count()));
+            let can_expand = start < end && (start > 0 || (!pinned && end < self.logical_row_count()));
             self.overscan_fill = if in_fill && has_more {
                 OverscanFill::Deferred { pinned }
             } else if can_expand
@@ -405,7 +415,7 @@ impl VirtualList {
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
         let any_visible = !shown.is_empty()
             && (first..last).any(|r| {
-                let first_k = self.first_item_of_row(r);
+                let first_k = self.first_windowed_item_of_row(r);
                 first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
             });
         if any_visible && self.fill_mode != VirtualFill::Lazy {
@@ -547,7 +557,7 @@ impl VirtualList {
         budget: f64,
     ) -> (usize, usize) {
         let row_mounted = |r: usize| {
-            let first_k = self.first_item_of_row(r);
+            let first_k = self.first_windowed_item_of_row(r);
             first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
         };
         // The viewport's own rows always mount; the overscan takes new rows up to `budget`.
@@ -594,7 +604,7 @@ impl VirtualList {
     #[doc(hidden)] pub fn commit_mounted(&mut self) {
         let mut shown = std::mem::take(&mut self.shown);
         shown.retain(|key| self.index_of(key).is_some_and(|i| self.is_mounted(i)));
-        let capacity = (self.range.len().saturating_add(1).saturating_mul(4)).max(64);
+        let capacity = (self.mounted_item_count().saturating_add(1).saturating_mul(4)).max(64);
         if shown.capacity() > capacity { shown.shrink_to(capacity); }
         for i in self.mounted_indices() {
             let key = &self.keys[i];
@@ -653,6 +663,10 @@ impl VirtualList {
         self.grid_full_rows = None;
         self.grid_row_map.clear();
         self.grid_avail_w = 0.0;
+        self.col_range = 0..0;
+        (self.pad_left_grid, self.pad_right_grid, self.grid_viewport_w, self.grid_left) = (0.0, 0.0, 0.0, 0.0);
+        self.grid_scroll_x_path = None;
+        self.grid_col_window_ok = false;
         self.set_pos = None;
         self.row_labels = None;
         self.eager_set_items = None;
@@ -678,6 +692,7 @@ impl VirtualList {
         self.anchor_offset = None;
         self.clear_reported_visible();
         self.mounted = None;
+        self.last_scroll_vel = 0.0;
         self.overscan_fill = OverscanFill::Settled;
         self.instant_pose_fill = false;
         self.keys_gen = self.keys_gen.wrapping_add(1);
@@ -723,6 +738,7 @@ impl VirtualList {
         );
         let strings = [
             self.scroll_path.capacity(),
+            self.grid_scroll_x_path.as_ref().map_or(0, |s| s.len()),
             self.focused_row.as_ref().map_or(0, &mut aux_key_heap),
             self.selected_row.as_ref().map_or(0, &mut aux_key_heap),
             self.reveal_selected.as_ref().map_or(0, &mut aux_key_heap),

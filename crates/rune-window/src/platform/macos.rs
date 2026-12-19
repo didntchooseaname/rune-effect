@@ -632,6 +632,28 @@ pub fn set_continue_user_activity_handler(
     }
 }
 
+/// Registers the APNs remote-notification handlers invoked by `RuneApplicationDelegate`
+/// (`application:didRegisterForRemoteNotificationsWithDeviceToken:`,
+/// `application:didFailToRegisterForRemoteNotificationsWithError:`, and
+/// `application:didReceiveRemoteNotification:`). Returns `false` off the main thread or when a
+/// foreign `NSApplicationDelegate` owns the application.
+#[cfg(target_os = "macos")]
+pub fn set_remote_notification_handlers(
+    did_register: Option<fn(Option<&rune_objc::AnyObject>)>,
+    did_fail: Option<fn(Option<&rune_objc::AnyObject>)>,
+    did_receive: Option<fn(Option<&rune_objc::AnyObject>)>,
+) -> bool {
+    #[cfg(feature = "macos")]
+    {
+        crate::macos::hooks::set_remote_notification_handlers(did_register, did_fail, did_receive)
+    }
+    #[cfg(not(feature = "macos"))]
+    {
+        let _ = (did_register, did_fail, did_receive);
+        false
+    }
+}
+
 /// Clears the installed [`MacosA11yViewHandler`] on `view` when it is a `RuneView` whose
 /// current registration matches `token`.
 #[cfg(target_os = "macos")]
@@ -673,3 +695,8 @@ pub fn invisible_ns_cursor() -> rune_objc::Retained<rune_objc::app_kit::NSCursor
         rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
+#[doc(hidden)]
+pub use super::macos_quit_key::{
+    QuitKeyAction, QuitKeyInput, QuitKeyTracker, is_command_only, is_quit_key_chars,
+};
+pub use super::macos_quit_key::{QuitKeyPhase, set_quit_key_interception};

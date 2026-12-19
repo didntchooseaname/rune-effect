@@ -25,7 +25,7 @@ impl<S: 'static> Runtime<S> {
     /// Advances animation time by `dt` real seconds, runs queued handlers, re-runs the view only
     /// if state changed, steps `Scene`, growth, scroll and reveals, and builds this frame's
     /// instances.
-    #[inline(always)]
+    #[inline]
     pub fn frame(&mut self, dt: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -43,7 +43,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// GPU instance and atlas suppression is strictly scoped to this call; retained paint caches
     /// are invalidated so a subsequent [`Self::frame`] rebuilds GPU instances cleanly.
-    #[inline(always)]
+    #[inline]
     pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -63,7 +63,7 @@ impl<S: 'static> Runtime<S> {
     /// motion, scroll, hit-testing, hover, `ime_area`, `keep_on_screen`, `on_drawn_layout`,
     /// and `on_visible`—so headless and TUI hosts can step cheaply and only call
     /// [`Self::frame_snapshot`] when `step_headless` returns `true`.
-    #[inline(always)]
+    #[inline]
     pub fn step_headless(&mut self, dt: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -80,7 +80,7 @@ impl<S: 'static> Runtime<S> {
     /// covered gaps: the logical app clock advances by the full `gap`, while animation time
     /// advances by at most `250 ms` (charging `catch_up` to running motion before commits and
     /// `dt` to all motion after).
-    #[inline(always)]
+    #[inline]
     pub fn frame_after_gap(&mut self, gap: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -92,7 +92,7 @@ impl<S: 'static> Runtime<S> {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -178,6 +178,15 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().recover_panic();
     }
 
+    /// Clears a tripped [`panic_boundary`](crate::panic_boundary) keyed `key` on this window so
+    /// the next frame retries building its subtree (same as [`Tx::recover_panic_at`]).
+    ///
+    /// Has no effect when no boundary keyed `key` is currently latched.
+    #[inline(always)]
+    pub fn recover_panic_at(&mut self, key: &str) {
+        self.core_mut().recover_panic_boundary(key);
+    }
+
     /// Custom element shaders emitted for the current frame's `instances`.
     #[inline(always)]
     #[doc(hidden)] pub fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
@@ -228,7 +237,10 @@ impl<S: 'static> Runtime<S> {
     ///
     /// Re-runs each mounted region's builder under paused tracked reads without committing or
     /// incrementing `stats.commits` / `stats.rebuilds`, returning one warning per region whose
-    /// freshly built subtree differs from its last committed snapshot. Always empty in release.
+    /// freshly built subtree differs from its last committed snapshot. Snapshots are captured only
+    /// when debug verification is enabled (`Runtime::verify_memos`, `set_verify_mode`, or
+    /// `RUNE_VERIFY_REGION` / `RUNE_VERIFY_MEMO` / `RUNE_MEMO_AUDIT`); regions without a captured
+    /// snapshot (and all regions in release builds) are skipped cleanly.
     pub fn verify_retained_regions(&mut self) -> Vec<String> {
         self.with_scoped_driver(|core, app| core.verify_retained_regions(app))
     }

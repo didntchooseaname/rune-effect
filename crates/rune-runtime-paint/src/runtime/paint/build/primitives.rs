@@ -229,8 +229,10 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         // Per-side widths (`El::border_sides`), each snapped as `bw` is; the widest is `bw`.
         let sides = n.vis.border_sides.filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * target_s) * stroke_user_sc));
         let padding = sides.unwrap_or([bw; 4]);
+        let has_border_linear = bw > 0.0 && focus_border.is_none() && border_replace_w < 1.0 && n.vis.border_dash.is_none() && n.vis.border_linear.is_some();
+        let emit_border_linear = has_area && has_border_linear && n.vis.border_linear.as_deref().is_some_and(|rg| rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a)) * o > 0.0005);
         let (bw, border, border_kind, border_uv, border_a) =
-            if n.vis.border_dash.is_some() { (0.0, [0.0; 4], KIND_RECT, [0.0; 4], 0.0) } else { (bw, border, border_kind, border_uv, border_a) };
+            if n.vis.border_dash.is_some() || has_border_linear { (0.0, [0.0; 4], KIND_RECT, [0.0; 4], 0.0) } else { (bw, border, border_kind, border_uv, border_a) };
         // The border's own instance, `o` in `params.w` so the shader knows how much it
         // hides the fill under it (shader.wgsl `border_over`). With inset shadows it draws
         // apart, over them, as CSS layers an inset box-shadow between background and border.
@@ -278,6 +280,70 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                     });
                 }
                 self.instances.push(Instance { fill, ..ring });
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                {
+                    let abs_idx = (self.instances.len() - 1) as u32;
+                    let n = &self.tree.nodes[i];
+                    let node_id = n.id;
+                    let eligible = n.cold.get().is_some_and(|c| !c.live.is_empty())
+                        && !recorded_plain_rect
+                        && n.vis.border_width() == 0.0
+                        && n.vis.border_dash.is_none()
+                        && n.vis.outline.is_none()
+                        && n.vis.effect.is_none()
+                        && n.vis.backdrop_blur == 0.0
+                        && n.vis.blend_mode.is_normal()
+                        && n.vis.cutouts.is_empty()
+                        && n.vis
+                            .cold
+                            .get()
+                            .is_none_or(|vc| vc.shader.is_none() && vc.mask.is_none())
+                        && slant == 0.0
+                        && !has_any_shadow
+                        && native_material.is_none()
+                        && !under_punched
+                        && n.material.is_none()
+                        && !turned
+                        && cover.is_none()
+                        && !isolate
+                        && !in_cache
+                        && !skip_paint
+                        && !in_open_layer
+                        && n.looping.is_none()
+                        && !n.vis_flags.raise()
+                        && n.above.is_none()
+                        && n.matched.is_none()
+                        && fill[3] > 0.0005
+                        && overlay == [0.0; 4]
+                        && fill_replace_w == 0.0
+                        && group_fill.is_none()
+                        && n.vis.hover_fill.is_none()
+                        && n.vis.press_fill.is_none()
+                        && n.vis.hover().a == 0.0
+                        && n.vis.press().a == 0.0
+                        && n.focus.highlight.is_none()
+                        && n.focus.fill.is_none()
+                        && !self.scene.store().is_animating(node_id, P_HOVER_C)
+                        && !self.scene.store().is_animating(node_id, P_PRESS_C)
+                        && n.live
+                            .iter()
+                            .any(|b| b.property == crate::live::Property::Fill)
+                        && n.live
+                            .iter()
+                            .filter(|b| b.property == crate::live::Property::Fill)
+                            .all(|b| b.enter.is_none() && b.leave.is_none() && !b.is_tween());
+                    if eligible {
+                        self.record_pending_direct_fill(
+                            paint_content::live_fill::PendingDirectFill {
+                                node_idx: i,
+                                node_id,
+                                abs_idx,
+                                o,
+                                was_opaque: resolved_fill.a * o >= 1.0,
+                            },
+                        );
+                    }
+                }
             }
         }
         // Inset shadows draw inside the border (CSS's padding box), under it.
@@ -294,6 +360,9 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             if sides.is_none() && border_kind == KIND_RECT { bands::push_ring(&mut self.instances, ring); } else { self.instances.push(ring); }
         }
         self.instances.extend(dashed);
+        if emit_border_linear {
+            self.paint_border_linear_gradient_cold(i, r, w, h, radii, inner, inner_radii, o, srgb, clip, fade);
+        }
         if !effect_emitted && let Some(effect) = self.tree.nodes[i].vis.effect {
             let fade = crate::render::pack_fade(fade, clip, clip);
             let before_effect = self.instances.len();
@@ -310,7 +379,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
         }
         let n = &self.tree.nodes[i];
         let has_web_image = n.vis.cold.get().is_some_and(|c| c.web_image.is_some());
-        let border_inset = if has_area && (border_a > 0.0005 || dashed.is_some()) { padding } else { [0.0; 4] };
+        let border_inset = if has_area && (border_a > 0.0005 || dashed.is_some() || emit_border_linear) { padding } else { [0.0; 4] };
         let rot_has_children = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
         let rot_in_layer = !rot_has_children && (isolate || in_cache || skip_paint || turned);
         let rot_eligible = !rot_has_children

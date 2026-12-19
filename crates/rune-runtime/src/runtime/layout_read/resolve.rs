@@ -29,56 +29,98 @@ impl types::TreeState {
     }
 }
 
+fn placed_in(
+    nodes: &[Node], geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, viewport: (f32, f32),
+    inset_win: impl FnOnce() -> [f32; 4], has_sticky: bool, i: usize, scrolled: bool,
+) -> [f32; 4] {
+    let unscrolled;
+    let scrolls = if scrolled { scrolls } else { unscrolled = HashMap::default(); &unscrolled };
+    let t = nodes[i].target;
+    let [mut sx, mut sy] = if scrolled {
+        let [mut dx, mut dy] = scrolled_delta_f64(nodes, scrolls, virtuals, i);
+        if has_sticky {
+            let [st_dx, st_dy] = sticky::target_shift(nodes, geom, scrolls, virtuals, i);
+            dx += f64::from(st_dx);
+            dy += f64::from(st_dy);
+        }
+        [dx, dy]
+    } else {
+        [0.0, virtual_layout_origin_between_in(nodes, virtuals, i, None)]
+    };
+    if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
+        && let Some(a) = &nodes[anc].above
+    {
+        let inset_win = inset_win();
+        let target = if a.rect.is_some() { a.explicit_target() } else { anchor_index(nodes, anc, a).map(|k| sticky::anchored_target(nodes, geom, scrolls, virtuals, k, viewport, inset_win)) };
+        if let Some(at) = target {
+            let b = anchor::boundary_index(nodes, anc);
+            let win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { inset_win };
+            let bounds = if a.rect.is_some() { anchor::anchor_bounds_zoomed(nodes, geom, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds(nodes, geom, scrolls, virtuals, b, viewport, win) };
+            let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
+            let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
+            sx += f64::from(ax - nodes[anc].target[0]);
+            sy += f64::from(ay - nodes[anc].target[1]);
+        }
+    }
+    // Layout's own size, not the edges' difference, which rounds differently where it sits.
+    { let (w, h) = geom.size(&nodes[i]); [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h] }
+}
+
+impl Measurement<'_> {
+    #[doc(hidden)] pub fn with_layout_fallback_build<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if !layout_fallback_active() { return f(self); }
+        let seen = self.layout_seen.clone();
+        with_fallback_build(&seen, || f(self))
+    }
+
+    #[doc(hidden)] pub fn with_committed_layout_fallback<R>(&self, f: impl FnOnce() -> R) -> R {
+        let index = std::cell::OnceCell::new();
+        with_committed_fallback(&self.layout_seen, |cfg, misses, key| {
+            let (scope, key, scrolled) = parse_layout_key(key)?;
+            let present = &self.nodes[..cfg.present_len.min(self.nodes.len())];
+            let first = if misses >= key_index::SCAN_READS {
+                index.get_or_init(|| KeyIndex::of(present)).first_in(present, scope, key)
+            } else {
+                key_index::scan_first_in(present, scope, key)
+            };
+            Some(first.map(|i| placed_in(present, self.prev_geom(self.layout), self.scrolls, self.virtuals, self.viewport, || self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
+        }, f)
+    }
+}
+
 impl RuntimeCore {
-    /// Node `i`'s laid-out rect `[x, y, w, h]` in window points, after its viewports' scrolling.
+    /// Enables first-time `seen_rect` fallback against the committed present tree for a committing
+    /// pass-0 measurement, then merges any resolved entries into `layout_seen.rects`.
+    #[doc(hidden)] pub fn with_layout_fallback<R>(&mut self, committing: bool, passes: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let env = ColdLayoutEnv { viewport: self.viewport, scale: self.env.scale };
+        let cfg = (committing && passes == 0 && self.commit.commits > 0 && self.tree.built
+            && present_len > 0 && self.commit.layout_seen.settled_env == Some(env))
+            .then_some(FallbackConfig { present_len, has_sticky: self.tree.has_sticky });
+        let (out, seeded) = with_fallback_session(cfg, || f(self));
+        if !seeded.is_empty() {
+            let rects = &mut *self.commit.layout_seen.rects;
+            for (key, rect) in seeded { rects.entry(key).or_insert(rect); }
+        }
+        out
+    }
+
+    /// Node `i`'s laid-out rect `[x, y, w, h]` in window points, after its viewports' scrolling
+    /// and any sticky shift on `i` or its ancestors.
     #[doc(hidden)] pub fn laid_out(&self, nodes: &[Node], i: usize) -> [f32; 4] {
         self.placed(nodes, i, true)
     }
 
     /// [`Self::laid_out`], or when not `scrolled`, where it would be with every viewport
-    /// scrolled to its origin, which only a commit moves.
+    /// scrolled to its origin and no sticky shift applied, which only a commit moves.
     #[doc(hidden)] pub fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
-        let unscrolled;
-        let scrolls = if scrolled { &self.scroll.scrolls } else { unscrolled = HashMap::default(); &unscrolled };
-        let t = nodes[i].target;
-        let [mut sx, mut sy] = if scrolled {
-            scrolled_delta_f64(nodes, scrolls, &self.commit.virtuals, i)
-        } else {
-            [0.0, virtual_layout_origin_between_in(nodes, &self.commit.virtuals, i, None)]
-        };
-        if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
-            && let Some(a) = &nodes[anc].above
-        {
-            let inset_win = self.anchor_window_bounds(false);
-            let target = if a.rect.is_some() {
-                a.explicit_target()
-            } else {
-                anchor_index(nodes, anc, a).map(|k| {
-                    sticky::anchored_target(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, k, self.viewport, inset_win)
-                })
-            };
-            if let Some(at) = target {
-                let b = anchor::boundary_index(nodes, anc);
-                let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
-                let bounds = if a.rect.is_some() {
-                    anchor::anchor_bounds_zoomed(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win)
-                } else {
-                    anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win)
-                };
-                let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
-                let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-                sx += f64::from(ax - nodes[anc].target[0]);
-                sy += f64::from(ay - nodes[anc].target[1]);
-            }
-        }
-        // Layout's own size, not the edges' difference, which rounds differently where it sits.
-        [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, nodes[i].local.w, nodes[i].local.h]
+        let has_sticky = self.tree.has_sticky || !std::ptr::eq(nodes, self.tree.nodes.as_slice());
+        placed_in(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, || self.anchor_window_bounds(false), has_sticky, i, scrolled)
     }
 
     #[doc(hidden)] pub fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
-        if key == SELECTION || key == TOUCH_SELECTION || key.starts_with(ANCHOR) || field_selection_read_key(key).is_some() { return None; }
-        let (key, scrolled) = key.strip_prefix(WINDOW).map_or((key, false), |key| (key, true));
-        let (scope, key) = split_scoped_key(key);
+        let (scope, key, scrolled) = parse_layout_key(key)?;
         let first = match index {
             Some(index) => index.first_in(nodes, scope, key),
             None => key_index::scan_first_in(nodes, scope, key),
@@ -109,7 +151,7 @@ impl RuntimeCore {
         let j = if a.rect.is_some() { None } else { Some(anchor_index(nodes, i, a)?) };
         let b = anchor::boundary_index(nodes, i);
         let inset_win = self.anchor_window_bounds(false);
-        anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport, inset_win)
+        anchor::resolved_placement(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, self.node_size(n), self.viewport, inset_win)
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when
@@ -145,6 +187,8 @@ impl RuntimeCore {
         });
         let field_boxes = reads.iter().any(|r| field_selection_read_key(&r.key).is_some())
             .then(|| self.field_selection_boxes_in(nodes));
+        let field_bounds = reads.iter().any(|r| field_selection_bounds_read_key(&r.key).is_some())
+            .then(|| self.field_selection_bounds_in(nodes));
         let touch_selection = reads.iter().any(|r| r.key == TOUCH_SELECTION).then(|| {
             let ranges = pass.map(|(_, ranges)| ranges);
             self.touch_selection_snapshot_in(nodes, ranges).map(Rc::new)
@@ -157,9 +201,15 @@ impl RuntimeCore {
                 reads.iter().filter_map(|r| field_selection_read_key(&r.key)),
             )
         });
+        let field_bounds_moved = field_bounds.as_ref().is_some_and(|now_fb| {
+            self.commit.layout_seen.field_selection_bounds_changed_for_keys(
+                now_fb,
+                reads.iter().filter_map(|r| field_selection_bounds_read_key(&r.key)),
+            )
+        });
         let rects = &mut self.commit.layout_seen.rects;
         let moved = reads.iter().enumerate().position(|(idx, r)| {
-            if field_selection_read_key(&r.key).is_some() {
+            if is_field_selection_read_key(&r.key) {
                 false
             } else if let Some(k) = r.key.strip_prefix(ANCHOR) {
                 let p = now_placements.as_ref().and_then(|v| v[idx]);
@@ -175,10 +225,11 @@ impl RuntimeCore {
         let changed = moved.is_some()
             || boxes.as_ref().is_some_and(|b| boxes_moved(&rects.selection, b))
             || field_moved
+            || field_bounds_moved
             || touch_moved;
         if seed && moved.is_some() {
             for (r, rect) in reads.iter().zip(&now) {
-                if r.key == SELECTION || r.key == TOUCH_SELECTION || r.key.starts_with(ANCHOR) || field_selection_read_key(&r.key).is_some() { continue; }
+                if r.key == SELECTION || r.key == TOUCH_SELECTION || r.key.starts_with(ANCHOR) || is_field_selection_read_key(&r.key) { continue; }
                 let seeded = rects.get(&r.key).copied();
                 if seeded.is_none_or(|old| r.moved(old, *rect)) { layout_seed::log_moved(&r.key, seeded, *rect); }
             }
@@ -193,9 +244,12 @@ impl RuntimeCore {
                 rects.field_selection = fs;
                 field_selection_updated = true;
             }
+            if let Some(fb) = field_bounds {
+                set_field_selection_bounds(rects, fb);
+            }
             if let Some(ts) = touch_selection { rects.touch_selection = ts; }
             for (idx, (r, rect)) in reads.iter().zip(now).enumerate() {
-                if field_selection_read_key(&r.key).is_some() { continue; }
+                if is_field_selection_read_key(&r.key) { continue; }
                 if let Some(k) = r.key.strip_prefix(ANCHOR) {
                     let p = now_placements.as_ref().and_then(|v| v[idx]);
                     if rects.placements.get(k).copied() != Some(p) {
@@ -235,9 +289,15 @@ impl RuntimeCore {
             .reads
             .iter()
             .any(|r| field_selection_read_key(&r.key).is_some());
+        let has_field_bounds = self
+            .commit
+            .layout_seen
+            .reads
+            .iter()
+            .any(|r| field_selection_bounds_read_key(&r.key).is_some());
         let len = self.commit.layout_seen.rects.len()
             + self.commit.layout_seen.rects.placements.len();
-        if len == 0 && !has_field_sel {
+        if len == 0 && !has_field_sel && !has_field_bounds {
             return;
         }
         if len > 0 {
@@ -247,7 +307,10 @@ impl RuntimeCore {
                 .key_index_for(&self.tree.nodes, self.commit.commit_gen());
             let mut rect_updates: Vec<(String, Option<[f32; 4]>)> = Vec::new();
             for (k, seen) in self.commit.layout_seen.rects.iter() {
-                if k.as_str() == SELECTION || k.as_str() == TOUCH_SELECTION {
+                if k.as_str() == SELECTION
+                    || k.as_str() == TOUCH_SELECTION
+                    || field_selection_bounds_read_key(k).is_some()
+                {
                     continue;
                 }
                 let now = self.layout_of(&self.tree.nodes, index, k);
@@ -296,6 +359,10 @@ impl RuntimeCore {
             self.commit.layout_seen.rects.field_selection = fs;
             self.commit.layout_seen.note_field_selection_seen_updated();
         }
+        if has_field_bounds {
+            let fb = self.field_selection_bounds_in(&self.tree.nodes);
+            set_field_selection_bounds(&mut self.commit.layout_seen.rects, fb);
+        }
     }
 
     /// Once a frame: whether a layout read moved, so the view re-runs. Scrolling reopens
@@ -324,14 +391,14 @@ impl RuntimeCore {
         }
         let mut settled = false;
         for _ in 0..PASSES {
-            if !self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), false) {
-                settled = true;
-                break;
-            }
+            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
+            let moved = self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), false);
+            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
+            if !moved { settled = true; break; }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
-            measured = self.measure(app, tx);
+            measured = without_layout_fallback(|| self.measure(app, tx));
         }
-        if !settled { self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); }
+        if !settled { std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); }
         self.commit
             .layout_seen
             .finish_settle(self.viewport, self.env.scale);
@@ -381,10 +448,13 @@ impl LayoutSeen {
 
         let mut has_selection = false;
         let mut has_field_selection = false;
+        let mut has_field_selection_bounds = false;
         let mut has_touch_selection = false;
         for r in &self.reads {
             if field_selection_read_key(&r.key).is_some() {
                 has_field_selection = true;
+            } else if field_selection_bounds_read_key(&r.key).is_some() {
+                has_field_selection_bounds = true;
             } else if r.key == SELECTION {
                 has_selection = true;
             } else if r.key == TOUCH_SELECTION {
@@ -432,6 +502,12 @@ impl LayoutSeen {
         } else if env_changed {
             self.drop_unshared_field_selection_cache();
         }
+        if !has_field_selection_bounds {
+            set_field_selection_bounds(&mut self.rects, None);
+            *self.field_selection_bounds_cache.get_mut() = None;
+        } else if env_changed {
+            self.drop_field_selection_bounds_cache();
+        }
         if !has_touch_selection {
             if self.rects.contains_key(TOUCH_SELECTION) {
                 Rc::make_mut(&mut self.rects.rects).remove(TOUCH_SELECTION);
@@ -446,6 +522,7 @@ impl LayoutSeen {
             env_changed,
             COLD_LAYOUT_RECTS_CAP,
             &[SELECTION, TOUCH_SELECTION],
+            true,
         );
         settle_retention_entries(
             &mut self.rects.placements,
@@ -454,6 +531,7 @@ impl LayoutSeen {
             env_changed,
             COLD_LAYOUT_PLACEMENTS_CAP,
             &[],
+            false,
         );
     }
 
@@ -493,6 +571,7 @@ impl LayoutSeen {
         flush_cold_entries(&mut self.rects.rects, &mut self.rect_retention);
         flush_cold_entries(&mut self.rects.placements, &mut self.placement_retention);
         self.drop_unshared_field_selection_cache();
+        self.drop_field_selection_bounds_cache();
     }
 
     /// Shrinks slack capacity across rect, placement, read, and retention tables without copying
@@ -514,6 +593,7 @@ impl LayoutSeen {
             self.reads.shrink_to(reads_cap);
         }
         self.drop_unshared_field_selection_cache();
+        self.drop_field_selection_bounds_cache();
     }
 
     /// Estimates heap bytes retained by `LayoutSeen` rects, placements, reads, and retention state.
@@ -580,6 +660,7 @@ impl LayoutSeen {
             .saturating_add(reads)
             .saturating_add(field_sel)
             .saturating_add(field_sel_cache)
+            .saturating_add(self.field_selection_bounds_cache_bytes())
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -606,11 +687,14 @@ fn settle_retention_entries<V: Clone>(
     env_changed: bool,
     cap: usize,
     skip_keys: &[&str],
+    skip_field_bounds: bool,
 ) {
     let mut drop_keys: Vec<String> = Vec::new();
     let mut cold_count = 0usize;
     for k in map.keys() {
-        if skip_keys.contains(&k.as_str()) {
+        if skip_keys.contains(&k.as_str())
+            || (skip_field_bounds && field_selection_bounds_read_key(k).is_some())
+        {
             continue;
         }
         match retention.get_mut(k.as_str()) {

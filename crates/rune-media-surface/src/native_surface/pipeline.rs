@@ -1,4 +1,4 @@
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 mod build;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod build_tests;
@@ -7,18 +7,18 @@ mod byte_ring;
 mod byte_ring_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod completion;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 mod damage;
 mod external_texture;
 #[cfg(test)]
 mod external_texture_tests;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 mod frame;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod frame_tests;
 mod imported;
 mod importer;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 mod submit;
 
 pub use external_texture::{
@@ -31,25 +31,25 @@ pub use imported::ImportedToken;
 pub use importer::{ImportResidency, ImportedSurface, SurfaceImporter};
 
 use super::*;
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 use importer::Imported;
 use rune_core::Blend;
 
 /// The video pass's shader; on Windows its DX12 bytecode ships precompiled (`dxbc.rs`).
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 pub(super) const WGSL: &str = include_str!("video.wgsl");
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")))]
 #[doc(hidden)]
 pub struct Building(std::convert::Infallible);
 
 /// Standalone pipeline, also used by Rune's renderer. Uninhabited on `wasm32` when the
-/// `web-video` feature is disabled, so `Option<SurfaceRenderer>` is zero-sized and `video.wgsl`
+/// `web-surface` feature is disabled, so `Option<SurfaceRenderer>` is zero-sized and `video.wgsl`
 /// is omitted from size-constrained web builds.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")))]
 pub struct SurfaceRenderer(std::convert::Infallible);
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")))]
 impl SurfaceRenderer {
     pub fn new(_: &rune_gpu::Device, _: rune_gpu::TextureFormat) -> Self {
         panic!("native surfaces are unsupported on web")
@@ -71,6 +71,12 @@ impl SurfaceRenderer {
         match self.0 {}
     }
     pub fn srgb_blend(&self) -> bool {
+        match self.0 {}
+    }
+    pub fn set_target_format(&mut self, _: rune_gpu::TextureFormat) {
+        match self.0 {}
+    }
+    pub fn target_format(&self) -> rune_gpu::TextureFormat {
         match self.0 {}
     }
     pub fn set_edr_headroom(&mut self, _: f32) {
@@ -212,6 +218,12 @@ impl SurfaceRenderer {
     pub fn encode_waits(&self, _: &mut rune_gpu::CommandEncoder) {
         match self.0 {}
     }
+    pub fn set_collect_sampled_surfaces(&self, _: bool) {
+        match self.0 {}
+    }
+    pub fn collect_sampled_surfaces(&self, _: &mut Vec<SampledSurfaceFrame>) {
+        match self.0 {}
+    }
     pub fn submit(&self, _: &rune_gpu::Queue, _: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         match self.0 {}
     }
@@ -225,7 +237,7 @@ type BuiltPipelines = (
 
 /// A renderer whose pipelines compile on a thread of their own (`SurfaceRenderer::build`),
 /// or synchronously on `wasm32` where OS threads are unavailable.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 #[doc(hidden)]
 pub struct Building {
     format: rune_gpu::TextureFormat,
@@ -242,7 +254,7 @@ pub struct Building {
     punch: std::sync::Mutex<Option<std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>>>,
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 #[derive(Default)]
 struct SurfaceExtras {
     staging: Option<rune_staging::Staging>,
@@ -251,7 +263,7 @@ struct SurfaceExtras {
     quiet_prepares: u32,
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 struct Prepared {
     drawn: std::sync::atomic::AtomicBool,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -265,6 +277,10 @@ struct Prepared {
     uniform_cache: std::sync::Mutex<frame::UniformCache>,
     imported: Arc<Imported>,
     surface: NativeSurface,
+    surface_id: NativeSurfaceId,
+    rect: [f32; 4],
+    clip: [f32; 4],
+    visible: std::sync::atomic::AtomicBool,
     /// Sampling filter currently bound in `bind`.
     filter: ImageFilter,
     /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
@@ -377,7 +393,7 @@ impl Drop for TimingSlot {
 
 /// Standalone pipeline, also used by Rune's renderer. A frame must be submitted through `submit`
 /// for timing notifications; texture lifetimes are safe even with ordinary wgpu submission.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 pub struct SurfaceRenderer {
     /// The queue timestamp resolves go to, held here so their callbacks hold it weakly.
     #[cfg(not(target_arch = "wasm32"))]
@@ -397,6 +413,8 @@ pub struct SurfaceRenderer {
     queries_used: std::sync::atomic::AtomicBool,
     pipeline: rune_gpu::RenderPipeline,
     format: rune_gpu::TextureFormat,
+    /// Active composition target format used for HDR headroom gating and `draw`.
+    target_format: rune_gpu::TextureFormat,
     extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     additive: Option<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     layout: rune_gpu::BindGroupLayout,
@@ -404,12 +422,14 @@ pub struct SurfaceRenderer {
     sampler_nearest: rune_gpu::Sampler,
     importer: SurfaceImporter,
     draws: Vec<Prepared>,
-    /// Surfaces whose place is punched out (by key), and the pipeline that does it: the video's
-    /// coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha alike.
+    collect_samples: std::sync::atomic::AtomicBool,
+    sampled_surfaces: std::sync::Mutex<submit::SampledSurfaceLog>,
+    /// Surfaces whose place is punched out (by key), and format-keyed pipelines that do it: the
+    /// video's coverage, opacity and clip, writing `dst * (1 - coverage)` to colour and alpha.
     punched: Vec<usize>,
-    punch: Option<rune_gpu::RenderPipeline>,
+    punch: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
     #[cfg(not(target_arch = "wasm32"))]
-    punch_building: Option<std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>>,
+    punch_building: Option<(rune_gpu::TextureFormat, std::sync::mpsc::Receiver<rune_gpu::RenderPipeline>)>,
     srgb_blend: bool,
     /// Current Extended Dynamic Range headroom multiplier (`>= 1.0`, default `1.0`).
     /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and
@@ -431,7 +451,7 @@ impl Drop for SurfaceRenderer {
     }
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 impl SurfaceRenderer {
     /// Overrides whether video frames are output in sRGB-encoded space for blending (`true` by
     /// default for `Rgba8Unorm` and `Bgra8Unorm`; `false` by default for `*Srgb` and
@@ -464,6 +484,16 @@ impl SurfaceRenderer {
     /// always tone-map PQ and HLG frames to `1.0`.
     pub fn set_edr_headroom(&mut self, headroom: f32) {
         self.edr_headroom = hdr::sanitize_headroom(headroom);
+    }
+
+    /// Sets the active composition target format used by [`Self::prepare`] and [`Self::draw`].
+    pub fn set_target_format(&mut self, format: rune_gpu::TextureFormat) {
+        self.target_format = format;
+    }
+
+    /// The active composition target format (defaults to the format passed to [`Self::new`]).
+    pub fn target_format(&self) -> rune_gpu::TextureFormat {
+        self.target_format
     }
 
     /// The configured Extended Dynamic Range (EDR) headroom multiplier (`>= 1.0`, default `1.0`).
@@ -647,6 +677,7 @@ impl SurfaceRenderer {
     /// Advances the importer's frame generation after a plain submission that bypassed [`Self::submit`].
     #[doc(hidden)]
     pub fn note_frame_submitted(&self) {
+        self.commit_sampled_surfaces();
         if let Some(extras) = self.staging.as_deref() {
             extras.damage.mark_committed();
         }

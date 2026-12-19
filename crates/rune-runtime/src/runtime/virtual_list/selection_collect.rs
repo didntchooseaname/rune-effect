@@ -18,11 +18,17 @@ use crate::runtime::types::TreeState;
 use crate::runtime::{RuntimeCore, ViewDriver};
 
 impl TreeState {
-    /// Nearest `selection_copy` provider ancestor covering both `n0` and `n1`.
-    #[doc(hidden)] pub fn selection_copy_provider(&self, n0: usize, n1: usize) -> Option<(usize, SelectionCopy)> {
-        let p = std::iter::successors(Some(n0), |&p| self.nodes[p].parent())
-            .find(|&p| self.nodes[p].handlers.selection_copy.is_some() && self.is_descendant(n1, p))?;
-        Some((p, self.nodes[p].handlers.selection_copy.clone()?))
+    /// Whether node `p` carries a `selection_copy` or `selection_copy_html` hook.
+    #[inline]
+    #[doc(hidden)] pub fn has_selection_copy_hook(&self, p: usize) -> bool {
+        let h = &self.nodes[p].handlers;
+        h.selection_copy.is_some() || h.selection_copy_html.is_some()
+    }
+
+    /// Nearest ancestor covering both `n0` and `n1` with `selection_copy` or `selection_copy_html`.
+    #[doc(hidden)] pub fn selection_copy_provider(&self, n0: usize, n1: usize) -> Option<usize> {
+        std::iter::successors(Some(n0), |&p| self.nodes[p].parent())
+            .find(|&p| self.has_selection_copy_hook(p) && self.is_descendant(n1, p))
     }
 }
 
@@ -88,8 +94,26 @@ struct CollectCtx<'a> {
 }
 
 impl RuntimeCore {
+    /// Runs `selection_copy` and/or `selection_copy_html` on provider node `p` for `sel`.
+    /// Returns `None` when `p` has a `selection_copy` hook that returned `None`, leaving the
+    /// caller to fall back to the drawn text and HTML. When only `selection_copy_html` is set,
+    /// pairs the drawn `sel.text` with its HTML result (`None` for plain text alone).
+    #[doc(hidden)] pub fn run_selection_copy_hooks(&self, p: usize, sel: &TextSelection) -> Option<(String, Option<String>)> {
+        let h = &self.tree.nodes[p].handlers;
+        let (copy_fn, html_fn) = (h.selection_copy.clone(), h.selection_copy_html.clone());
+        let text = match copy_fn {
+            Some(f) => f(sel)?,
+            None => sel.text.clone(),
+        };
+        let html = match html_fn {
+            Some(f) => f(sel),
+            None => self.copy_html(),
+        };
+        Some((text, html))
+    }
+
     /// [`RuntimeCore::copy_content`] for a selection reaching unbuilt rows: its provider's text and
-    /// its HTML when it has `selection_copy_html`, else the drawn HTML as before.
+    /// its HTML when it has `selection_copy_html`, else the drawn text/HTML as before.
     #[doc(hidden)] pub fn copy_virtual_content(&self, app: &dyn ViewDriver) -> Option<(String, Option<String>)> {
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
@@ -98,16 +122,12 @@ impl RuntimeCore {
             EndRef::Offscreen(vi, ti) => self.selection_live(&self.offscreen_text(vi, ti).list_path),
         };
         let (n0, n1) = (node_for(h)?, node_for(f)?);
-        if let Some((p, copy_fn)) = self.tree.selection_copy_provider(n0, n1) {
+        if let Some(p) = self.tree.selection_copy_provider(n0, n1) {
             let sel = self.collect_virtual_selection(app, Some(p))?;
-            if let Some(text) = copy_fn(&sel) {
-                let html = match self.tree.nodes[p].handlers.selection_copy_html.clone() {
-                    Some(h) => h(&sel),
-                    None => self.copy_html(),
-                };
-                return Some((text, html));
-            }
-            return Some((sel.text, self.copy_html()));
+            return Some(
+                self.run_selection_copy_hooks(p, &sel)
+                    .unwrap_or_else(|| (sel.text, self.copy_html())),
+            );
         }
         self.collect_virtual_selection(app, None).map(|s| (s.text, self.copy_html()))
     }
@@ -137,7 +157,9 @@ impl RuntimeCore {
         providers: &mut Vec<(String, SelectionCopy)>,
     ) -> (usize, bool) {
         let Some(v) = self.commit.virtuals.get(list_path) else { return (0, false) };
-        let Some(key) = v.keys.get(r) else { return (0, false) };
+        let state = app.states_ref();
+        let Some(key_owned) = v.key_at_with_source(r, state) else { return (0, false) };
+        let key = &key_owned;
         let (group_path, inert, off, freeze, in_secure) = (
             v.selection.scope.group_path.as_deref(),
             v.selection.scope.inert,
@@ -148,7 +170,6 @@ impl RuntimeCore {
         if in_secure {
             return (0, false);
         }
-        let state = app.states_ref();
         let before = texts.len();
         match v.selection.pins.source() {
             Some(Source::Rebuild(rows)) => {
@@ -347,7 +368,7 @@ impl RuntimeCore {
                 && !v.selection.scope.inert
             {
                 let list_end = self.tree.subtree_end(j);
-                if !v.keys.is_empty()
+                if v.logical_item_count() > 0
                     && let Some((row_start, row_end)) =
                         self.list_row_span_in_range(j, v, &ctx.first_ord, &ctx.last_ord)
                 {
@@ -389,9 +410,8 @@ impl RuntimeCore {
                 self.walk_mounted_range_collect(row_node, row_end_node, ctx);
             } else {
                 ctx.prev_mounted = None;
-                let row_key = &v.keys[r];
                 let mut first_in_row = true;
-                if v.selection.pins.has_text_row(row_key) {
+                if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
                     for t in v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key) {
                         if append_offscreen_piece(
                             &anc, list_node, r, t, &mut first_in_row,

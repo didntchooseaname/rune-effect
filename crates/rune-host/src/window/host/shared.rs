@@ -1,5 +1,6 @@
 //! Native window host construction for secondary windows sharing an app's `S`.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 #[doc(hidden)] pub struct SharedFrameConfig<S: 'static> {
     #[doc(hidden)] pub vsync: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[doc(hidden)] pub retain_large_damage: bool,
     #[doc(hidden)] pub ambient_period: Option<std::time::Duration>,
     #[doc(hidden)] pub unfocused_period: Option<std::time::Duration>,
     #[doc(hidden)] pub rest_after: std::time::Duration,
@@ -40,6 +42,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
         (None, Some(vsync)) => (vsync, None),
         (None, None) => (defaults.vsync, defaults.present_mode),
     };
+    let retain_large_damage = spec.retain_large_damage.unwrap_or(defaults.retain_large_damage);
     let ambient_period = spec.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = spec.unfocused_period.unwrap_or(defaults.unfocused_period);
     let rest_after = spec
@@ -82,6 +85,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
     SharedFrameConfig {
         vsync,
         present_mode,
+        retain_large_damage,
         ambient_period,
         unfocused_period,
         rest_after,
@@ -122,6 +126,7 @@ impl Host {
         let SharedFrameConfig {
             vsync,
             present_mode,
+            retain_large_damage,
             ambient_period,
             unfocused_period,
             rest_after,
@@ -214,7 +219,7 @@ impl Host {
         };
         let prewarm_shaders = prewarm_shaders.unwrap_or_else(|| defaults.prewarm_shaders.clone());
         let geometry = SpecGeometry {
-            title: "",
+            title: Cow::Borrowed(""),
             size,
             min_size,
         };
@@ -228,6 +233,7 @@ impl Host {
             on_frame_drawn,
             on_close_request,
             on_quit_request: None,
+            on_quit_key: None,
             on_open_failed,
             on_close,
             on_rest: None,
@@ -239,6 +245,7 @@ impl Host {
             on_reopen: None,
             on_power: None,
             on_clipboard_change: None,
+            on_active_space: None,
             on_open_args: None,
             on_spotlight_open: None,
             on_share: None,
@@ -251,6 +258,7 @@ impl Host {
             turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
+            remote_notifications: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state: None,
         });
@@ -284,6 +292,7 @@ impl Host {
                 wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
                 present_mode,
+                retain_large_damage,
                 native_handle,
                 hooks,
                 on_frame_encoded,

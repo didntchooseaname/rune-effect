@@ -222,7 +222,8 @@ pub(crate) struct AutoRun {
     pub(crate) token: Token,
 }
 
-/// Returns `true` when `name` explicitly names plain text, logs, or tabular non-code output.
+/// Returns `true` when `name` explicitly names plain text, logs, prose markup, or other
+/// non-code output. A plain tag stays plain even when Highlights has a lexer under that name.
 pub(crate) fn is_plain_tag(name: &str) -> bool {
     let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
     PLAIN_TAGS.binary_search_by(|k| k.bytes().cmp(lower())).is_ok()
@@ -248,14 +249,15 @@ pub(crate) fn next_line_span(bytes: &[u8], from: usize) -> (usize, usize, LineEn
     (bytes.len(), bytes.len(), LineEnding::None)
 }
 
-/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src` (allocates zero
-/// WebAssembly linear memory and matches [`crate::HighlightSession`] token for token).
-pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
+/// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src`, appending token
+/// runs to `out` without clearing it (allocates zero WebAssembly linear memory and matches
+/// [`crate::HighlightSession`] token for token).
+pub(crate) fn highlight_into(src: &str, out: &mut Vec<(Range<usize>, Token)>) {
     if src.is_empty() {
-        return Vec::new();
+        return;
     }
     let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(src.len() / 6);
+    out.reserve(src.len() / 6);
     let mut line_runs = Vec::new();
     let mut state = LineState::Normal;
     let mut line_start = 0usize;
@@ -282,7 +284,6 @@ pub(crate) fn highlight(src: &str) -> Vec<(Range<usize>, Token)> {
         }
         line_start = next_start;
     }
-    out
 }
 
 /// Scans `line` starting at `start_byte` (`0 <= start_byte <= line.len()`), stopping either at
@@ -685,9 +686,10 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 17] = [
-    "ansi", "ascii", "logs", "math", "no-highlight", "nohighlight", "none", "off", "output",
-    "plain", "plaintext", "raw", "stderr", "stdout", "terminal", "text", "txt",
+pub(super) const PLAIN_TAGS: [&str; 23] = [
+    "adoc", "ansi", "ascii", "asciidoc", "imba", "logs", "marko", "math", "no-highlight",
+    "nohighlight", "none", "off", "output", "plain", "plaintext", "raw", "restructuredtext", "rst",
+    "stderr", "stdout", "terminal", "text", "txt",
 ];
 
 pub(super) const CONTROL_KEYWORDS: [&str; 34] = [

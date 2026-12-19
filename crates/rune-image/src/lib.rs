@@ -152,6 +152,7 @@ mod png_encode {
         Err(ImageError("PNG encoding needs rune's `png` feature".into()))
     }
 }
+mod persistent;
 #[cfg(feature = "runtime")]
 mod probe;
 #[cfg(feature = "runtime")]
@@ -313,6 +314,7 @@ mod svg {
 }
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
+mod transform;
 #[cfg(feature = "webp")]
 mod webp;
 #[cfg(not(feature = "webp"))]
@@ -385,6 +387,7 @@ pub use ktx2::{ktx2_body_decodes, take_fs_ops_on_current_thread};
 #[doc(hidden)]
 pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
+pub use persistent::*;
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
 pub use png_encode::encode_png_rgba8;
@@ -430,6 +433,7 @@ pub use svg::svg_icon_compile_options;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
+pub use transform::{CropRect, EncodeFormat, crop_and_encode, decode_rgba_scaled, to_png};
 pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
@@ -522,6 +526,7 @@ impl From<ImageError> for DecodeFailure {
 #[cfg(feature = "runtime")]
 pub(crate) enum DecodedSlot {
     Retained(Arc<Decoded>),
+    Swappable(Arc<image::SwappableSlot>),
     GpuOnly(Arc<GpuOnlyImage>),
 }
 
@@ -790,22 +795,4 @@ impl State {
         }
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn set_following(&self, canonical: Option<Arc<State>>) {
-        let old = std::mem::replace(
-            &mut *self.following.lock().unwrap_or_else(|e| e.into_inner()),
-            canonical,
-        );
-        drop(old);
-    }
-}
-
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-impl Drop for State {
-    fn drop(&mut self) {
-        let cancel_id = self.fetch_cancel.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if cancel_id != 0 {
-            from_url::cancel_fetch(cancel_id);
-        }
-    }
 }

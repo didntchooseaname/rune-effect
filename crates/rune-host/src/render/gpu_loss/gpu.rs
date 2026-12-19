@@ -23,7 +23,13 @@ impl Gpu {
         #[cfg(not(target_arch = "wasm32"))]
         let vendor = info.vendor;
         #[cfg(not(target_arch = "wasm32"))]
-        let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
+        let whole_frames_reason = {
+            #[cfg(target_os = "windows")]
+            let windows_build = crate::platform::win32::dark_mode::windows_build();
+            #[cfg(not(target_os = "windows"))]
+            let windows_build = None;
+            rune_gpu::present_policy::whole_frames_reason_for_build(&info, windows_build)
+        };
         let outline_gliding = rune_gpu::present_policy::outline_gliding_for_adapter(&info);
         crate::render::gpu_events::record_ready(draws_surfaces, backend);
         crate::render::ensure_host_services();
@@ -68,6 +74,28 @@ impl Gpu {
     #[inline]
     #[doc(hidden)] pub fn backend(&self) -> rune_gpu::Backend {
         self.backend
+    }
+
+    /// Folds a trailing `PRESENT` transition for a DX12 backbuffer onto `encoder` so
+    /// `SurfaceTexture::present` can call `Present1` without a second submission.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    #[doc(hidden)]
+    pub fn transition_for_dx12_present(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        texture: &rune_gpu::Texture,
+    ) {
+        if self.backend == rune_gpu::Backend::Dx12 {
+            encoder.transition_resources(
+                core::iter::empty(),
+                core::iter::once(rune_gpu::TextureTransition {
+                    texture,
+                    selector: None,
+                    state: rune_gpu::TextureUses::PRESENT,
+                }),
+            );
+        }
     }
 
     /// Cached adapter PCI vendor ID for this device (avoids `adapter.get_info()` allocations).

@@ -83,7 +83,7 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
         if key == layout_read::SELECTION
             || key == layout_read::TOUCH_SELECTION
             || key.starts_with(anchor_prefix.as_str())
-            || layout_read::field_selection_read_key(key).is_some()
+            || layout_read::is_field_selection_read_key(key)
             || !seen.contains_key(key)
         {
             return Err(LAYOUT_READ);
@@ -177,6 +177,7 @@ impl BoundaryReads {
     #[doc(hidden)] pub fn check_list_projections(
         &self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         projected_new_lists: &[usize],
         reads: &layout_read::LayoutReads,
         seen: &layout_read::LayoutRects,
@@ -195,11 +196,12 @@ impl BoundaryReads {
             }
             // RuntimeCore::placed(scrolled = false): no ancestor of this non-nested list
             // is anchored or contributes a virtual origin. Use local size, not rounded edge differences.
+            let (lw, lh) = geom.size(list);
             let rect = [
                 list.target[0] + 0.0,
                 list.target[1] + 0.0,
-                list.local.w,
-                list.local.h,
+                lw,
+                lh,
             ];
             // Inline text placement can still reposition descendants after this check.
             if std::iter::successors(list.parent(), |&i| nodes[i].parent()).any(|i| {

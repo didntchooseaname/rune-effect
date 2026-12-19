@@ -7,6 +7,46 @@ use super::shared::spec_setters;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
+#[allow(clippy::type_complexity)]
+#[doc(hidden)]
+pub type SharedSendWindowPointer =
+    std::sync::Arc<std::sync::Mutex<dyn FnMut(&crate::WindowPointerEvent) + Send>>;
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WindowPointerHook(pub SharedSendWindowPointer);
+
+impl WindowPointerHook {
+    #[doc(hidden)]
+    pub fn new(f: impl FnMut(&crate::WindowPointerEvent) + Send + 'static) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(f)))
+    }
+
+    #[doc(hidden)]
+    pub fn to_shared(&self) -> crate::frame::stage::SharedWindowPointer {
+        wrap_send_window_pointer(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for WindowPointerHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WindowPointerHook(..)")
+    }
+}
+
+#[doc(hidden)]
+pub fn wrap_send_window_pointer(
+    cb: SharedSendWindowPointer,
+) -> crate::frame::stage::SharedWindowPointer {
+    std::rc::Rc::new(std::cell::RefCell::new(
+        move |ev: &crate::WindowPointerEvent| {
+            if let Ok(mut f) = cb.try_lock() {
+                f(ev);
+            }
+        },
+    ))
+}
+
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct WindowOptionsExtra {
     #[doc(hidden)] pub native: Option<MacWindowOptions>,
@@ -15,7 +55,11 @@ use super::shared::spec_setters;
     #[doc(hidden)] pub resize_edges: Option<super::ResizeEdges>,
     #[doc(hidden)] pub transient: super::TransientSpec,
     #[doc(hidden)] pub inspect_deny_input: bool,
+    #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub rest_after: Option<std::time::Duration>,
+    #[doc(hidden)] pub blur_policy: Option<crate::BlurPolicy>,
+    #[doc(hidden)] pub text_drag_and_drop: Option<bool>,
+    #[doc(hidden)] pub on_window_pointer: Option<WindowPointerHook>,
 }
 
 #[non_exhaustive]
@@ -135,11 +179,29 @@ impl WindowOptions {
     /// `30 s`, and hiding or full occlusion still gives back everything immediately.
     pub fn rest_after(mut self, after: std::time::Duration) -> Self { self.extra_mut().rest_after = Some(after); self }
     #[doc(hidden)] pub fn rest_after_override(&self) -> Option<std::time::Duration> { self.extra.as_ref().and_then(|e| e.rest_after) }
+    /// Overrides the app-level [`BlurPolicy`](crate::BlurPolicy)
+    /// ([`App::blur_policy`](crate::App::blur_policy)) for this window.
+    pub fn blur_policy(mut self, policy: crate::BlurPolicy) -> Self { self.extra_mut().blur_policy = Some(policy); self }
+    #[doc(hidden)] pub fn blur_policy_override(&self) -> Option<crate::BlurPolicy> { self.extra.as_ref().and_then(|e| e.blur_policy) }
+    #[doc(hidden)] pub fn set_blur_policy_override(&mut self, policy: Option<crate::BlurPolicy>) {
+        if let Some(policy) = policy { self.extra_mut().blur_policy = Some(policy); } else if let Some(extra) = self.extra.as_mut() { extra.blur_policy = None; }
+    }
+    /// Overrides [`App::text_drag_and_drop`](crate::App::text_drag_and_drop) for this window (default
+    /// `true`). When `false`, text fields do not drag selections, accept text drops, or bind `wl_data_device`.
+    pub fn text_drag_and_drop(mut self, on: bool) -> Self { self.extra_mut().text_drag_and_drop = Some(on); self }
+    #[doc(hidden)] pub fn text_drag_and_drop_override(&self) -> Option<bool> { self.extra.as_ref().and_then(|e| e.text_drag_and_drop) }
+    #[doc(hidden)] pub fn set_text_drag_and_drop_override(&mut self, on: Option<bool>) { if let Some(on) = on { self.extra_mut().text_drag_and_drop = Some(on); } else if let Some(extra) = self.extra.as_mut() { extra.text_drag_and_drop = None; } }
+    #[doc(hidden)] pub fn copy_runtime_overrides(&mut self, from: &Self) { self.set_blur_policy_override(from.blur_policy_override()); self.set_text_drag_and_drop_override(from.text_drag_and_drop_override()); }
     /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
     /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
     pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
     /// Whether `--inspect-socket` synthetic input and semantic actions are refused for this window.
     pub fn is_inspect_input_denied(&self) -> bool { self.extra.as_ref().is_some_and(|e| e.inspect_deny_input) }
+    #[doc(hidden)] pub fn set_whole_frames(&mut self, enabled: bool) {
+        if enabled { self.extra_mut().whole_frames = true; } else if let Some(extra) = self.extra.as_mut() { extra.whole_frames = false; }
+    }
+    #[doc(hidden)] pub fn is_whole_frames(&self) -> bool { self.extra.as_ref().is_some_and(|e| e.whole_frames) }
+    #[doc(hidden)] pub fn window_pointer_hook(&self) -> Option<&WindowPointerHook> { self.extra.as_ref().and_then(|e| e.on_window_pointer.as_ref()) }
     #[doc(hidden)] pub fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
     #[doc(hidden)] pub fn apply_to(
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
@@ -149,8 +211,14 @@ impl WindowOptions {
         *mac = MacWindowOptions::default();
         *win = WindowsWindowOptions::default();
         *linux = LinuxWindowOptions::default();
+        let prev_whole = target.is_whole_frames();
+        let prev_ptr = target.extra.as_mut().and_then(|e| e.on_window_pointer.take());
         let rest_after = self.apply_pending_extra(mac, win, linux, edges, tr);
         *target = self;
+        if prev_whole && !target.is_whole_frames() { target.set_whole_frames(true); }
+        if let Some(hook) = prev_ptr && target.window_pointer_hook().is_none() {
+            target.extra_mut().on_window_pointer = Some(hook);
+        }
         rest_after
     }
     #[doc(hidden)] pub fn apply_pending_extra(
@@ -164,7 +232,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() && extra.text_drag_and_drop.is_none() { self.extra = None; }
         rest_after
     }
 

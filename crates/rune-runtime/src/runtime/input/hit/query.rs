@@ -194,7 +194,7 @@ impl RuntimeCore {
         let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
-        let r = crate::runtime::paint::state::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
+        let r = crate::runtime::paint::state::expand_text_line_layout_x(&self.tree.nodes[i], self.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
         contains(shown, x, y) && slant_contains(r, self.tree.nodes[i].vis.slant, x, y)
@@ -226,7 +226,7 @@ impl RuntimeCore {
         let edges = if self.tree.has_hover_scale || self.tree.has_group_scale {
             self.unscale_hover_rect_from(Some(i), self.drawn_edges(i), 0)
         } else { self.drawn_edges(i) };
-        let r = crate::runtime::paint::state::expand_text_line_layout_x(&self.tree.nodes[i], self.tree.tables.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
+        let r = crate::runtime::paint::state::expand_text_line_layout_x(&self.tree.nodes[i], self.node_inset(&self.tree.nodes[i]), edges.map(|v| v * s), k, s).map(|v| v / s);
         let c = self.presented_clip_for(i, self.tree.nodes[i].parent().and_then(|p| self.paint.inh_scratch.get(p)).map_or(NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / s), false);
         let shown = intersect(r, c);
         if !(shown[0] < shown[2] && shown[1] < shown[3]) {
@@ -390,7 +390,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn is_primary_target_without_selectable(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         // A secondary-only child must not obscure primary input or background blur.
-        n.has_primary_handler() || n.input.is_some() || n.role() == "textbox"
+        n.has_primary_handler() || (!n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox"))
             || (n.role() == "button" && n.vis_flags.hit()) || n.window_drag() != crate::el::WindowDrag::None || n.focus.enabled || n.handlers.modal.is_some()
             || self.is_line_widget_child(i)
             || (n.text().is_some_and(|t| !t.cold.links.is_empty()) && !self.node_disabled(i))
@@ -681,8 +681,7 @@ impl RuntimeCore {
                 || h.pointer_lock.is_some()
                 || h.has_long_press()
                 || h.modal.is_some()
-        }) || n.input.is_some()
-            || n.role() == "textbox"
+        }) || (!n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox"))
             || (n.role() == "button" && n.vis_flags.hit())
             || n.window_drag() != crate::el::WindowDrag::None
             || self.is_line_widget_child(i)

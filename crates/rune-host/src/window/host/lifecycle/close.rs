@@ -105,9 +105,11 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 w.shutdown_cpu_presenter();
+                w.shutdown_present_worker();
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
+                w.native.tooltip.destroy();
                 {
                     let native = &mut w.native;
                     native.native_views.clear_under_visuals(native.mode.handover());
@@ -223,9 +225,11 @@ impl Host {
             #[cfg(target_os = "windows")]
             {
                 w.shutdown_cpu_presenter();
+                w.shutdown_present_worker();
                 w.native.drop_target = None;
                 w.native.direct_manipulation = None;
                 w.native.input_pane.clear();
+                w.native.tooltip.destroy();
                 {
                     let native = &mut w.native;
                     native.native_views.clear_under_visuals(native.mode.handover());
@@ -300,7 +304,7 @@ impl Host {
                     self.clipboard.flush_core(self.app.rt_mut());
                 }
                 let launcher = self.launcher();
-                if !launcher {
+                if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
                     self.app.rt_mut().drop_images();
                 }
                 if self.release_gpu && !launcher {
@@ -447,7 +451,7 @@ impl Host {
         self.stop_showing();
         self.wind_down();
         let launcher = self.launcher();
-        if !launcher {
+        if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
             self.app.rt_mut().drop_images();
         }
         if self.release_gpu && !launcher {
@@ -466,6 +470,8 @@ impl Host {
             self.clear_native_handle();
             self.clear_backdrop_runtime_state();
         } else if let Some(w) = self.win.as_mut() {
+            #[cfg(target_os = "windows")]
+            w.native.tooltip.hide();
             w.stop_pacing();
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
@@ -474,13 +480,90 @@ impl Host {
             // Its hidden frame delivers the focus loss.
             if launcher { w.request_redraw(); }
             #[cfg(target_os = "macos")]
-            if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu) {
-                w.shrink_hidden_drawable();
-            }
+            let hidden_busy = crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu)
+                && w.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide);
             self.reset_frame_presented();
+            #[cfg(target_os = "macos")]
+            if hidden_busy {
+                self.arm_macos_hidden_drawable_retire(crate::time::now());
+            }
         }
         if rest_ran {
             self.app.rt_mut().schedule_pending_wakes();
+        }
+    }
+
+    /// Ensures a retry deadline is armed after hiding while a macOS drawable was still checked out
+    /// or in flight, without discarding a busy second purge when the GPU queue is empty.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn arm_macos_hidden_drawable_retire(&mut self, now: crate::time::Instant) {
+        if self.retire.deadline().is_none() && let Some((gpu, _)) = self.gpu.as_ref() {
+            self.retire.retire_now(gpu, now);
+        }
+        let retire_armed = self.retire.deadline().is_some();
+        if let Some(l) = self.win.as_mut() {
+            l.schedule_hidden_drawable_drain(now, retire_armed);
+        }
+    }
+
+    /// Re-runs a pending hidden-drawable purge once `Retire` finishes or the drain deadline fires.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn poll_macos_hidden_drawable_drain(&mut self, now: crate::time::Instant, retired: bool) {
+        let life = self.life;
+        let retry_needed = self.win.as_mut().is_some_and(|l| {
+            let due = retired || l.native.hidden_drawable_drain.is_due(now);
+            if !l.native.hidden_drawable_drain.is_draining() || !due {
+                return false;
+            }
+            if crate::window::surface::hidden_drawable::should_restore_on_cover(life, l.is_minimized_native()) {
+                l.native.hidden_drawable_drain.clear();
+                if l.restore_hidden_drawable_internal() {
+                    l.request_redraw();
+                }
+                return false;
+            }
+            l.retry_hidden_drawable_shrink_internal()
+        });
+        if retry_needed {
+            if self.retire.deadline().is_none() && let Some((gpu, _)) = self.gpu.as_ref() {
+                self.retire.retire_now(gpu, now);
+            }
+            if let Some(l) = self.win.as_mut() {
+                l.native.hidden_drawable_drain.record_busy(now);
+            }
+        }
+        let minimized = self.is_minimized_now();
+        let cover_due = self.win.as_mut().is_some_and(|l| {
+            crate::window::surface::hidden_drawable::poll_system_cover_shrink(
+                life,
+                minimized,
+                l.native.hidden_drawable,
+                &mut l.native.system_cover_shrink_at,
+                now,
+            )
+        });
+        if cover_due {
+            self.shrink_macos_unseen_drawable();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn hidden_drawable_drain_deadline(&self) -> Option<crate::time::Instant> {
+        #[cfg(target_os = "macos")]
+        {
+            self.win.as_ref().and_then(|w| {
+                match (
+                    w.native.hidden_drawable_drain.deadline(),
+                    w.native.system_cover_shrink_at,
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 
@@ -699,4 +782,19 @@ impl Host {
         state.native_handle.set_shown(false);
         DestroyedOutcome::KeptRunning { quit_after }
     }
+}
+
+/// Whether a window entering an unseen state (`Host::covered`, `Host::hide_window`, or
+/// `Host::destroyed` under `keep_running`) should call `RuntimeCore::drop_images()` after
+/// `RestEvent::Unseen`.
+///
+/// Launchers keep their atlas warm for instant re-open. Non-launcher windows under an active
+/// `GpuBudget` rely on `RestEvent::Unseen` (`RuntimeCore::rest_unseen()`) to demote budgeted heads
+/// to `Volatile` while keeping shared tails, atlas pages, and warm `El::memo` entries intact;
+/// when `release_gpu_when_closed` is enabled, `Host::release()` immediately calls
+/// `RuntimeCore::release_hidden()` (which calls `drop_images()`). Without a `GpuBudget`,
+/// non-launcher windows still drop images immediately (#2675).
+#[doc(hidden)]
+pub const fn should_drop_images_on_unseen(launcher: bool, gpu_budget_active: bool) -> bool {
+    !launcher && !gpu_budget_active
 }

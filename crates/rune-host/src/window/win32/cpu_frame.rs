@@ -539,7 +539,7 @@ impl Host {
         if open_as != crate::windows::OpenAs::Normal {
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() {
-                cloak.hold_without_transitions(&window, until, focus);
+                cloak.hold_fullscreen(&window, until, focus);
             } else {
                 cloak.hold(&window, until, focus);
             }
@@ -620,6 +620,9 @@ impl Host {
                 mode,
                 a11y_start,
                 native_views,
+                tooltip: crate::platform::win32::tooltip::HelpTooltip::with_owner_excluded(
+                    self.windows_window.effective_exclude_from_capture(self.exclude_from_capture).unwrap_or(false),
+                ),
                 ..Default::default()
             }
         };

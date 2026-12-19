@@ -27,10 +27,22 @@ fn finite_positive_duration(d: f64) -> Option<f64> {
     (d.is_finite() && d > 0.0).then_some(d)
 }
 
+#[inline]
+fn clear_autoplay_blocked(c: &mut Control) {
+    if c.autoplay_blocked {
+        c.autoplay_blocked = false;
+        c.generation += 1;
+    }
+}
+
 /// The one place a clip's phases change.
 pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
     match event {
         Event::Play => {
+            if c.live_stream && matches!(c.run, Run::Ended) {
+                return Effects::none();
+            }
+            clear_autoplay_blocked(c);
             match c.run {
                 Run::Failed { .. } => return Effects::none(),
                 Run::Ended => {
@@ -53,11 +65,16 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             c.run = Run::Playing { anchor: None };
         }
         Event::Pause => {
+            clear_autoplay_blocked(c);
             if let Run::Playing { .. } = c.run {
                 c.run = Run::Paused;
             }
         }
         Event::Seek { to: seconds, exact } => {
+            if c.live_stream {
+                return Effects::none();
+            }
+            clear_autoplay_blocked(c);
             let seconds = sanitize_non_neg(seconds);
             let seconds = c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(seconds, |d| seconds.min(d));
             c.pending = Some(Pending::Seek(Seek { at: seconds, exact }));
@@ -75,7 +92,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::Step(frames) => {
-            if c.kind == Kind::Audio || c.failed() {
+            if c.kind == Kind::Audio || c.failed() || c.live_stream {
                 return Effects::none();
             }
             let was_playing = c.playing();
@@ -186,7 +203,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
         Event::Pull => return pull(c),
         Event::PlayerMade { created } => {
             // A fresh player starts at the handle's position.
-            if c.time > 0.0 && c.pending.is_none() {
+            if !c.live_stream && c.time > 0.0 && c.pending.is_none() {
                 c.pending = Some(Pending::Seek(Seek::exact(c.time)));
             }
             // Posters still in flight are for a surface the player now owns. Audio's load has
@@ -233,7 +250,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::Follow { current, stopped, frame_time, now } => return follow(c, current, stopped, frame_time, now),
-        #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")))]
         Event::WebFollow { current, ended, now } => {
             if let Stage::Ready { settle, .. } = &mut c.stage {
                 if c.kind == Kind::Audio || matches!(*settle, Settle::Holding { .. }) {
@@ -310,6 +327,7 @@ fn opened(c: &mut Control, mut meta: Meta) {
 fn failed(c: &mut Control, error: String) {
     if !c.failed() {
         c.run = Run::Failed { error, drawn: false };
+        c.autoplay_blocked = false;
         c.poster_seeking = None;
         c.presented = None;
         c.generation += 1;
@@ -588,6 +606,8 @@ impl Control {
     pub(crate) fn state(&self) -> PlayerState {
         if let Run::Failed { error, .. } = &self.run {
             PlayerState::Failed(error.clone())
+        } else if self.live_stream && matches!(self.run, Run::Ended) {
+            PlayerState::Ended
         } else if self.meta.is_none() {
             PlayerState::Loading
         } else {
@@ -603,6 +623,24 @@ impl Control {
     }
     pub(crate) fn failed(&self) -> bool {
         matches!(self.run, Run::Failed { .. })
+    }
+    pub(crate) fn ended(&self) -> bool {
+        matches!(self.run, Run::Ended)
+    }
+    /// Transitions a live stream to the terminal, non-restartable [`Run::Ended`] state.
+    /// No-op when the clip has already failed or ended.
+    pub(crate) fn end_live(&mut self) {
+        if self.failed() || self.ended() {
+            return;
+        }
+        self.run = Run::Ended;
+        self.autoplay_blocked = false;
+        self.pending = None;
+        if let Stage::Ready { rate, settle, .. } = &mut self.stage {
+            *rate = 0.0;
+            *settle = Settle::Still;
+        }
+        self.generation += 1;
     }
     pub(crate) fn opened(&self) -> bool {
         self.meta.is_some() || self.failed()
@@ -654,6 +692,9 @@ impl Control {
 
     /// Whether the clip is playing, seeking or loading (a seek waits for it).
     pub(super) fn active(&self) -> bool {
+        if self.live_stream && self.ended() {
+            return false;
+        }
         match self.stage {
             Stage::Ready { settle, .. } => self.playing() || settle.waiting(),
             _ => true,
@@ -669,6 +710,10 @@ impl Control {
     /// zero.
     pub(super) fn observe(&mut self, time: f64, at_end: bool) -> bool {
         self.time = self.clamp_time(time);
+        if self.live_stream && at_end {
+            self.end_live();
+            return false;
+        }
         if !(self.playing() && at_end) {
             return false;
         }

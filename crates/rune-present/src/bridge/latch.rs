@@ -26,6 +26,13 @@ use crate::types::{FrameId, RetainedLayerId};
 
 pub(super) static FULL_POSE_STATE: PoseFastPathState = PoseFastPathState::Full;
 
+impl PresentBridge {
+    /// Whether this build compiles the full retained-layer [`PresentBridge`] implementation
+    /// (`feature = "retained-layers"` or `cfg(test)` on `rune-present`) rather than the inert
+    /// no-op stub.
+    pub const ENABLED: bool = cfg!(any(feature = "retained-layers", test));
+}
+
 #[cfg(any(feature = "retained-layers", test))]
 #[inline(always)]
 pub(super) fn used() -> bool {
@@ -108,6 +115,35 @@ impl PresentBridge {
     #[inline]
     pub fn has_upload_prefix_blocker(&self) -> bool {
         used() && self.has_upload_prefix_blocker_cold()
+    }
+
+    /// Returns `true` when GPU-only `PoseOnly` presentation or scroll-chrome sync mutated
+    /// `base_instances` or advanced `last_composited_frame_id` without updating CPU `instances`.
+    #[inline]
+    pub fn has_pose_diverged_baseline(&self) -> bool {
+        used() && self.pose_baseline_diverged
+    }
+
+    /// Clears `pose_baseline_diverged` once a matching full CPU-composited frame is submitted.
+    #[inline]
+    pub fn clear_pose_diverged_baseline(&mut self, submitted_len: usize) {
+        if used()
+            && self.pose_baseline_diverged
+            && !self.manual_active
+            && self.open_capture.is_none()
+            && !self.needs_snapshot
+            && !self.has_uncomposited_frame_cold()
+            && if self.has_base_stream {
+                self.saved_composited_valid
+                    && self
+                        .saved_composited_lens
+                        .is_some_and(|(inst_len, _, _)| inst_len == submitted_len)
+            } else {
+                self.contents.is_empty()
+            }
+        {
+            self.pose_baseline_diverged = false;
+        }
     }
 
     /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.

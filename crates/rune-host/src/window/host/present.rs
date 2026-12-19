@@ -13,7 +13,7 @@
 use super::Host;
 use crate::window::driver_bridge::DriverBridge;
 use crate::PresentedOutcome;
-use crate::compose::precheck_pose_arm_stream;
+use crate::compose::precheck_pose_arm_stream_for_scissor;
 use crate::present::{FrameId, PosePlan, PoseRejectReason};
 use crate::render::pose::StagedPoseOp;
 use crate::time::Instant;
@@ -105,7 +105,7 @@ impl Host {
                 let ok = sz.0 > 0
                     && sz.1 > 0
                     && armed_meta.is_some_and(|(lid, ck)| renderer.can_preflight_pose(lid, ck, sz));
-                ([sz.0, sz.1], l.alpha.is_some(), ok, renderer.pose_epochs())
+                ([sz.0, sz.1], l.has_offscreen_pass(), ok, renderer.pose_epochs())
             })
         else {
             return Err(PoseRejectReason::SurfaceOrDeviceLost);
@@ -295,6 +295,10 @@ impl Host {
         {
             return false;
         }
+        if !self.app.rt_mut().prepare_pose_arm_staging() {
+            return false;
+        }
+        let rt = self.app.rt();
         let Some((gpu, renderer)) = self.gpu.as_mut() else {
             return false;
         };
@@ -323,10 +327,11 @@ impl Host {
             };
             if let Some(content) = bridge.contents.first() {
                 let z_slot = content.z_slot.min(bridge.base_instances.len());
-                if let Err(reason) = precheck_pose_arm_stream(
+                if let Err(reason) = precheck_pose_arm_stream_for_scissor(
                     &bridge.base_instances[..z_slot],
                     &content.instances,
                     &bridge.base_instances[z_slot..],
+                    Some(plan.scissor_px),
                 ) {
                     deferred_reason = Some(reason);
                     return None;

@@ -120,6 +120,7 @@ impl RuntimeCore {
         allow_slide_moved: bool,
         allow_caret_pulse: bool,
         allow_tooltip_fade: bool,
+        allow_tracks: bool,
     ) -> bool {
         let interaction_active = self.pointer.pos.is_some()
             || self.kbd.focus.keyboard()
@@ -145,16 +146,17 @@ impl RuntimeCore {
                 .motion
                 .launches()
                 .placeholder_fading(self.t, self.reduced_motion)
-            && !self.scene.store().running()
+            && (allow_tracks || !self.scene.store().running())
             && self.scene.exiting().is_empty()
             && !self.tree.text_fill_due(&self.paint.text_rows)
             && !self.has_pull_video_surface()
             && hooks::paint::idle_fast_base_eligible(
                 &self.paint,
                 !self.pointer.hover_dirty
-                    && !self.scene.store().running()
+                    && (allow_tracks || !self.scene.store().running())
                     && self.frame.queue.is_empty(),
             )
+            && !self.paint.repaint_pending
             && !self.paint.videos_active()
             && !self.paint.shader_clocks_active()
             && !self.has_dynamic_element_shader()
@@ -190,6 +192,10 @@ impl RuntimeCore {
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
     fn idle_paint_eligible(&self) -> bool {
+        self.idle_paint_eligible_with_moved(false)
+    }
+
+    fn idle_paint_eligible_with_moved(&self, allow_slide_moved: bool) -> bool {
         // Inspect each wake lane separately (`raw_loop_wake`, `image_wake`, `scroll_hold_wake`)
         // instead of only the combined min `motion.loop_wake()`, so an earlier `scroll_hold_wake`
         // can never mask (or drop upon expiry) a pending delayed loop wake or animated-image wake.
@@ -217,7 +223,7 @@ impl RuntimeCore {
                             .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
-        self.idle_paint_base_eligible(false, false, false)
+        self.idle_paint_base_eligible(allow_slide_moved, false, false, false)
             && !self.motion.loops_active()
             && scroll_hold_ok
             && image_wake_ok
@@ -240,7 +246,7 @@ impl RuntimeCore {
             && !self.pointer.help_wait_due(self.clock)
             && start <= end
             && end == self.instances.len()
-            && self.idle_paint_base_eligible(false, false, true)
+            && self.idle_paint_base_eligible(false, false, true, false)
             && !self.motion.loops_active()
             && !hooks::paint::has_running_painted_loop(self)
             && !self.paint.animated_icons()
@@ -253,16 +259,20 @@ impl RuntimeCore {
     /// skip, content-only same-size `Pixels` refresh, active/passive versioned-shape splice, or
     /// in-place patching of `loop_step`-compatible loops and animated SVG icons).
     #[inline]
-    #[doc(hidden)] pub fn try_skip_idle_build(&mut self, motion_clean: bool) -> IdleBuildSkip {
+    #[doc(hidden)] pub fn try_skip_idle_build(
+        &mut self,
+        motion_clean: bool,
+        tracks_only: bool,
+    ) -> IdleBuildSkip {
         let has_stamp = hooks::paint::clear_last_idle_quiet_skip_and_has_stamp(&mut self.paint);
-        if !motion_clean || !has_stamp || !self.frame.queue.is_empty() {
+        if (!motion_clean && !tracks_only) || !has_stamp || !self.frame.queue.is_empty() {
             return IdleBuildSkip::Rebuild;
         }
-        self.try_skip_idle_build_active()
+        self.try_skip_idle_build_active(tracks_only)
     }
 
     #[inline(never)]
-    fn try_skip_idle_build_active(&mut self) -> IdleBuildSkip {
+    fn try_skip_idle_build_active(&mut self, tracks_only: bool) -> IdleBuildSkip {
         let fast = hooks::paint::idle_fast_snapshot(&self.paint);
         let headless = fast.headless_step;
         if fast.has_snapshot_recorder || (!headless && fast.headless_geom_only) {
@@ -278,6 +288,33 @@ impl RuntimeCore {
             fast.frame_active_shape_candidate,
         );
         if self.text.has_pending_smoothing_change() || self.help_changes() {
+            return IdleBuildSkip::Rebuild;
+        }
+        if tracks_only || self.frame.frame_quiet_track_live_candidate {
+            return if headless {
+                IdleBuildSkip::Rebuild
+            } else {
+                self.try_skip_quiet_loop_build(prev)
+            };
+        }
+        let direct_fill_only = !headless
+            && !headless_geom_only
+            && self.frame.frame_direct_fill_candidate
+            && !self.frame.last_latch_direct_fills.is_empty();
+        if direct_fill_only {
+            // Bail before `idle_paint_eligible_with_moved` when custom shader/layer/backdrop draws
+            // are present so we skip the O(N) owner scans in `cycle/quiet.rs` and `upload_prefix.rs`.
+            if !self.paint.has_custom_layer_draws()
+                && self.scene.changed().iter().all(|p| {
+                    self.frame
+                        .last_latch_direct_fills
+                        .iter()
+                        .any(|&(_, id)| id == p.node)
+                })
+                && self.idle_paint_eligible_with_moved(true)
+            {
+                return self.try_skip_direct_live_fill_build(prev);
+            }
             return IdleBuildSkip::Rebuild;
         }
         if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
@@ -410,6 +447,44 @@ impl RuntimeCore {
         IdleBuildSkip::Skipped { animating: false }
     }
 
+    /// Patches direct, unsmoothed `El::live_fill` leaf rects in place when no other paint input,
+    /// image, versioned shape, or scene node changed, avoiding a full `RuntimeCore::build` walk.
+    fn try_skip_direct_live_fill_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
+        let mode = self.paint.passive_shape_mode;
+        if !self.images.all_shown_current()
+            || !matches!(
+                mode,
+                crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
+            )
+            || hooks::paint::has_dirty_shape_for_mode(self)
+            || !self.idle_stamp_scalars_match(prev)
+        {
+            return IdleBuildSkip::Rebuild;
+        }
+        let cur = self.compute_idle_paint_stamp();
+        if cur != prev || !hooks::paint::try_patch_direct_live_fills(self) {
+            return IdleBuildSkip::Rebuild;
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due()
+            && blink_due > self.clock
+        {
+            self.wake_for_caret_blink(blink_due);
+        }
+        if let Some(after) = self.text.mask_cache_frame(false) {
+            self.schedule_wakes([after]);
+        }
+        self.motion.set_anim_sources(0);
+        self.motion.record_rewind_unchanged(
+            self.clock,
+            self.viewport,
+            &self.tree.nodes,
+            &self.paint,
+        );
+        let next_stamp = self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix));
+        hooks::paint::set_idle_stamp(&mut self.paint, Some(next_stamp));
+        IdleBuildSkip::Skipped { animating: false }
+    }
+
     /// Repaints only the trailing tooltip overlay slice via [`RuntimeCore::update_help`] when a
     /// quiet-screen tooltip fade is the sole changing visual, skipping full-tree `build()`.
     fn try_repaint_tooltip_overlay(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
@@ -470,13 +545,15 @@ impl RuntimeCore {
 
     fn try_skip_quiet_loop_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
         let has_dirty_shapes = hooks::paint::has_dirty_shape_for_mode(self);
-        if !hooks::paint::frame_quiet(&self.paint)
+        let quiet_ok =
+            hooks::paint::frame_quiet(&self.paint) || self.frame.frame_quiet_track_live_candidate;
+        if !quiet_ok
             || !self.images.all_shown_current()
             || !matches!(
                 self.paint.passive_shape_mode,
                 crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
             )
-            || !self.idle_paint_base_eligible(true, true, false)
+            || !self.idle_paint_base_eligible(true, true, false, true)
             || !hooks::paint::quiet_scene_and_moved_clean(self)
             || !hooks::paint::quiet_loop_slots_eligible(self)
         {
@@ -564,10 +641,16 @@ impl RuntimeCore {
             && !dirty_active_shape
             && !self.text.has_pending_smoothing_change()
             && images_current;
-        let quiet_allowed_sources =
-            AnimSource::LOOP | AnimSource::ICON_ANIM | AnimSource::CARET_PULSE;
+        let quiet_allowed_sources = AnimSource::LOOP
+            | AnimSource::ICON_ANIM
+            | AnimSource::CARET_PULSE
+            | AnimSource::TRACKS
+            | AnimSource::LIVE;
+        let has_quiet_tracks = !self.scene.store().has_pending_sets()
+            && ((self.motion.anim_sources() & (AnimSource::TRACKS | AnimSource::LIVE)) != 0
+                || self.scene.store().running());
         let only_quiet_anim = !other_anim
-            || (self.edit.caret_blink.is_pulsing()
+            || ((self.edit.caret_blink.is_pulsing() || has_quiet_tracks)
                 && (self.motion.anim_sources() & !quiet_allowed_sources) == 0);
         let eligible = base_ok
             && ((!animating
@@ -575,7 +658,7 @@ impl RuntimeCore {
                     || (!is_snap && self.tooltip_fade_only_eligible())))
                 || (!is_snap
                     && only_quiet_anim
-                    && self.idle_paint_base_eligible(true, true, false)
+                    && self.idle_paint_base_eligible(true, true, false, true)
                     && hooks::paint::quiet_moved_clean(self)
                     && hooks::paint::quiet_loop_slots_eligible(self)));
         let stamp = eligible.then(|| self.compute_idle_paint_stamp());

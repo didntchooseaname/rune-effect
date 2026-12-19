@@ -43,7 +43,7 @@ use super::*;
 
 /// Resting edges for an actively animating `live_w_frac` / `live_h_frac` spring, or `None` when
 /// neither fraction is springing or the resting edges already match `cur_edges`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn frac_rest_edges(
     scene: &Scene,
     n: &Node,
@@ -69,7 +69,7 @@ use super::*;
 /// Screen-space edges of a lifted matched flight, blending straight from its take-off rect at
 /// `travel = 0` to its resting rect under `dest` at `travel = 1`. When `rests` is `Some`,
 /// records the flight's resting landing edges in screen points.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn flight_frame(
     scene: &Scene,
     n: &Node,
@@ -119,11 +119,12 @@ use super::*;
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn flight_cover(
     launches: &flights::Launches,
     node_id: NodeId,
     n: &Node,
+    local_size: (f32, f32),
     rect_pt: [f32; 4],
     sc: f32,
 ) -> Option<(f32, [f32; 2])> {
@@ -134,11 +135,11 @@ use super::*;
     use crate::el::motion::FlightFit;
     let fit = n.vis.flight_fit;
     let k = match fit {
-        FlightFit::Cover => (pw / n.local.w).max(ph / n.local.h),
+        FlightFit::Cover => (pw / local_size.0).max(ph / local_size.1),
         FlightFit::CropLeading | FlightFit::CropCentered => sc,
     }.max(1e-3);
-    let x = if fit == FlightFit::CropLeading { 0.0 } else { (pw - n.local.w * k) * 0.5 };
-    Some((k, [x, (ph - n.local.h * k) * 0.5]))
+    let x = if fit == FlightFit::CropLeading { 0.0 } else { (pw - local_size.0 * k) * 0.5 };
+    Some((k, [x, (ph - local_size.1 * k) * 0.5]))
 }
 
 impl PaintBuildPoseCoreExt for RuntimeCore {

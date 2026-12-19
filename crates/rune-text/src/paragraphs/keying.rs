@@ -8,7 +8,11 @@ use super::*;
 
 #[cfg(test)]
 mod group_first_tests;
+#[cfg(test)]
+mod overflow_rebreak_tests;
 pub(crate) mod hints;
+#[cfg(test)]
+mod row_bound_tests;
 #[cfg(test)]
 mod same_rev_diff_tests;
 mod settled;
@@ -138,6 +142,15 @@ pub(super) fn count_newlines(s: &[u8]) -> usize {
 /// its bytes, its height the sum of its lines'.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
+    let allow_bounded = runs.as_ref().is_some_and(|r| r.edit);
+    key_paragraphs_with_bounded(spec, layout_spans, style_key, disjoint_spans, a, z, start_flow, forced, runs, allow_bounded, !allow_bounded, scan, found);
+}
+
+/// Like [`key_paragraphs`], setting `allow_bounded` and `require_exact_width` independently of
+/// `Runs::edit` (true for already-shaped re-deferral, false for waiting-run rebreaks matching cold
+/// layout).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, allow_bounded: bool, require_exact_width: bool, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
     // The other width's keying of these bytes, this layout pass, read them already.
     let key = [spec.content.as_ptr().addr(), spec.content.len(), a, z];
     let cache = scan.take_if(|s| runs.is_some() && s.key == key);
@@ -165,8 +178,15 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
         && runs.as_ref().is_some_and(|r| {
             r.ascii.all_positive
                 && r.ascii.shape_plan.as_ref().is_some_and(|sp| sp.has_kern && sp.letter_spacing == 0.0 && sp.word_spacing == 0.0)
-                && r.fixed_wrap.is_some_and(|fw| fw.proportional && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
+                && r.fixed_wrap.is_some_and(|fw| fw.proportional && !fw.wrap_anywhere && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
         });
+    let overflow_first_ok = !is_narrow && group_plan.is_none()
+        && runs.as_ref().is_some_and(|r| lazy::WrapCacheLookup::can_overflow_first(r.edit, r.ascii, r.fixed_wrap, r.max_width));
+    let mut row_bound = (z.saturating_sub(a) >= lazy::ROW_BOUND_MIN_SCAN_BYTES
+        && allow_bounded && !require_exact_width && !is_narrow && wrap_lookup.is_none()
+        && !spec.redacted && !spec.by_line && layout_spans.is_empty() && spec.spans.is_empty() && spec.span_styles.is_empty())
+        .then(|| runs.as_ref().filter(|r| r.edit).and_then(|r| lazy::AsciiRowBound::from_ascii(r.ascii, r.max_width)))
+        .flatten();
     let (mut group_buf, mut mono_sums) = (Vec::new(), lazy::MonoCellSums::default());
     let mut run_all_cached = false;
     let close = |run: &mut Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)>, all_cached: bool, found: &mut Vec<Found>, wrap_stage: &mut Option<&mut lazy::WrapStage>| {
@@ -230,8 +250,8 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             };
             let mut has_letter: Option<bool> = cached_row.map(|(_, _, hl)| hl);
             let mut letter = || *has_letter.get_or_insert_with(|| known.map_or_else(|| words.bytes().any(|b| b.is_ascii_alphabetic()), |f| f & LETTER != 0));
-            let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
-            let mut has_tab = false;
+            let mut flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
+            let (mut has_tab, mut used_latin1) = (false, false);
             let mut row_cached = cached_row.is_some();
             let mut groups_failed = false;
             let active_pairs = if allow_pairs { r.pairs } else { None };
@@ -269,9 +289,23 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 } else {
                     grouped_row_fits(r.ascii, words.len(), floor, r.max_width, m.lines, m.widths, line_h)
                 })
-            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) {
+            } else if row_bound.is_some()
+                && printable != Some(false)
+                && let Some(g) = run.filter(|g| !g.7 && g.6 == Flow::Ltr && flow == Flow::Ltr)
+                && !(words.len() >= lazy::GROUP_MIN_BYTES && r.fixed_wrap.is_some_and(|fw| !fw.wrap_anywhere) && group_plan.is_some() && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups))
+                && lazy::AsciiRowBound::try_skip_slot(&mut row_bound, words.as_bytes(), g.3, r.max_width)
+            {
+                Some((r.ascii.height, [g.3[0], g.3[0]], 1u32, false))
+            } else if overflow_first_ok && printable != Some(false) && flow == Flow::Ltr
+                && let Some(fw) = r.fixed_wrap
+                && let Some((res, staged)) = lazy::WrapCacheLookup::measure_overflow_for_keying(fw, r.ascii, words.as_bytes(), floor, active_pairs)
+            {
+                if let (Some(m), Some(ws)) = (staged, wrap_stage.as_deref_mut()) { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
+                Some(res)
+            } else if printable != Some(false) && let Some((h, w)) = if require_exact_width { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
+                    && !fw.wrap_anywhere
                     && let Some(plan) = group_plan
                     && let Some(ws) = wrap_stage.as_deref_mut().filter(|ws| ws.can_stage_groups())
                     && lazy::encode_break_groups(plan, fw, r.ascii, words.as_bytes(), flow, false, !fw.proportional, active_pairs, &mut group_buf)
@@ -282,25 +316,31 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 }
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
-                && let Some((m, has_g)) = fw.measure_or_encode_groups(r.ascii, words, tab_ok == Some(true), active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
+                && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), allow_bounded, require_exact_width, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
-                if let Some(ws) = wrap_stage.as_deref_mut() {
+                if exact && let Some(ws) = wrap_stage.as_deref_mut() {
                     if has_g { ws.push_row_with_groups(a, words.len(), m, letter(), words.len() < raw_len, &group_buf); }
                     else { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
                 }
                 Some((m.height, m.widths, m.lines, true))
+            } else if forced != Some(Flow::Rtl) && !words.is_ascii()
+                && let Some(m) = lazy::measure_latin1_row(r.ascii, words, r.max_width, r.fixed_wrap)
+            {
+                flow = Flow::Ltr;
+                used_latin1 = true;
+                Some(m)
             } else {
                 None
             };
             if let Some(rec) = &mut record {
-                let plain = fits.is_some_and(|f| !f.3 || !has_tab) || (!words.is_empty() && !has_tab && lazy::printable(words.as_bytes()));
+                let plain = (!used_latin1 && fits.is_some_and(|f| !f.3 || !has_tab)) || (!words.is_empty() && !has_tab && lazy::printable(words.as_bytes()));
                 let tab = !plain && (has_tab || (!words.is_empty() && lazy::printable_or_tab(words.as_bytes())));
                 rec.ends.push((start - 1 - key[2]) as u32);
-                rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab) && letter() { LETTER } else { 0 });
+                rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab || used_latin1) && (used_latin1 || letter()) { LETTER } else { 0 });
             }
             if let Some((height, w, vlines, wrapped)) = fits {
-                if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, run_all_cached, found, &mut wrap_stage); }
+                if run.is_some_and(|g| g.7 != wrapped || g.6 != flow) { close(&mut run, run_all_cached, found, &mut wrap_stage); }
                 match &mut run {
                     Some(g) => { g.1 = b; g.2 += height; g.3 = [g.3[0].max(w[0]), g.3[1].max(w[1])]; g.4 = g.4.saturating_add(vlines); g.5 += 1; g.6 = flow; g.7 |= wrapped; run_all_cached &= row_cached || wrapped; }
                     None => { run = Some((a, b, height, w, vlines, 1, flow, wrapped)); run_all_cached = row_cached || wrapped; }
@@ -524,29 +564,7 @@ pub(super) fn reuse_bounds_validated(
         {
             (prev_base_len, prev_base_len)
         } else {
-            let ed = h.last_edit?;
-            if ed.prev_rev != prev_rev
-                || ed.new_rev != h.rev
-                || ed.prev_hash != keyed.text_hash
-                || ed.new_hash != h.text_hash
-            {
-                return None;
-            }
-            let (at, removed, inserted) = (ed.at as usize, ed.removed as usize, ed.inserted as usize);
-            let after_removed = at.checked_add(removed)?;
-            let after_inserted = at.checked_add(inserted)?;
-            if after_removed > prev_base_len
-                || after_inserted > curr_base_len
-                || prev_base_len - removed + inserted != curr_base_len
-            {
-                return None;
-            }
-            if h.preedit.is_none()
-                && (!content.is_char_boundary(at) || !content.is_char_boundary(after_inserted))
-            {
-                return None;
-            }
-            (at, prev_base_len - after_removed)
+            super::splice::verified_edit_bounds(prev_rev, keyed.text_hash, prev_base_len, h, curr_base_len, content)?
         };
         let pre = pre_p1.min(pre_ed).min(pre_p2);
         let suf = suf_p1.min(suf_ed).min(suf_p2);

@@ -15,7 +15,7 @@ use super::sync::VulkanQueue;
 use super::instance::{VulkanAdapter, VulkanInstance, VulkanInstanceShared};
 use super::swapchain::{AcquireOutcome, VulkanSurfaceTexture, VulkanSwapchain};
 use crate::types::{
-    CompositeAlphaMode, CreateSurfaceError, PresentMode, SurfaceCapabilities, SurfaceColorSpaces,
+    CompositeAlphaMode, CreateSurfaceError, PastPresentationTiming, PresentMode, SurfaceCapabilities, SurfaceColorSpaces,
     SurfaceConfiguration, SurfaceFormatCapabilities, SurfaceStatus, TextureFormat, TextureUsages,
 };
 
@@ -35,12 +35,13 @@ enum SurfaceDestroyer {
 /// `VkSwapchainKHR` for this surface.
 pub(crate) struct VulkanSurfaceHandle {
     pub(crate) raw: vk::SurfaceKHR,
+    pub(crate) is_wayland: bool,
     destroy: SurfaceDestroyer,
 }
 
 impl VulkanSurfaceHandle {
-    pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR) -> Self {
-        Self { raw, destroy: SurfaceDestroyer::Live { instance } }
+    pub(crate) fn new(instance: Arc<VulkanInstanceShared>, raw: vk::SurfaceKHR, is_wayland: bool) -> Self {
+        Self { raw, is_wayland, destroy: SurfaceDestroyer::Live { instance } }
     }
 
     #[cfg(test)]
@@ -48,7 +49,7 @@ impl VulkanSurfaceHandle {
         raw: vk::SurfaceKHR,
         on_drop: impl FnOnce(vk::SurfaceKHR) + Send + Sync + 'static,
     ) -> Self {
-        Self { raw, destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
+        Self { raw, is_wayland: false, destroy: SurfaceDestroyer::Hook(Some(Box::new(on_drop))) }
     }
 }
 
@@ -231,9 +232,11 @@ impl VulkanInstance {
             }
         };
 
+        let is_wayland = cfg!(target_os = "linux")
+            && matches!((display, window), (Some(RawDisplayHandle::Wayland(_)), RawWindowHandle::Wayland(_)));
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, is_wayland)),
             config_lock: Mutex::new(()),
             state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
@@ -256,7 +259,7 @@ impl VulkanInstance {
         }
         Ok(VulkanSurface {
             instance: Arc::clone(&self.shared),
-            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw)),
+            surface_handle: Arc::new(VulkanSurfaceHandle::new(Arc::clone(&self.shared), raw, false)),
             config_lock: Mutex::new(()),
             state: Mutex::new(SurfaceState::Unconfigured),
             configured_devices: Mutex::new(Vec::new()),
@@ -623,6 +626,26 @@ impl VulkanSurface {
         } else {
             false
         }
+    }
+
+    #[must_use] pub fn supports_display_timing(&self) -> bool {
+        lock_unpoison(&self.state).as_active().is_some_and(|sc| sc.supports_display_timing())
+    }
+
+    pub fn set_next_present_id(&self, id: u32) {
+        if let Some(sc) = lock_unpoison(&self.state).as_active() { sc.set_next_present_id(id); }
+    }
+
+    #[must_use] pub fn refresh_cycle_duration_ns(&self) -> Option<u64> {
+        let sc = lock_unpoison(&self.state).as_active().cloned()?;
+        sc.refresh_cycle_duration_ns()
+    }
+
+    pub fn take_past_presentation_timings(&self, out: &mut Vec<PastPresentationTiming>) {
+        // Clone and drop `self.state` before draining so a synchronous device-loss callback can
+        // never re-enter `self.state` while it is held.
+        let sc = lock_unpoison(&self.state).as_active().cloned();
+        if let Some(sc) = sc { sc.take_past_presentation_timings(out); }
     }
 }
 

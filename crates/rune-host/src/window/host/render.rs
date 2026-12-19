@@ -291,8 +291,8 @@ impl FrameProfile {
 #[cfg(not(target_arch = "wasm32"))]
 use self::quiet_blit::{
     EmptyDamageBlitGate, can_prepare_unchanged_present_blit, has_no_effects,
-    try_draw_empty_damage_blit_core, try_draw_unchanged_present_blit_core,
-    ui_baseline_ready_for_unchanged_draw,
+    reset_unchanged_blit_fallback_present, try_draw_empty_damage_blit_core,
+    try_draw_unchanged_present_blit_core, ui_baseline_ready_for_unchanged_draw,
 };
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 use self::quiet_blit::retained_ready_for_unchanged_blit;
@@ -322,7 +322,7 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
     let (has_corners, has_alpha) = host.win.as_ref().map_or((false, false), |l| {
         (
             l.corners.as_ref().is_some_and(|c| c.is_prepared()) && corners > 0.0,
-            l.alpha.is_some(),
+            l.has_offscreen_pass(),
         )
     });
     super::draw::gpu_telemetry::begin_gpu_frame_telemetry(host, has_corners || has_alpha);
@@ -333,7 +333,11 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
             gpu_failed: true,
         };
     };
-    let target = l.alpha.as_ref().map_or(&prepared.view, |a| &a.view);
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    let hdr_view = l.native.wayland_hdr10.compose_view();
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+    let hdr_view: Option<&rune_gpu::TextureView> = None;
+    let target = l.alpha.as_ref().map_or_else(|| hdr_view.unwrap_or(&prepared.view), |a| &a.view);
     let comp_animating = if host.app.has_compositor() {
         let animating = host.app.render_compositor(CompositorFrame {
             device: &gpu.device,
@@ -367,6 +371,17 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         #[cfg(target_arch = "wasm32")]
         let fast_blitted = false;
         if !fast_blitted {
+            // UnchangedPresentBlit does not arm damage, so the fallback draws whole without
+            // updating `d.drawn`; clear the synthetic 1x1 rect and flag so Present1 presents whole.
+            #[cfg(not(target_arch = "wasm32"))]
+            reset_unchanged_blit_fallback_present(
+                &mut prepared.part,
+                &mut l.damage.synthetic_present,
+            );
+            #[cfg(target_arch = "wasm32")]
+            {
+                prepared.part = None;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let baseline_ready = ui_baseline_ready_for_unchanged_draw(
                 host.app.rt(),
@@ -400,7 +415,7 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
             let gate = EmptyDamageBlitGate {
                 pose_only: prepared.pose_only,
                 ui_prepared: prepared.ui_prepared,
-                has_alpha: l.alpha.is_some(),
+                has_alpha: l.alpha.is_some() || hdr_view.is_some(),
                 synthetic_present: l.damage.synthetic_present,
                 has_single_pixel_part: prepared.part.as_deref() == Some(&[[0, 0, 1, 1]][..]),
                 loop_check_on: rt.loop_check_on(),
@@ -442,27 +457,24 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         false
     };
     // Every frame, so a frame drawn whole leaves the kept frame behind; catch-up (`KeptDraw::Whole`)
-    // presents whole, while unchanged contained `effect_backdrop` fallbacks keep dirty rects.
+    // and preserving whole-copy restores (`KeptDraw::PartialWholePresent`) both present whole,
+    // while unchanged contained `effect_backdrop` fallbacks keep dirty rects.
     let preserve_present = prepared
         .part
         .as_deref()
         .is_some_and(|part| renderer.can_present_whole_as_partial(part, prepared.size));
-    match (renderer.damage_drawn(), prepared.part.take()) {
-        (Ok(crate::render::KeptDraw::Partial), part) => prepared.present_rect = part,
-        (Ok(crate::render::KeptDraw::Whole), Some(_)) => {
-            prepared.whole_why = Some("kept behind");
-            profile.set_whole_why("kept behind");
-        }
-        (Err(why), Some(part)) if preserve_present => {
-            prepared.present_rect = Some(part);
-            prepared.whole_why = Some(why);
+    let (present_rect, whole_why) = resolve_kept_draw_present(
+        renderer.damage_drawn(),
+        prepared.part.take(),
+        preserve_present,
+        prepared.whole_why,
+    );
+    prepared.present_rect = present_rect;
+    if whole_why != prepared.whole_why {
+        prepared.whole_why = whole_why;
+        if let Some(why) = whole_why {
             profile.set_whole_why(why);
         }
-        (Err(why), Some(_)) => {
-            prepared.whole_why = Some(why);
-            profile.set_whole_why(why);
-        }
-        (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => {}
     }
     // A client-side frame's rounded bottom corners: faded off the premultiplied composition,
     // before a surface that takes straight alpha converts it.
@@ -478,9 +490,14 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
     );
     let captures = host.app.rt_mut().take_frame_captures();
     if !captures.is_empty() {
-        let (src_texture, can_copy) = match &l.alpha {
-            Some(alpha) => (alpha.texture(), true),
-            None => (
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let hdr_tex = l.native.wayland_hdr10.compose_texture();
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        let hdr_tex: Option<&rune_gpu::Texture> = None;
+        let (src_texture, can_copy) = match (&l.alpha, hdr_tex) {
+            (Some(alpha), _) => (alpha.texture(), true),
+            (None, Some(tex)) => (tex, true),
+            (None, None) => (
                 &prepared.frame.texture,
                 l.config.usage.contains(rune_gpu::TextureUsages::COPY_SRC),
             ),
@@ -500,8 +517,16 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         );
     }
     if let Some(alpha) = &l.alpha {
-        let alpha_ts = renderer.active_gpu_post_pass_end_writes();
-        alpha.draw_timed(&mut prepared.encoder, &prepared.view, alpha_ts);
+        let alpha_ts = hdr_view
+            .is_none()
+            .then(|| renderer.active_gpu_post_pass_end_writes())
+            .flatten();
+        alpha.draw_timed(&mut prepared.encoder, hdr_view.unwrap_or(&prepared.view), alpha_ts);
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    if let Some(hdr) = l.native.wayland_hdr10.active_pass() {
+        let hdr_ts = renderer.active_gpu_post_pass_end_writes();
+        hdr.encode_timed(&mut prepared.encoder, &prepared.view, hdr_ts);
     }
     super::draw::gpu_telemetry::finish_gpu_encode_telemetry(
         host,
@@ -520,6 +545,34 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
     RenderFrameOutcome {
         comp_animating,
         gpu_failed: false,
+    }
+}
+
+/// Resolves `(present_rect, whole_why)` from `renderer.damage_drawn()` and the planned partial
+/// present rectangles. [`crate::render::KeptDraw::PartialWholePresent`] clears `present_rect` so
+/// preserving swap chains (e.g. DX12 `Present1`) still present the full frame after
+/// `CopyPlan::Whole`, while labeling it `"whole present"` instead of `"kept behind"`.
+#[inline]
+#[doc(hidden)]
+pub fn resolve_kept_draw_present(
+    drawn: Result<crate::render::KeptDraw, &'static str>,
+    part: Option<damage::RectList<[i32; 4]>>,
+    preserve_present: bool,
+    prior_whole_why: Option<&'static str>,
+) -> (Option<damage::RectList<[i32; 4]>>, Option<&'static str>) {
+    match (drawn, part) {
+        (Ok(crate::render::KeptDraw::Partial), part) => (part, prior_whole_why),
+        (Ok(crate::render::KeptDraw::PartialWholePresent), Some(_)) => {
+            (None, Some("whole present"))
+        }
+        (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
+        (Err(why), Some(part)) if preserve_present => (Some(part), Some(why)),
+        (Err(why), Some(_)) => (None, Some(why)),
+        (
+            Ok(crate::render::KeptDraw::PartialWholePresent | crate::render::KeptDraw::Whole)
+            | Err(_),
+            None,
+        ) => (None, prior_whole_why),
     }
 }
 

@@ -89,6 +89,7 @@ impl CachedNode {
     #[doc(hidden)] pub scrollers: Vec<(usize, Walk)>,
     #[doc(hidden)] pub sticky: Vec<(usize, [f64; 2])>,
     #[doc(hidden)] pub modal_live: Vec<(u64, u64)>,
+    #[doc(hidden)] pub expand_static_text_runs: bool,
 }
 
 impl WalkBuf {
@@ -102,12 +103,19 @@ impl WalkBuf {
         rec.modal_live.1 = self.modal_live.len() as u32;
     }
 
-    #[doc(hidden)] pub fn clear_for_walk(&mut self, n_nodes: usize, root_walk: Walk) {
+    #[doc(hidden)] pub fn clear_for_walk(
+        &mut self,
+        n_nodes: usize,
+        root_walk: Walk,
+        slot_cap: usize,
+        kid_cap: usize,
+    ) {
         self.nodes.clear();
         self.nodes.resize(n_nodes, CachedNode::EMPTY);
         self.node_shift.clear();
         self.node_shift.resize(n_nodes, [0.0, 0.0]);
         self.slots.clear();
+        self.slots.reserve(slot_cap.max(1));
         self.slots.push(Slot {
             id: ROOT,
             element: None,
@@ -119,6 +127,7 @@ impl WalkBuf {
             set_size: None,
         });
         self.kids.clear();
+        self.kids.reserve(kid_cap);
         self.scrollers.clear();
         self.sticky.clear();
         self.modal_live.clear();
@@ -134,11 +143,11 @@ impl WalkBuf {
             + vec_bytes(&self.modal_live)
     }
 
-    #[doc(hidden)] pub fn shrink(&mut self, clear: bool, n_cap: usize, s_cap: usize) {
+    #[doc(hidden)] pub fn shrink(&mut self, clear: bool, n_cap: usize, s_cap: usize, k_cap: usize) {
         trim_vec(&mut self.nodes, clear, n_cap, 64);
         trim_vec(&mut self.node_shift, clear, n_cap, 64);
         trim_vec(&mut self.slots, clear, s_cap, 64);
-        trim_vec(&mut self.kids, clear, s_cap, 64);
+        trim_vec(&mut self.kids, clear, k_cap, 64);
         let aux_cap = if clear { n_cap.min(16) } else { super::hash::target_cap(self.scrollers.len(), 16) };
         trim_vec(&mut self.scrollers, clear, aux_cap, 16);
         let sticky_cap = if clear { n_cap.min(16) } else { super::hash::target_cap(self.sticky.len(), 16) };

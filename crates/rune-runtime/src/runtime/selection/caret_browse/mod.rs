@@ -158,6 +158,8 @@ impl RuntimeCore {
     ) -> bool {
         if self.kbd.focus.path() != Some(host_path) {
             self.set_focus(app, Some(host_path.to_owned()), true);
+        } else {
+            self.kbd.focus.step(crate::runtime::focus_machine::FocusEvent::Navigated);
         }
         let (Some(ai), Some(fi)) = (self.live(&anchor_path), self.live(&focus_path)) else {
             return false;
@@ -248,9 +250,22 @@ impl RuntimeCore {
         Some((focus_i, byte, self.edit.selectable.affinity))
     }
 
+    /// Whether the painted collapsed caret is visible for caret-browsing host `host`: `true`
+    /// under keyboard focus modality or when the host opted into [`crate::El::caret_on_pointer_focus`].
+    #[inline]
+    #[doc(hidden)] pub fn caret_browse_caret_visible(&self, host: usize) -> bool {
+        self.kbd.focus.keyboard()
+            || self.tree.nodes.get(host).is_some_and(|n| n.focus.caret_on_pointer_focus)
+    }
+
     /// The collapsed caret `(byte, affinity)` to paint on selectable text node `i`, if node `i`
-    /// holds a collapsed caret inside the currently focused caret-browsing host.
+    /// holds a collapsed caret inside the currently focused caret-browsing host and its painted
+    /// caret is visible under the current focus modality (or [`crate::El::caret_on_pointer_focus`]).
     #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, i: usize) -> Option<(usize, crate::text::Affinity)> {
+        let host = self.caret_browsing_focused_host()?;
+        if !self.caret_browse_caret_visible(host) {
+            return None;
+        }
         let sel = self.edit.selectable.phase.selection()?;
         if sel.far.is_some() || sel.anchor != sel.focus {
             return None;
@@ -310,12 +325,12 @@ impl RuntimeCore {
     ) -> Option<[f32; 4]> {
         let n = &nodes[i];
         let spec = n.text()?;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
+        let t = sticky::anchored_target(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
         let y = t[1] + self.stack_row_dy(nodes, i);
         let style = spec.cold.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
         let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];
             let tf = super::super::positioned::PositionedTransform::from_window_box(ins, pt, rect, 1.0);
@@ -343,7 +358,7 @@ impl RuntimeCore {
         let (spec, laid) = (n.text()?, n.text_layout()?);
         let flow = laid.view();
         let s = self.env.scale;
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (x0, x1) = (n.target[0] + ins[0], n.target[2] - ins[2]);
         let (y0, y1) = (n.target[1] + ins[1], n.target[3] - ins[3]);
         let ox = text_x_flow(spec, x0, x1, text_width(flow.full_width()) / s, flow, 1.0 / s);
@@ -356,7 +371,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let spec = n.text()?;
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, n.target, 1.0);
             let c = pt.caret(byte)?;
             let h = (c[3] * tf.sy).max(1.0);
             return Some([tf.ox + c[0] * tf.sx, tf.oy + (c[1] + c[3] * 0.5) * tf.sy, h]);
@@ -376,7 +391,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, n.target, 1.0);
             let Some([sx, sy]) = tf.to_source(x, y) else { return (0, crate::text::Affinity::Downstream) };
             return (pt.hit(sx, sy).0, crate::text::Affinity::Downstream);
         }
@@ -393,7 +408,7 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let Some(spec) = n.text() else { return (0, crate::text::Affinity::Downstream) };
         if let Some(pt) = spec.positioned() {
-            let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
+            let tf = super::super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, n.target, 1.0);
             let sx = if tf.sx > 1e-6 { (x - tf.ox) / tf.sx } else { 0.0 };
             return (pt.edge_line_hit(sx, first), crate::text::Affinity::Downstream);
         }
@@ -435,6 +450,10 @@ impl RuntimeCore {
         let Some((mov, shift)) = crate::edit::classify_caret_key_on(ev, key_platform, false) else {
             return false;
         };
+        if !self.kbd.focus.keyboard() {
+            self.kbd.focus.step(crate::runtime::focus_machine::FocusEvent::Navigated);
+            self.edit.caret_blink.activity();
+        }
         self.move_selection_in_host(app, host, mov, shift, pending::Scope::FocusedCaretHost, one)
     }
 
@@ -470,6 +489,50 @@ impl RuntimeCore {
         self.move_selection_in_host(app, host, mov, true, pending::Scope::ActiveSelection, one)
     }
 
+    fn hydrate_caret_host_virtuals(&mut self, app: &dyn crate::runtime::ViewDriver, host: usize, mov: CaretMove) {
+        let focus_end = self.selection_holder_end().and_then(|h| self.focus_holder_end(h));
+        let focus_virt = focus_end.and_then(|e| self.virtual_end_of(e, 0));
+        let focus_node = match focus_end {
+            Some(EndRef::Mounted(fi)) => Some(fi),
+            _ => None,
+        };
+        for (ln, lp) in self.host_virtual_lists(host) {
+            let Some(v) = self.commit.virtuals.get(&lp) else { continue };
+            if !v.has_unhydrated_prefix() {
+                continue;
+            }
+            let target = match mov {
+                CaretMove::DocEnd => usize::MAX,
+                CaretMove::PageDown => {
+                    let off = match focus_virt.as_ref() {
+                        Some(ve) if ve.list_path == lp && ve.row_index < v.keys.len() => {
+                            v.pad_start_f64() + v.item_offset(ve.row_index) + v.item_extent_f64(ve.row_index)
+                        }
+                        _ => v.pad_start_f64(),
+                    };
+                    v.prefix_hydration_target(off)
+                }
+                CaretMove::Right | CaretMove::WordRight | CaretMove::Down | CaretMove::ParagraphDown => {
+                    match focus_virt.as_ref() {
+                        Some(ve) if ve.list_path == lp && ve.row_index.saturating_add(2) >= v.keys.len() => {
+                            ve.row_index.saturating_add(4)
+                        }
+                        _ => continue,
+                    }
+                }
+                CaretMove::Left | CaretMove::WordLeft | CaretMove::Up | CaretMove::ParagraphUp => {
+                    if focus_node.is_some_and(|fi| fi > self.tree.subtree_end(ln)) {
+                        usize::MAX
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            self.hydrate_virtual_prefix_to(app, &lp, target);
+        }
+    }
+
     fn move_selection_in_host(
         &mut self,
         app: &mut dyn AppDriver,
@@ -484,6 +547,9 @@ impl RuntimeCore {
         let texts = self.caret_browsing_texts(host);
         if texts.is_empty() && self.host_virtual_lists(host).is_empty() {
             return false;
+        }
+        if self.has_unhydrated_virtual_prefix() {
+            self.hydrate_caret_host_virtuals(app, host, mov);
         }
 
         // If the selection's focus itself scrolled offscreen (e.g. via mouse wheel), drive a

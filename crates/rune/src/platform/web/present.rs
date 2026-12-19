@@ -180,6 +180,9 @@ impl Running {
         }) {
             return false;
         }
+        if !rt.prepare_pose_arm_staging() {
+            return false;
+        }
         let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
         let mut deferred_reason: Option<PoseRejectReason> = None;
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
@@ -201,10 +204,11 @@ impl Running {
             };
             if let Some(content) = bridge.contents.first() {
                 let z_slot = content.z_slot.min(bridge.base_instances.len());
-                if let Err(reason) = crate::compose::precheck_pose_arm_stream(
+                if let Err(reason) = crate::compose::precheck_pose_arm_stream_for_scissor(
                     &bridge.base_instances[..z_slot],
                     &content.instances,
                     &bridge.base_instances[z_slot..],
+                    Some(plan.scissor_px),
                 ) {
                     deferred_reason = Some(reason);
                     return None;

@@ -3,7 +3,11 @@ pub use rune_el::el::*;
 #[cfg(test)]
 mod chain_tests;
 #[cfg(test)]
+mod focus_tests;
+#[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod noop_cold_tests;
 #[cfg(test)]
 mod pool_tests;
 #[cfg(test)]
@@ -90,6 +94,8 @@ mod t_el_input {
     #[allow(unused_imports)] use rune_core::HashSet;
     #[cfg(test)]
     mod pool_tests;
+    #[cfg(test)]
+    mod share_tests;
 }
 #[cfg(test)]
 #[path = "el/layout"]
@@ -273,6 +279,8 @@ mod t_el_virtual_list {
     mod lazy_resize_tests;
     #[cfg(test)]
     mod packing_tests;
+    #[cfg(test)]
+    mod prepend_splice_tests;
     #[cfg(test)]
     mod rebase_tests;
     #[cfg(test)]
