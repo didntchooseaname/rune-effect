@@ -11,6 +11,7 @@ use crate::edit::Key;
 #[doc(hidden)] pub mod query;
 #[doc(hidden)] pub mod set;
 #[doc(hidden)] pub mod sync;
+#[doc(hidden)] pub mod virtual_focus;
 #[doc(hidden)] pub mod virtual_group;
 
 #[doc(hidden)] pub use keys::FocusKeyOutcome;
@@ -364,6 +365,24 @@ fn is_window_caption(nodes: &[Node], n: &Node) -> bool {
     ancestor_indices(nodes, Some(candidate)).any(|k| k == root)
 }
 
+/// Like [`is_menu_modal_node`], walking `SlotTopo` direct children when `input_indices` is fresh.
+#[inline]
+pub(super) fn is_menu_modal_in(tree: &types::TreeState, i: usize) -> bool {
+    if tree.fresh_input_indices().is_none() {
+        return is_menu_modal_node(&tree.nodes, i);
+    }
+    let Some(node) = tree.get_node(i) else { return false };
+    let role = node.role();
+    if role == "menu" { return true; }
+    if matches!(role, "dialog" | "alertdialog" | "listbox") { return false; }
+    let i_present = tree.is_present(i);
+    tree.children(i).any(|j| {
+        !(i_present && tree.is_exiting(j))
+            && tree.node(j).role() == "menu"
+            && !tree.node(j).handlers.get().is_some_and(|h| h.modal.is_some())
+    })
+}
+
 /// Whether node `n` matches a modal scope selector `key` (key, path, or keyed suffix).
 #[doc(hidden)] pub fn matches_scope_key(n: &Node, key: &str, has_slash: bool) -> bool {
     n.named(key)
@@ -657,13 +676,13 @@ impl ModalScope {
 }
 
 /// `descendant` is `ancestor` or inside it along `/`-separated path segments.
-fn path_holds(ancestor: &str, descendant: &str) -> bool {
+pub(super) fn path_holds(ancestor: &str, descendant: &str) -> bool {
     !ancestor.is_empty()
         && descendant.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Yields `path` and each of its `/`-separated ancestor paths, innermost to outermost.
-fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if path.is_empty() { return None; }
         let cur = path;
@@ -697,6 +716,7 @@ pub(super) fn focus_scope_matches(path: &str, scope: &str, ask: crate::el::Focus
 /// focus is handed only to Tab stops (`tab`) while any container out to the root has one; only
 /// then to any control (`any`). Anything else hands focus to any control. Focus that was in a
 /// roving group goes first to another of that group's items (`item`), whatever it was.
+// EG2-PR7A: pre-finalize_apply (called only from `focus_fallback` / `fallback_in_new`).
 fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn Fn(usize) -> Option<usize>, tab: &dyn Fn(usize) -> Option<usize>, any: &dyn Fn(usize) -> Option<usize>) -> Option<usize> {
     let pass = |ok: &dyn Fn(usize) -> Option<usize>| scopes.iter().find_map(|&(s, end)| {
         (at + 1..end).find_map(ok).or_else(|| (s + 1..at).rev().find_map(ok)).or_else(|| ok(s))
@@ -705,7 +725,7 @@ fn rescue(lost_tab_stop: bool, at: usize, scopes: &[(usize, usize)], item: &dyn 
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static ANCESTOR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FOCUS_INPUT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

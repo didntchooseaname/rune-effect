@@ -40,7 +40,7 @@ fn assert_instances_bit_identical(
             ib.params.map(f32::to_bits),
             "{label}[{idx}].params"
         );
-        if ia.params[1] == crate::render::KIND_GLYPH && ia.radii[3] == 0.0 {
+        if ia.kind() == Some(crate::render::Kind::Glyph) && ia.radii[3] == 0.0 {
             // Independent `TextSystem` glyph atlases can pack subpixel glyphs at different shelf
             // origins (`uv[0..2]`) across frames; compare the glyph mask extent (`uv[2..4]`).
             assert_eq!(
@@ -86,8 +86,8 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
         assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w mismatch at {}", na.path);
         assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h mismatch at {}", na.path);
         assert_eq!(
-            na.target.map(f32::to_bits),
-            nb.target.map(f32::to_bits),
+            a.node_target(idx).map(f32::to_bits),
+            b.node_target(idx).map(f32::to_bits),
             "{label}: target mismatch at {}",
             na.path
         );
@@ -168,6 +168,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
                     .w_full()
                     .gap(4.0)
                     .virtual_grid_cols(6)
+                    .virtual_overscan(2.0, 1.75)
                     .virtual_grid(
                         120,
                         (96.0, 32.0),
@@ -274,12 +275,18 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
     assert_full_parity(&rt, &fresh_sz, "grid-size-pad-mutation");
 
     rt.set_viewport((420.0, 360.0), 2.0);
-    rt.frame(4.0 / 60.0);
+    if rt.frame(4.0 / 60.0) || rt.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
+                break;
+            }
+        }
+    }
     assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt.state.clone(), view, (420.0, 360.0), env);
-    if fresh_rsz.frame(0.0) {
-        for _ in 0..12 {
-            if !fresh_rsz.frame(1.0 / 60.0) {
+    if fresh_rsz.frame(0.0) || fresh_rsz.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !fresh_rsz.frame(1.0 / 60.0) && fresh_rsz.wake_deadline().is_none() {
                 break;
             }
         }

@@ -282,12 +282,17 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         {
             return Err(());
         }
-        if !self.commit.virtual_inputs.is_empty()
+        if (!self.commit.virtual_inputs.is_empty()
             && self
                 .commit
                 .virtual_inputs
                 .keys()
-                .any(|k| k == lp || k.strip_prefix(lp).is_some_and(|r| r.starts_with('/')))
+                .any(|k| k == lp || k.strip_prefix(lp).is_some_and(|r| r.starts_with('/'))))
+            || self
+                .commit
+                .virtual_focus
+                .as_deref()
+                .is_some_and(|vf| vf.path == lp || vf.path.strip_prefix(lp).is_some_and(|r| r.starts_with('/')))
         {
             return Err(());
         }
@@ -367,6 +372,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         }
         if crate::runtime::virtual_list::enclosing_growth::has_unsettled_enclosing_growth_for_cert(
             &self.tree.nodes,
+            self.geom(),
             list_idx,
             viewport_idx,
             &self.motion,
@@ -567,8 +573,9 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
         let vp_node = &self.tree.nodes[vi];
         let list_node = &self.tree.nodes[list_idx];
         let live_digest = self.scrollport_scoped_digest(vi, list_idx);
-        let target_w = (vp_node.target[2] - vp_node.target[0]).max(0.0);
-        let target_h = (vp_node.target[3] - vp_node.target[1]).max(0.0);
+        let vpt = self.node_target(vi);
+        let target_w = (vpt[2] - vpt[0]).max(0.0);
+        let target_h = (vpt[3] - vpt[1]).max(0.0);
         let drawn_ok = self.paint.drawn.get(vi).is_some_and(|d| {
             (d[0] - armed.base_bounds.x).abs() <= 0.5
                 && (d[1] - armed.base_bounds.y).abs() <= 0.5
@@ -750,7 +757,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             && self.non_frame_poll_wake_deadline().is_none_or(|due| due > now)
             && self.motion.loop_wake().is_none_or(|w| w.0 > now)
             && !self.edit.caret_blink.is_pulsing()
-            && self.edit.caret_blink.due().is_none_or(|(_, due)| due > now)
+            && (self.paint.caret_offloaded() || self.edit.caret_blink.due().is_none_or(|(_, due)| due > now))
     }
 }
 

@@ -1,31 +1,7 @@
 //! Build entering virtual rows and apply an admitted remount plan to the layout tree.
 
-use super::emit::EmitCtx;
+use super::emit::{EmitCtx, build_indexed_row};
 use super::*;
-
-fn build_indexed_row(
-    rows: &crate::el::virtual_rows::RowSource,
-    state: crate::states::StatesRef<'_>,
-    path: &str,
-    key: &str,
-    i: usize,
-    enclosing_region: Option<u64>,
-    key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
-) -> El {
-    let tag = crate::memo::virtual_row_tag(path, key);
-    let build_row = || crate::memo::in_virtual_row(tag, || rows.build_row(state, i));
-    let mut row = match enclosing_region {
-        Some(region_id) => crate::memo::in_retained_region(region_id, build_row),
-        None => build_row(),
-    }
-    .key(key.to_owned());
-    if crate::input::key_diagnostics::clean(&row) {
-        return row;
-    }
-    let duplicates = crate::input::key_diagnostics::repair_at(&mut row, &format!("{path}/{key}"));
-    key_diagnostics.record_duplicates(duplicates);
-    row
-}
 
 /// Restores authored unclamped styles for previously clamped `anchored_fit` overlays (reindexed
 /// through `old_to_new`) before a full-root remount `solve()` so `fit_anchored` re-evaluates them
@@ -56,8 +32,9 @@ const EMPTY_ROLE_PORTAL: u8 = 1 << 2;
 /// virtual container, every interior descendant inside one, every ancestor on their spine to the
 /// root, and any portal/overlay node (plus its descendants). Only unmarked nodes are proven
 /// exterior and eligible for resting `live_width` / `live_height` admission.
-fn empty_remount_protected_roles(nodes: &[Node]) -> Vec<u8> {
-    let mut roles = vec![0u8; nodes.len()];
+fn empty_remount_protected_roles(nodes: &[Node], roles: &mut Vec<u8>) {
+    roles.clear();
+    roles.resize(nodes.len(), 0);
     for (i, n) in nodes.iter().enumerate() {
         let is_scope_root = n.scroll.is_some() || n.virtual_list() || n.virtual_items();
         if is_scope_root
@@ -83,7 +60,6 @@ fn empty_remount_protected_roles(nodes: &[Node]) -> Vec<u8> {
             }
         }
     }
-    roles
 }
 
 impl Measurement<'_> {
@@ -118,8 +94,9 @@ impl Measurement<'_> {
         }
 
         let mut any_kept = false;
-        let mut relayout_text: Vec<usize> = Vec::new();
-        let mut protected_roles: Option<Vec<u8>> = None;
+        let mut apply_scratch = super::take_remount_apply_scratch();
+        let super::RemountApplyScratch { relayout_text, protected_roles, .. } = &mut *apply_scratch;
+        let mut roles_built = false;
         if can_skip_solve {
             for (i, n) in self.nodes.iter().enumerate() {
                 if n.is_secure()
@@ -129,9 +106,11 @@ impl Measurement<'_> {
                     break;
                 }
                 if boundary::node_has_boundary_hazard(n) {
-                    let roles = protected_roles
-                        .get_or_insert_with(|| empty_remount_protected_roles(self.nodes));
-                    if roles[i] != 0
+                    if !roles_built {
+                        empty_remount_protected_roles(self.nodes, protected_roles);
+                        roles_built = true;
+                    }
+                    if protected_roles[i] != 0
                         || boundary::node_has_exterior_hazard(
                             n,
                             true,
@@ -213,14 +192,13 @@ impl Measurement<'_> {
         let root_id = nodes[0].taffy;
         let mut skipped_solve = false;
         let (layout, mut nodes, above_fit_styles, carried_non_reused) = if can_skip_solve {
-            self.next_overrides.clear();
+            self.next_overrides.clear(); self.next_origins.clear(); self.next_origins.extend_from_slice(&self.prev_origins[..nodes.len().min(self.prev_origins.len())]); self.next_origins.resize(nodes.len(), [0.0; 2]);
             for (old, n) in self.nodes.iter().zip(nodes.iter_mut()) {
                 types::copy_geom_from(&mut self.next_overrides, self.prev_overrides, n, old);
-                n.target = old.target;
             }
             let mut text_visited = 0usize;
             let mut span_idx = 0usize;
-            for &i in &relayout_text {
+            for &i in relayout_text.iter() {
                 if self.layout_remount_text_at(
                     &mut taffy,
                     text,
@@ -265,7 +243,7 @@ impl Measurement<'_> {
         self.memo_reuse.remount_old_to_new = old_to_new;
 
         if self.measure_virtuals(&nodes, &layout, false, None) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides); self.next_origins.clear();
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -276,7 +254,7 @@ impl Measurement<'_> {
             self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
             self.memo_reuse.remount_clean_scrollport = None;
-            *self.layout = layout;
+            *self.layout = layout; self.recycle_all_scratch();
             return RemountOutcome::Retry;
         }
         if self.committing {
@@ -287,11 +265,11 @@ impl Measurement<'_> {
                 self.stats.layout_commit_kind = Some("remount_full");
             }
         }
-        RemountOutcome::Measured(Measured {
+        self.recycle_windowed_scratch(); RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
-            nodes, local_overrides: self.next_overrides,
+            nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -303,7 +281,7 @@ impl Measurement<'_> {
             window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
-            shader_status_reads: Some(self.shader_status_reads),
+            shader_status_reads: Some(self.shader_status_reads), shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
             clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),
@@ -336,7 +314,7 @@ impl Measurement<'_> {
         if plans.is_empty() {
             return self.finish_empty_remount(text, &boundary_env);
         }
-        let mut kept_rows = HashSet::default();
+        let mut apply_scratch = super::take_remount_apply_scratch(); let kept_rows = &mut apply_scratch.kept_rows;
         for plan in &plans {
             match plan {
                 Plan::List(plan) => {
@@ -374,7 +352,7 @@ impl Measurement<'_> {
         let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
-            &kept_rows,
+            &*kept_rows,
             self.env,
             self.system_accent,
             self.system_reduced_motion,
@@ -404,6 +382,15 @@ impl Measurement<'_> {
                         if let Some(i) = plan.focused {
                             let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
                             measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, plan.in_secure, self.virtual_inputs);
+                            if let Some(fp) = self.focused {
+                                let list_node = &self.nodes[plan.old_list_idx];
+                                let ctx = crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx {
+                                    list_path: &plan.path, row_index: i, focused_path: fp, inert: plan.inert,
+                                    disabled: list_node.focus.disabled || crate::runtime::input::focus::ancestor_disabled(self.nodes, plan.old_list_idx),
+                                    in_secure: plan.in_secure, flow: list_node.flow(),
+                                };
+                                measure::collect_virtual_focus(&row, &v.keys[i], &ctx, self.virtual_focus);
+                            }
                             if plan.pinned.contains(&i) {
                                 let before = v.selection.pins.texts().len();
                                 selectable::virtual_selection::collect_row_into_pins_with_state(
@@ -521,24 +508,21 @@ impl Measurement<'_> {
                 drop((memo, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path().to_owned());
                 self.note_remount_panic(emptied, el_ctx.as_deref(), payload); boundaries.finish(self.panic);
-                return RemountOutcome::Fallback;
+                return self.remount_fallback(RemountOutcome::Fallback);
             }
         } else { build_rows(); }
         let (memo, replayed) = memo.finish(); boundaries.finish(self.panic);
         drop(view_time);
         self.restore_memo(memo);
         if let Some(path) = retained_blocker {
-            self.virtual_items.clear_staged();
-            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+            return self.remount_fallback(RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained));
         }
         if replayed.retained_seen {
             let path = plans.first().map(|p| p.path().to_owned()).unwrap_or_default();
-            self.virtual_items.clear_staged();
-            return RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained);
+            return self.remount_fallback(RemountOutcome::FallbackBlocked(path, eligibility::RemountBlocker::ContainsRetained));
         }
         if nested_virtual {
-            self.virtual_items.clear_staged();
-            return RemountOutcome::Fallback;
+            return self.remount_fallback(RemountOutcome::Fallback);
         }
         self.caret_read |= replayed.caret;
         self.window_size_read = self.window_size_read.merge(replayed.window_size);
@@ -579,7 +563,7 @@ impl Measurement<'_> {
                         }
                     }
                 }
-                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), v, plan, hb) {
+                if u_ok && let Some(hb) = u_hb && emit::staying_grid_rows_match_uniform(self.nodes, self.layout, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), v, plan, hb) {
                     remount_uniform_grid = Some((self.nodes[plan.old_list_idx].id, self.commits, hb));
                 }
                 v.reanchor_if_excluded();
@@ -734,7 +718,7 @@ impl Measurement<'_> {
             {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides); self.next_origins.clear();
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -745,7 +729,7 @@ impl Measurement<'_> {
             self.memo_reuse.reused_scratch = reused;
             self.virtual_items.clear_staged();
             self.memo_reuse.remount_clean_scrollport = None;
-            *self.layout = layout;
+            *self.layout = layout; self.recycle_all_scratch();
             return RemountOutcome::Retry;
         }
         if self.committing {
@@ -762,11 +746,11 @@ impl Measurement<'_> {
                 self.stats.layout_commit_kind = Some("remount_full");
             }
         }
-        RemountOutcome::Measured(Measured {
+        self.recycle_windowed_scratch(); RemountOutcome::Measured(Measured {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
-            nodes, local_overrides: self.next_overrides,
+            nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -778,7 +762,7 @@ impl Measurement<'_> {
             window_focused_read: Some(self.window_focused_read),
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
-            shader_status_reads: Some(self.shader_status_reads),
+            shader_status_reads: Some(self.shader_status_reads), shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read), blur_allowed_read: Some(self.blur_allowed_read), system_screen_reader_read: Some(self.system_screen_reader_read),
             clock_generation_read: Some(self.clock_generation_read), keyboard_inset_read: Some(self.keyboard_inset_read),
             view_wall_wake: Some(self.view_wall_wake),

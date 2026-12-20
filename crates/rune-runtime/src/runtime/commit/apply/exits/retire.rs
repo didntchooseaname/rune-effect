@@ -118,6 +118,8 @@ fn finish_exit_slots(
     node_index: &mut NodeIndex,
     exit_slots: &mut HashMap<NodeId, NodeId>,
     exiting_boxes: &mut HashMap<NodeId, rune_layout::BoxLayout>,
+    old_origins: &[[f32; 2]],
+    next_origins: &mut Vec<[f32; 2]>,
     prev_overrides: &HashMap<NodeId, MRect>,
     next_overrides: &HashMap<NodeId, MRect>,
     hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
@@ -168,13 +170,15 @@ fn finish_exit_slots(
     let old_ids = &scratch.old_ids;
     let culled = &scratch.culled;
     let text_epoch = text.text_epoch();
-    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes);
-    let new_geom = types::NodeGeom::curr(taffy, next_overrides, exiting_boxes, &[]);
-    let collapses = plan_hold_layout_collapses(
+    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes, old_origins);
+    let new_geom = types::NodeGeom::curr(taffy, next_overrides, exiting_boxes, &[], next_origins);
+    let mut exits = take_exits_scratch();
+    plan_hold_layout_collapses(
         node_index, tables, scene, taffy, virtuals, flying, reduced_motion,
         nodes, old_nodes, old_geom, new_geom, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
+        &mut exits,
     );
-    let mut retiring_boxes: HashMap<NodeId, rune_layout::BoxLayout> = HashMap::default();
+    let ExitsScratch { plans: collapses, retiring_boxes, cut_unmounted, .. } = &mut *exits;
     for (oi, old) in old_nodes.iter().enumerate() {
         if !old.is_moved_stub() && !old.geom_flags.is_exiting() && !node_index.contains_key(&old.id) && scene.contains(old.id) {
             let r = old_geom.local(old_nodes, oi);
@@ -185,7 +189,6 @@ fn finish_exit_slots(
     let declared_cut_old = if landed.is_some() {
         crate::runtime::motion::landed::collect_cut_declared(old_nodes, old_ids, nodes, present_len, node_index)
     } else { HashSet::default() };
-    let mut cut_unmounted: HashSet<NodeId> = HashSet::default();
     let has_hover_prune =
         !hover_within.is_empty() || !hover_delays.is_empty() || link_hover_id.is_some() || text_hover_id.is_some();
     let mut drop_unmounted = |mut old: Node, park: bool, text: &mut TextSystem| {
@@ -263,7 +266,7 @@ fn finish_exit_slots(
                                     .child_exit
                                     .as_deref()
                                     .copied()
-                                    .or_else(|| old.transition.as_deref().copied())
+                                    .or_else(|| old.transition())
                                     .unwrap_or_else(Transition::opacity);
                                 Anim::from(t.springs.enter)
                             },
@@ -284,7 +287,7 @@ fn finish_exit_slots(
                                         .child_exit
                                         .as_deref()
                                         .copied()
-                                        .or_else(|| old.transition.as_deref().copied())
+                                        .or_else(|| old.transition())
                                         .unwrap_or_else(Transition::opacity);
                                     Anim::from(t.springs.enter)
                                 },
@@ -397,10 +400,11 @@ fn finish_exit_slots(
             old.set_elided(elided);
         }
         exiting_boxes.insert(old.id, old_box);
-        old.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::EXITING);
+        let zt = old.geom_flags.0 & types::NodeGeomFlags::ZERO_TARGET;
+        old.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::EXITING | zt);
         // A resize that laid the tree out again took the text layouts before the view ran.
         if old.text_layout().is_none() {
-            let ex_geom = types::NodeGeom::curr(taffy, next_overrides, exiting_boxes, &[]);
+            let ex_geom = types::NodeGeom::curr(taffy, next_overrides, exiting_boxes, &[], next_origins);
             relayout::lay_out_text_in_place(text, &mut old, tables, ex_geom, scale);
         }
         if let Some(collapsed_local) = collapse {
@@ -411,6 +415,7 @@ fn finish_exit_slots(
         }
         node_index.insert(old.id, nodes.len());
         nodes.push(old);
+        next_origins.push(old_origins.get(oi).copied().unwrap_or([0.0, 0.0]));
     }
     if nodes.len() == present_len {
         exiting_boxes.clear();

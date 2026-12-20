@@ -150,10 +150,12 @@ impl types::TreeState {
     /// keeps them mounted while they're still on screen.
     #[doc(hidden)] pub fn note_drawn_rows(
         &self,
-        drawn: &[[f32; 4]],
+        paint: &crate::runtime::paint::state::PaintState,
+        scale: f32,
         virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
     ) {
         if virtuals.is_empty() { return; }
+        let drawn = &paint.drawn;
         // The last frame's rects describe these nodes only until a commit replaces them.
         let fresh = self.is_built() && drawn.len() == self.nodes.len();
         let nodes = &self.nodes;
@@ -162,15 +164,16 @@ impl types::TreeState {
             if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden() { continue; }
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
-            let (start, end) = if v.horizontal {
-                (drawn[view][0], drawn[view][0] + drawn[view][2])
-            } else {
-                (drawn[view][1], drawn[view][1] + drawn[view][3])
-            };
-            let rows = (list + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(list)).filter(|&j| nodes[j].parent() == Some(list));
+            let vr = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, view, drawn[view]);
+            let (start, end) = if v.horizontal { (vr[0], vr[0] + vr[2]) } else { (vr[1], vr[1] + vr[3]) };
+            let rows = self.children(list).filter(|&j| !self.is_exiting(j));
             for j in rows.filter(|&j| {
-                let (pos, ext) = if v.horizontal { (drawn[j][0], drawn[j][2]) } else { (drawn[j][1], drawn[j][3]) };
-                ext > 0.0 && pos < end && pos + ext > start
+                let raw = drawn[j];
+                let ext = if v.horizontal { raw[2] } else { raw[3] };
+                if !(ext > 0.0) { return false; }
+                let jr = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, j, raw);
+                let pos = if v.horizontal { jr[0] } else { jr[1] };
+                pos < end && pos + ext > start
             }) {
                 v.drawn.extend(nodes[j].key.as_deref().map(crate::el::virtual_list::RowKey::new));
             }
@@ -182,6 +185,7 @@ impl types::TreeState {
     #[inline]
     #[doc(hidden)] pub fn virtual_window_offset(
         &self,
+        geom: types::NodeGeom<'_>,
         scrolls: &HashMap<NodeId, ScrollState>,
         motion: &tracks::MotionState,
         list_path: &str,
@@ -190,13 +194,14 @@ impl types::TreeState {
         let Some(si) = self.index_of_path(&v.scroll_path) else {
             return (0.0, false);
         };
-        let Some(s) = scrolls.get(&self.nodes[si].id) else {
+        let Some(s) = scrolls.get(&self.node(si).id) else {
             return (0.0, false);
         };
         let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
         if let Some(li) = self.index_of_path(list_path) {
             enclosing_growth::at_in_tree(
                 &self.nodes,
+                geom,
                 li,
                 si,
                 Some(motion),
@@ -223,7 +228,7 @@ impl types::TreeState {
             return None;
         }
         let sxi = self.index_of_path(v.grid_scroll_x_path())?;
-        let sn = &self.nodes[sxi];
+        let sn = self.node(sxi);
         if sn.hidden() {
             return None;
         }
@@ -249,7 +254,7 @@ impl RuntimeCore {
         let focused = self.kbd.focus.path();
         self.commit.virtual_items.iter().any(|(path, c)| {
             let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-            !self.tree.nodes[i].hidden() && !self.subtree_exiting(i) && c.wants_window(path, focused)
+            !self.tree.node(i).hidden() && !self.subtree_exiting(i) && c.wants_window(path, focused)
         })
     }
 
@@ -261,8 +266,8 @@ impl RuntimeCore {
 
     fn viewport_uncovered(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) { return false; }
+        let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         v.viewport_uncovered(offset, pinned)
             || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.col_window_uncovered(sx, vw))
     }
@@ -281,27 +286,28 @@ impl RuntimeCore {
         let mut uncovered_eager = false;
         let lists = self.node_lists();
         for &i in &lists.on_visible_rows {
-            if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { continue; }
-            let Some(h) = self.tree.nodes[i].handlers.get() else { continue };
+            if self.tree.node(i).hidden() || self.subtree_exiting(i) { continue; }
+            let Some(h) = self.tree.node(i).handlers.get() else { continue };
             let want_ov = h.on_visible_rows.is_some();
             let want_full = h.on_fully_visible_rows.is_some();
             let want_detail = h.on_visible_rows_detail.is_some();
             if !want_ov && !want_full && !want_detail { continue; }
-            let path = self.tree.nodes[i].path.clone();
+            let path = self.tree.node(i).path.clone();
             let Some(v_ref) = self.commit.virtuals.get(path.as_str()) else { continue };
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path.as_str(), v_ref);
+            let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path.as_str(), v_ref);
             let uncovered = v_ref.viewport_uncovered(offset, pinned);
             let horizontal = v_ref.horizontal;
             let custom_inset = v_ref.visible_inset;
             let scroll_idx = self.tree.index_of_path(&v_ref.scroll_path);
             let (raw_scroll, raw_pinned) = scroll_idx
-                .and_then(|si| self.scroll.scrolls.get(&self.tree.nodes[si].id).map(|s| (si, s)))
+                .and_then(|si| self.scroll.scrolls.get(&self.tree.node(si).id).map(|s| (si, s)))
                 .map_or((0.0, false), |(si, s)| {
                     if horizontal {
                         (s.x.offset, false)
                     } else {
                         let proj = enclosing_growth::project_in_tree(
                             &self.tree.nodes,
+                            self.tree.geom(&self.commit.layout),
                             i,
                             si,
                             &self.motion,
@@ -463,24 +469,24 @@ impl RuntimeCore {
     /// keeps them mounted while they're still on screen.
     #[inline]
     #[doc(hidden)] pub fn note_drawn_rows(&mut self) {
-        self.tree.note_drawn_rows(&self.paint.drawn, &mut self.commit.virtuals);
+        self.tree.note_drawn_rows(&self.paint, self.env.scale, &mut self.commit.virtuals);
     }
 
     fn wants_window_raw(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) { return false; }
+        let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         v.needs_window(offset, pinned)
             || self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw))
     }
 
     #[doc(hidden)] pub fn wants_window(&self, path: &str, v: &crate::el::virtual_list::VirtualList) -> bool {
         let Some(i) = self.tree.id_of_path(path).and_then(|id| self.tree.index_of_id(id)) else { return false };
-        if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { return false; }
+        if self.tree.node(i).hidden() || self.subtree_exiting(i) { return false; }
         if self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw)) {
             return true;
         }
-        let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+        let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
         if !v.needs_window(offset, pinned) {
             return false;
         }
@@ -503,12 +509,18 @@ impl RuntimeCore {
     }
 
     /// Extends a single virtual list's unhydrated prefix to at least `target_items` in place.
+    /// Returns early without reading the retained `RowSource` while uncommitted app-state changes
+    /// are pending, avoiding out-of-bounds reads on truncated state and silent key poisoning before
+    /// `Measurement::window` reconciles `virtual_rows_version` and `keys_gen`.
     #[doc(hidden)] pub fn hydrate_virtual_prefix_to(
         &mut self,
         app: &dyn crate::runtime::ViewDriver,
         list_path: &str,
         target_items: usize,
     ) {
+        if self.prefix_hydration_state_untrusted() {
+            return;
+        }
         let Some(v) = self.commit.virtuals.get_mut(list_path) else {
             return;
         };
@@ -524,7 +536,11 @@ impl RuntimeCore {
     }
 
     /// Hydrates all live virtual lists with an unhydrated prefix to their full key tables in place.
+    /// Returns early without reading retained `RowSource`s while app state is uncommitted.
     #[doc(hidden)] pub fn hydrate_all_virtual_prefixes(&mut self, app: &dyn crate::runtime::ViewDriver) {
+        if self.prefix_hydration_state_untrusted() {
+            return;
+        }
         let mut hydrated = false;
         for (path, v) in &mut self.commit.virtuals {
             if !v.has_unhydrated_prefix() {
@@ -609,7 +625,7 @@ impl RuntimeCore {
                 || v.grid_scroll_x_path.as_deref().and_then(|p| self.tree.id_of_path(p)).and_then(|id| self.scroll.scrolls.get(&id)).is_some_and(|s| s.moving());
             moved |= is_moving;
             if tail_only {
-                let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+                let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
                 let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
                 tail_only = !is_moving
                     && !col_need
@@ -627,7 +643,7 @@ impl RuntimeCore {
         let mut unfilled = 0;
         for (path, v) in &self.commit.virtuals {
             if !v.indexed || !self.wants_fill_frame(path, v) { continue; }
-            let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, &self.motion, path, v);
+            let (offset, pinned) = self.tree.virtual_window_offset(self.tree.geom(&self.commit.layout), &self.scroll.scrolls, &self.motion, path, v);
             let col_need = self.tree.virtual_grid_scroll_x(&self.commit.layout, &self.scroll.scrolls, v).is_some_and(|(sx, vw)| v.needs_col_window(sx, vw));
             unfilled += v.unfilled(offset, pinned).max(usize::from(col_need));
         }
@@ -641,10 +657,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn virtual_filling_impl(&mut self) -> bool {
         let now = self.clock;
         for v in self.commit.virtuals.values_mut() {
-            if v.overscan_override.is_none() {
-                let st = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id));
-                v.set_scroll_vel(scroll_axis_velocity(st, v.horizontal));
-            }
+            let st = self.tree.id_of_path(&v.scroll_path).and_then(|id| self.scroll.scrolls.get(&id));
+            v.set_scroll_vel(scroll_axis_velocity(st, v.horizontal));
         }
         let rows_draw = {
             let (wanted, moved, tail_only) = self.virtual_demand();

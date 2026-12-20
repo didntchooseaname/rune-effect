@@ -556,7 +556,7 @@ impl LiveColors {
     reorder_jump: impl FnOnce() -> f32,
 ) -> bool {
     let Some(o_idx) = old else { return false };
-    let o = &tree.nodes[o_idx];
+    let o = tree.node(o_idx);
     if o.is_moved_stub() {
         return false;
     }
@@ -565,8 +565,9 @@ impl LiveColors {
         return false;
     }
     let plain_cold = |nd: &Node| {
-        nd.cold.get().is_none_or(|c| {
-            c.transition.is_none()
+        !nd.has_inline_cold()
+            && nd.cold.get().is_none_or(|c| {
+                c.transition.is_none()
                 && c.rare.get().is_none_or(|r| {
                     r.matched.is_none()
                         && r.matched_motion.is_none()
@@ -579,7 +580,7 @@ impl LiveColors {
                         && r.frame_motion.is_none()
                         && r.opacity_motion.is_none()
                 })
-        })
+            })
     };
     new_geom.local(nodes, i) == old_geom.local(&tree.nodes, o_idx)
         && n.hidden() == o.hidden()
@@ -588,7 +589,7 @@ impl LiveColors {
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
-        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.nodes[p].id)
+        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.node(p).id)
         && plain_cold(n)
         && plain_cold(o)
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))

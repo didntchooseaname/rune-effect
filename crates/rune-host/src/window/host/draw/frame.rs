@@ -176,38 +176,28 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "windows")]
         let win32_urgent_admitted = {
             let urgent_req = !hidden && self.host.app.rt_mut().take_urgent_frame();
-            if let Some(l) = self.host.win.as_mut() {
+            let comp_gate = self.host.win.as_mut().map(|l| {
                 if urgent_req {
                     l.admit_urgent_frame();
                 }
-                let comp_gate = l.gate_compositor_pace(
-                    hidden || owed,
-                    self.resizing,
-                    self.from_display_tick,
-                    gate_now,
-                );
-                if comp_gate
-                    == crate::window::win32::compositor_pace::CompositorGateOutcome::Wait
-                {
-                    return Gate::Skip;
-                }
-                if !hidden
-                    && let Some(surface) = l.surface.as_ref()
-                    && l.native.slot.take_surface(surface) == slot::Take::Later
-                {
-                    l.native.compositor_pace.unclaim_frame();
-                    l.note_settle_pace_compositor_wait(gate_now);
-                    return Gate::Skip;
-                }
-                matches!(
-                    comp_gate,
-                    crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted {
-                        urgent: true
-                    }
-                )
-            } else {
-                false
+                l.gate_compositor_pace(hidden || owed, self.resizing, self.from_display_tick, gate_now)
+            });
+            if comp_gate == Some(crate::window::win32::compositor_pace::CompositorGateOutcome::Wait) {
+                return Gate::Skip;
             }
+            if self.defer_win32_unchanged_cooldown(gate_now, hidden || owed, urgent_req) {
+                return Gate::Skip;
+            }
+            if let Some(l) = self.host.win.as_mut()
+                && !hidden
+                && let Some(surface) = l.surface.as_ref()
+                && l.native.slot.take_surface(surface) == slot::Take::Later
+            {
+                l.native.compositor_pace.unclaim_frame();
+                l.note_settle_pace_compositor_wait(gate_now);
+                return Gate::Skip;
+            }
+            matches!(comp_gate, Some(crate::window::win32::compositor_pace::CompositorGateOutcome::Admitted { urgent: true }))
         };
         let Some(l) = self.host.win.as_mut() else {
             return Gate::Skip;
@@ -394,7 +384,8 @@ impl FrameHost for WindowFrame<'_> {
             self.state.shown.is_some(),
             l.native.materials.requires_sync()
                 || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
+                || l.native.dot_cycles.requires_sync()
+                || l.native.carets.requires_sync(),
         );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
@@ -479,12 +470,7 @@ impl FrameHost for WindowFrame<'_> {
         // Acquire before latching live values so a drawable wait cannot age the input.
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]
-        {
-            let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing);
-            let p = &mut self.host.app.rt_mut().paint;
-            p.set_native_materials(l.native.materials.native());
-            p.set_native_dot_cycles(nd);
-        }
+        Self::apply_macos_native_paint_flags(self.state.hidden, tracing, l, self.host.app.rt_mut());
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         {
             self.host

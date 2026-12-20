@@ -9,7 +9,7 @@ use crate::color::Color;
 use crate::edit::TextEdit;
 use crate::growth::{GROWTH, StreamEdge, edge};
 use crate::shape::Shape;
-use crate::states::{downcast, edit_fn};
+use crate::states::downcast;
 use crate::text::{IconSource, Link, Span};
 use crate::tok::TextStyle;
 
@@ -137,7 +137,7 @@ pub use selection_scope::{apply_selection_off, freeze_selected, selection_off};
 pub use selection_style::{CaretStyle, SelectionStyle};
 pub use shader::{ElementShader, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms};
 #[doc(hidden)] pub use sticky::{Sticky, StickyEdge};
-pub use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
+pub use text_spec::{Elide, Extract, InlineAnchor, LinkIds, RichCopySpec, TextCold, TextDir, TextDirEvent, TextExtra, TextFlags, TextRare, TrailingLastLine, sort_dedup_a11y_replacements, spans_already_flat, step_text_dir, wipe_links, wipe_string};
 pub use text_spec::{InlineTextStr, IntoTextStr, LineFill, RevealUnit, SealedSpanProof, SharedSpans, TextAnchor, TextPath, TextShadow, TextSpec, TextStr, TextStroke};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use tx::PreparedRequest;
@@ -150,7 +150,7 @@ pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested
 pub use virtual_list::{ScrollAnchor, VirtualFill};
 pub use virtual_rows::{GridSection, GridSectionItem};
 #[doc(hidden)] pub use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags, shape_has_unquantized_op, shape_has_unshiftable_ops};
-pub use visual::{Visual, VisualCold, VisualRare};
+pub use visual::{Visual, VisualCold, VisualRare, VisualRareExtra};
 #[doc(hidden)] pub use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, LayerFilter, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
 

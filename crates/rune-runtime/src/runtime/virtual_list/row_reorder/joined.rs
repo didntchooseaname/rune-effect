@@ -60,8 +60,9 @@ impl RuntimeCore {
                 .is_some_and(|k| list.index_of(k).is_some_and(|p| range.contains(&p)) && list.drawn.iter().any(|s| s == k));
             let Some(ink) = saved
                 .find(&self.tree.nodes, face.ink)
-                .and_then(|oi| self.paint.drawn.get(oi))
-                .filter(|d| seen && d[3] > 0.0 && (d[3] - geom.h(&nodes[i])).abs() < 0.1)
+                .and_then(|oi| self.paint.drawn.get(oi).map(|&d| (oi, d)))
+                .filter(|&(_, d)| seen && d[3] > 0.0 && (d[3] - geom.h(&nodes[i])).abs() < 0.1)
+                .map(|(oi, d)| self.spatial_offset_xywh(oi, d))
             else {
                 previous = None;
                 continue;
@@ -91,21 +92,24 @@ impl RuntimeCore {
                 let indices = |f: Face| Some((self.tree.index_of_id(f.row)?, self.tree.index_of_id(f.ink)?));
                 let (Some((a, i)), Some((b, j))) = (indices(seam.top), indices(seam.bottom)) else { continue };
                 let geom = self.tree.geom(&self.commit.layout);
-                if geom.h(&self.tree.nodes[i]) != seam.top.height || geom.h(&self.tree.nodes[j]) != seam.bottom.height {
+                if geom.h(self.tree.node(i)) != seam.top.height || geom.h(self.tree.node(j)) != seam.bottom.height {
                     continue;
                 }
                 let top = |row: usize, ink: usize, dy: &[f32]| {
-                    self.scene.presented(self.tree.nodes[ink].id).map(|p| {
+                    self.scene.presented(self.tree.node(ink).id).map(|p| {
                         p.rect.y
-                            + std::iter::successors(Some(ink), |&k| self.tree.nodes[k].parent().filter(|&q| q >= row))
+                            + std::iter::successors(
+                                self.tree.contains_descendant(row, ink).then_some(ink),
+                                |&k| (k != row).then(|| self.tree.parent_of(k)).flatten(),
+                            )
                                 .map(|k| dy.get(k).copied().unwrap_or(0.0))
                                 .sum::<f32>()
                     })
                 };
                 let (Some(ay), Some(by)) = (top(a, i, &self.paint.row_dy), top(b, j, &self.paint.row_dy)) else { continue };
-                let end = ay + geom.h(&self.tree.nodes[i]);
+                let end = ay + geom.h(self.tree.node(i));
                 let raw = by - end;
-                let goal = self.tree.nodes[j].target[1] - self.tree.nodes[i].target[3];
+                let goal = geom.target(&self.tree.nodes, j)[1] - geom.target(&self.tree.nodes, i)[3];
                 let want = match seam.boundary {
                     Boundary::Joined { raw_from } => {
                         let left = if (raw_from - goal).abs() < 0.01 { 0.0 } else { ((raw - goal) / (raw_from - goal)).clamp(0.0, 1.0) };
@@ -114,7 +118,7 @@ impl RuntimeCore {
                     Boundary::Opening { between } => {
                         let Some(k) = self.tree.index_of_id(between) else { continue };
                         let Some(y) = top(k, k, &self.paint.row_dy) else { continue };
-                        let depth = self.tree.nodes[k].target[3] - self.tree.nodes[i].target[3];
+                        let depth = geom.target(&self.tree.nodes, k)[3] - geom.target(&self.tree.nodes, i)[3];
                         let t = ((y + self.paint.row_h_at(k) - end) / depth.max(1.0)).clamp(0.0, 1.0);
                         seam.from + (raw - seam.from) * t * t * (3.0 - 2.0 * t)
                     }
@@ -133,7 +137,7 @@ impl RuntimeCore {
                 // through a reveal layer; new rows and streaming edges retain their masks.
                 if !self.paint.row_mask.is_empty() {
                     for r in [a, b] {
-                        if self.motion.grows.get(&self.tree.nodes[r].id).is_some_and(|g| g.whole && g.linear_edge) {
+                        if self.motion.grows.get(&self.tree.node(r).id).is_some_and(|g| g.whole && g.linear_edge) {
                             self.paint.row_mask[r] = -1.0;
                         }
                     }

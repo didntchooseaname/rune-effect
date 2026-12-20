@@ -107,6 +107,15 @@ impl RuntimeCore {
         if !self.frame.live.visible() || self.time_scale <= 0.0 {
             return;
         }
+        let building = self.paint.in_paint_build.get();
+        if building && self.paint.native_carets && !self.paint.gpu_caret_blink {
+            self.paint.caret_blink_wake_due =
+                Some(self.paint.caret_blink_wake_due.map_or(due, |d| d.min(due)));
+            return;
+        }
+        if !building && self.paint.caret_offloaded() {
+            return;
+        }
         let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
         self.motion.arm_loop_wake(due, at);
     }
@@ -492,7 +501,7 @@ impl RuntimeCore {
         let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
             && hooks::paint::sync_scroll_observers_before_build(self, app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
-        self.paint.repaint_pending = false;
+        if self.paint.repaint_pending { self.paint.spatial.pure_scroll_stamp = None; self.paint.repaint_pending = false; }
         self.paint.begin_frame();
         self.begin_exit_mask();
         let forced_off = hooks::paint::keep_off_once(&self.paint);
@@ -779,18 +788,18 @@ impl RuntimeCore {
                     && scroll.requests.keeps().any(|k| {
                         k.hold
                             .as_ref()
-                            .is_some_and(|h| h.path == tree.nodes[i].path)
+                            .is_some_and(|h| h.path == tree.node(i).path)
                     }))
-                    || tree.nodes[i]
+                    || tree.node(i)
                         .sticky
                         .as_deref()
                         .is_some_and(crate::el::Sticky::has_edge)
             },
             |i| {
                 !scene.exiting().is_empty()
-                    && std::iter::successors(Some(i), |&p| tree.nodes[p].parent()).any(|p| {
+                    && std::iter::successors(Some(i), |&p| tree.node(p).parent()).any(|p| {
                         matches!(
-                            scene.phase(tree.nodes[p].id),
+                            scene.phase(tree.node(p).id),
                             Some(PresencePhase::Exiting { .. })
                         )
                     })

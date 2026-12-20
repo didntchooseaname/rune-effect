@@ -21,7 +21,11 @@ use super::*;
     // GPU times), and the UI thread has AppKit's launch work, the next frame and input to get
     // to meanwhile. A frame a hidden window prepares still waits for the GPU: a reveal shows it.
     #[cfg(target_os = "macos")]
-    let waits = host.launcher()
+    let launcher = host.launcher();
+    #[cfg(target_os = "macos")]
+    let shown_frame = !(launcher && !host.life.shown());
+    #[cfg(target_os = "macos")]
+    let waits = launcher
         || !host.life.shown()
         || std::env::var_os("RUNE_FIRST_FRAME_WAITS").is_some();
     #[cfg(not(target_os = "macos"))]
@@ -145,21 +149,55 @@ use super::*;
         let rt = host.app.rt();
         let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
         let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
-        let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
+        let (dc_draws, caret_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.paint.host_carets(), rt.clock);
         let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
             color_space: host.macos_window.color_space,
             wide_color: crate::window::is_wide_color_config(&l.config),
         };
+        if drawable.is_none() && l.native.present.is_some() {
+            let late_after = shown_frame
+                && (rt.has_pending_after_presented()
+                    || rt.wants_present_feedback()
+                    || host.after_presented.has_pending_drawable());
+            let late_obs = host.frame_reports.obs_fast_path_target().is_some();
+            if (late_after || late_obs || host.frame_presented.wanted())
+                && let Some(log) = l.native.present_log.as_ref()
+                && let Some(seq) =
+                    crate::frame::present_time::metal::attach_presented_handler(&frame, log.clone())
+            {
+                if late_after {
+                    log.set_after_presented_active(true);
+                }
+                if late_obs {
+                    if let Some(p) = l.native.pacing.as_ref() {
+                        log.set_expected_period(p.hw_period());
+                    }
+                    log.set_obs_active(true);
+                }
+                *drawable = Some(seq);
+            }
+        }
         let native = &mut l.native;
+        let caret_was_failed = native.carets.setup_failed();
         native
             .dot_cycles
             .present(dc_draws, scale, dc_color, rt_clock, || {
-                native.native_views.present(nv_draws, scale, || {
-                    native
-                        .materials
-                        .present(draws, scale, || gpu.queue.present(frame))
-                })
+                native
+                    .carets
+                    .present(caret_draws, scale, dc_color, rt_clock, || {
+                        native.native_views.present(nv_draws, scale, || {
+                            native
+                                .materials
+                                .present(draws, scale, || gpu.queue.present(frame))
+                        })
+                    })
             });
+        if !caret_was_failed && native.carets.setup_failed() {
+            let rt = host.app.rt_mut();
+            rt.paint.set_native_carets(false);
+            rt.commit.dirty = true;
+            l.window.request_redraw();
+        }
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()
@@ -243,6 +281,7 @@ use super::*;
         }
     }
     #[cfg(not(any(
+        target_os = "macos",
         target_os = "windows",
         all(
             unix,

@@ -211,6 +211,7 @@ impl TextSystem {
         true
     }
     pub fn text_epoch(&self) -> u64 { self.epoch }
+    pub fn take_measured_unresolved_fallback(&mut self) -> bool { false }
     pub fn sync_external_fonts(&mut self) {}
     pub fn families_behind(&self) -> bool { false }
     pub fn follow_chosen(&mut self) -> bool { false }
@@ -300,6 +301,16 @@ impl TextSystem {
     pub fn async_fallbacks_enabled(&self) -> bool { false }
     pub fn async_fallbacks_ready(&self) -> bool { false }
     pub fn follow_async_fallbacks(&mut self) -> bool { false }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn push_installed_family_for_test(
+        &mut self,
+        _name: String,
+        _entries: Vec<(std::path::PathBuf, super::fontdb::blob::FontBlob)>,
+    ) {}
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_defer_async_fallbacks_for_test(&mut self, _defer: bool) {}
 
     pub fn with_measurer(mut self, measurer: Rc<dyn TextMeasurer>) -> Self { self.measurer = Some(measurer); self }
     pub fn set_measurer(&mut self, measurer: Option<Rc<dyn TextMeasurer>>) { self.measurer = measurer; }
@@ -410,6 +421,9 @@ impl TextSystem {
     pub fn draws_outlines(&self) -> bool { false }
     pub fn keep_outline_moving(&mut self, _node: u64) {}
     pub fn begin_text(&mut self, _node: u64, _moving: bool) -> Effects<PathEffect> { Effects::none() }
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_landing_text(&self, _node: u64) -> bool { false }
     pub fn set_emit(&mut self, emit: Emit) { self.emit = emit; }
     pub fn emit(&self) -> Emit { self.emit }
     pub fn moving_emit(&self) -> Emit { Emit::Atlas }

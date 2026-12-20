@@ -176,11 +176,10 @@ impl FocusState {
             .map(|(_, p)| p.as_str())
     }
 
-    /// Where Tab starts while nothing is focused.
+    /// Where Tab starts when nothing or a non-stop container holds focus.
     #[doc(hidden)] pub fn tab_start(&self) -> Option<&str> {
         match &self.focus {
-            Focus::None { from, .. } => from.as_deref(),
-            Focus::On { .. } => None,
+            Focus::None { from, .. } | Focus::On { from, .. } => from.as_deref(),
         }
     }
 
@@ -228,13 +227,13 @@ impl FocusState {
                 self.focus = match (std::mem::take(&mut self.focus), path) {
                     (
                         Focus::On {
-                            path: old, hovered, ..
+                            path: old, hovered, from,
                         },
                         Some(path),
                     ) if old == path => Focus::On {
                         path,
                         hovered,
-                        from: None,
+                        from: if keep_entry { from } else { None },
                     },
                     (_, Some(path)) => Focus::On {
                         path,
@@ -344,6 +343,7 @@ impl FocusState {
     #[doc(hidden)] pub group_path: String,
     #[doc(hidden)] pub list_path: String,
     #[doc(hidden)] pub row_key: String,
+    #[doc(hidden)] pub target_path: Option<String>,
     #[doc(hidden)] pub prefer_last: bool,
     #[doc(hidden)] pub ring: bool,
 }
@@ -471,6 +471,7 @@ impl FocusPass {
     Idle,
     Held {
         node: rune_motion::NodeId,
+        path: Option<String>,
         /// Focused inline link index at arm time (`None` for non-link controls).
         link_index: Option<usize>,
         /// Captured `on_pressing_change` callback + `local_only` flag so unmount still delivers `false`.
@@ -491,6 +492,13 @@ impl ArmedSpace {
         match self {
             Self::Idle => None,
             Self::Held { node, .. } => Some(*node),
+        }
+    }
+    #[inline]
+    #[doc(hidden)] pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Held { path, .. } => path.as_deref(),
         }
     }
 

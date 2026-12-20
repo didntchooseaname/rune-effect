@@ -58,6 +58,7 @@ use super::*;
     loops_active: bool,
     /// At least one growth stack is moving, growing, or sliding this frame (`place_growth_rows`).
     #[doc(hidden)] pub has_active_growth: bool,
+    pub(crate) growth_active: bool,
     /// Some node ran on a scaled clock (`El::time_scale`) at the last commit.
     time_scaled: bool,
     /// Motion has a cause (`Tx::unprompted`): a commit no input in this window caused mounts and
@@ -157,6 +158,7 @@ impl MotionState {
             anim_sources: 0,
             loops_active: false,
             has_active_growth: false,
+            growth_active: false,
             time_scaled: false,
             motion_needs_cause: false,
             has_secure_nodes: false,
@@ -649,20 +651,18 @@ impl MotionState {
         // A growth stack whose container left the window (a closed tab) goes, and its rows'
         // tracks with it, so neither holds their paths' ids. One still drawing its exit stays.
         if !self.stacks.is_empty() {
-            let grows = &mut self.grows;
+            let (before, grows) = (self.stacks.len(), &mut self.grows);
             self.stacks.retain(|id, stack| {
                 let keep = node_index.contains_key(id) || scene.contains(*id);
                 if !keep {
-                    for row in stack
-                        .order
-                        .iter()
-                        .filter(|row| !node_index.contains_key(row))
-                    {
-                        grows.remove(row);
-                    }
+                    for row in stack.order.iter().filter(|row| !node_index.contains_key(row)) { grows.remove(row); }
                 }
                 keep
             });
+            if self.stacks.len() != before {
+                self.growth_active = !self.stacks.is_empty();
+                for stack in self.stacks.values_mut() { stack.invalidate_prefixes(); }
+            }
         }
         if !self.ride_dy.is_empty() {
             self.ride_dy.retain(|id, _| node_index.contains_key(id));
@@ -1093,7 +1093,12 @@ impl MotionState {
             }
             if running && let Some(start) = track.pending_start(lnow) {
                 let window_start = now + (start - lnow) / node_k;
-                paint.note_cycle_other_deadline();
+                // Non-moving sequences preserve their pending start wake in `rearm_loop_wake`,
+                // fail closed at `start` in `sequence::plan_opacities_into`, and still block
+                // `PoseOnly` deferral in `can_defer_ambient_loop_wake`.
+                if !matches!(track.spec().kind, rune_motion::LoopKind::Sequence(seq) if !seq.moves()) {
+                    paint.note_cycle_other_deadline();
+                }
                 let wake = clock + (window_start - now) / time_scale as f64;
                 self.arm_loop_wake(wake, window_start);
             }
@@ -1104,8 +1109,8 @@ impl MotionState {
 /// Product of node `n`'s active element-state scales (`El::press_scale`, `El::hover_scale`, and
 /// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
 #[inline]
-#[doc(hidden)] pub fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
-    let has_press = has_uniform_press_scale(scene, n);
+#[doc(hidden)] pub fn interaction_scale(scene: &Scene, n: &Node, target: [f32; 4]) -> f32 {
+    let has_press = has_uniform_press_scale(scene, n, target);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });

@@ -44,7 +44,7 @@ pub mod backdrop_blur {
 
         #[inline]
         pub const fn backdrop_filter_composite_abi_hash() -> u64 {
-            0x0d5e_17a3_6d89_4633
+            0x418b_8d02_604a_3849
         }
     }
 
@@ -409,11 +409,17 @@ pub use residency::{
     window_residency_snapshot,
 };
 pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
+pub use rune_paint::{
+    MAX_SPATIAL_NODES, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_FRAC_CLIP, SPATIAL_FLAG_FRAC_OFFSET,
+    SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY, SPATIAL_FLAG_HAS_ROUND_CLIP,
+    SPATIAL_PARAMS_MASK, SPATIAL_PARAMS_TAG, SPATIAL_TABLE_BYTES, SpatialNode, pack_kind_spatial,
+    unpack_spatial_id,
+};
 pub use shader_check::{ShaderError, ShaderErrorKind};
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 pub use uber_wgsl::{vulkan_shader_fingerprint, vulkan_uber_shader_fingerprint};
 #[doc(hidden)]
-pub use upload::UploadPrefixProof;
+pub use upload::{DrawChunkRef, UploadPrefixProof};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub use upload::worker::{
     clear_half_write_hook, evict_all_resident, install_half_write_hook,
@@ -591,6 +597,8 @@ macro_rules! def_renderer {
             pub bind_layout: rune_gpu::BindGroupLayout,
             #[doc(hidden)]
             pub globals: rune_staging::OwnedBuffer,
+            #[doc(hidden)]
+            pub spatial_buf: rune_staging::OwnedBuffer,
             #[doc(hidden)]
             pub atlas: rune_staging::OwnedTexture,
             #[doc(hidden)]

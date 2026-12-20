@@ -11,14 +11,14 @@ use crate::layout::span::merge_features;
 use crate::layout::span_map::SpanMap;
 use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
 
-use super::{PLATFORM_FAMILY, clear_vec, into_owned_family};
+use super::{FamilyStack, PLATFORM_FAMILY, clear_vec, into_owned_family};
 
 /// Pre-resolved family stacks and OpenType feature lists ready to push onto Parley's
 /// `RangedBuilder`.
 #[derive(Default)]
 pub(crate) struct ResolvedSpanStyles {
     /// Per-`SpanStyle` family overrides `(clamped_range, stack)`.
-    pub(crate) families: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) families: Vec<(Range<usize>, FamilyStack)>,
     pub(crate) family_primary_lens: Vec<usize>,
     /// Per-`SpanStyle` OpenType feature overrides `(clamped_range, features)`.
     pub(crate) features: Vec<(Range<usize>, Vec<FontFeature>)>,
@@ -31,7 +31,7 @@ pub(crate) struct ResolvedSpanStyles {
     /// Per-script fallback stacks `(subrange, stack)` with each run's own families first,
     /// followed by the app's registered script fallbacks, followed by mono-script, symbol,
     /// math, and platform fallbacks.
-    pub(crate) scripts: Vec<(Range<usize>, Vec<FontFamilyName<'static>>)>,
+    pub(crate) scripts: Vec<(Range<usize>, FamilyStack)>,
     pub(crate) script_primary_lens: Vec<usize>,
     /// App-registered `Zmth` (math) fallback families, tried ahead of system `MATH_FAMILIES`
     /// on `Route::Math` ranges.
@@ -219,6 +219,7 @@ impl TextSystem {
     ) {
         resolved.clear();
         let len = text.len();
+        let mut synced_stacks = false;
 
         // 1. Per-span family & feature overrides.
         for s in flat_styles {
@@ -229,8 +230,12 @@ impl TextSystem {
             }
             let range = start..end;
             if let Some(fam) = s.span_family() {
-                let (own, is_mono) = self.own_family_names(SpanFamilyRef::from_span(fam));
-                let (stack, primary_len) = self.finish_family_stack(own, None, is_mono);
+                if !synced_stacks {
+                    self.sync_family_stacks();
+                    synced_stacks = true;
+                }
+                let stack = self.resolve_family_stack_synced(SpanFamilyRef::from_span(fam));
+                let primary_len = stack.primary_len();
                 resolved.families.push((range.clone(), stack));
                 resolved.family_primary_lens.push(primary_len);
             }
@@ -332,8 +337,23 @@ impl TextSystem {
                     } else {
                         SpanFamilyRef::from_tok(style.family)
                     };
-                    let (own, is_mono) = self.own_family_names(family_ref);
-                    let (stack, primary_len) = self.finish_family_stack(own, Some(*tag), is_mono);
+                    let has_script_fb = self
+                        .font_state
+                        .script_fallbacks
+                        .get(tag)
+                        .is_some_and(|names| !names.is_empty());
+                    let stack = if has_script_fb {
+                        let (own, is_mono) = self.own_family_names(family_ref);
+                        let (vec, primary_len) = self.finish_family_stack(own, Some(*tag), is_mono);
+                        FamilyStack::Owned(vec, primary_len)
+                    } else {
+                        if !synced_stacks {
+                            self.sync_family_stacks();
+                            synced_stacks = true;
+                        }
+                        self.resolve_family_stack_synced(family_ref)
+                    };
+                    let primary_len = stack.primary_len();
                     resolved.scripts.push((a..b, stack));
                     resolved.script_primary_lens.push(primary_len);
                 }
@@ -343,7 +363,7 @@ impl TextSystem {
 }
 
 #[derive(Clone, Copy)]
-enum SpanFamilyRef<'a> {
+pub(super) enum SpanFamilyRef<'a> {
     Sans,
     Mono,
     SystemMono,
@@ -360,12 +380,143 @@ impl<'a> SpanFamilyRef<'a> {
         }
     }
 
-    fn from_tok(f: Family) -> Self {
+    pub(super) fn from_tok(f: Family) -> Self {
         match f {
             Family::Sans => Self::Sans,
             Family::Mono => Self::Mono,
             Family::SystemMono => Self::SystemMono,
             Family::Named(list) => Self::Named(list),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts_tests::system_fonts::tests::{make_test_font, register_test_font};
+
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    #[test]
+    fn span_family_reuses_family_stack_cache_and_matches_uncached() {
+        let mut ts = TextSystem::with_config(
+            crate::FontConfig::new()
+                .families("Inter", "IBM Plex Mono")
+                .system_fonts(false)
+                .fonts(&[INTER, PLEX]),
+        );
+        ts.font_state.symbol_families.clear();
+        ts.font_state.system_mono = Some(vec!["SysMonoTest".to_owned()]);
+        register_test_font(&mut ts, make_test_font("SpanCacheTest", &['a', 'b'], false));
+        register_test_font(&mut ts, make_test_font("MockSym", &['*'], false));
+        ts.font_state.push_symbol_family_for_test("MockSym", false);
+
+        let named_list_str = "SpanCacheTest, IBM Plex Mono";
+        let families = [
+            SpanFamily::Sans,
+            SpanFamily::Mono,
+            SpanFamily::SystemMono,
+            SpanFamily::Named(named_list_str.to_owned()),
+        ];
+        let text = "abcdefghijkl";
+        let flat: Vec<SpanStyle> = families
+            .iter()
+            .enumerate()
+            .map(|(i, fam)| SpanStyle::new(i * 3, i * 3 + 3).family(fam.clone()))
+            .collect();
+        let style = TextStyle::new(14.0, 400.0);
+        let empty_mono = SpanMap::empty();
+        let mut resolved = ResolvedSpanStyles::default();
+        let mut mono_ranges = Vec::new();
+        let mut cuts = Vec::new();
+
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat, &[], style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        assert_eq!(resolved.families.len(), families.len());
+        assert_eq!(ts.family_stacks.named_len(), 1);
+        for (i, fam) in families.iter().enumerate() {
+            let (own, is_mono) = ts.own_family_names(SpanFamilyRef::from_span(fam));
+            let (expected, expected_primary) = ts.finish_family_stack(own, None, is_mono);
+            assert_eq!(resolved.families[i].1.as_slice(), expected.as_slice(), "stack mismatch for {fam:?}");
+            assert_eq!(resolved.family_primary_lens[i], expected_primary, "primary_len mismatch for {fam:?}");
+        }
+
+        // Repeating the same spans, adding an unmapped script run, and querying the matching
+        // base `Family::Named` stack must all hit `FamilyStackCache` with zero extra builds.
+        let builds_warm = ts.family_stacks.builds;
+        let unmapped_script = [(0..3, *b"Grek")];
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat, &unmapped_script, style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        assert_eq!(ts.family_stacks.builds, builds_warm);
+        let (own_grek, mono_grek) = ts.own_family_names(SpanFamilyRef::Sans);
+        let (exp_grek, exp_grek_len) = ts.finish_family_stack(own_grek, Some(*b"Grek"), mono_grek);
+        assert_eq!(resolved.scripts.len(), 1);
+        assert_eq!(resolved.scripts[0].1.as_slice(), exp_grek.as_slice());
+        assert!(matches!(resolved.scripts[0].1, FamilyStack::Shared(..)));
+        assert!(std::ptr::eq(resolved.scripts[0].1.as_ptr(), resolved.families[0].1.as_ptr()));
+        assert_eq!(resolved.script_primary_lens[0], exp_grek_len);
+
+        let (base_named, _) = ts.resolve_base_family_stacks(Family::Named(named_list_str), false);
+        assert_eq!(ts.family_stacks.builds, builds_warm);
+        assert_eq!(base_named.as_slice(), resolved.families[3].1.as_slice());
+        assert!(std::ptr::eq(base_named.as_ptr(), resolved.families[3].1.as_ptr()));
+
+        // Duplicate spans with the same `SpanFamily` share the exact same `FamilyStack::Shared`
+        // backing slice pointer (Rc clone only, no per-span `Vec` or `String` clone).
+        for (i, fam) in families.iter().enumerate() {
+            let dup_flat = [
+                SpanStyle::new(0, 3).family(fam.clone()),
+                SpanStyle::new(3, 6).family(fam.clone()),
+            ];
+            let mut dup_resolved = ResolvedSpanStyles::default();
+            ts.resolve_span_and_script_styles_into(
+                text, &[], &dup_flat, &[], style, &[], &[], None, false, &empty_mono,
+                &mut dup_resolved, &mut mono_ranges, &mut cuts,
+            );
+            assert_eq!(dup_resolved.families.len(), 2);
+            let a = &dup_resolved.families[0].1;
+            let b = &dup_resolved.families[1].1;
+            assert!(matches!(a, FamilyStack::Shared(..)), "expected shared stack for {fam:?}");
+            assert!(matches!(b, FamilyStack::Shared(..)), "expected shared stack for {fam:?}");
+            assert!(
+                !a.is_empty() && a.len() == b.len() && std::ptr::eq(a.as_ptr(), b.as_ptr()),
+                "duplicate span family must share backing slice for {fam:?}",
+            );
+            assert!(
+                std::ptr::eq(a.as_ptr(), resolved.families[i].1.as_ptr()),
+                "duplicate span family must reuse cached backing slice for {fam:?}",
+            );
+        }
+        assert_eq!(ts.family_stacks.builds, builds_warm);
+
+        // A registered script fallback still takes the script-insertion path before tail fallbacks.
+        assert!(ts.set_script_fallback(*b"Cyrl", "SpanCacheTest"));
+        let mapped_script = [(0..3, *b"Cyrl")];
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat, &mapped_script, style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        let (own_cyrl, mono_cyrl) = ts.own_family_names(SpanFamilyRef::Sans);
+        let (exp_cyrl, exp_cyrl_len) = ts.finish_family_stack(own_cyrl, Some(*b"Cyrl"), mono_cyrl);
+        assert_eq!(resolved.scripts.len(), 1);
+        assert_eq!(resolved.scripts[0].1.as_slice(), exp_cyrl.as_slice());
+        assert!(matches!(resolved.scripts[0].1, FamilyStack::Owned(..)));
+        assert_eq!(resolved.script_primary_lens[0], exp_cyrl_len);
+        assert!(exp_cyrl[..exp_cyrl_len].contains(&FontFamilyName::named("SpanCacheTest")));
+
+        // Mutating symbol_families invalidates cached span stacks.
+        let builds_before_mut = ts.family_stacks.builds;
+        ts.font_state.symbol_families.push("MockSym2");
+        ts.resolve_span_and_script_styles_into(
+            text, &[], &flat[..1], &[], style, &[], &[], None, false, &empty_mono,
+            &mut resolved, &mut mono_ranges, &mut cuts,
+        );
+        assert!(ts.family_stacks.builds > builds_before_mut);
+        assert!(resolved.families[0].1.contains(&FontFamilyName::named("MockSym2")));
     }
 }

@@ -12,7 +12,7 @@ use super::{
 #[doc(hidden)] pub const SUBTREE_BUMP_BEFORE_RELAYOUT: u8 = 2;
 
 #[cfg(any(test, feature = "test-helpers"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static SUBTREE_EPOCH_BUMP_STAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -43,6 +43,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
     nodes: &mut [Node],
     tables: &types::NodeTables,
     overrides: &mut HashMap<NodeId, MRect>,
+    origins: &mut [[f32; 2]],
     i: usize,
     old_local: MRect,
     old_inset: [f32; 4],
@@ -71,12 +72,15 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
     let needs_inline = !spec.cold.inline_boxes.is_empty()
         || spec.cold.trailing_last_line.is_some()
         || !spec.cold.line_widgets.is_empty();
-    let released_prior = released_text.as_deref_mut().and_then(|m| m.remove(&i));
-    let place_inline = |taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &types::NodeTables, overrides: &mut HashMap<NodeId, MRect>, released: Option<&mut text_layout::ReleasedTextMap>| {
+    let released_prior = released_text
+        .as_deref_mut()
+        .filter(|m| !m.is_empty())
+        .and_then(|m| m.remove(&i));
+    let place_inline = |taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &types::NodeTables, overrides: &mut HashMap<NodeId, MRect>, origins: &mut [[f32; 2]], released: Option<&mut text_layout::ReleasedTextMap>| {
         if let Some(released) = released {
-            inline::place_inline_children_recording(taffy, text, nodes, tables, overrides, i, scale, released);
+            inline::place_inline_children_recording(taffy, text, nodes, tables, overrides, origins, i, scale, released);
         } else {
-            inline::place_inline_children(taffy, text, nodes, tables, overrides, i, scale);
+            inline::place_inline_children(taffy, text, nodes, tables, overrides, origins, i, scale);
         }
     };
     let expected_para_wrap = spec.wrap.then_some(new_w * scale + text_layout::FIT_SLACK);
@@ -96,7 +100,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         // Inline children are detached from Taffy so `place()` resets them to `(0, 0)`:
         // always re-place them, even when the enclosing paragraph's size stayed fixed.
         if needs_inline {
-            place_inline(taffy, text, nodes, tables, overrides, released_text);
+            place_inline(taffy, text, nodes, tables, overrides, origins, released_text);
         }
         return true;
     }
@@ -108,7 +112,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         }
         nodes[i].epoch = crate::runtime::paint::state::next_epoch();
         if needs_inline {
-            place_inline(taffy, text, nodes, tables, overrides, released_text);
+            place_inline(taffy, text, nodes, tables, overrides, origins, released_text);
         }
         return false;
     }
@@ -138,7 +142,7 @@ fn take_subtree_epoch_bump(expected: u8) -> bool {
         nodes[i].epoch = crate::runtime::paint::state::next_epoch();
     }
     if needs_inline {
-        place_inline(taffy, text, nodes, tables, overrides, released_text);
+        place_inline(taffy, text, nodes, tables, overrides, origins, released_text);
     }
     false
 }
@@ -213,6 +217,7 @@ impl RuntimeCore {
         taffy.clear_box_written();
         let mut all_nodes = std::mem::take(&mut self.tree.nodes);
         scratch.saved_flags.clear(); scratch.saved_flags.extend(all_nodes[subroot..sub_end].iter().map(|n| n.geom_flags));
+        scratch.saved_origins.clear(); scratch.saved_origins.extend_from_slice(&self.tree.root_origins[subroot..sub_end]);
         let saved_overrides: Option<HashMap<NodeId, MRect>> = (!self.tree.local_overrides.is_empty()).then(|| self.tree.local_overrides.clone());
         let scale = self.env.scale;
         let viewport = self.viewport;
@@ -220,6 +225,7 @@ impl RuntimeCore {
         let exiting_any = !self.scene.exiting().is_empty();
         let abort = |nodes_slot: &mut Vec<Node>,
                      overrides_slot: &mut HashMap<NodeId, MRect>,
+                     origins_slot: &mut [[f32; 2]],
                      layout: &mut LayoutEngine,
                      frame_scratch: &mut super::super::LiveSizeScratch,
                      mut taffy: LayoutEngine,
@@ -232,6 +238,7 @@ impl RuntimeCore {
                 for i in subroot..sub_end {
                     all_nodes[i].geom_flags = scratch.saved_flags[i - subroot];
                 }
+                origins_slot[subroot..sub_end].copy_from_slice(&scratch.saved_origins);
                 match &saved_overrides {
                     Some(prev) => *overrides_slot = prev.clone(),
                     None => overrides_slot.clear(),
@@ -297,6 +304,7 @@ impl RuntimeCore {
             abort(
                 &mut self.tree.nodes,
                 &mut self.tree.local_overrides,
+                &mut self.tree.root_origins,
                 &mut self.commit.layout,
                 &mut self.frame.live_size_scratch,
                 taffy,
@@ -319,10 +327,12 @@ impl RuntimeCore {
                 &self.tree.tables,
                 &self.tree.local_overrides,
                 subroot..sub_end,
+                use_indices.then_some(scratch.text_nodes.as_slice()),
                 &mut self.text,
                 scale,
                 &trailing_sizes,
                 &mut scratch.released_text,
+                &mut scratch.measure,
                 reuse_text,
             );
         }
@@ -343,6 +353,7 @@ impl RuntimeCore {
             abort(
                 &mut self.tree.nodes,
                 &mut self.tree.local_overrides,
+                &mut self.tree.root_origins,
                 &mut self.commit.layout,
                 &mut self.frame.live_size_scratch,
                 taffy,
@@ -354,7 +365,7 @@ impl RuntimeCore {
             return None;
         }
         self.stats.layout_nodes = taffy.last_computed_nodes();
-        place_subtree(&taffy, &mut all_nodes[..present_len], &mut self.tree.local_overrides, subroot, sub_end);
+        place_subtree(&taffy, &mut all_nodes[..present_len], &mut self.tree.local_overrides, &mut self.tree.root_origins[..present_len], subroot, sub_end);
         let mut released_opt = reuse_text.then_some(&mut scratch.released_text);
         #[cfg(any(test, feature = "test-helpers"))]
         let mut bump_before_relayout = take_subtree_epoch_bump(SUBTREE_BUMP_BEFORE_RELAYOUT);
@@ -372,6 +383,7 @@ impl RuntimeCore {
                     &mut all_nodes[..present_len],
                     &self.tree.tables,
                     &mut self.tree.local_overrides,
+                    &mut self.tree.root_origins[..present_len],
                     i,
                     old_local,
                     old_inset,
@@ -397,6 +409,7 @@ impl RuntimeCore {
                     &mut all_nodes[..present_len],
                     &self.tree.tables,
                     &mut self.tree.local_overrides,
+                    &mut self.tree.root_origins[..present_len],
                     i,
                     old_local,
                     old_inset,
@@ -413,6 +426,7 @@ impl RuntimeCore {
             abort(
                 &mut self.tree.nodes,
                 &mut self.tree.local_overrides,
+                &mut self.tree.root_origins,
                 &mut self.commit.layout,
                 &mut self.frame.live_size_scratch,
                 taffy,

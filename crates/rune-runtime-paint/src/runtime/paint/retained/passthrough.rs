@@ -53,7 +53,7 @@ fn scroll_chrome_sibling_tag(key: Option<&str>) -> Option<u64> {
 };
 
 #[inline]
-fn has_close_ineligible_memo(rt: &RuntimeCore, id: RetainedLayerId) -> bool {
+pub(super) fn has_close_ineligible_memo(rt: &RuntimeCore, id: RetainedLayerId) -> bool {
     rt.paint
         .keep
         .get()
@@ -255,7 +255,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         fnv_mix(&mut h, u64::from(self.viewport.1.to_bits()));
         fnv_mix(&mut h, vp_node.id.0);
         fnv_mix(&mut h, u64::from(vp_node.epoch));
-        for v in vp_node.target {
+        for v in self.node_target(vp_idx) {
             fnv_mix(&mut h, u64::from(v.to_bits()));
         }
         let has_lifted = self.paint.has_lifted_anchors();
@@ -287,7 +287,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         while let Some(a) = anc {
             let an = &self.tree.nodes[a];
             fnv_mix(&mut h, an.id.0);
-            for v in an.target {
+            for v in self.node_target(a) {
                 fnv_mix(&mut h, u64::from(v.to_bits()));
             }
             for v in [
@@ -421,9 +421,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                 let n_nodes = self.tree.nodes.len();
                 let mut vp_end_cache = None;
                 let mut j = outer_idx + 1;
-                while j < n_nodes && self.is_descendant_of(j, outer_idx) {
+                while j < n_nodes && self.tree.nodes[j].parent().is_some_and(|p| p >= outer_idx) {
                     if j == vp_idx {
-                        j = *vp_end_cache.get_or_insert_with(|| self.tree.subtree_end(vp_idx)) + 1;
+                        j = *vp_end_cache.get_or_insert_with(|| self.retained_subtree_end_exclusive(vp_idx));
                         continue;
                     }
                     let node = &self.tree.nodes[j];
@@ -433,7 +433,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                         fnv_mix(&mut h, key_tag | (u64::from(j > vp_idx) << 3));
                         fnv_mix(&mut h, u64::from(self.subtree_has_transient_layer_motion(j)));
                         let mut k = j;
-                        while k < n_nodes && (k == j || self.is_descendant_of(k, j)) {
+                        while k < n_nodes && (k == j || self.tree.nodes[k].parent().is_some_and(|p| p >= j)) {
                             let cn = &self.tree.nodes[k];
                             let cflags = u64::from(has_lifted && self.paint.is_lifted_anchor(k))
                                 | (u64::from(cn.vis_flags.raise()) << 1)
@@ -468,8 +468,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         fnv_mix(&mut h, self.scrollport_scoped_digest(vp_idx, vp_idx));
         let has_lifted = self.paint.has_lifted_anchors();
         let end = self.tree.subtree_end(vp_idx);
-        for (off, n) in self.tree.nodes[(vp_idx + 1)..=end].iter().enumerate() {
-            for v in n.target {
+        for off in 0..(end - vp_idx) {
+            for v in self.node_target(vp_idx + 1 + off) {
                 fnv_mix(&mut h, u64::from(v.to_bits()));
             }
             if has_lifted && self.paint.is_lifted_anchor(vp_idx + 1 + off) {
@@ -482,7 +482,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             .and_then(|c| c.rare.get())
             .is_some_and(|r| r.scroll_chrome.is_some());
         if has_scroll_chrome && let Some(outer_idx) = vp_node.parent() {
-            for v in self.tree.nodes[outer_idx].target {
+            for v in self.node_target(outer_idx) {
                 fnv_mix(&mut h, u64::from(v.to_bits()));
             }
             let n_nodes = self.tree.nodes.len();
@@ -503,7 +503,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                         fnv_mix(&mut h, cn.id.0);
                         fnv_mix(&mut h, u64::from(cn.epoch));
                         fnv_mix(&mut h, u64::from(has_lifted && self.paint.is_lifted_anchor(k)));
-                        for v in cn.target {
+                        for v in self.node_target(k) {
                             fnv_mix(&mut h, u64::from(v.to_bits()));
                         }
                         k += 1;
@@ -559,11 +559,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                 self.clear_chrome_memo_key(id);
                 return None;
             }
-            if m.nodes_gen != nodes_gen
-                && let Some(entry) =
-                    &mut self.paint.keep.or_insert().retained.close_ineligible[slot_idx]
-            {
+            if m.nodes_gen != nodes_gen && let Some(entry) = &mut self.paint.keep.or_insert().retained.close_ineligible[slot_idx] {
                 entry.nodes_gen = nodes_gen;
+                entry.flags = super::fallback::traits::MEMO_FLAG_UNSCANNED;
             }
         } else if m.nodes_gen != nodes_gen {
             return None;
@@ -608,6 +606,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             half_span,
             traits,
             reason,
+            flags: super::fallback::traits::MEMO_FLAG_UNSCANNED,
         });
         let stale_slot = self
             .paint
@@ -651,7 +650,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         let active_scene = self.scene.store().active_len() > 0;
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
+            if j > root_idx && self.tree.nodes[j].parent().is_none_or(|p| p < root_idx) {
                 break;
             }
             let id = self.tree.nodes[j].id;
@@ -664,6 +663,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                     || store.is_animating(id, prop::BLUR)
                     || store.is_animating(id, prop::PRESENCE)
                     || store.is_animating(id, prop::PRESENCE_OPACITY)
+                    || store.is_animating(id, P_ROTATE_X)
+                    || store.is_animating(id, P_ROTATE_Y)
                 {
                     return true;
                 }
@@ -680,7 +681,6 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         &mut self,
         node_index: usize,
         spec: &RetainedLayerSpec,
-        baked_offset: Vec2,
         stationary_scrollport: bool,
         has_pose_blocking_descendants: bool,
         layer_depth: usize,
@@ -688,16 +688,14 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         detected: LayerTraits,
         early_fallback: Option<FallbackReason>,
         has_baked: bool,
+        close_memo: Option<(LayerTraits, FallbackReason)>,
+        evicted_close_memo: bool,
     ) -> bool {
         let forced_retry = self
             .paint
             .present
             .as_deref()
             .is_some_and(|b| b.fallback_fresh_ids.iter().any(|&(id, _)| id == spec.id));
-        let had_close_memo = has_close_ineligible_memo(self, spec.id);
-        let close_memo = self.close_ineligible_memo(spec.id, baked_offset, node_index);
-        let evicted_close_memo =
-            had_close_memo && close_memo.is_none() && !has_close_ineligible_memo(self, spec.id);
         let scroll_delta_zero = early_fallback.is_none()
             || self
                 .paint
@@ -771,13 +769,8 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             let half_span = [cap.base_bounds.w.max(1.0), cap.base_bounds.h.max(1.0)];
             let memo_env = self.close_ineligible_memo_env(node_index);
             let memo_digest = self.close_ineligible_memo_digest(node_index);
-            self.record_close_ineligible_memo(
-                cap.spec.id,
-                [cur_scroll.x, cur_scroll.y],
-                half_span,
-                traits,
-                reason,
-            );
+            self.record_close_ineligible_memo(cap.spec.id, [cur_scroll.x, cur_scroll.y], half_span, traits, reason);
+            super::fallback::traits::set_close_ineligible_memo_flags(self, cap.spec.id, node_index);
             self.record_close_memo_digest(cap.spec.id, memo_env, memo_digest);
         }
         let inst_len_before = self.instances.len();
@@ -1169,9 +1162,10 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
 
     #[inline]
     fn auto_pose_viewport(&self) -> Option<rune_motion::NodeId> {
-        (self.tree.has_retained_layer || self.paint.present.is_some())
-            .then(|| self.retained_hints().auto_pose_viewport)
-            .flatten()
+        (!crate::runtime::paint::spatial::spatial_nodes_enabled()
+            && (self.tree.has_retained_layer || self.paint.present.is_some()))
+        .then(|| self.retained_hints().auto_pose_viewport)
+        .flatten()
     }
 
     /// Returns the explicit or active implicit auto-pose `RetainedLayerId` for node `idx`.
@@ -1299,7 +1293,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     fn close_ineligible_memo(&mut self, id: RetainedLayerId, baked_offset: Vec2, node_index: usize) -> Option<(LayerTraits, FallbackReason)>;
     fn record_close_ineligible_memo(&mut self, id: RetainedLayerId, scroll_offset: [f32; 2], half_span: [f32; 2], traits: LayerTraits, reason: FallbackReason);
     fn subtree_has_transient_layer_motion(&self, root_idx: usize) -> bool;
-    fn try_passthrough_ineligible_scrollport_open(&mut self, node_index: usize, spec: &RetainedLayerSpec, baked_offset: Vec2, stationary_scrollport: bool, has_pose_blocking_descendants: bool, layer_depth: usize, duplicate_id: bool, detected: LayerTraits, early_fallback: Option<FallbackReason>, has_baked: bool) -> bool;
+    fn try_passthrough_ineligible_scrollport_open(&mut self, node_index: usize, spec: &RetainedLayerSpec, stationary_scrollport: bool, has_pose_blocking_descendants: bool, layer_depth: usize, duplicate_id: bool, detected: LayerTraits, early_fallback: Option<FallbackReason>, has_baked: bool, close_memo: Option<(LayerTraits, FallbackReason)>, evicted_close_memo: bool) -> bool;
     fn close_passthrough_ineligible_scrollport(&mut self, cap: OpenRetainedCapture, traits: LayerTraits, reason: FallbackReason, memoize: bool);
     fn retag_stationary_passthrough_keep(&mut self, node_index: usize, s: f32, eff_clip_px: [f32; 4], inst_len_before: usize, hits_before: [usize; 5], early_fallback_none: bool);
     fn should_passthrough_ineligible_scrollport_close(&self, cap: &OpenRetainedCapture, cov: &PaintedCoverage) -> bool;

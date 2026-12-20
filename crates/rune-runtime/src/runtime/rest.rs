@@ -42,6 +42,7 @@ impl paint_state::PaintState {
             .saturating_add(marks_cap.saturating_mul(size_of::<u32>()))
             .saturating_add(hooks::paint::keep_retained_bytes(self))
             .saturating_add(self.scratch_retained_bytes())
+            .saturating_add(self.spatial.heap_bytes())
     }
 
     /// Syncs `rune.runtime.paint` (`RuntimeCore.instances`/`marks` + `PaintKeep` + paint scratch).
@@ -58,6 +59,8 @@ impl types::TreeState {
         let live = self.nodes.len();
         let input_fresh = self.fresh_input_indices().is_some();
         shrink_vec(&mut self.nodes, 64);
+        shrink_vec(&mut self.root_origins, 64);
+        shrink_vec(&mut self.topo, 64);
         // On periodic active trims with recent commits keep spare_nodes large enough to ping-pong
         // the current tree without reallocating on the next commit; on true idle rest or after a
         // 30 s sustained-trim window with zero commits release it completely.
@@ -98,6 +101,10 @@ impl hit::HitState {
         shrink_vec(&mut self.overlay_hits, 32);
         shrink_vec(&mut self.help_hits, 32);
         shrink_vec(&mut self.drop_hits, 32);
+        shrink_vec(&mut self.spatial_runs, 0);
+        shrink_vec(&mut self.wheel_spatial_runs, 0);
+        shrink_vec(&mut self.help_spatial_runs, 0);
+        shrink_vec(&mut self.drop_spatial_runs, 0);
         self.clear_disabled_cursor_cache();
         self.clear_grids();
     }
@@ -109,6 +116,11 @@ impl hit::HitState {
         self.help_hits = Vec::new();
         self.help_held = None;
         self.drop_hits = Vec::new();
+        self.spatial_runs = Vec::new();
+        self.wheel_spatial_runs = Vec::new();
+        self.help_spatial_runs = Vec::new();
+        self.drop_spatial_runs = Vec::new();
+        self.has_spatial_overlay_hit = false;
         self.clear_disabled_cursor_cache();
         self.clear_grids();
     }
@@ -182,7 +194,9 @@ impl RuntimeCore {
                     input.clear_pixel_closures();
                 }
             }
+            let before_gen = self.tree.nodes_gen();
             self.tree.nodes_changed();
+            self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
             self.tree.lists.forget();
             dropped = true;
         }
@@ -239,7 +253,8 @@ impl RuntimeCore {
         }
         for node in &mut self.tree.nodes {
             if !node.geom_flags.is_exiting() {
-                node.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HIDDEN_BOX);
+                let zt = node.geom_flags.0 & types::NodeGeomFlags::ZERO_TARGET;
+                node.geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HIDDEN_BOX | zt);
             }
             if node.has_text() {
                 node.set_text_layout(None);
@@ -248,9 +263,13 @@ impl RuntimeCore {
         }
         self.tree.hidden_boxes = hidden_boxes;
         self.tree.local_overrides = HashMap::default();
+        shrink_vec(&mut self.tree.root_origins, 64);
+        shrink_vec(&mut self.tree.topo, 64);
         self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
+        let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();
+        self.tree.on_identity_nodes_gen(before_gen, self.tree.nodes_gen());
         self.tree.built = false;
         self.instances = Vec::new();
         self.marks = Vec::new();
@@ -588,7 +607,20 @@ impl RuntimeCore {
                 Some(crate::render::Kind::LayerEnd) => { if layer_depth == 0 { return; } layer_depth -= 1; }
                 Some(crate::render::Kind::Image) => {
                     let page_f = inst.params[0];
-                    if (layer_depth > 0 || inst.pixel_bounds(vp_w, vp_h) != [0; 4])
+                    let sid = inst.spatial_id();
+                    let on_screen = layer_depth > 0
+                        || if sid == 0 {
+                            inst.pixel_bounds(vp_w, vp_h) != [0; 4]
+                        } else if let Some(sn) = self.paint.spatial.nodes().get(usize::from(sid)) {
+                            let mut win = *inst;
+                            win.rect[0] += sn.offset[0];
+                            win.rect[1] += sn.offset[1];
+                            win.clip = intersect(crate::runtime::paint::spatial::translate_clip(win.clip, sn.offset), sn.clip);
+                            win.pixel_bounds(vp_w, vp_h) != [0; 4]
+                        } else {
+                            true
+                        };
+                    if on_screen
                         && page_f.is_finite() && page_f >= 0.0 && page_f.fract() == 0.0
                         && inst.uv[0].is_finite() && inst.uv[1].is_finite() && inst.uv[2] > 0.0 && inst.uv[3] > 0.0
                     {
@@ -658,7 +690,7 @@ fn relocated_image_uv_target(
     inst: &Instance,
     moved: &[crate::pixels::RelocatedSlot],
 ) -> Option<(usize, [f32; 2])> {
-    if inst.params[1] != KIND_IMAGE {
+    if inst.kind() != Some(crate::render::Kind::Image) {
         return None;
     }
     let page_f = inst.params[0];

@@ -1,8 +1,11 @@
 # Run a Rune app in the browser
 
-Rune's experimental web target renders the app through WebGPU (or WebGL2) on one canvas,
-marked `data-rune-canvas`; a full-window page shows a CPU canvas first (see
-[Two canvases while starting](#two-canvases-while-starting)). It uses the same Rust
+Rune's experimental web target renders the app through WebGPU on one canvas,
+marked `data-rune-canvas`, and falls back to the CPU renderer (`CpuPainter`) when WebGPU is
+unavailable; a full-window page shows a CPU canvas first (see
+[Two canvases while starting](#two-canvases-while-starting)). The WebGL2 GPU renderer was retired
+(`#7654`, `#7994`); the optional JS-only WebGL2 `texSubImage2D` path in `cpu_canvas_gl.js` is only
+a dirty-rect uploader for CPU-rendered frames, not a GPU renderer. It uses the same Rust
 views, layout, glyph atlas and shaders as native. GPU initialization is asynchronous; the
 runtime stays on the browser's main thread and requests frames only while work is pending.
 
@@ -21,14 +24,21 @@ Serve the entire output folder over HTTPS, including `snippets/`. A local HTTP s
 No application server, SharedArrayBuffer, COOP or COEP headers are required.
 Release builds content-address each `snippets/<crate>-<sha256>/` folder by the SHA-256 of its
 files and stamp 16-hex `?v=<sha256>` query strings into the generated `index.html` (and
-`loader.js` under `--dual-gpu`), so CDNs and browser caches pick up updated JS, Wasm, and
+`loader.js` under the deprecated `--dual-gpu` flag), so CDNs and browser caches pick up updated JS, Wasm, and
 `wasm-bindgen` snippets as soon as `index.html` refreshes.
-`--opt` additionally runs an installed `wasm-opt -Oz`; the default build does not need it.
+`--opt` additionally runs an installed `wasm-opt -Oz` (1x pass) and compares it against the
+unoptimized module by Brotli-11 size (falling back to gzip-9 when Brotli is unavailable; ties
+break by raw size), keeping whichever transfers fewer bytes. Because `-Oz` can shrink raw bytes
+while growing the compressed payload, `web-build.sh` keeps the unoptimized module and prints a note
+to `stderr` when `-Oz` makes transfer size worse; the default build does not need `wasm-opt`.
 `--size` selects the slower, smaller release preset (`CARGO_PROFILE_RELEASE_OPT_LEVEL=z`,
 `CARGO_PROFILE_RELEASE_LTO=fat`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`,
-`CARGO_PROFILE_RELEASE_PANIC=abort`) and runs `wasm-opt -Oz` whenever `wasm-opt` is on `PATH`
-(default builds remain unchanged and each `CARGO_PROFILE_RELEASE_*` variable can still be
-overridden in the environment).
+`CARGO_PROFILE_RELEASE_PANIC=abort`) and runs that same transfer-size-guarded `wasm-opt -Oz`
+whenever `wasm-opt` is on `PATH` (default builds remain unchanged and each
+`CARGO_PROFILE_RELEASE_*` variable can still be overridden in the environment).
+Pass `--opt-by brotli` to trial `-Oz`, `-Os`, `-O3`, and the unoptimized module (~3x `wasm-opt`
+passes) for the smallest Brotli output, `--opt-by raw` to run 1x `-Oz` and keep the smaller raw
+byte count, or `--opt-level z|s|3|none` to force a level or skip `wasm-opt`.
 A release build drops the wasm's function-name section, so a panic's stack shows offsets
 instead of Rust names; `--names` keeps it for profiling, and `--dev` builds always keep it.
 `--size-report` (or `--report`, and `--report-json` for machine-readable output) keeps the
@@ -39,8 +49,11 @@ the script prints raw and gzip wasm sizes. Configure gzip or Brotli on the stati
 the corresponding transfer size.
 
 ```text
-usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
+usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--opt-level z|s|3|none] [--opt-by brotli|raw] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names] [--dual-gpu] [--webgl-feature FEATURE]
 ```
+
+`--dual-gpu` (`--split-webgl`), `--webgl-feature`, and `--webgl-lto` are deprecated; see
+[Dual-variant compatibility builds](#dual-variant-compatibility-builds---dual-gpu-deprecated).
 
 The script builds with the toolchain's own cargo (`rustup which cargo`), not a `cargo` wrapper
 on `PATH` that might build on another machine, and stops with a message if the wasm isn't in
@@ -76,28 +89,39 @@ gets one build's `app.js` and `app_bg.wasm`. Reloading resets the app's state un
 opts in with `App::dev_state(save, restore)`, which carries opaque bytes across `--dev --watch`
 reloads via `sessionStorage` (no-op in release builds).
 
-## Dual WebGPU + WebGL2 builds (`--dual-gpu`)
+## Dual-variant compatibility builds (`--dual-gpu`, deprecated)
 
-Enabling WebGL2 (`rune/webgl`) adds wgpu's GLES backend and naga to the wasm binary. To keep the
-WebGPU download slim while still reaching WebGL2-only browsers, pass `--dual-gpu` (or its alias
-`--split-webgl`):
+> **Deprecated:** The WebGL2 GPU renderer was retired (`#7654`, `#7994`), and `rune/webgl` is now a
+> deprecated no-op feature alias. Browser GPU rendering requires WebGPU; browsers without WebGPU
+> automatically use the CPU renderer (`CpuPainter`) in a single build. Existing `--dual-gpu` (or
+> `--split-webgl`) users should **drop `--dual-gpu`** (along with `--webgl-feature` and
+> `--webgl-lto`) and publish a single build (`scripts/web-build.sh <pkg> --out target/web`, or
+> `--split` alone for code splitting) instead of compiling and serving duplicate `app-webgl.*`
+> artifacts.
+>
+> Note that `cpu_canvas_gl.js` (`crates/rune/src/platform/web/cpu_canvas/gl.rs`) still uses WebGL2
+> purely as a JS-only `texSubImage2D` dirty-rect uploader to blit `CpuPainter` frames onto the
+> sibling `data-rune-cpu` underlay canvas. It requires neither `rune/webgl` nor `--dual-gpu`.
+
+`--dual-gpu` (alias `--split-webgl`) remains supported as a deprecated compatibility shim and emits
+a deprecation note to `stderr`:
 
 ```sh
 scripts/web-build.sh web-hello --dual-gpu --out target/web
 ```
 
-`--dual-gpu` builds two wasm variants into the output folder:
-
-- `app.js` + `app_bg.wasm`: the primary WebGPU-only build (without `webgl`).
-- `app-webgl.js` + `app-webgl_bg.wasm`: the WebGL2 fallback build, compiled with the crate's own
-  `webgl` feature if declared in `Cargo.toml`, otherwise `rune/webgl` (override with
-  `--webgl-feature NAME`).
-- `loader.js`: a tiny ES module that probes `navigator.gpu && await navigator.gpu.requestAdapter()`
-  before fetching any wasm. WebGPU browsers download only `app.js` + `app_bg.wasm`; browsers
-  without a working WebGPU adapter download only `app-webgl.js` + `app-webgl_bg.wasm`. Build
-  output stamps each variant's 16-hex SHA-256 hashes into `loader.js` (and `index.html` imports
-  `./loader.js?v=<sha256>`), so `bootRune()` cache-busts the selected JS and Wasm independently.
-  Append `?renderer=webgl` (or `?renderer=webgpu`) to the page URL to force a variant for testing.
+When enabled, it still emits `app.js` + `app_bg.wasm`, `app-webgl.js` + `app-webgl_bg.wasm`
+(compiled with the crate's `webgl` feature if declared, otherwise `rune/webgl`, overridable via
+`--webgl-feature`), and `loader.js` with stamped 16-hex SHA-256 `?v=` hashes for both variants
+(composable with `--split`). On non-watch builds, the generated `index.html` emits static
+`<link rel="modulepreload">` tags for `loader.js` (and `chunk-loader.js` under `--split`) plus a
+compact synchronous inline script guarded by the same WebAssembly API, minimal-module compile, and required feature-probe checks that preloads the predicted
+variant's JS, Wasm, and (under `--split`) manifest. `bootRune()` runs `checkWasmSupport()` first,
+then starts the predicted variant's fetch (and `chunk-loader.js` import under `--split`) in parallel
+with `navigator.gpu.requestAdapter()`, aborting and discarding speculative fetches on misprediction.
+It persists the resolved variant in `localStorage` under `rune:last-gpu-variant` (skipping
+`?renderer=webgpu` / `?renderer=webgl` query overrides) so browsers that expose `navigator.gpu`
+without a usable adapter do not re-download both binaries on repeat visits.
 
 Custom `--no-html` pages can reuse the generated loader directly (pass `{ cacheBust }` to
 override the stamped hashes, or `{ versions: null }` to disable query strings):
@@ -154,11 +178,14 @@ scripts/web-build.sh web-split --split --out target/web-split
 node scripts/check-web-split.mjs
 ```
 
-`--split` is a release-only build that runs `rune split`, optimizes `app_bg.wasm` and each chunk
-independently, stamps `split-manifest.json` into `chunk-loader.js`, and exposes
-`window.__runeSplitLoad`, `window.__runeSplitPrefetch`, and `window.__runeSplitChunks` so
-chunks share `main`'s linear memory, indirect function table, and stack pointer without duplicating
-`wasm-bindgen` glue.
+`--split` is a release-only build that implies `--size`, runs `rune split`, optimizes `app_bg.wasm`
+and each chunk independently (comparing 1x `wasm-opt -Oz` against the unoptimized module by
+Brotli-11 size, or gzip-9 fallback, unless `--opt-by` or `--opt-level` overrides it; on split
+builds, `app_bg.wasm` is compared before `--finalize-manifest` hashes `main` and stamps the
+`rune_build_id` custom section, matching `--opt-by brotli`), stamps `split-manifest.json` into
+`chunk-loader.js`, and exposes `window.__runeSplitLoad`, `window.__runeSplitPrefetch`, and
+`window.__runeSplitChunks` so chunks share `main`'s linear memory, indirect function table, and
+stack pointer without duplicating `wasm-bindgen` glue. `chunk-loader.js` fetches, verifies, and compiles a requested chunk and its declared `shared` dependency in parallel as soon as the manifest resolves (before `bindMain`), awaiting `main` readiness only right before instantiation; pass `prefetchChunks` to `createSplitLoader(options)` to warm initial chunks automatically.
 
 ### Wiring a split entrypoint with `rune::split::slot`
 
@@ -329,11 +356,12 @@ See [`examples/web-react-island`](examples/web-react-island) for a complete Rust
 While a full-window page is on the CPU renderer it holds two `<canvas>` elements: the app's,
 marked `data-rune-canvas`, which takes input and stays see-through until the GPU draws, and a 2D
 canvas inserted just before it, marked `data-rune-cpu` and `aria-hidden="true"`, which shows
-the CPU frames and takes no input. The CPU canvas is removed once the GPU's frames are on
-screen. It stays for the life of the page with `CpuFirst::Only`, or when WebGPU and WebGL2
-both fail to start. Under `CpuFirst::Auto`, software/fallback WebGPU and WebGL2 adapters (such as SwiftShader or
+the CPU frames and takes no input (starting on `"2d"` and optionally promoting to the JS-only
+WebGL2 `texSubImage2D` dirty-rect uploader in `cpu_canvas_gl.js`—strictly for blitting CPU frames,
+distinct from the retired WebGL2 GPU renderer). The CPU canvas is removed once the GPU's frames are on
+screen. It stays for the life of the page with `CpuFirst::Only`, or when WebGPU
+is unavailable or fails to start. Under `CpuFirst::Auto`, software/fallback WebGPU adapters (such as SwiftShader or
 `llvmpipe`) are rejected so the page stays on the faster CPU canvas. Under `GpuLossPolicy::Recover`,
-WebGPU device loss triggers bounded re-acquisition (3 losses per 5-minute window): full-window
 `CpuFirst` pages draw on the CPU canvas while recovering and hand back over when restored, while
 `CpuFirst::Off`, `App::web_document`, and inline `App::canvas_id` pages pause in place until
 restored or exhausted. When a page permanently falls back off the GPU or exhausts recovery (initial
@@ -521,7 +549,12 @@ event.
 For user-specific repeat-visit first frames (a signed-in dashboard or the last open document),
 capture the current laid-out frame at run time without perturbing layout, scroll, or animations
 using `Runtime::snapshot_static_html`, `Tx::snapshot_static_html` (including synchronously
-inside `App::on_quit` on web `pagehide`), or `AppHandle::snapshot_static_html`. Each snapshot
+inside `App::on_quit` on web `pagehide`), or `AppHandle::snapshot_static_html`. Under
+`default-features = false`, enable the `static-html-snapshot` feature on `rune` to compile only
+the static HTML/CSS exporter (without the headless stepper, frame-snapshot recorder, or
+`uber-shaders`); it works with or without `a11y-tree`, and is already implied by `headless`,
+`default`, `devtools`, and `tooling`. When none of those features are enabled, snapshot calls
+still compile and return `Err(StaticHtmlError::FeatureDisabled)`. Each snapshot
 enforces HTML/CSS escaping, a byte cap (`StaticHtmlOptions::max_bytes`, default 512 KiB), and
 unconditional redaction of `El::secure` content (never writing passwords or masks into cached
 HTML), and records positive document scroll offsets as `data-rune-scroll-y`. On `wasm32`,
@@ -868,7 +901,7 @@ all browsers should skip `#[wasm_bindgen(jspi)]` and `start_runners()` and use t
 ## Media playback
 
 The default `web-video` feature enables `Player::url`, `Player::request`, and `Player::audio`.
-`El::video` draws decoded video on WebGPU or WebGL2. Audio playback does not need a view or
+`El::video` draws decoded video on WebGPU. Audio playback does not need a view or
 a GPU. Browsers can require a click or key press to start audible playback.
 
 Use a same-origin URL or a host that allows anonymous CORS. HTML media elements cannot send
@@ -879,10 +912,11 @@ adding `web-video`.
 
 ## Scope and verification
 
-By default this target needs WebGPU; enable the opt-in `webgl` feature to fall back to WebGL2
-when WebGPU is unavailable (a page made with `--html` stays readable without either). `open_window`,
+GPU rendering on this target requires WebGPU (the WebGL2 GPU renderer was retired in `#7654` /
+`#7994`; `rune/webgl` is a deprecated no-op alias). When WebGPU is unavailable, full-window pages
+fall back to `CpuPainter` (a page made with `--html` stays readable without either). `open_window`,
 `App::window` (without `canvas_id`), and `App::overlay` / `AppHandle::overlay` composite as
-in-canvas windows and overlays over the main canvas (on both CPU 2D and WebGPU/WebGL2) with z-order,
+in-canvas windows and overlays over the main canvas (on both CPU 2D and WebGPU) with z-order,
 click-to-focus, draggable title bars, edge resize handles, close buttons, and `WindowHandle`
 placement/close support. It has no native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
 built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
@@ -892,7 +926,7 @@ Browser notifications (`rune-notify`) use the `Notification` API in secure `Wind
 (returning `AppBadgeError::Unsupported` otherwise).
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
-Full-window apps start on the CPU 2D canvas and hand over to WebGPU/WebGL2 by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU or WebGL2, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).
+Full-window apps start on the CPU 2D canvas and hand over to WebGPU by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).
 The document title follows `AppSpec::title`, hidden tabs report `is_visible() == false`,
 and `App::on_frame_drawn` runs on the browser's main thread after each drawn CPU or GPU frame
 (never on unchanged or skipped frames), matching desktop windows; `App::on_frame_encoded` reports

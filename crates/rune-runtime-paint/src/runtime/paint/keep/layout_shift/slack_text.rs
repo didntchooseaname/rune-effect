@@ -51,7 +51,7 @@ use crate::runtime::paint::PaintSlotExt;
     {
         return None;
     }
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     if n.input.is_some()
         || n.scroll.is_some()
         || n.material.is_some()
@@ -279,7 +279,7 @@ use crate::runtime::paint::PaintSlotExt;
             {
                 let (mut exp_bounds, mut exp_ink) = (new_bounds, ink_bounds);
                 for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
-                    if q.params[1] == crate::render::KIND_LAYER_END {
+                    if q.kind() == Some(crate::render::Kind::LayerEnd) {
                         continue;
                     }
                     let rq = shift::reach(q);
@@ -299,7 +299,7 @@ use crate::runtime::paint::PaintSlotExt;
             }
         } else {
             for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
-                if q.params[1] == crate::render::KIND_LAYER_END {
+                if q.kind() == Some(crate::render::Kind::LayerEnd) {
                     continue;
                 }
                 let rq = shift::reach(q);

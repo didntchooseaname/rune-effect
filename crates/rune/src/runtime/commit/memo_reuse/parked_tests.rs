@@ -23,7 +23,7 @@ fn maybe_memo(
     }
 }
 
-fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
+pub(super) fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
         memo_rt.commit.memo.present_len,
@@ -46,7 +46,7 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
         assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(
-            a.target, b.target,
+            memo_rt.node_target(idx), fresh_rt.node_target(idx),
             "{step}: node[{idx}] target ({})",
             a.path
         );

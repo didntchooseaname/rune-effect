@@ -159,6 +159,9 @@ impl RuntimeCore {
         let Some(list_node) = self.selection_live(list_path) else {
             return (SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged), true);
         };
+        if self.prefix_hydration_state_untrusted() {
+            return (SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged), true);
+        }
         if self.commit.commits != st.last_validated_commit {
             let (Some(r0), Some(r1)) = (v.index_of(&st.first_row_key), v.index_of(&st.last_row_key))
             else {
@@ -265,7 +268,7 @@ impl RuntimeCore {
                 None,
                 None,
                 &mut st.out,
-                &mut st.texts,
+                Some(&mut st.texts),
             );
             match outcome {
                 Ok(RowStepOutcome::Continue) => {
@@ -307,7 +310,7 @@ impl RuntimeCore {
         };
         let (text, html) =
             if let Some(p) = self.host_selection_copy_provider(list_node, &st.anchor, &st.focus) {
-                let base = self.tree.nodes[p].path.as_str();
+                let base = self.tree.node(p).path.as_str();
                 for piece in &mut sel.texts {
                     strip_base_in_place(&mut piece.path, base);
                 }

@@ -57,29 +57,24 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| {
             !self.subtree_exiting(i)
                 && (self.allowed(i)
-                    || (self.tree.nodes.get(i).is_some_and(|n| !n.inert())
+                    || (self.tree.get_node(i).is_some_and(|n| !n.inert())
                         && self.blocked_only_by_menu_modal(i)))
         })
     }
 
     #[inline]
     #[doc(hidden)] pub fn drawn_box(&self, i: usize) -> [f32; 4] {
-        let r = self
-            .paint
-            .drawn
-            .get(i)
-            .filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or_else(
-                || self.target_box_in_window(i),
-                |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]],
-            );
-        self.offset_rect_for_presented(i, r)
+        if let Some(d) = self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0) {
+            return self.offset_rect_for_presented(i, [d[0], d[1], d[0] + d[2], d[1] + d[3]]);
+        }
+        let fb = self.target_box_in_window(i);
+        if self.paint.has_active_retained_layers() { self.offset_rect_for_presented(i, fb) } else { fb }
     }
 
     fn on_press_keeps(&self, i: usize) -> OnPress {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+        std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
             .take_while(|&p| self.allowed(p))
-            .map(|p| self.tree.nodes[p].focus.preserve_on_press)
+            .map(|p| self.tree.node(p).focus.preserve_on_press)
             .fold(OnPress::default(), |a, b| OnPress {
                 focus: a.focus || b.focus,
                 selection: a.selection || b.selection,
@@ -111,7 +106,7 @@ impl RuntimeCore {
         } else {
             self.live_named(scope, key)?
         };
-        Some((row, self.tree.nodes[row].target, true))
+        Some((row, self.node_target(row), true))
     }
 
     #[inline]

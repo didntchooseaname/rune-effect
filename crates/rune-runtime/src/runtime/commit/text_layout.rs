@@ -3,6 +3,7 @@ use super::*;
 #[doc(hidden)] pub mod custom_elision;
 #[doc(hidden)] pub mod elision;
 #[doc(hidden)] pub mod leaf_measure;
+#[doc(hidden)] pub mod scratch;
 
 #[doc(hidden)] pub use custom_elision::{
     clamped_custom, clamped_custom_with_limit, custom_first_line_width,
@@ -19,9 +20,11 @@ use super::*;
 use elision::{cut_bounds, has_pill_overlap};
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_mut, compute_layout_with_trailing, compute_layout_with_trailing_for_solve,
-    compute_layout_with_trailing_live, compute_layout_with_trailing_mut,
-    compute_subtree_layout_with_trailing, layout_secure_placeholder,
+    compute_layout_with_trailing_live, compute_layout_with_trailing_live_scratch,
+    compute_layout_with_trailing_mut, compute_subtree_layout_with_trailing,
+    layout_secure_placeholder,
 };
+#[doc(hidden)] pub use scratch::MeasureScratch;
 #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use leaf_measure::{
     compute_layout_with_trailing_masked, layout_masked_secure_snapshot,
@@ -231,11 +234,11 @@ impl Node {
     released_layouts: &mut Vec<(usize, NodeId, apply_scratch::ReleasedLayoutId)>,
 ) {
     released_layouts.clear();
-    let mut sorted_buf: Vec<(usize, usize, bool)> = Vec::new();
+    let mut sorted_buf = scratch::take_sorted_spans();
     let ordered = reused.windows(2).all(|w| w[0].old_start <= w[1].old_start);
     if !ordered {
         sorted_buf.extend(reused.iter().map(|s| (s.old_start, s.len, s.moved)));
-        rune_core::sort::small_sort_unstable_by(&mut sorted_buf, |a, b| a.0 < b.0);
+        rune_core::sort::small_sort_unstable_by(&mut *sorted_buf, |a, b| a.0 < b.0);
     }
     let span_len = if ordered { reused.len() } else { sorted_buf.len() };
     let span_at = |k: usize| if ordered { (reused[k].old_start, reused[k].len, reused[k].moved) } else { sorted_buf[k] };

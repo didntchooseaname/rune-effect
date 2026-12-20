@@ -95,9 +95,7 @@ impl NormalizedCoords {
         if axis_count == 0 {
             return out;
         }
-        let Ok(avar) = font.avar() else {
-            return out;
-        };
+        let avar = font.avar().ok().flatten();
         let mut inline_settings = [(Tag::new([0; 4]), 0.0_f32); INLINE_VAR_SETTINGS];
         let mut heap_settings = Vec::new();
         let settings: &[(Tag, f32)] = if total <= INLINE_VAR_SETTINGS {
@@ -301,6 +299,10 @@ impl<K, V> SmallLru<K, V> {
     }
 
     #[inline]
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     pub(super) fn take_dirty(&mut self) -> bool {
         if self.dirty {
             self.dirty = false;
@@ -429,7 +431,7 @@ impl Shaper {
             .map(|(k, v, _)| {
                 k.heap_bytes()
                     + match v {
-                        AsciiTableState::Ready(t) => t.heap_bytes(),
+                        AsciiTableState::Ready(t, seed) => t.heap_bytes() + seed.as_deref().map_or(0, super::super::ascii_table::PunctSeed::heap_bytes),
                         AsciiTableState::Cold(_) | AsciiTableState::Ineligible => 0,
                     }
             })
@@ -448,6 +450,7 @@ impl Shaper {
             + plan_key_bytes
             + metrics_key_bytes
             + ascii_bytes
+            + self.face_audit_cache.heap_bytes()
     }
 
     pub(super) fn scratch_retained_bytes(&self) -> usize {
@@ -480,6 +483,7 @@ impl Shaper {
             | self.plan_cache.take_dirty()
             | self.metrics_cache.take_dirty()
             | self.ascii_cache.take_dirty()
+            | self.face_audit_cache.take_dirty()
             | masks_changed
     }
 

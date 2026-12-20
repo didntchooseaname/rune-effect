@@ -25,7 +25,7 @@ pub use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use rune_runtime_a11y::runtime::web;
-#[cfg(any(target_arch = "wasm32", feature = "headless", test))]
+#[cfg(any(target_arch = "wasm32", feature = "headless", feature = "static-html-snapshot", test))]
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use rune_runtime_a11y::runtime::web_a11y;
@@ -367,6 +367,8 @@ pub mod anchor {
         use crate::runtime::memo_reuse::ReusedSpan;
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::anchor::layout::*;
+        #[path = "anchor/layout/reused_tests.rs"]
+        mod reused_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod deferred {
@@ -583,6 +585,8 @@ pub mod commit {
         pub use rune_runtime::runtime::commit::flatten::*;
         #[path = "commit/flatten_tests.rs"]
         mod flatten_tests;
+        #[path = "commit/inline_motion_tests.rs"]
+        mod inline_motion_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod plain_reuse {
@@ -760,6 +764,12 @@ pub mod commit {
             pub use rune_runtime::runtime::commit::memo_reuse::parked::*;
             #[allow(unused_imports)]
             use std::collections::VecDeque;
+            #[path = "commit/memo_reuse/parked_deferred_tests.rs"]
+            mod deferred_tests;
+            #[path = "commit/memo_reuse/parked_nested_tests.rs"]
+            mod nested_tests;
+            #[path = "commit/memo_reuse/parked_nested_extra_tests.rs"]
+            mod nested_extra_tests;
             #[path = "commit/memo_reuse/parked_row_tests.rs"]
             mod row_tests;
             #[path = "commit/memo_reuse/parked_slots_tests.rs"]
@@ -1814,6 +1824,8 @@ pub mod input {
         mod presented_cursor_tests;
         #[path = "input/hit/register_tests.rs"]
         mod register_tests;
+        #[path = "input/spatial_hit_tests.rs"]
+        mod spatial_hit_tests;
         #[path = "input/hit_tests.rs"]
         mod tests;
     }
@@ -1946,6 +1958,8 @@ pub mod input {
         mod scope_tests;
         #[path = "input/modal_focus_tests.rs"]
         mod tests;
+        #[path = "input/web_modal_focus_tests.rs"]
+        mod web_tests;
     }
     #[doc(hidden)]
     #[path = "."]
@@ -2806,6 +2820,8 @@ pub mod paint {
         use std::sync::atomic::{AtomicU32, Ordering};
         #[path = "paint/keep_atlas_tests.rs"]
         mod atlas_tests;
+        #[path = "paint/keep_bank_tests.rs"]
+        mod bank_tests;
         #[path = "paint/keep/layout_shift_tests.rs"]
         mod layout_shift_tests;
         #[path = "paint/keep/layout_shift_virtual_tests.rs"]
@@ -2837,6 +2853,8 @@ pub mod paint {
             use crate::frame::stage::PaintKeepMissReason;
             #[allow(unused_imports)]
             pub use rune_runtime_paint::runtime::paint::keep::copy::*;
+            #[path = "paint/keep/copy_inh_tests.rs"]
+            mod copy_inh_tests;
             #[path = "paint/keep/copy_tests.rs"]
             mod copy_tests;
         }
@@ -2851,12 +2869,16 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::keep::cycle::*;
             #[allow(unused_imports)]
             use std::convert::Infallible;
+            #[path = "paint/cycle/caret_gate_tests.rs"]
+            mod caret_gate_tests;
             #[path = "paint/cycle/caret_shape_tests.rs"]
             mod caret_shape_tests;
             #[path = "paint/cycle/dot_cycle_tests.rs"]
             mod dot_cycle_tests;
             #[path = "paint/cycle_fast_tests.rs"]
             mod fast_tests;
+            #[path = "paint/cycle/sequence_tests.rs"]
+            mod sequence_tests;
             #[path = "paint/cycle_tests.rs"]
             mod tests;
             #[doc(hidden)]
@@ -2965,6 +2987,8 @@ pub mod paint {
             use std::hash::Hasher;
             #[path = "paint/shift/contain_tests.rs"]
             mod contain_tests;
+            #[path = "paint/shift/fade_tests.rs"]
+            mod fade_tests;
             #[path = "paint/shift/fling_virtual_tests.rs"]
             mod fling_virtual_tests;
             #[path = "paint/shift_reach_tests.rs"]
@@ -4047,6 +4071,8 @@ pub mod selection {
             use std::ops::Range;
             #[path = "virtual_list/dependency_tests.rs"]
             mod dependency_tests;
+            #[path = "virtual_list/incremental_copy_tests.rs"]
+            mod incremental_copy_tests;
             #[path = "virtual_list/multi_selection_tests.rs"]
             mod multi_selection_tests;
             #[doc(hidden)]
@@ -4165,6 +4191,8 @@ pub mod types {
     pub use rune_runtime::runtime::types::TitlebarAction;
     #[allow(unused_imports)]
     pub use rune_runtime::runtime::types::*;
+    #[path = "types/topo_tests.rs"]
+    mod topo_tests;
     #[path = "width_hold_tests.rs"]
     mod width_hold_tests;
     #[doc(hidden)]
