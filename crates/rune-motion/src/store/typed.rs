@@ -86,6 +86,52 @@ impl AnimationStore {
         id
     }
 
+    /// Pulses a property toward `active` with `enter`, then schedules `rest` with `leave`.
+    ///
+    /// Due delayed segments are applied first; any still-future pending segments (such as a prior
+    /// pulse's delayed return to `rest`) are cancelled before `enter` runs, so re-pulsing while
+    /// already moving toward or holding `active` preserves the in-flight `enter` trajectory
+    /// instead of restarting it.
+    pub fn pulse<T: Animatable>(
+        &mut self,
+        node: NodeId,
+        prop: Prop<T>,
+        active: T,
+        enter: impl Into<Anim>,
+        rest: T,
+        leave: impl Into<Anim>,
+    ) -> TrackId {
+        self.cancel_pending_for(node, prop);
+        self.animate(node, prop, active, enter);
+        self.animate(node, prop, rest, leave)
+    }
+
+    /// Flushes due delayed segments on `(node, prop)`, then cancels remaining future pending
+    /// segments while preserving running trajectories and scene-owned status.
+    pub(crate) fn cancel_pending_for<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>) {
+        if self.index.is_empty() {
+            return;
+        }
+        let Some(&t) = self.index.get(&(node.0, prop.id.0)) else {
+            return;
+        };
+        let t = t as usize;
+        self.check_lanes(t, T::LANES);
+        let now = self.time_of(t);
+        if self.t_next_due[t] <= now {
+            self.apply_due(t, now);
+        }
+        let l0 = self.t_lane0[t] as usize;
+        if !(l0..l0 + self.t_n[t] as usize).any(|l| self.l_pending[l] != NONE) {
+            return;
+        }
+        self.cancel_track_pending(t);
+        self.take_token(t, false);
+        self.t_meta[t].epoch = self.t_meta[t].epoch.wrapping_add(1);
+        self.recompute(t);
+        self.t_meta[t].logical_at = self.t_settle_at[t].max(now);
+    }
+
     /// [`animate`](Self::animate), and whether it changed anything (an unchanged target doesn't).
     pub(crate) fn animate_changed<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, target: T, anim: Anim) -> (TrackId, bool) {
         if self.index.is_empty() {
@@ -211,7 +257,7 @@ impl AnimationStore {
     /// The value presented at the last `tick` (what's on screen).
     #[inline]
     pub fn get<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if self.index.is_empty() {
+        if !self.has_prop_bucket(prop.id) {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
@@ -223,7 +269,7 @@ impl AnimationStore {
     /// The velocity at the last `tick`, in units per second.
     #[inline]
     pub fn velocity<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if self.index.is_empty() {
+        if !self.has_prop_bucket(prop.id) {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
@@ -271,6 +317,16 @@ impl AnimationStore {
     /// True when `set` touched at least one track that the next `tick` has not yet drained.
     #[inline]
     pub fn has_pending_sets(&self) -> bool { !self.set_touched.is_empty() }
+
+    /// True when at least one track was started or retargeted since the last `tick`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_pending_starts(&self) -> bool { !self.starts.is_empty() }
+
+    /// Monotonic counter incremented whenever a live track is freed.
+    #[inline]
+    #[doc(hidden)]
+    pub fn track_remove_gen(&self) -> u64 { self.track_remove_gen }
 
     /// True when `set_touched` still holds at least one live track (ignoring tracks of nodes that
     /// were unmounted before the next `tick`).
@@ -333,7 +389,7 @@ impl AnimationStore {
     /// Where the property is going (the latest target, including delayed ones).
     #[inline]
     pub fn target<T: Animatable>(&self, node: NodeId, prop: Prop<T>) -> Option<T> {
-        if self.index.is_empty() {
+        if !self.has_prop_bucket(prop.id) {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
@@ -354,6 +410,7 @@ impl AnimationStore {
     #[inline]
     pub fn is_animating<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
         !self.active.is_empty()
+            && self.has_prop_bucket(prop.id)
             && self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| self.t_slot[t as usize] != NONE)
     }
 
@@ -362,6 +419,7 @@ impl AnimationStore {
     #[inline]
     pub fn is_moving<T>(&self, node: NodeId, prop: Prop<T>) -> bool {
         !self.active.is_empty()
+            && self.has_prop_bucket(prop.id)
             && self.index.get(&(node.0, prop.id.0)).is_some_and(|&t| {
                 let t = t as usize;
                 self.t_slot[t] != NONE && matches!(self.mode(t), tracks::Mode::Moving | tracks::Mode::Due)
@@ -402,6 +460,9 @@ impl AnimationStore {
     pub fn is_node_animating(&self, node: NodeId) -> bool {
         if self.active.is_empty() {
             return false;
+        }
+        if self.active.len() <= 4 {
+            return self.active.iter().any(|&t| self.t_meta[t as usize].node == node);
         }
         let mut t = self.node_head.get(&node.0).copied().unwrap_or(NONE);
         while t != NONE {

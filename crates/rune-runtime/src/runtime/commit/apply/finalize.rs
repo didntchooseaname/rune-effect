@@ -36,7 +36,7 @@ fn retained_node_flags(
 #[doc(hidden)] pub struct FinalizeApply {
     #[doc(hidden)] pub kind: relayout::CommitKind,
     #[doc(hidden)] pub taffy: LayoutEngine,
-    #[doc(hidden)] pub nodes: Vec<Node>,
+    #[doc(hidden)] pub nodes: Vec<Node>, #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub titlebar: crate::titlebar::TitlebarSet,
     #[doc(hidden)] pub memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
@@ -77,8 +77,7 @@ impl RuntimeCore {
         let FinalizeApply {
             kind,
             mut taffy,
-            mut nodes,
-            mut next_overrides,
+            mut nodes, mut next_origins, mut next_overrides,
             titlebar,
             memo_flattened,
             memo_reused,
@@ -132,7 +131,7 @@ impl RuntimeCore {
             self.commit.memo.present_len.min(old_nodes.len())
         };
         let old_geom = self.tree.prev_geom(&taffy);
-        let new_geom = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]);
+        let new_geom = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[], &next_origins);
         if in_place.is_some() {
             exits::carry_live_bindings(
                 &self.tree.node_index,
@@ -312,6 +311,41 @@ impl RuntimeCore {
                 && self.motion.reflow_widths.is_empty()
                 && (kind != relayout::CommitKind::Retained
                     || self.commit.text_epoch == self.text.text_epoch());
+            let mut in_place_exterior = [memo_reuse::ReusedSpan {
+                new_start: 0,
+                old_start: 0,
+                len: 0,
+                same_path: true,
+                moved: true,
+            }; 2];
+            let reused_for_keep = if let Some(ip) = in_place {
+                // `inplace.rs` leaves exterior slots (`0..ip.start`, `ip.end..ip.total_len`)
+                // untouched in `nodes` without writing `Node::moved_stub` into `old_nodes`, so
+                // `memo_reused` keeps `moved: false` for `clear_old_nodes`. `note_same_id_topo`
+                // never reads `old_nodes`; it uses `moved` solely to verify that `same_path` spans
+                // kept their original uncloned `Node`s (unchanged `Node::epoch`), distinguishing
+                // untouched exterior spans from cloned `input` spans emitted by `eligibility.rs`
+                // and `remount/emit.rs` (which take the `else` branch below with `moved: false`).
+                // Interior `ip.start..ip.end` stays omitted so cloned interior slots are never
+                // accepted as clean spans.
+                debug_assert_eq!(ip.total_len, present_len);
+                debug_assert!(ip.start <= ip.end && ip.end <= ip.total_len);
+                in_place_exterior[0].len = ip.start;
+                if ip.end < ip.total_len {
+                    in_place_exterior[1] = memo_reuse::ReusedSpan {
+                        new_start: ip.end,
+                        old_start: ip.end,
+                        len: ip.total_len - ip.end,
+                        same_path: true,
+                        moved: true,
+                    };
+                    in_place_exterior.as_slice()
+                } else {
+                    &in_place_exterior[..1]
+                }
+            } else {
+                memo_reused.as_slice()
+            };
             crate::runtime::hooks::paint::note_same_id_topo(
                 &mut self.paint,
                 prev_nodes_gen,
@@ -319,7 +353,7 @@ impl RuntimeCore {
                 present_len,
                 base_clean_epochs,
                 &skip_spans,
-                &memo_reused,
+                reused_for_keep,
                 &next_summary.virtual_list,
                 &next_summary.node_lists.live,
                 self.tree.text_fill_gen,
@@ -365,7 +399,7 @@ impl RuntimeCore {
                 &mut self.tree.node_index,
                 &mut self.tree.exit_slots,
                 &mut self.tree.exiting_boxes,
-                &self.tree.local_overrides,
+                &self.tree.root_origins, &mut next_origins, &self.tree.local_overrides,
                 &next_overrides,
                 &self.tree.hidden_boxes,
                 &self.tree.tables,
@@ -423,11 +457,11 @@ impl RuntimeCore {
                 next_overrides.remove(&ex.id);
             }
         }
-        self.tree.local_overrides = next_overrides;
+        self.commit.memo_reuse.recycle_geom_scratch(std::mem::replace(&mut self.tree.root_origins, next_origins), std::mem::replace(&mut self.tree.local_overrides, next_overrides), in_place.is_some());
         if !self.tree.hidden_boxes.is_empty() {
             self.tree.hidden_boxes = Vec::new();
         }
-        self.tree.nodes = nodes;
+        self.tree.nodes = nodes; self.tree.sync_topo_after_commit(present_len, prev_nodes_gen, same_id_topo);
         self.tree.node_index.mark_synced(self.tree.nodes.len());
         self.tree.node_index.clear_solve_meta();
         let final_geom = self.tree.geom(&taffy);
@@ -476,13 +510,29 @@ impl RuntimeCore {
         let frozen_texts = (!self.edit.selectable.frozen_texts.is_empty())
             .then_some(&self.edit.selectable.frozen_texts);
         self.commit.memo.present_len = present_len;
-        self.commit.memo_reuse.commit_flattened_with_frozen(
-            &self.tree.nodes,
-            present_len,
-            memo_flattened,
-            memo_reused,
-            frozen_texts,
-        );
+        if let Some(ip) = in_place
+            && frozen_texts.is_none()
+        {
+            self.commit.memo_reuse.commit_in_place_flattened(
+                &self.tree.nodes,
+                present_len,
+                prev_nodes_gen,
+                self.tree.nodes_gen(),
+                ip.container_idx,
+                ip.start,
+                ip.end,
+                memo_flattened,
+                memo_reused,
+            );
+        } else {
+            self.commit.memo_reuse.commit_flattened_with_frozen(
+                &self.tree.nodes,
+                present_len,
+                memo_flattened,
+                memo_reused,
+                frozen_texts,
+            );
+        }
         let park_now_s = self.memo_cold_clock();
         self.commit.memo_reuse.commit_parked(
             kind == relayout::CommitKind::Rebuild,
@@ -553,12 +603,47 @@ impl RuntimeCore {
         );
         self.commit.layout = taffy;
         self.sync_virtual_scroll_owners(present_len);
+        let live_layout_gen = self.frame.live_layout_gen;
+        let skip_ext_scroll_overflow = in_place.filter(|_| {
+            self.commit.virtuals.is_empty()
+                && self.commit.memo_reuse.scroll_overflow_gen
+                    == Some((prev_nodes_gen, live_layout_gen))
+        });
         let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
         for &si in &scroll_indices {
             if si < present_len
                 && self.tree.nodes[si].scroll_axes.y()
                 && !self.tree.nodes[si].hidden()
             {
+                if let Some(ip) = skip_ext_scroll_overflow
+                    && (si < ip.start || si >= ip.end)
+                    && !(si < ip.start
+                        && crate::runtime::anchor::in_subtree(
+                            &self.tree.nodes,
+                            ip.container_idx,
+                            si,
+                        ))
+                    && let Some(prev_ov) = self
+                        .scroll
+                        .scrolls
+                        .get(&self.tree.nodes[si].id)
+                        .and_then(|st| st.prev_layout_overflow)
+                {
+                    debug_assert_eq!(
+                        prev_ov.to_bits(),
+                        self.scroll_layout_overflow(si).to_bits(),
+                        "in-place retained splice exterior scroll_layout_overflow drifted at {si}",
+                    );
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    {
+                        self.commit.memo_reuse.in_place_scroll_overflow_skips = self
+                            .commit
+                            .memo_reuse
+                            .in_place_scroll_overflow_skips
+                            .saturating_add(1);
+                    }
+                    continue;
+                }
                 let ov = self.scroll_layout_overflow(si);
                 if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[si].id) {
                     st.prev_layout_overflow = Some(ov);
@@ -566,6 +651,7 @@ impl RuntimeCore {
             }
         }
         self.commit.apply_scratch.prev_summary.scroll = scroll_indices;
+        self.commit.memo_reuse.scroll_overflow_gen = Some((self.tree.nodes_gen(), live_layout_gen));
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
         self.sync_unmount_lifecycle_on_commit();
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
@@ -609,12 +695,10 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         let viewport_resized =
             !first && self.commit.reuse.window_size != self.cx_window_size();
+        let relayout_stamp = matches!(kind, relayout::CommitKind::Relayout).then_some((self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len()));
         self.commit.reuse.built(
-            self.env.scale,
-            self.cx_window_size(),
-            self.paint.srgb_blend(),
-            above_fit_styles,
-            root_authored_height,
+            self.env.scale, self.cx_window_size(), self.paint.srgb_blend(),
+            above_fit_styles, root_authored_height, relayout_stamp,
         );
         if (had_reused
             && self.stats.layout_commit_kind != Some("remount_bounded")
@@ -652,7 +736,7 @@ impl RuntimeCore {
             self.commit.retained.update_env_stamp(env_stamp);
         }
         let step_cb = self.sync_focus_step(app);
-        if self.kbd.modal_scope.is_some() && self.focused_index().is_none() {
+        if self.kbd.modal_scope.is_some() && self.focused_or_virtual_host_index().is_none() {
             modal_cb |= self.sync_modals(app);
         }
         let space_cb = self.sync_armed_space(app);

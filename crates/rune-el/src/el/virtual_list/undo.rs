@@ -129,6 +129,7 @@ impl VirtualListUndo {
     selection: PinnedSelection,
     selected_row: Option<RowKey>,
     reveal_selected: Option<RowKey>,
+    reveal_selected_enabled: bool,
     scroll_path: String,
     viewport: f32,
     viewport_end_inset: f32,
@@ -150,6 +151,7 @@ impl VirtualListUndo {
     anchor_offset: Option<f64>,
     keys_version: Option<u64>,
     keys_prefix_version: Option<u64>,
+    keys_evicted: Option<(u64, u64)>,
     visible_inset: (f32, f32),
     reported_visible: Option<Range<usize>>,
     reported_fully_visible: Option<Range<usize>>,
@@ -218,6 +220,7 @@ impl VirtualListDelta {
             selection: v.selection.clone(),
             selected_row: v.selected_row.clone(),
             reveal_selected: v.reveal_selected.clone(),
+            reveal_selected_enabled: v.reveal_selected_enabled,
             scroll_path: v.scroll_path.clone(),
             viewport: v.viewport,
             viewport_end_inset: v.viewport_end_inset,
@@ -239,6 +242,7 @@ impl VirtualListDelta {
             anchor_offset: v.anchor_offset,
             keys_version: v.keys_version,
             keys_prefix_version: v.keys_prefix_version,
+            keys_evicted: v.keys_evicted,
             visible_inset: v.visible_inset,
             reported_visible: v.reported_visible.clone(),
             reported_fully_visible: v.reported_fully_visible.clone(),
@@ -375,6 +379,7 @@ impl VirtualListDelta {
         v.selection = self.selection;
         v.selected_row = self.selected_row;
         v.reveal_selected = self.reveal_selected;
+        v.reveal_selected_enabled = self.reveal_selected_enabled;
         v.scroll_path = self.scroll_path;
         v.viewport = self.viewport;
         v.viewport_end_inset = self.viewport_end_inset;
@@ -396,6 +401,7 @@ impl VirtualListDelta {
         v.anchor_offset = self.anchor_offset;
         v.keys_version = self.keys_version;
         v.keys_prefix_version = self.keys_prefix_version;
+        v.keys_evicted = self.keys_evicted;
         v.visible_inset = self.visible_inset;
         v.reported_visible = self.reported_visible;
         v.reported_fully_visible = self.reported_fully_visible;

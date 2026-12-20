@@ -2,6 +2,38 @@
 //! [`RuntimeCore`] for one measure pass.
 use super::*;
 
+/// Drag-read state captured during a view build (`Cx::is_app_dragging` / `Cx::active_app_drag`).
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)] pub struct AppDragCommitRead {
+    #[doc(hidden)] pub mask: u8,
+    #[doc(hidden)] pub drag: Option<(crate::AppDragId, Option<[f32; 2]>)>,
+}
+
+/// Whether the next commit lands running motion, and whether it also re-pins scrolled-up
+/// `stick_bottom` viewports.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum PendingSettle {
+    #[default]
+    None,
+    /// Window uncover, unhide or restore: land motion without re-pinning scrolled-up viewports.
+    KeepScroll,
+    /// Explicit `Runtime::settle_all`: land motion and pin stick-to-bottom viewports.
+    PinBottom,
+}
+
+/// The tree nodes whose nearest focusable ancestor-or-self draws a custom focus ring, cached
+/// for [`RuntimeCore::forced_default_ring`]: rebuilt when the tree's nodes change (commit,
+/// compaction or replacement), so a paint answers in O(1) per painted control instead of
+/// scanning every node for each of them.
+#[derive(Default)]
+#[doc(hidden)] pub struct RingOwners {
+    /// Commit, node generation, count and buffer: what the table's indices describe. A paint
+    /// frame bumps neither, so a 120 Hz scroll or animation never rebuilds it.
+    #[doc(hidden)] pub stamp: Option<(u64, u64, usize, usize)>,
+    #[doc(hidden)] pub owners: Vec<bool>,
+}
+
 /// Measurement-local anchored scroll target recorded by a single admitted parked virtual-list
 /// probe this pass, consulted read-only by Pass-1 `measure_virtuals` before `apply` inserts
 /// `ScrollState` and `scroll_to_offsets` lands the jump (never mutating live `scrolls`).
@@ -22,6 +54,9 @@ use super::*;
     #[doc(hidden)] pub eager_scroll_cull_disabled: bool,
     #[doc(hidden)] pub prev_eager_culls: &'a [eager_scroll_cull::EagerCullViewport],
     #[doc(hidden)] pub eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
+    /// True on `Relayout` passes whose validated `prev_summary` proves `nodes` contains no `above`
+    /// overlay or `span_y_of` node, letting deferred-span placement skip `Box<NodeExtra>` reads.
+    #[doc(hidden)] pub no_above_or_span_y: bool,
     #[doc(hidden)] pub a11y_view: Option<&'a mut Option<bool>>,
     #[doc(hidden)] pub view_reads: Option<&'a mut Option<crate::memo::Reads>>,
     #[doc(hidden)] pub env: Env,
@@ -98,6 +133,10 @@ use super::*;
     #[doc(hidden)] pub commits: u64,
     /// The last commit's nodes. A pass that commits drops the text layouts of the ones it keeps.
     #[doc(hidden)] pub nodes: &'a mut [Node],
+    /// Live (non-exiting) leading entries in `nodes` from the last commit, kept separately from
+    /// `memo.present_len` because `measure_view` moves `memo` out via `std::mem::take` during
+    /// `build_root` / `window_tree`.
+    #[doc(hidden)] pub present_len: usize,
     #[doc(hidden)] pub committing: bool,
     #[doc(hidden)] pub spare_nodes: &'a mut Vec<Node>,
     #[doc(hidden)] pub layout: &'a mut LayoutEngine,
@@ -105,6 +144,8 @@ use super::*;
     #[doc(hidden)] pub node_index: &'a mut NodeIndex,
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
+    #[doc(hidden)] pub prev_origins: &'a mut [[f32; 2]],
+    #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
     #[doc(hidden)] pub prev_overrides: &'a HashMap<NodeId, MRect>,
     #[doc(hidden)] pub exiting_boxes: &'a HashMap<NodeId, rune_layout::BoxLayout>,
     #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
@@ -122,6 +163,7 @@ use super::*;
     #[doc(hidden)] pub retained: &'a mut crate::memo::retained::RetainedRegistry,
     #[doc(hidden)] pub virtual_culled: &'a mut HashSet<String>,
     #[doc(hidden)] pub virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
+    #[doc(hidden)] pub virtual_focus: &'a mut Option<Box<crate::runtime::input::focus::virtual_focus::VirtualFocus>>,
     #[doc(hidden)] pub stats: &'a mut FrameStats,
     #[doc(hidden)] pub key_diagnostics: &'a mut crate::input::key_diagnostics::KeyDiagnostics,
     #[doc(hidden)] pub portal_warnings: Option<&'a mut portal::PortalWarnings>,
@@ -156,6 +198,7 @@ use super::*;
     #[doc(hidden)] pub primary_pointer_read: bool,
     #[doc(hidden)] pub edr_headroom_read: bool,
     #[doc(hidden)] pub shader_status_reads: Vec<u64>,
+    pub(super) shader_reads_epoch: std::cell::Cell<Option<measure::scratch::ScratchEpoch>>,
     #[doc(hidden)] pub network_status_read: bool,
     #[doc(hidden)] pub shortcuts_inhibit_status_read: bool,
     #[doc(hidden)] pub blur_allowed_read: bool,
@@ -248,6 +291,40 @@ impl Measurement<'_> {
     }
 }
 
+impl Measurement<'_> {
+    /// Returns transient virtual-windowing staging buffers to `MemoReuseCache`.
+    #[inline]
+    pub(crate) fn recycle_windowed_scratch(&mut self) {
+        self.memo_reuse.recycle_windowed(
+            std::mem::take(&mut self.windowed),
+            std::mem::take(&mut self.kept_lists),
+        );
+    }
+
+    /// Returns `shader_status_reads` using its recorded checkout epoch and clears the epoch.
+    #[inline]
+    pub(crate) fn recycle_shader_reads_scratch(&mut self) {
+        if let Some(ep) = self.shader_reads_epoch.take() {
+            measure::scratch::recycle_shader_status_reads(
+                std::mem::take(&mut self.shader_status_reads),
+                ep,
+            );
+        }
+    }
+
+    /// Returns all per-measurement scratch buffers before returning from an aborted pass.
+    #[inline]
+    pub(crate) fn recycle_all_scratch(&mut self) {
+        self.memo_reuse.recycle_geom_scratch(
+            std::mem::take(&mut self.next_origins),
+            std::mem::take(&mut self.next_overrides),
+            false,
+        );
+        self.recycle_windowed_scratch();
+        self.recycle_shader_reads_scratch();
+    }
+}
+
 impl CommitState {
     /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
     /// commit pass re-measures.
@@ -255,6 +332,7 @@ impl CommitState {
     #[doc(hidden)] pub fn discard_measured(
         &mut self,
         old_nodes: &mut [Node],
+        old_origins: &mut [[f32; 2]],
         prev_overrides: &HashMap<NodeId, MRect>,
         exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
         hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
@@ -267,6 +345,7 @@ impl CommitState {
         if let Some(mut patch) = measured.in_place_retained.take() {
             retained::restore_in_place_patch(
                 old_nodes,
+                old_origins,
                 prev_overrides,
                 &measured.local_overrides,
                 exiting_boxes,
@@ -277,6 +356,7 @@ impl CommitState {
                 &mut measured.layout,
             );
             self.memo_reuse.retained_scratch = patch.old_interior;
+            self.memo_reuse.recycle_geom_scratch(patch.old_interior_origins, HashMap::default(), true);
         } else {
             crate::runtime::commit::flatten::plain_reuse::restore_moved_and_undo(
                 old_nodes,
@@ -292,6 +372,10 @@ impl CommitState {
             );
             measured.nodes.clear();
             *spare_nodes = measured.nodes;
+        }
+        self.memo_reuse.recycle_geom_scratch(measured.root_origins, measured.local_overrides, false);
+        if let (Some(reads), Some(ep)) = (measured.shader_status_reads, measured.shader_reads_epoch) {
+            measure::scratch::recycle_shader_status_reads(reads, ep);
         }
         if let Some(mut pending) = measured.memo_flattened {
             pending.clear();
@@ -310,6 +394,7 @@ impl CommitState {
                 touch_scroll,
                 &mut self.resize_proportions,
                 &mut self.virtual_inputs,
+                &mut self.virtual_focus,
                 &mut self.virtual_culled,
             );
         }

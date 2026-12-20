@@ -106,7 +106,45 @@ function boundary(text, at, forward) {
     return at;
 }
 
-function replacement(old, next, composition, caret, clampSel, allowEqual = false) {
+function clearPreeditState(h) {
+    h.compRange = null;
+    h.preeditDomValue = null;
+    h.preeditSel = null;
+}
+
+function clearImeHardResetPending(h) {
+    h.imeHardResetPending = false;
+    if (h.imeHardResetTimer) {
+        clearTimeout(h.imeHardResetTimer);
+        h.imeHardResetTimer = 0;
+    }
+}
+
+function clearImeHardReset(h) {
+    h.imeHardResetGen = 0;
+    clearImeHardResetPending(h);
+}
+
+function armImeHardReset(h) {
+    clearImeHardReset(h);
+    h.imeHardResetGen = h.syncGen;
+    h.imeHardResetPending = true;
+    if (typeof setTimeout === 'function') {
+        let timer = 0;
+        timer = setTimeout(() => {
+            if (!h.disposed && timer && h.imeHardResetTimer === timer) {
+                h.imeHardResetTimer = 0;
+                h.imeHardResetPending = false;
+            }
+        }, 0);
+        h.imeHardResetTimer = timer;
+    }
+}
+
+function replacement(
+    old, next, composition, caret, clampSel, allowEqual = false,
+    selStart = caret, selEnd = caret, compRange = null,
+) {
     // Do not trim common prefix/suffix inside a replaced clamped selection (e.g. selecting all of
     // `"a".repeat(20_000)` and typing `"a"`, or genuinely committing/inserting the exact mirrored
     // slice when `allowEqual` is set), which would otherwise shrink past the clamped edge.
@@ -124,17 +162,65 @@ function replacement(old, next, composition, caret, clampSel, allowEqual = false
     }
     let start = 0;
     while (start < maxStart && start < next.length && old[start] === next[start]) start++;
+    const rawPrefix = start;
     start = boundary(old, start, false);
     let end = old.length, nextEnd = next.length;
     while (end > Math.max(start, minEnd) && nextEnd > start && old[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
     const adjusted = boundary(old, end, true) - end;
     end += adjusted; nextEnd += adjusted;
-    if (composition && caret >= composition.length && next.slice(caret - composition.length, caret) === composition) {
-        const from = caret - composition.length;
-        const to = caret + old.length - next.length;
-        if (from <= to && to <= old.length) {
-            if (old === next && !allowEqual) { start = from; end = to; nextEnd = caret; }
-            else { start = Math.min(start, from); end = Math.max(end, to); nextEnd = end + next.length - old.length; }
+    if (composition) {
+        const len = composition.length;
+        const delta = old.length - next.length;
+        let matched = false;
+        if (compRange && compRange[0] >= 0 && compRange[0] <= compRange[1] && compRange[1] <= old.length
+            && compRange[0] <= maxStart && compRange[1] >= minEnd
+            && compRange[0] + len - compRange[1] === -delta
+            && (old !== next || compRange[1] > compRange[0])
+            && compRange[0] <= selStart && selEnd <= compRange[0] + len
+            && next.slice(compRange[0], compRange[0] + len) === composition
+            && old.slice(0, compRange[0]) === next.slice(0, compRange[0])
+            && old.slice(compRange[1]) === next.slice(compRange[0] + len)) {
+            start = compRange[0];
+            end = compRange[1];
+            nextEnd = compRange[0] + len;
+            matched = true;
+        } else if (len + delta >= 0 && (old !== next || (!clampSel && len > 0))) {
+            let lo, hi;
+            if (old !== next) {
+                let rawSuffix = 0;
+                const maxSuffix = Math.min(old.length - minEnd, next.length);
+                while (rawSuffix < maxSuffix && old[old.length - 1 - rawSuffix] === next[next.length - 1 - rawSuffix]) rawSuffix++;
+                lo = Math.max(0, selEnd - len, next.length - rawSuffix - len);
+                hi = Math.min(selStart, rawPrefix, next.length - len);
+            } else {
+                lo = Math.max(0, selEnd - len);
+                hi = Math.min(selStart, next.length - len);
+            }
+            const pref = compRange ? compRange[0] : caret - len;
+            let best = -1, bestDist = Infinity;
+            for (let from = lo; from <= hi; from++) {
+                const to = from + len + delta;
+                if (from <= maxStart && to >= minEnd
+                    && boundary(old, from, false) === from && boundary(old, to, true) === to
+                    && next.slice(from, from + len) === composition) {
+                    const dist = Math.abs(from - pref);
+                    if (dist < bestDist) { best = from; bestDist = dist; }
+                }
+            }
+            if (best >= 0) {
+                start = best;
+                end = best + len + delta;
+                nextEnd = best + len;
+                matched = true;
+            }
+        }
+        if (!matched && caret >= len && next.slice(caret - len, caret) === composition) {
+            const from = caret - len;
+            const to = caret + delta;
+            if (from <= to && to <= old.length) {
+                if (old === next && !allowEqual) { start = from; end = to; nextEnd = caret; }
+                else { start = Math.min(start, from); end = Math.max(end, to); nextEnd = end - delta; }
+            }
         }
     }
     // Anchor no-op diffs at the caret rather than old.length so empty mid-field preedits do not
@@ -694,7 +780,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
-        selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
+        selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, imeNeedsDomReset: false, imeHardResetGen: 0, imeHardResetPending: false, imeHardResetTimer: 0, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, compRange: null, preeditDomValue: null, preeditSel: null, shift: false, modBits: 0, listeners: [], syncing: false, focusingField: false, syncGen: 0, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
@@ -1085,6 +1171,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (typeof event.pointerId === 'number') {
             h.activePointerIds.add(event.pointerId);
         }
+        if (ownsTarget(event.target)) clearImeHardReset(h);
         if (ownsTarget(event.target) && typeof event.pointerId === 'number') {
             clearPointerEndTimer(event.pointerId);
             h.pressedPointers.set(event.pointerId, ++h.pointerGen);
@@ -1126,6 +1213,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.pendingFieldBlur = false;
         h.domFocused = false;
         h.imeSoftReset = false;
+        h.imeNeedsDomReset = false;
+        clearImeHardReset(h);
+        clearPreeditState(h);
         cancelReconcile();
         send({ kind: 'field_blur', key: h.key });
         return true;
@@ -1376,7 +1466,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             && (prevSel[0] === 0 || prevSel[1] === h.domValue.length)
             ? prevSel
             : null;
-        const edit = replacement(h.domValue, val, preedit ? h.composition : '', rawEnd, clampSel, replaceEqual);
+        const edit = replacement(
+            h.domValue, val, preedit ? h.composition : '', rawEnd, clampSel, replaceEqual,
+            Math.min(rawStart, rawEnd), Math.max(rawStart, rawEnd), preedit ? h.compRange : null,
+        );
         const start = domToRaw(edit.start, h.crlfs);
         const end = domToRaw(edit.end, h.crlfs);
         const mapNext = pos => {
@@ -1393,6 +1486,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const selStart = mapNext(rStart);
         const selEnd = mapNext(rEnd);
         if (!preedit) {
+            clearPreeditState(h);
             // Advance the mirrored snapshot optimistically before `send(...)` so back-to-back
             // QuickType / swipe-to-type / dictation `input` events within a single frame diff
             // against the updated text instead of stale `h.domValue`. A synchronous `sync()`
@@ -1408,6 +1502,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.selection = [Math.min(rawStart, rawEnd), Math.max(rawStart, rawEnd), backward ? 'backward' : 'forward'];
                 if (h.clamped && (start === 0 || end === expected.length)) h.clamped = false;
             }
+        } else if (edit.text.length > 0) {
+            h.compRange = [edit.start, edit.end];
+            h.preeditDomValue = val;
+            h.preeditSel = [rawStart, rawEnd, backward];
+        } else {
+            clearPreeditState(h);
         }
         const msg = { kind: preedit ? 'preedit' : 'edit', key: h.key, base: h.base, expected,
             start, end, text: edit.text,
@@ -1461,6 +1561,59 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     };
     const key = (name, event = {}, after) => send({ kind: 'key', key: name, code: event.code ?? '', shift: !!event.shiftKey,
         ctrl: !!event.ctrlKey, alt: !!event.altKey, meta: !!event.metaKey, repeat: !!event.repeat }, after);
+    const syncComposingSelection = textField => {
+        if (h.disposed || h.syncing || !h.composing
+            || (textField !== textarea && textField !== input)
+            || h.field !== textField || activeElementIn(h) !== textField) return;
+        if (isAppImeField(textField)) {
+            if (!h.appImePending && textField.value) {
+                const p = readAppImePreedit(textField, textField.value);
+                emitAppImePreedit(p.text, p.start, p.end);
+            }
+            return;
+        }
+        if (!h.key || h.compositionPending || h.preeditDomValue === null || textField.value !== h.preeditDomValue) return;
+        if (typeof textField.selectionStart !== 'number' || typeof textField.selectionEnd !== 'number') return;
+        const s = textField.selectionStart;
+        const e = textField.selectionEnd;
+        const b = textField.selectionDirection === 'backward';
+        const prev = h.preeditSel;
+        if (prev && prev[0] === s && prev[1] === e && (s === e || prev[2] === b)) return;
+        changed(textField, true);
+    };
+    const syncFieldSelection = textField => {
+        if (h.disposed || h.syncing || h.focusingField || !h.key
+            || (textField !== textarea && textField !== input)
+            || h.field !== textField || activeElementIn(h) !== textField
+            || textField.value !== h.domValue) return;
+        if (!h.composing && h.imeHardResetPending && h.imeHardResetGen !== 0 && h.imeHardResetGen === h.syncGen) {
+            reselect(h);
+            return;
+        }
+        if (h.composing && h.preeditDomValue === null && h.clamped && h.selection && h.selection[0] < h.selection[1]) return;
+        if (typeof textField.selectionStart !== 'number' || typeof textField.selectionEnd !== 'number') return;
+        const s = Math.min(textField.selectionStart, textField.selectionEnd);
+        const e = Math.max(textField.selectionStart, textField.selectionEnd);
+        const domStart = boundary(h.domValue, s, false);
+        const domEnd = s === e ? domStart : boundary(h.domValue, e, true);
+        const backward = domStart < domEnd && textField.selectionDirection === 'backward';
+        const dir = backward ? 'backward' : 'forward';
+        if (h.selection && h.selection[0] === domStart && h.selection[1] === domEnd && (domStart === domEnd || h.selection[2] === dir)) return;
+        const selStart = domToRaw(domStart, h.crlfs);
+        const selEnd = domStart === domEnd ? selStart : domToRaw(domEnd, h.crlfs);
+        h.selection = [domStart, domEnd, dir];
+        if (h.composing && h.preeditDomValue === null) h.compRange = [domStart, domEnd];
+        send({ kind: 'selection', key: h.key, base: h.base, expected: h.value,
+            anchor: backward ? selEnd : selStart,
+            focus: backward ? selStart : selEnd });
+    };
+    const onSelectionEvent = textField => {
+        if (h.composing && (h.preeditDomValue !== null || isAppImeField(textField))) {
+            syncComposingSelection(textField);
+        } else if (!h.composing || (!h.compositionPending && h.preeditDomValue === null)) {
+            syncFieldSelection(textField);
+        }
+    };
     for (const textField of [textarea, input]) {
         listen(textField, 'input', event => {
             if (textField === input && h.field !== input) {
@@ -1489,11 +1642,22 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             // No Rune field has the keyboard: nothing to edit, so the field stays empty.
             if (!h.key || h.field !== textField) { textField.value = ''; return; }
             h.compositionPending = false;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
+            const wasSoftReset = h.imeSoftReset;
             if (!event.isComposing) h.imeSoftReset = false;
             else if (h.imeSoftReset && textField.value !== h.domValue) { h.composing = true; h.imeSoftReset = false; }
             const isPreedit = h.composing || event.isComposing;
-            if (!isPreedit && h.compositionJustEnded && event.inputType === 'insertFromComposition' && textField.value === h.domValue) return;
             const inputType = event.inputType ?? '';
+            if (isPreedit) {
+                if (typeof event.data === 'string'
+                    && (inputType === 'insertCompositionText' || !h.composition || wasSoftReset || event.data === '')) {
+                    h.composition = normalizeTextarea(event.data).dom;
+                } else if (inputType === 'deleteCompositionText') {
+                    h.composition = '';
+                }
+            }
+            if (!isPreedit && h.compositionJustEnded && inputType === 'insertFromComposition' && textField.value === h.domValue) return;
             const hasData = typeof event.data === 'string' && event.data.length > 0;
             const isInsert = inputType === 'insertText' || inputType === 'insertFromPaste'
                 || inputType === 'insertFromPasteAsQuotation' || inputType === 'insertReplacementText'
@@ -1505,10 +1669,24 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if ((h.key && h.field === textField) || isAppImeField(textField)) {
                 h.composing = true;
                 h.imeSoftReset = false;
+                h.imeNeedsDomReset = false;
+                clearImeHardReset(h);
                 h.composition = '';
                 h.compositionPending = false;
                 h.compositionJustEnded = false;
                 h.compositionGen += 1;
+                clearPreeditState(h);
+                if (h.key && h.field === textField && textField.value === h.domValue
+                    && !(h.clamped && h.selection && h.selection[0] < h.selection[1])
+                    && typeof textField.selectionStart === 'number'
+                    && typeof textField.selectionEnd === 'number') {
+                    const len = h.domValue.length;
+                    const lo = Math.max(0, Math.min(len, Math.min(textField.selectionStart, textField.selectionEnd)));
+                    const hi = Math.max(lo, Math.min(len, Math.max(textField.selectionStart, textField.selectionEnd)));
+                    const s0 = boundary(h.domValue, lo, false);
+                    const s1 = lo === hi ? s0 : boundary(h.domValue, hi, true);
+                    h.compRange = [s0, s1];
+                }
                 h.appImePending = false;
                 h.appImePreedit = isAppImeField(textField) ? '' : null;
                 h.appImeJustEnded = false;
@@ -1530,6 +1708,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 return;
             }
             if (!h.key || h.field !== textField) return;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
             h.composition = event.data ?? '';
             // Re-arm once if cancelIme cleared h.composing mid-session on the same snapshot.
             if (h.composition && h.imeSoftReset) { h.composing = true; h.imeSoftReset = false; }
@@ -1547,6 +1727,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 const committed = typeof event?.data === 'string' ? event.data : textField.value;
                 h.composing = false;
                 h.composition = '';
+                clearPreeditState(h);
                 h.appImePending = false;
                 textField.value = '';
                 h.appImeJustEnded = true;
@@ -1561,14 +1742,25 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) {
                 if (h.field === textField) {
-                    h.composing = false; h.imeSoftReset = false; h.composition = '';
+                    h.composing = false; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.composition = '';
                     h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
+                    clearPreeditState(h);
                 }
                 if (!h.key) textField.value = '';
                 return;
             }
             h.compositionPending = false;
             h.compositionGen += 1;
+            h.imeNeedsDomReset = false;
+            if (!h.composing && h.imeHardResetGen !== 0 && h.imeHardResetGen === h.syncGen
+                && (h.syncing || textField.value === h.domValue)) {
+                if (!h.syncing) {
+                    clearImeHardResetPending(h);
+                    reselect(h);
+                }
+                return;
+            }
+            clearImeHardReset(h);
             const syncBefore = h.syncGen;
             const committed = typeof event?.data === 'string' ? normalizeTextarea(event.data).dom : '';
             const prevSel = h.selection;
@@ -1576,7 +1768,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 && committed === h.domValue.slice(prevSel[0], prevSel[1]);
             const cancel = h.clamped && textField.value === h.domValue && !committedMatchesMirror;
             changed(textField, false, committedMatchesMirror, cancel);
-            h.composing = false; h.imeSoftReset = false; h.composition = '';
+            h.composing = false; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.composition = '';
+            clearPreeditState(h);
             if (cancel && h.clamped && textField.value === h.domValue) reselect(h);
             if (!h.disposed && h.syncGen === syncBefore) send({ kind: 'sync' });
             if (!h.disposed && h.key && h.field === textField) {
@@ -1592,6 +1785,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 const was = h.composing || h.appImePreedit !== null;
                 h.composing = false;
                 h.composition = '';
+                clearPreeditState(h);
                 h.appImePending = false;
                 h.compositionGen += 1;
                 textField.value = '';
@@ -1604,8 +1798,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) {
                 if (h.field === textField) {
-                    h.composing = false; h.imeSoftReset = false; h.composition = '';
+                    h.composing = false; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.composition = '';
                     h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
+                    clearPreeditState(h);
                 }
                 if (!h.key) textField.value = '';
                 return;
@@ -1613,10 +1808,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const was = h.composing;
             h.composing = false;
             h.imeSoftReset = false;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
             h.composition = '';
             h.compositionPending = false;
             h.compositionJustEnded = false;
             h.compositionGen += 1;
+            clearPreeditState(h);
             if (!was) return;
             if (textField.value !== h.domValue) textField.value = h.domValue;
             reselect(h);
@@ -1628,23 +1826,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 start, end, text: '', anchor: backward ? end : start, focus: backward ? start : end });
             send({ kind: 'sync' });
         });
-        listen(textField, 'select', () => {
-            if (h.syncing || h.field !== textField || activeElementIn(h) !== textField) return;
-            if (isAppImeField(textField) && h.composing && textField.value) {
-                const p = readAppImePreedit(textField, textField.value);
-                emitAppImePreedit(p.text, p.start, p.end);
-                return;
-            }
-            if (h.composing || !h.key) return;
-            if (typeof textField.selectionStart !== 'number' || typeof textField.selectionEnd !== 'number') return;
-            const backward = textField.selectionDirection === 'backward';
-            const selStart = domToRaw(textField.selectionStart, h.crlfs);
-            const selEnd = domToRaw(textField.selectionEnd, h.crlfs);
-            send({ kind: 'selection', key: h.key, base: h.base, expected: h.value,
-                anchor: backward ? selEnd : selStart,
-                focus: backward ? selStart : selEnd });
-        });
+        listen(textField, 'select', () => onSelectionEvent(textField));
+        listen(textField, 'selectionchange', () => onSelectionEvent(textField));
     }
+    listen(document, 'selectionchange', () => {
+        if (h.field === textarea || h.field === input) onSelectionEvent(h.field);
+    });
     listen(password, 'input', event => {
         if (h.field !== password) {
             const text = password.value;
@@ -1808,6 +1995,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (h.key && field !== h.field) return;
             h.shift = event.shiftKey;
             if (event.isComposing || h.composing || event.keyCode === 229) return;
+            clearImeHardReset(h);
             const inField = !!h.key;
             const appImeField = isAppImeField(field);
             if (h.autoscroll) {
@@ -1903,6 +2091,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const onFieldLostFocus = event => {
             if (h.disposed || h.syncing || field !== h.field || isTempClipboard(event)) return;
             h.imeSoftReset = false;
+            h.imeNeedsDomReset = false;
+            clearImeHardReset(h);
+            clearPreeditState(h);
             if (!h.key) {
                 if (isAppImeField(field) && h.domFocused) {
                     const gen = h.focusGen;
@@ -2421,17 +2612,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // El::href forward to the canvas so scrolling never stalls under the pointer.
         listen(a11y, 'wheel', event => {
             if (h.forwarding) return;
+            let r;
             if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
                 && (event.clientX !== h.hoverClientX || event.clientY !== h.hoverClientY)) {
                 h.hoverClientX = event.clientX;
                 h.hoverClientY = event.clientY;
-                const r = canvas.getBoundingClientRect();
+                r = canvas.getBoundingClientRect();
                 const hx = event.clientX - r.left;
                 const hy = event.clientY - r.top;
                 if (sendFast) sendFast(FAST_HOVER, 0, hx, hy);
                 else send({ kind: 'hover', x: hx, y: hy });
             }
-            forwardWheelToCanvas(h, event);
+            forwardWheelToCanvas(h, event, r);
         }, { passive: false });
         // Block native HTML link-drag ghosts so a primary drag starting on an armed link promotes
         // into a Rune text-selection drag instead of cancelling pointer moves.
@@ -2785,7 +2977,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const hy = event.clientY - box.top;
             if (sendFast) sendFast(FAST_HOVER, 0, hx, hy);
             else send({ kind: 'hover', x: hx, y: hy });
-            forwardWheelToCanvas(h, event);
+            forwardWheelToCanvas(h, event, box);
             if (event.defaultPrevented) event.stopPropagation?.();
         }, { capture: true, passive: false });
         listen(window, 'pointerout', event => {
@@ -2878,12 +3070,18 @@ function focusInput(h, force = false) {
     removeAttrIfPresent(field, 'aria-hidden');
     const nextMode = h.inputMode || 'text';
     if (field.inputMode !== nextMode) field.inputMode = nextMode;
-    if (force || activeElementIn(h) !== field) field.focus({ preventScroll: true });
-    if (activeElementIn(h) === field) {
-        h.domFocused = true;
-        if (!h.key && h.appIme && field === h.textarea) h.setAppImeEnabled?.(true);
+    const prevFocusing = h.focusingField;
+    h.focusingField = true;
+    try {
+        if (force || activeElementIn(h) !== field) field.focus({ preventScroll: true });
+        if (activeElementIn(h) === field) {
+            h.domFocused = true;
+            if (!h.key && h.appIme && field === h.textarea) h.setAppImeEnabled?.(true);
+        }
+        reselect(h);
+    } finally {
+        h.focusingField = prevFocusing;
     }
-    reselect(h);
 }
 
 export function sync(
@@ -2895,12 +3093,17 @@ export function sync(
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
+    const prevSyncGen = h.syncGen;
+    const wasComposing = h.composing;
     h.syncGen += 1;
+    const needsDomReset = !!h.imeNeedsDomReset;
+    h.imeNeedsDomReset = false;
     h.composing = false;
     h.composition = '';
     h.compositionPending = false;
     h.compositionJustEnded = false;
     h.compositionGen += 1;
+    clearPreeditState(h);
     h.appImePending = false;
     h.appImePreedit = null;
     h.appImeJustEnded = false;
@@ -2921,8 +3124,30 @@ export function sync(
     if (key !== h.key || nextField !== h.field) {
         h.focusSemSig = '';
     }
-    if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base || mode !== h.inputMode || af !== h.autofill) {
+    let nextSelection = null;
+    if (key && !wantAppIme && !secure) {
+        const domAnchor = rawToDom(anchor, crlfs), domFocus = rawToDom(focus, crlfs);
+        const start = Math.min(domAnchor, domFocus), end = Math.max(domAnchor, domFocus);
+        const direction = domAnchor > domFocus ? 'backward' : 'forward';
+        nextSelection = [start, end, direction];
+    }
+    const selChanged = !!(nextSelection && h.selection && (
+        h.selection[0] !== nextSelection[0]
+        || h.selection[1] !== nextSelection[1]
+        || (nextSelection[0] !== nextSelection[1] && h.selection[2] !== nextSelection[2])
+    ));
+    const sameSnapshot = !!key && !wantAppIme && !secure
+        && key === h.key && nextField === h.field
+        && text === h.value && base === h.base
+        && mode === h.inputMode && af === h.autofill;
+    if (!sameSnapshot || selChanged) {
         h.imeSoftReset = false;
+    }
+    if (!needsDomReset && !wasComposing && sameSnapshot
+        && h.imeHardResetGen !== 0 && h.imeHardResetGen === prevSyncGen) {
+        h.imeHardResetGen = h.syncGen;
+    } else {
+        clearImeHardReset(h);
     }
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs; h.clamped = !!(key && !secure && !wantAppIme && clamped);
     h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
@@ -3007,24 +3232,25 @@ export function sync(
         }
         applyInputSemantics(h.field, mode, af, secure, hint, autoCap, autoCorr);
         h.inputMode = h.field.inputMode;
-        if (h.field === h.textarea) {
-            if (h.textarea.value !== dom) h.textarea.value = dom;
-            if (h.input.value !== '') h.input.value = '';
-        } else if (h.field === h.input) {
-            if (h.input.value !== dom) h.input.value = dom;
-            if (h.textarea.value !== '') h.textarea.value = '';
+        const hardResetDom = needsDomReset && !h.imeSoftReset;
+        if (h.field === h.textarea || h.field === h.input) {
+            const other = h.field === h.textarea ? h.input : h.textarea;
+            if (h.field.value !== dom) {
+                if (hardResetDom) armImeHardReset(h);
+                h.field.value = dom;
+            } else if (hardResetDom && dom.length > 0) {
+                // Force Blink's InputMethodController::Clear() without blurring when the
+                // committed DOM value already matches the synced snapshot.
+                armImeHardReset(h);
+                h.field.value = '';
+                h.field.value = dom;
+            }
+            if (other.value !== '') other.value = '';
         } else {
             if (h.textarea.value !== '') h.textarea.value = '';
             if (h.input.value !== '') h.input.value = '';
         }
-        if (secure) {
-            h.selection = null;
-        } else {
-            const domAnchor = rawToDom(anchor, crlfs), domFocus = rawToDom(focus, crlfs);
-            const start = Math.min(domAnchor, domFocus), end = Math.max(domAnchor, domFocus);
-            const direction = domAnchor > domFocus ? 'backward' : 'forward';
-            h.selection = [start, end, direction];
-        }
+        h.selection = nextSelection;
         if (editing && active !== h.field) activate(h);
         else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
         else {
@@ -3073,12 +3299,15 @@ export function sync(
 
 // Drops browser composition tracking after Rune finished/cancelled composition (e.g. on blur or hide).
 export function cancelIme(h) {
-    h.imeSoftReset = !!(h.composing && h.key);
+    const wasComposingField = !!(h.composing && h.key);
+    h.imeSoftReset = wasComposingField && h.preeditDomValue === null;
+    h.imeNeedsDomReset = wasComposingField;
     h.composing = false;
     h.composition = '';
     h.compositionPending = false;
     h.compositionJustEnded = false;
     h.compositionGen += 1;
+    clearPreeditState(h);
     h.appImePending = false;
     h.appImePreedit = null;
     h.appImeJustEnded = false;
@@ -3887,8 +4116,10 @@ export function showMenu(h, json, x, y, minWidth, dark) {
     const onDown = (event) => {
         if (!menus.some(m => m.menu.contains(event.target))) {
             const outsideHost = h.preserveHostFocus && !ownsBridgeTarget(h, event.target);
+            const onTouchHandle = !!(h.touchHandles?.root && typeof h.touchHandles.root.contains === 'function'
+                && event.target && h.touchHandles.root.contains(event.target));
             if (outsideHost) h.priorHostFocus = null;
-            answer(null, !outsideHost);
+            answer(null, !outsideHost && !onTouchHandle);
         }
     };
     const onWindowBlur = () => answer(null, !h.preserveHostFocus);
@@ -4352,7 +4583,20 @@ function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
     return entry;
 }
 
-function forwardWheelToCanvas(h, event) {
+// Unconditionally pin own `offsetX`/`offsetY` CSS coordinates relative to the canvas padding box
+// before dispatching. On Chromium HiDPI (`devicePixelRatio > 1`), Blink's prototype getter returns
+// `clientX`/`clientY` prior to `dispatchEvent()` (so a `forwarded.offsetX !== ox` check skips
+// canvases at `(0, 0)`) and then divides by `devicePixelRatio` during dispatch on synthetic
+// `PointerEvent` and `WheelEvent` instances.
+function pinCanvasOffset(canvas, forwarded, clientX, clientY, rect) {
+    const r = rect ?? canvas.getBoundingClientRect();
+    const ox = clientX - r.left - (canvas.clientLeft || 0);
+    const oy = clientY - r.top - (canvas.clientTop || 0);
+    Object.defineProperty(forwarded, 'offsetX', { value: ox, configurable: true });
+    Object.defineProperty(forwarded, 'offsetY', { value: oy, configurable: true });
+}
+
+function forwardWheelToCanvas(h, event, rect) {
     const init = {
         deltaX: event.deltaX ?? 0,
         deltaY: event.deltaY ?? 0,
@@ -4372,6 +4616,7 @@ function forwardWheelToCanvas(h, event) {
     const forwarded = typeof WheelEvent === 'function'
         ? new WheelEvent('wheel', init)
         : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    pinCanvasOffset(h.canvas, forwarded, init.clientX, init.clientY, rect);
     // Stash the original event so the canvas capture listener records its legacy
     // `wheelDeltaX` / `wheelDeltaY` (which `new WheelEvent(...)` omits) and runs the same
     // capture -> bubble reachability lifecycle as direct canvas wheels.
@@ -4407,7 +4652,6 @@ function snapshotPointer(event) {
 }
 
 function forwardPointerToCanvas(h, type, src) {
-    const r = h.canvas.getBoundingClientRect();
     const init = {
         pointerId: src.pointerId ?? 1,
         pointerType: src.pointerType ?? 'mouse',
@@ -4432,12 +4676,7 @@ function forwardPointerToCanvas(h, type, src) {
     if (typeof src.timeStamp === 'number' && Number.isFinite(src.timeStamp) && forwarded.timeStamp !== src.timeStamp) {
         Object.defineProperty(forwarded, 'timeStamp', { value: src.timeStamp });
     }
-    const ox = init.clientX - r.left;
-    const oy = init.clientY - r.top;
-    if (forwarded.offsetX !== ox || forwarded.offsetY !== oy) {
-        Object.defineProperty(forwarded, 'offsetX', { value: ox });
-        Object.defineProperty(forwarded, 'offsetY', { value: oy });
-    }
+    pinCanvasOffset(h.canvas, forwarded, init.clientX, init.clientY);
     // Synthetic PointerEvents return [] from getCoalescedEvents() in Chromium, which causes
     // winit's pointer_move_event() to drop forwarded moves unless we expose the event itself.
     if (type === 'pointermove') {
@@ -6352,14 +6591,25 @@ export function syncTouchHandles(h, visible, sx, sy0, sy1, sVis, ex, ey0, ey1, e
     }
 }
 
+function cancelCaptured(id, cancelFn) {
+    if (id != null && typeof cancelFn === 'function') {
+        try { cancelFn.call(globalThis, id); } catch {}
+    }
+}
+
 export function cancelTouchHoldConfirm(h) {
     const pending = h.touchHoldConfirm;
     if (!pending) return;
     h.touchHoldConfirm = null;
     pending.cancelled = true;
-    if (pending.raf && typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(pending.raf);
+    const { raf, cancelRaf, timer, cancelTimer } = pending;
+    pending.raf = null;
+    pending.cancelRaf = null;
+    pending.timer = null;
+    pending.cancelTimer = null;
+    cancelCaptured(raf, cancelRaf);
     if (pending.controller) pending.controller.abort();
-    if (pending.timer) clearTimeout(pending.timer);
+    cancelCaptured(timer, cancelTimer);
 }
 
 // Waits two animation frames and a trailing user-visible macrotask (re-yielding up to 2 turns if
@@ -6371,13 +6621,14 @@ export function cancelTouchHoldConfirm(h) {
 export function scheduleTouchHoldConfirm(h, attempt) {
     cancelTouchHoldConfirm(h);
     if (h.disposed) return;
-    const token = { cancelled: false, raf: 0, controller: null, timer: 0 };
+    const token = { cancelled: false, raf: null, cancelRaf: null, controller: null, timer: null, cancelTimer: null };
     h.touchHoldConfirm = token;
     let yields = 0;
     const isCancelled = () => token.cancelled || h.disposed || h.touchHoldConfirm !== token;
     const run = () => {
         token.controller = null;
-        token.timer = 0;
+        token.timer = null;
+        token.cancelTimer = null;
         if (isCancelled()) return;
         if (yields < 2 && globalThis.navigator?.scheduling?.isInputPending?.({ includeContinuous: true })) {
             yields += 1;
@@ -6395,34 +6646,53 @@ export function scheduleTouchHoldConfirm(h, attempt) {
             const opts = controller ? { priority: 'user-visible', signal: controller.signal } : { priority: 'user-visible' };
             Promise.resolve(globalThis.scheduler.postTask(run, opts)).catch(() => {});
         } else {
-            token.timer = setTimeout(run, 0);
+            const setFn = globalThis.setTimeout;
+            const cancelFn = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+            let fired = false;
+            const id = setFn.call(globalThis, () => { fired = true; run(); }, 0);
+            if (isCancelled()) cancelCaptured(id, cancelFn);
+            else if (!fired) { token.cancelTimer = cancelFn; token.timer = id; }
         }
     };
-    if (typeof globalThis.requestAnimationFrame === 'function') {
-        token.raf = globalThis.requestAnimationFrame(() => {
-            token.raf = 0;
+    const armRaf = (cb) => {
+        const rafFn = globalThis.requestAnimationFrame;
+        if (typeof rafFn !== 'function') return false;
+        const cancelFn = typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame : null;
+        let fired = false;
+        const id = rafFn.call(globalThis, () => { fired = true; cb(); });
+        if (isCancelled()) cancelCaptured(id, cancelFn);
+        else if (!fired) { token.cancelRaf = cancelFn; token.raf = id; }
+        return true;
+    };
+    if (!armRaf(() => {
+        token.raf = null;
+        token.cancelRaf = null;
+        if (isCancelled()) return;
+        if (!armRaf(() => {
+            token.raf = null;
+            token.cancelRaf = null;
             if (isCancelled()) return;
-            token.raf = globalThis.requestAnimationFrame(() => {
-                token.raf = 0;
-                if (isCancelled()) return;
-                scheduleTask();
-            });
-        });
-    } else {
+            scheduleTask();
+        })) {
+            scheduleTask();
+        }
+    })) {
         scheduleTask();
     }
 }
 
 // Cancels any pending post-scroll settle timer or post-frame idle mirror flush.
 export function cancelA11y(h) {
-    if (h.a11yTimer) {
-        clearTimeout(h.a11yTimer);
-        h.a11yTimer = 0;
+    const timer = h.a11yTimer;
+    if (timer) {
+        h.a11yTimer = null;
+        cancelCaptured(timer.id, timer.cancel);
     }
-    if (h.a11yIdle) {
-        if (h.a11yIdle.idleId && globalThis.cancelIdleCallback) cancelIdleCallback(h.a11yIdle.idleId);
-        if (h.a11yIdle.timerId) clearTimeout(h.a11yIdle.timerId);
+    const idle = h.a11yIdle;
+    if (idle) {
         h.a11yIdle = null;
+        cancelCaptured(idle.idleId, idle.cancelIdle);
+        cancelCaptured(idle.timerId, idle.cancelTimer);
     }
 }
 
@@ -6436,12 +6706,13 @@ const A11Y_IDLE_BACKSTOP_GRACE_MS = 50;
 // to a bounded `setTimeout` at `>= timeoutMs` (at least 250 ms).
 export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLBACK_MS) {
     cancelA11y(h);
+    const entry = { idleId: null, cancelIdle: null, timerId: null, cancelTimer: null };
+    h.a11yIdle = entry;
     const due = () => {
-        const cur = h.a11yIdle;
-        if (!cur) return;
+        if (h.a11yIdle !== entry) return;
         h.a11yIdle = null;
-        if (cur.idleId && globalThis.cancelIdleCallback) cancelIdleCallback(cur.idleId);
-        if (cur.timerId) clearTimeout(cur.timerId);
+        cancelCaptured(entry.idleId, entry.cancelIdle);
+        cancelCaptured(entry.timerId, entry.cancelTimer);
         if (!h.disposed) {
             if (h.sendFast) h.sendFast(FAST_A11Y_IDLE, attempt >>> 0, 0, 0);
             else h.send({ kind: 'a11y_idle', attempt });
@@ -6450,27 +6721,49 @@ export function scheduleA11yIdle(h, attempt = 0, timeoutMs = A11Y_IDLE_MIN_FALLB
     const idleTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
         ? timeoutMs
         : A11Y_IDLE_MIN_FALLBACK_MS;
-    if (globalThis.requestIdleCallback) {
+    const ricFn = typeof globalThis.requestIdleCallback === 'function' ? globalThis.requestIdleCallback : null;
+    const cancelIdle = ricFn && typeof globalThis.cancelIdleCallback === 'function' ? globalThis.cancelIdleCallback : null;
+    if (ricFn) {
         const backstopMs = Math.max(idleTimeoutMs + A11Y_IDLE_BACKSTOP_GRACE_MS, A11Y_IDLE_MIN_FALLBACK_MS);
-        const timerId = setTimeout(due, backstopMs);
-        const idleId = requestIdleCallback(due, { timeout: idleTimeoutMs });
-        h.a11yIdle = { idleId, timerId };
+        const setFn = globalThis.setTimeout;
+        const cancelTimer = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+        const timerId = setFn.call(globalThis, due, backstopMs);
+        if (h.a11yIdle !== entry) { cancelCaptured(timerId, cancelTimer); return; }
+        entry.timerId = timerId;
+        entry.cancelTimer = cancelTimer;
+        const idleId = ricFn.call(globalThis, due, { timeout: idleTimeoutMs });
+        if (h.a11yIdle !== entry) { cancelCaptured(idleId, cancelIdle); return; }
+        entry.idleId = idleId;
+        entry.cancelIdle = cancelIdle;
     } else {
         const fallbackMs = Math.max(idleTimeoutMs, A11Y_IDLE_MIN_FALLBACK_MS);
-        h.a11yIdle = { idleId: 0, timerId: setTimeout(due, fallbackMs) };
+        const setFn = globalThis.setTimeout;
+        const cancelTimer = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+        const timerId = setFn.call(globalThis, due, fallbackMs);
+        if (h.a11yIdle !== entry) { cancelCaptured(timerId, cancelTimer); return; }
+        entry.timerId = timerId;
+        entry.cancelTimer = cancelTimer;
     }
 }
 
 // Arms or resets the post-scroll settle timer so mirror updates wait until scrolling rests.
 export function scheduleA11y(h, attempt = 0, delayMs = 150) {
     cancelA11y(h);
-    h.a11yTimer = setTimeout(() => {
-        h.a11yTimer = 0;
+    const entry = { id: null, cancel: null };
+    h.a11yTimer = entry;
+    const setFn = globalThis.setTimeout;
+    const cancelFn = typeof globalThis.clearTimeout === 'function' ? globalThis.clearTimeout : null;
+    const id = setFn.call(globalThis, () => {
+        if (h.a11yTimer !== entry) return;
+        h.a11yTimer = null;
         if (!h.disposed) {
             if (h.sendFast) h.sendFast(FAST_A11Y_SETTLE, attempt >>> 0, 0, 0);
             else h.send({ kind: 'a11y_settle', attempt });
         }
     }, delayMs);
+    if (h.a11yTimer !== entry) { cancelCaptured(id, cancelFn); return; }
+    entry.id = id;
+    entry.cancel = cancelFn;
 }
 
 // A page's height and whether a Rune control has the keyboard (scroll keys are the page's
@@ -8072,7 +8365,7 @@ export function destroy(h) {
     h.syntheticGestureWheel = false;
     cancelA11y(h);
     for (const remove of h.listeners) remove();
-    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.fieldCopyText = null; h.clamped = false; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
+    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.fieldCopyText = null; h.clamped = false; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.imeSoftReset = false; h.imeNeedsDomReset = false; clearImeHardReset(h); h.focusingField = false; h.compositionPending = false; h.compositionJustEnded = false; clearPreeditState(h); h.peerKey = ''; h.peerSecure = false;
     h.a11yNodes.clear();
     h.a11yMasked.clear();
     h.a11yByPath.clear();

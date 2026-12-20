@@ -24,6 +24,7 @@ use super::*;
     /// `El::help`.
     #[doc(hidden)] pub help: Option<Box<str>>,
     #[doc(hidden)] pub focus: crate::cold::Cold<crate::el::FocusSpec>,
+    /// Non-preset `El::transition` (zero-argument presets live inline in `Node::layout_flags`).
     #[doc(hidden)] pub transition: Option<Box<Transition>>,
     /// `El::scale`: a factor on the element's own scale, springing on `P_SCALE`.
     #[doc(hidden)] pub static_scale: f32,
@@ -204,7 +205,7 @@ impl NodeColdPool {
     }
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static NODE_COLD_POOL: std::cell::RefCell<NodeColdPool> =
         const { std::cell::RefCell::new(NodeColdPool::new()) };
 }
@@ -335,6 +336,19 @@ impl crate::cold::Empty for NodeCold {
         *slot = Self::EMPTY.clone();
         park_node_cold_rc(rc);
     }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 impl crate::cold::Empty for NodeRare {
@@ -408,6 +422,18 @@ impl crate::cold::Empty for NodeRare {
         #[cfg(debug_assertions)]
         scroll_source: None,
     };
+
+    #[cold]
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        drop(rc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
+    }
 }
 
 #[inline]
@@ -672,7 +698,6 @@ mod pool_tests {
                 handlers: Default::default(),
                 cold: NodeColdSlot::NONE,
                 vis: Visual::default(),
-                target: [0.0; 4],
                 taffy: rune_layout::SlotId::default(),
                 epoch: 1,
                 flags: NodeFlags::default(),

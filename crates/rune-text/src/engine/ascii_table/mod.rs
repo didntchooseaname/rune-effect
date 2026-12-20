@@ -11,10 +11,14 @@ mod audit;
 mod bounds;
 mod bounds_exact;
 mod context;
+mod face_cache;
+mod index;
 mod latin1;
 mod latin1_ctx;
 mod punct;
 pub mod segment;
+#[cfg(test)]
+mod context_tests;
 #[cfg(test)]
 mod ivar_tests;
 #[cfg(test)]
@@ -23,6 +27,7 @@ mod punct_tests;
 mod tests;
 
 use std::num::NonZeroU64;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_font::audit::{Gdef, Gpos, Gsub};
@@ -34,10 +39,11 @@ use rune_font::{
 pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
 pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
+pub(crate) use face_cache::FaceAuditCache;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub(crate) use punct::{
-    PUNCT_CHARS, decode_ui_punct_at, punct_tok, scan_plain_ascii_or_ui_punct, scan_punct_bits,
-    scan_run_ascii,
+    PUNCT_CHARS, PUNCT_VIRTUAL_MASK, PunctSeed, UI_PUNCT_COUNT, decode_punct_at, decode_ui_punct_at,
+    is_format_ignorable_punct, punct_tok, scan_plain_ascii_or_ui_punct, scan_punct_bits, scan_run_ascii,
 };
 pub use segment::SegmentPlan;
 
@@ -66,10 +72,12 @@ pub(crate) const MAX_SEGMENT_PAD: u8 = 24;
 /// Maximum byte distance between any two bytes matched by a single [`AsciiShapeTable::can_shape`]
 /// rejection (`17 - 1 = 16` bytes: `MAX_CTX_BACK + MAX_CTX_REST + MAX_CTX_LOOK`).
 ///
-/// Soundness invariant: `can_shape` checks only strictly positive, contiguous, anchor-free
-/// predicates (single-byte `eligible_mask`, 2-byte pairs, and bounded positive `ContextRule`s).
-/// If `old` is certified and `new` matches `old` outside `[start, old_end)` / `[start, new_end)`,
-/// any new rejection in `new` lies within `MAX_CONTEXT_PAD` bytes on either side of the edit.
+/// Soundness invariant: `can_shape` checks only contiguous, anchor-free predicates (single-byte
+/// `eligible_mask`, 2-byte pairs, and bounded `ContextRule`s, optionally suppressed by exact-ASCII
+/// `ignore sub` guards with `back_len <= MAX_CTX_BACK`, `rest_len == 0`, `look_len <= MAX_CTX_LOOK`
+/// which can only fail closed at slice edges). If `old` is certified and `new` matches `old`
+/// outside `[start, old_end)` / `[start, new_end)`, any new rejection in `new` lies within
+/// `MAX_CONTEXT_PAD` bytes on either side of the edit.
 pub(crate) const MAX_CONTEXT_PAD: usize =
     context::MAX_CTX_BACK + context::MAX_CTX_REST + context::MAX_CTX_LOOK;
 
@@ -141,6 +149,8 @@ pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
 pub struct AsciiShapeTable {
     id: Option<NonZeroU64>,
     pub(crate) eligible_mask: u128,
+    /// Subset of `eligible_mask` safe as raw-`cmap` outer pre/post context when shaping sub-runs.
+    pub(super) outer_ctx_eligible_mask: u128,
     pub(crate) non_ascii_context_unsafe_mask: u128,
     pub(crate) edge_context_unsafe_mask: u128,
     pub(crate) fallback_first_mask: u128,
@@ -157,7 +167,7 @@ pub struct AsciiShapeTable {
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
-    punct: Option<Box<punct::UiPunctTable>>,
+    punct: OnceLock<Option<Box<punct::UiPunctTable>>>,
     normalized_coords: Box<[F2Dot14]>,
     pub(crate) segment_guard: u8,
     pub(crate) segment_pad: u8,
@@ -171,101 +181,39 @@ impl AsciiShapeTable {
         self.id
     }
 
-    /// Returns whether `bytes` can be shaped bit-for-bit identically to `rune-font` directly.
+    #[cfg(test)]
     #[inline]
-    pub fn can_shape(
-        &self,
-        bytes: &[u8],
-        used_mask: u128,
-        text_is_plain_ascii: bool,
-        whole_text: bool,
-    ) -> bool {
-        let mut allowed = self.eligible_mask;
-        if !text_is_plain_ascii {
-            allowed &= !self.non_ascii_context_unsafe_mask;
-        }
-        if !whole_text {
-            allowed &= !self.edge_context_unsafe_mask;
-        }
-        if (used_mask & !allowed) != 0 {
-            return false;
-        }
-        if (used_mask & self.fallback_first_mask) == 0
-            || (used_mask & self.fallback_second_mask) == 0
-        {
-            return true;
-        }
-        if (used_mask & self.pair_first_mask) != 0 && (used_mask & self.pair_second_mask) != 0 {
-            for pair in bytes.windows(2) {
-                let b0 = pair[0];
-                if b0 >= ASCII_START
-                    && b0 <= ASCII_END
-                    && pair[1] < 128
-                    && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], pair[1])
-                {
-                    return false;
-                }
-            }
-        }
-        if let Some(ctx) = self.context_rules.as_deref() {
-            let (active, active_in0) = ctx.active_for(used_mask);
-            if active != 0 {
-                for (i, &raw) in bytes.iter().enumerate() {
-                    let b = context::normalize_byte(raw);
-                    if b >= ASCII_START
-                        && b <= ASCII_END
-                        && has_byte(active_in0, b)
-                        && ctx.matches_any_at(bytes, i, active)
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
-    }
-
-    /// Dispatches to [`Self::can_shape`] for pure ASCII or the extended UI punctuation check when
-    /// `used_mask` carries any virtual punctuation bit (`0x10..=0x19`).
-    #[inline]
-    pub(crate) fn can_shape_or_punct(
-        &self,
-        bytes: &[u8],
-        used_mask: u128,
-        text_is_plain_ascii: bool,
-        text_is_ascii_or_ui_punct: bool,
-        whole_text: bool,
-    ) -> bool {
-        if (used_mask & punct::PUNCT_VIRTUAL_MASK) == 0 {
-            self.can_shape(bytes, used_mask, text_is_plain_ascii, whole_text)
-        } else {
-            self.punct.as_deref().is_some_and(|p| {
-                punct::can_shape_with_punct(self, p, bytes, used_mask, text_is_ascii_or_ui_punct, whole_text)
-            })
-        }
+    pub(crate) fn punct_eligible_mask(&self) -> u16 {
+        self.punct.get().and_then(Option::as_deref).map_or(0, |p| p.eligible_mask)
     }
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn punct_eligible_mask(&self) -> u16 {
-        self.punct.as_deref().map_or(0, |p| p.eligible_mask)
+    pub(crate) fn is_punct_initialized(&self) -> bool {
+        self.punct.get().is_some()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn punct_table(&self) -> Option<&punct::UiPunctTable> {
+        self.punct.get().and_then(Option::as_deref)
     }
 
     #[inline]
     pub(crate) fn punct_glyph_id(&self, slot: usize) -> u16 {
-        self.punct.as_deref().expect("verified UI punctuation table").glyph_id(slot)
+        self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").glyph_id(slot)
     }
-
     #[inline]
     pub(crate) fn punct_base_x_advance(&self, slot: usize) -> i32 {
-        self.punct.as_deref().expect("verified UI punctuation table").base_x_advance(slot)
+        self.punct.get().and_then(Option::as_deref).expect("verified UI punctuation table").base_x_advance(slot)
     }
+    #[inline] pub(crate) fn punct_hidden_ignorable_mask(&self) -> u16 { self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::hidden_ignorable_mask) }
 
     #[inline]
     pub(crate) fn has_kerning_for_or_punct(&self, used_mask: u128) -> bool {
         self.has_kerning_for(used_mask)
             || ((used_mask & punct::PUNCT_VIRTUAL_MASK) != 0
-                && self.punct.as_deref().is_some_and(|p| p.has_kerning_for(used_mask)))
+                && self.punct.get().and_then(Option::as_deref).is_some_and(|p| p.has_kerning_for(used_mask)))
     }
 
     #[inline]
@@ -273,7 +221,7 @@ impl AsciiShapeTable {
         if t1 >= ASCII_START && t2 >= ASCII_START {
             self.pair_delta(t1, t2)
         } else if t1 >= punct::PUNCT_BIT_BASE && t2 >= punct::PUNCT_BIT_BASE {
-            self.punct.as_deref().map_or(0, |p| p.pair_delta(t1, t2))
+            self.punct.get().and_then(Option::as_deref).map_or(0, |p| p.pair_delta(t1, t2))
         } else {
             0
         }
@@ -366,7 +314,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_right)
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
-            + self.punct.as_deref().map_or(0, punct::UiPunctTable::heap_bytes)
+            + self.punct.get().and_then(Option::as_deref).map_or(0, punct::UiPunctTable::heap_bytes)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
             + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
     }
@@ -421,6 +369,7 @@ impl AsciiShapeTable {
         Self {
             id: next_table_id(),
             eligible_mask: self.eligible_mask,
+            outer_ctx_eligible_mask: self.outer_ctx_eligible_mask,
             non_ascii_context_unsafe_mask: self.non_ascii_context_unsafe_mask,
             edge_context_unsafe_mask: self.edge_context_unsafe_mask,
             fallback_first_mask: self.pair_first_mask,
@@ -437,7 +386,7 @@ impl AsciiShapeTable {
             kern_offsets,
             kern_right: kern_right.into_boxed_slice(),
             kern_delta: kern_delta.into_boxed_slice(),
-            punct: None,
+            punct: OnceLock::new(),
             normalized_coords: self.normalized_coords.clone(),
             segment_guard: self.segment_guard,
             segment_pad: self.segment_pad,
@@ -463,7 +412,8 @@ impl AsciiShapeTable {
         self
     }
 
-    /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed.
+    /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed,
+    /// eagerly auditing the optional UI-punctuation extension table as well.
     pub fn build(
         font_data: &[u8],
         font_index: u32,
@@ -480,12 +430,145 @@ impl AsciiShapeTable {
             shaper_plan,
             language,
             features,
+            true,
+            None,
+            &mut buffer,
+        )
+        .map(|(t, _)| t);
+        (built, buffer)
+    }
+
+    /// Probes all 97 ASCII slots and audits OpenType tables, deferring the optional UI-punctuation
+    /// audit until the first run containing UI punctuation when `include_punct` is `false`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn build_deferred(
+        font_data: &[u8],
+        font_index: u32,
+        harf_shaper: &Shaper<'_>,
+        shaper_plan: &ShapePlan,
+        language: Option<&Language>,
+        features: &[Feature],
+        include_punct: bool,
+        audit_cache: Option<(u64, &mut FaceAuditCache)>,
+        mut buffer: UnicodeBuffer,
+    ) -> (Option<(Box<Self>, Option<Box<PunctSeed>>)>, UnicodeBuffer) {
+        let built = build_inner(
+            font_data,
+            font_index,
+            harf_shaper,
+            shaper_plan,
+            language,
+            features,
+            include_punct,
+            audit_cache,
             &mut buffer,
         );
         (built, buffer)
     }
+
+    /// Populates the deferred UI-punctuation table at most once from `seed`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_punct(
+        &self,
+        font: &FontRef<'_>,
+        font_index: u32,
+        harf_shaper: &Shaper<'_>,
+        shaper_plan: &ShapePlan,
+        language: Option<&Language>,
+        features: &[Feature],
+        seed: &PunctSeed,
+        audit_cache: Option<(u64, &mut FaceAuditCache)>,
+        buffer: &mut UnicodeBuffer,
+    ) {
+        if self.punct.get().is_some() {
+            return;
+        }
+        let built = (|| {
+            let gdef = Gdef::from_font(font).ok()?;
+            let mark_cd = gdef.and_then(|g| g.glyph_class_def());
+            let item_var_store = gdef.and_then(|g| g.item_var_store());
+            let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
+            let gsub = Gsub::from_font(font).ok()?;
+            let gpos = Gpos::from_font(font).ok()?;
+            let gpos_var = build_gpos_var(font, item_var_store, harf_shaper.coords());
+            let ascii_view = punct::AsciiAuditView {
+                gsub_active: &seed.gsub_active,
+                gpos_active: &seed.gpos_active,
+                has_legacy_kern_active: seed.has_legacy_kern_active,
+                gpos_has_alt_rvrn: seed.gpos_has_alt_rvrn,
+                has_gdef: gdef.is_some(),
+                eligible: self.eligible_mask,
+                slot_gid: &seed.slot_gid,
+                base_x_advance: &self.base_x_advance,
+                reachable: seed.as_reach(),
+            };
+            punct::build(
+                font, font_index, harf_shaper, shaper_plan, language, features, gsub.as_ref(),
+                gpos.as_ref(), gpos_var, &ascii_view, &is_mark, audit_cache, buffer,
+            )
+        })();
+        drop(self.punct.set(built));
+    }
 }
 
+/// Matches `rune_font::be::round_f32_to_i32` (ties away from zero, saturating on overflow).
+#[inline]
+fn round_font_f32_to_i32(x: f32) -> i32 {
+    if !x.is_finite() {
+        0
+    } else if x >= 2_147_483_520.0 {
+        i32::MAX
+    } else if x <= -2_147_483_648.0 {
+        i32::MIN
+    } else {
+        x.round() as i32
+    }
+}
+
+#[inline]
+fn direct_advance(
+    hmtx: &rune_font::Hmtx<'_>,
+    hvar: Option<rune_font::Hvar<'_>>,
+    coords: &[F2Dot14],
+    sg: GlyphId,
+) -> i32 {
+    let base = i32::from(hmtx.advance(sg).unwrap_or(0));
+    let delta = hvar.map_or(0, |h| round_font_f32_to_i32(h.advance_delta(sg, coords)));
+    round_font_f32_to_i32(base.saturating_add(delta) as f32)
+}
+
+#[inline]
+fn gpos_var_mode(gpos_var: audit::GposVar<'_>) -> u8 {
+    if !gpos_var.has_nonzero_coords {
+        0
+    } else if gpos_var.ivs.is_some() {
+        1
+    } else {
+        2
+    }
+}
+
+fn build_gpos_var<'a>(
+    font: &FontRef<'a>,
+    item_var_store: Option<rune_font::ItemVariationStore<'a>>,
+    coords: &'a [F2Dot14],
+) -> audit::GposVar<'a> {
+    let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
+    // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32` advances
+    // (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
+    let unrounded_gvar_adv = has_nonzero_coords
+        && font.table_record(tags::GVAR).is_some()
+        && font.table_record(tags::GLYF).is_some()
+        && font.table_record(tags::LOCA).is_some()
+        && !font.hvar().is_ok_and(|t| t.is_some());
+    audit::GposVar {
+        has_nonzero_coords,
+        ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
+        coords,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_inner(
     font_data: &[u8],
     font_index: u32,
@@ -493,8 +576,10 @@ fn build_inner(
     shaper_plan: &ShapePlan,
     language: Option<&Language>,
     features: &[Feature],
+    include_punct: bool,
+    mut audit_cache: Option<(u64, &mut FaceAuditCache)>,
     buffer: &mut UnicodeBuffer,
-) -> Option<Box<AsciiShapeTable>> {
+) -> Option<(Box<AsciiShapeTable>, Option<Box<PunctSeed>>)> {
     if features.iter().any(|f| !f.is_global()) {
         return None;
     }
@@ -511,26 +596,55 @@ fn build_inner(
     let item_var_store = gdef.and_then(|g| g.item_var_store());
     let is_mark = |g: GlyphId| mark_cd.is_some_and(|cd| cd.get(g) == 3);
 
-    let charmap = font.cmap().ok();
+    let coords = harf_shaper.coords();
+    let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
+    let hmtx = font.hmtx().ok();
+    let hvar = if has_nonzero_coords { font.hvar().ok().flatten() } else { None };
+    let metrics_direct = hmtx.is_some() && (!has_nonzero_coords || hvar.is_some());
+    let active_tags = audit::active_feature_tags(features);
+    let gsub = Gsub::from_font(&font).ok()?;
+    let gsub_active = match gsub.as_ref() {
+        Some(gr) => audit::resolve_gsub_active(gr, &active_tags, language.is_some())?,
+        None => Vec::new(),
+    };
+    let gpos = Gpos::from_font(&font).ok()?;
+    let gpos_resolved = match gpos.as_ref() {
+        Some(gr) => Some(audit::resolve_gpos_active(gr, &active_tags, language.is_some())?),
+        None => None,
+    };
+    let gpos_has_alt_rvrn = gpos_resolved.as_ref().is_some_and(|r| r.has_alt_rvrn);
+    let can_cache_probe = metrics_direct
+        && !gpos_has_alt_rvrn
+        && (gdef.is_some() || gpos.is_some())
+        && shaper_plan.matches_single_glyph_plan(tags::LATN, Direction::LeftToRight, features);
+    let mut probe_key: Option<(Vec<u64>, usize, bool)> = None;
+    let cached_probe = if can_cache_probe && let Some((blob_id, cache)) = audit_cache.as_mut() {
+        let mut scratch = std::mem::take(&mut cache.probe_scratch);
+        let prev_cap = scratch.capacity();
+        let Some(has_single_gpos) = audit::collect_plan_probe_key(shaper_plan, gsub.as_ref(), gpos.as_ref(), &mut scratch) else {
+            cache.restore_probe_scratch(scratch, prev_cap);
+            return None;
+        };
+        let hit = cache.get_probe(*blob_id, font_index, &scratch);
+        if hit.is_some() {
+            cache.restore_probe_scratch(scratch, prev_cap);
+        } else {
+            probe_key = Some((scratch, prev_cap, has_single_gpos));
+        }
+        hit
+    } else {
+        None
+    };
+
     let mut glyph_id = [0_u16; ASCII_COUNT];
     let mut base_x_advance = [0_i32; ASCII_COUNT];
     let mut cmap_gids = [GlyphId::NOTDEF; ASCII_COUNT];
     let mut slot_gid = [GlyphId::NOTDEF; TOTAL_SLOTS];
     let mut reachable: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
     let mut st = audit::AuditState::new();
+    let mut probe_mismatch_mask = 0_u128;
 
-    for slot in 0..TOTAL_SLOTS {
-        let byte = slot_to_byte(slot);
-        let cmap_gid = charmap
-            .as_ref()
-            .and_then(|c| c.map(char::from(byte)))
-            .unwrap_or(GlyphId::NOTDEF);
-        if slot < ASCII_COUNT {
-            cmap_gids[slot] = cmap_gid;
-        }
-        slot_gid[slot] = cmap_gid;
-        reachable[slot].push(cmap_gid);
-
+    let probe_one = |byte: u8, cmap_gid: GlyphId, buffer: &mut UnicodeBuffer| -> Option<(GlyphId, i32)> {
         let mut probe = std::mem::take(buffer);
         probe.clear();
         probe.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
@@ -540,78 +654,287 @@ fn build_inner(
         if let Some(&lang) = language {
             probe.set_language(lang);
         }
-        let gbuf = harf_shaper.shape(
-            probe,
-            ShapeOptions::new()
-                .plan(Some(shaper_plan))
-                .features(features),
-        );
+        let gbuf = harf_shaper.shape(probe, ShapeOptions::new().plan(Some(shaper_plan)).features(features));
         let (infos, positions) = (gbuf.glyph_infos(), gbuf.glyph_positions());
-        if infos.len() == 1
+        let out = if infos.len() == 1
             && positions.len() == 1
             && let Ok(gid16) = u16::try_from(infos[0].glyph_id)
         {
             let (sg, pos) = (GlyphId::new(gid16), positions[0]);
-            if pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(cmap_gid) && !is_mark(sg) {
+            (pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 && !is_mark(cmap_gid) && !is_mark(sg))
+                .then_some((sg, pos.x_advance))
+        } else {
+            None
+        };
+        *buffer = gbuf.clear();
+        out
+    };
+    let direct_adv = |hmtx_ref: &rune_font::Hmtx<'_>, sg: GlyphId| -> i32 {
+        direct_advance(hmtx_ref, hvar, coords, sg)
+    };
+
+    if let (Some(snap), Some(hmtx_ref)) = (cached_probe, hmtx.as_ref()) {
+        cmap_gids = snap.cmap_gids;
+        slot_gid = snap.slot_gid;
+        glyph_id = snap.glyph_id;
+        st.eligible = snap.init_eligible & !snap.reprobe_mask;
+        let charmap = (snap.reprobe_mask != 0).then(|| font.cmap().ok()).flatten();
+        for slot in 0..TOTAL_SLOTS {
+            let byte = slot_to_byte(slot);
+            if has_byte(snap.reprobe_mask, byte) {
+                let cg = if slot < ASCII_COUNT {
+                    cmap_gids[slot]
+                } else {
+                    charmap.as_ref().and_then(|c| c.map(char::from(byte))).unwrap_or(GlyphId::NOTDEF)
+                };
+                slot_gid[slot] = cg;
+                reachable[slot].push(cg);
+                if let Some((sg, adv)) = probe_one(byte, cg, buffer) {
+                    st.eligible |= 1_u128 << byte;
+                    slot_gid[slot] = sg;
+                    if slot < ASCII_COUNT {
+                        glyph_id[slot] = sg.0;
+                        base_x_advance[slot] = adv;
+                    }
+                    if sg != cg {
+                        reachable[slot].push(sg);
+                    }
+                } else if slot < ASCII_COUNT {
+                    glyph_id[slot] = 0;
+                    base_x_advance[slot] = 0;
+                }
+            } else {
+                let sg = slot_gid[slot];
+                if slot < ASCII_COUNT {
+                    let cg = cmap_gids[slot];
+                    reachable[slot].push(cg);
+                    if has_byte(st.eligible, byte) {
+                        if sg != cg {
+                            reachable[slot].push(sg);
+                        }
+                        base_x_advance[slot] = direct_adv(hmtx_ref, sg);
+                    }
+                } else {
+                    reachable[slot].push(sg);
+                }
+            }
+        }
+    } else {
+        let charmap = font.cmap().ok();
+        for slot in 0..TOTAL_SLOTS {
+            let byte = slot_to_byte(slot);
+            let cmap_gid = charmap
+                .as_ref()
+                .and_then(|c| c.map(char::from(byte)))
+                .unwrap_or(GlyphId::NOTDEF);
+            if slot < ASCII_COUNT {
+                cmap_gids[slot] = cmap_gid;
+            }
+            slot_gid[slot] = cmap_gid;
+            reachable[slot].push(cmap_gid);
+            if let Some((sg, adv)) = probe_one(byte, cmap_gid, buffer) {
                 st.eligible |= 1_u128 << byte;
                 slot_gid[slot] = sg;
                 if slot < ASCII_COUNT {
-                    glyph_id[slot] = gid16;
-                    base_x_advance[slot] = pos.x_advance;
+                    glyph_id[slot] = sg.0;
+                    base_x_advance[slot] = adv;
+                    if can_cache_probe && let Some(hmtx_ref) = hmtx.as_ref() && direct_adv(hmtx_ref, sg) != adv {
+                        probe_mismatch_mask |= 1_u128 << byte;
+                    }
+                } else if sg != cmap_gid {
+                    probe_mismatch_mask |= 1_u128 << byte;
                 }
                 if sg != cmap_gid {
                     reachable[slot].push(sg);
                 }
             }
         }
-        *buffer = gbuf.clear();
+    }
+    let probe_init_eligible = st.eligible;
+    if let (Some((scratch, prev_cap, has_single_gpos)), Some((blob_id, cache))) = (probe_key.take(), audit_cache.as_mut()) {
+        if (probe_init_eligible & PRINTABLE_MASK).count_ones() >= MIN_ELIGIBLE_PRINTABLE {
+            let gpos_mask = if has_single_gpos && let Some(gr) = gpos.as_ref() {
+                let mut plan_gpos: Vec<u16> = shaper_plan.gpos_plan_entries().map(|e| e.0).collect();
+                rune_core::sort::small_sort_unstable_by(&mut plan_gpos, |a, b| a < b);
+                plan_gpos.dedup();
+                audit::probe_gpos_reprobe_mask(gr, &plan_gpos, &slot_gid, slot_to_byte, ALL_AUDITED_MASK)
+                    .unwrap_or(ALL_AUDITED_MASK)
+            } else {
+                0
+            };
+            // Also re-probe initially ineligible slots so a GSUB-substituted glyph rejected for a
+            // variable nonzero GPOS offset at one weight is not permanently hidden at another weight.
+            let ineligible_mask = ALL_AUDITED_MASK & !probe_init_eligible;
+            cache.insert_probe(
+                *blob_id,
+                font_index,
+                &scratch,
+                face_cache::ProbeSnapshot {
+                    init_eligible: probe_init_eligible,
+                    reprobe_mask: probe_mismatch_mask | gpos_mask | ineligible_mask,
+                    cmap_gids,
+                    slot_gid,
+                    glyph_id,
+                },
+            );
+        }
+        cache.restore_probe_scratch(scratch, prev_cap);
     }
     if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
 
-    let active_tags = audit::active_feature_tags(features);
-    let coords = harf_shaper.coords();
-    let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
-
-    let gsub = Gsub::from_font(&font).ok()?;
     if let Some(gsub_ref) = gsub.as_ref() {
-        audit::audit_gsub(
-            gsub_ref,
-            &active_tags,
-            language.is_some(),
-            &is_mark,
-            &mut reachable,
-            &mut st,
-        )?;
+        let active = gsub_active;
+        if !active.is_empty() {
+            let init_eligible = st.eligible;
+            let hit = match audit_cache.as_mut() {
+                Some((blob_id, cache)) => cache.apply_gsub(
+                    *blob_id, font_index, init_eligible, &slot_gid, &active, &mut st, &mut reachable,
+                ),
+                None => None,
+            };
+            match hit {
+                Some(true) => {}
+                Some(false) => return None,
+                None => {
+                    let active_key = active.clone();
+                    let ok = audit::audit_gsub_lookups(gsub_ref, active, &is_mark, &mut reachable, &mut st).is_some();
+                    if let Some((blob_id, cache)) = audit_cache.as_mut() {
+                        cache.insert_gsub(
+                            *blob_id,
+                            font_index,
+                            init_eligible,
+                            slot_gid,
+                            &active_key,
+                            ok.then_some((&st, reachable.as_slice())),
+                        );
+                    }
+                    if !ok {
+                        return None;
+                    }
+                }
+            }
+        }
     }
     if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
 
-    // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32` advances
-    // (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
-    let unrounded_gvar_adv = has_nonzero_coords
-        && font.table_record(tags::GVAR).is_some()
-        && font.table_record(tags::GLYF).is_some()
-        && font.table_record(tags::LOCA).is_some()
-        && !font.hvar().is_ok_and(|t| t.is_some());
-    let gpos_var = audit::GposVar {
-        has_nonzero_coords,
-        ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
-        coords,
-    };
-    let gpos = Gpos::from_font(&font).ok()?;
-    let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
-        audit::audit_gpos(
-            gpos_ref,
-            &active_tags,
-            language.is_some(),
-            gpos_var,
-            &slot_gid,
-            &base_x_advance,
-            &mut st,
-        )?
+    let gpos_var = build_gpos_var(&font, item_var_store, coords);
+    let (has_opt_gpos_kern, has_any_gpos_kern) = if let (Some(gpos_ref), Some(resolved)) = (gpos.as_ref(), gpos_resolved) {
+        if !resolved.active.is_empty() {
+            let var_mode = gpos_var_mode(gpos_var);
+            let in_eligible = st.eligible;
+            let hit = match audit_cache.as_mut() {
+                Some((blob_id, cache)) => cache.apply_gpos(
+                    *blob_id,
+                    font_index,
+                    var_mode,
+                    in_eligible,
+                    &slot_gid,
+                    &resolved.active,
+                    gpos_var,
+                    &base_x_advance,
+                    &mut st,
+                ),
+                None => None,
+            };
+            match hit {
+                Some(true) => {}
+                Some(false) => return None,
+                None => {
+                    if let Some((blob_id, cache)) = audit_cache.as_mut() {
+                        let active_key = resolved.active.clone();
+                        let mut gpos_st = audit::AuditState::new();
+                        gpos_st.eligible = in_eligible;
+                        let mut recorder = face_cache::PairRecorder::new();
+                        let res = audit::audit_gpos_lookups(
+                            gpos_ref,
+                            resolved.active,
+                            gpos_var,
+                            &slot_gid,
+                            &base_x_advance,
+                            &mut gpos_st,
+                            Some(&mut recorder),
+                        );
+                        match res {
+                            Some((eligible_after_loop, var_single_mask)) => {
+                                let fits_rules = gpos_st.context_rules.is_empty()
+                                    || (gpos_st.context_rules.len() < context::MAX_CONTEXT_RULES
+                                        && st.context_rules.len().saturating_add(gpos_st.context_rules.len())
+                                            <= context::MAX_CONTEXT_RULES);
+                                if recorder.cacheable && gpos_st.context_rules.len() < context::MAX_CONTEXT_RULES {
+                                    cache.insert_gpos(
+                                        *blob_id,
+                                        font_index,
+                                        var_mode,
+                                        in_eligible,
+                                        slot_gid,
+                                        &active_key,
+                                        Some((&gpos_st, eligible_after_loop, var_single_mask, recorder.steps)),
+                                    );
+                                }
+                                if fits_rules {
+                                    st.eligible = gpos_st.eligible;
+                                    st.ctx_unsafe |= gpos_st.ctx_unsafe;
+                                    st.edge_unsafe |= gpos_st.edge_unsafe;
+                                    for (dst, &src) in st.fallback_next_mask.iter_mut().zip(&gpos_st.fallback_next_mask) {
+                                        *dst |= src;
+                                    }
+                                    for rule in gpos_st.context_rules {
+                                        let pushed = context::push_or_merge_rule(&mut st.context_rules, rule);
+                                        debug_assert!(pushed);
+                                    }
+                                    st.any_skip_non_marks |= gpos_st.any_skip_non_marks;
+                                    st.nested_unsafe |= gpos_st.nested_unsafe;
+                                    st.max_back = st.max_back.max(gpos_st.max_back);
+                                    st.max_look = st.max_look.max(gpos_st.max_look);
+                                    st.max_input_tail = st.max_input_tail.max(gpos_st.max_input_tail);
+                                    st.pair_advances = gpos_st.pair_advances;
+                                    st.gpos_active = gpos_st.gpos_active;
+                                } else {
+                                    audit::audit_gpos_lookups(
+                                        gpos_ref,
+                                        gpos_st.gpos_active,
+                                        gpos_var,
+                                        &slot_gid,
+                                        &base_x_advance,
+                                        &mut st,
+                                        None,
+                                    )?;
+                                }
+                            }
+                            None => {
+                                if recorder.cacheable {
+                                    cache.insert_gpos(
+                                        *blob_id,
+                                        font_index,
+                                        var_mode,
+                                        in_eligible,
+                                        slot_gid,
+                                        &active_key,
+                                        None,
+                                    );
+                                }
+                                return None;
+                            }
+                        }
+                    } else {
+                        audit::audit_gpos_lookups(
+                            gpos_ref,
+                            resolved.active,
+                            gpos_var,
+                            &slot_gid,
+                            &base_x_advance,
+                            &mut st,
+                            None,
+                        )?;
+                    }
+                }
+            }
+        }
+        (resolved.has_optional_kern, resolved.has_any_kern)
     } else {
         (false, false)
     };
@@ -626,19 +949,25 @@ fn build_inner(
     if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
-    let ascii_view = punct::AsciiAuditView {
-        gsub_active: &st.gsub_active,
-        gpos_active: &st.gpos_active,
-        has_legacy_kern_active,
-        eligible: st.eligible,
-        slot_gid: &slot_gid,
-        base_x_advance: &base_x_advance,
-        reachable: &reachable,
-    };
-    let punct = punct::build(
-        &font, harf_shaper, shaper_plan, language, features, gsub.as_ref(), gpos.as_ref(),
-        gpos_var, &ascii_view, &is_mark, buffer,
-    );
+    let punct = OnceLock::new();
+    if include_punct {
+        let ascii_view = punct::AsciiAuditView {
+            gsub_active: &st.gsub_active,
+            gpos_active: &st.gpos_active,
+            has_legacy_kern_active,
+            gpos_has_alt_rvrn,
+            has_gdef: gdef.is_some(),
+            eligible: st.eligible,
+            slot_gid: &slot_gid,
+            base_x_advance: &base_x_advance,
+            reachable: punct::AsciiReach::Slices(&reachable),
+        };
+        let built = punct::build(
+            &font, font_index, harf_shaper, shaper_plan, language, features, gsub.as_ref(),
+            gpos.as_ref(), gpos_var, &ascii_view, &is_mark, audit_cache, buffer,
+        );
+        drop(punct.set(built));
+    }
 
     let mut pair_first_mask = 0_u128;
     let mut pair_second_mask = 0_u128;
@@ -672,7 +1001,20 @@ fn build_inner(
         &is_mark,
     )
     .map(Box::new);
-    let context_rules = ContextRuleSet::from_audited(st.context_rules, st.eligible);
+    let outer_ctx_eligible_mask =
+        context::outer_ctx_eligible_mask(st.eligible, gpos.as_ref(), &st.gpos_active, &reachable);
+    let punct_seed = (!include_punct).then(|| {
+        Box::new(PunctSeed::from_parts(
+            std::mem::take(&mut st.gsub_active),
+            std::mem::take(&mut st.gpos_active),
+            has_legacy_kern_active,
+            gpos_has_alt_rvrn,
+            slot_gid,
+            &reachable,
+        ))
+    });
+    let context_rules =
+        ContextRuleSet::from_audited(st.context_rules, st.ignore_rules, st.eligible);
     let (ctx_anchor_mask, ctx_adj_union_mask) = context_rules
         .as_deref()
         .map_or((0, 0), |ctx| (ctx.anchor_mask, ctx.adj_union_mask));
@@ -718,9 +1060,10 @@ fn build_inner(
         if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
 
-    Some(Box::new(AsciiShapeTable {
+    Some((Box::new(AsciiShapeTable {
         id: next_table_id(),
         eligible_mask: st.eligible,
+        outer_ctx_eligible_mask,
         non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
         edge_context_unsafe_mask: st.edge_unsafe & st.eligible,
         fallback_first_mask,
@@ -741,7 +1084,7 @@ fn build_inner(
         normalized_coords: coords.to_vec().into_boxed_slice(),
         segment_guard,
         segment_pad,
-    }))
+    }), punct_seed))
 }
 
 /// Minimum element count before reusable ASCII text buffers reserve extra edit headroom.

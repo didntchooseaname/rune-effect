@@ -364,25 +364,38 @@ fn recycle_staged_shape(
 /// (`host_dot_cycles`), which requires `resolve_ca_dot_cycles` in a full `build()` to demote the
 /// covered `CALayer` back to GPU dots.
 #[inline]
+fn slice_overlaps_clips<T>(slice: &[Instance], items: &[T], clip_of: impl Fn(&T) -> [f32; 4]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    slice.iter().any(|q| {
+        // Spatial-tagged instances use content-local coords while `dots` are in window space.
+        if q.spatial_id() != 0 { return true; }
+        let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() else { return false; };
+        let b = intersect([x0, y0, x1, y1], q.clip);
+        b[2] > b[0]
+            && b[3] > b[1]
+            && items.iter().any(|it| {
+                let c = clip_of(it);
+                b[2] > c[0] && b[0] < c[0] + c[2] && b[3] > c[1] && b[1] < c[1] + c[3]
+            })
+    })
+}
+
+#[inline]
 #[doc(hidden)] pub fn slice_overlaps_host_dot_cycles(
     slice: &[Instance],
     dots: &[HostDotCycleDraw],
 ) -> bool {
-    if dots.is_empty() {
-        return false;
-    }
-    slice.iter().any(|q| {
-        let Some((x0, y0, x1, y1)) = q.damage_quad_bounds() else {
-            return false;
-        };
-        let b = intersect([x0, y0, x1, y1], q.clip);
-        b[2] > b[0]
-            && b[3] > b[1]
-            && dots.iter().any(|dc| {
-                let v = [dc.clip[0], dc.clip[1], dc.clip[0] + dc.clip[2], dc.clip[1] + dc.clip[3]];
-                b[2] > v[0] && b[0] < v[2] && b[3] > v[1] && b[1] < v[3]
-            })
-    })
+    slice_overlaps_clips(slice, dots, |dc| dc.clip)
+}
+
+#[inline]
+#[doc(hidden)] pub fn slice_overlaps_host_carets(
+    slice: &[Instance],
+    carets: &[crate::runtime::paint::state::HostCaretDraw],
+) -> bool {
+    slice_overlaps_clips(slice, carets, |c| c.clip)
 }
 
 /// Emits GPU instances for a resolved `Shape` using the exact snapping, view-box, trim, and draw
@@ -506,7 +519,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         in_open_layer: bool,
     ) {
         let pending = self.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let is_versioned = n
             .vis
             .cold
@@ -588,12 +601,11 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             }
             return;
         }
-        let nodes = &self.tree.nodes;
-        let node_index = &self.tree.node_index;
+        let tree = &self.tree;
         let is_mounted_versioned = |id: &NodeId| {
-            node_index
+            tree.node_index
                 .get(id)
-                .and_then(|&i| nodes.get(i))
+                .and_then(|&i| tree.get_node(i))
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
                 .is_some_and(|sb| sb.is_versioned())
@@ -688,7 +700,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         let mut ok = true;
 
         for &i in &self.tree.versioned_shape_nodes {
-            let Some(n) = self.tree.nodes.get(i) else { ok = false; break };
+            let Some(n) = self.tree.get_node(i) else { ok = false; break };
             let Some(sb) = n.vis.cold.get().and_then(|vc| vc.shape_builder.as_ref()) else {
                 ok = false; break;
             };
@@ -748,7 +760,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             } else {
                 (base_start, base_end)
             };
-            if self.paint.keep.or_init().cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
+            if self.paint.spatial.cur_sid_of(i) != 0 || self.paint.keep.or_init().cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
                 ok = false; break;
             }
             let base_insts = if retained_active {
@@ -762,8 +774,8 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             // Multi-primitive (`old_len >= 2`) layers never fold on `delta == 0`.
             let wrapped_single_in_layer = old_len == 1
                 && base_start > 0
-                && base_insts.get(base_start - 1).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER)
-                && base_insts.get(base_end).is_some_and(|q| q.params[1] == crate::render::KIND_LAYER_END);
+                && base_insts.get(base_start - 1).is_some_and(|q| q.kind() == Some(crate::render::Kind::Layer))
+                && base_insts.get(base_end).is_some_and(|q| q.kind() == Some(crate::render::Kind::LayerEnd));
             if wrapped_single_in_layer {
                 ok = false; break;
             }
@@ -781,7 +793,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
-                .any(|q| q.params[1] == crate::render::KIND_GLYPH && q.radii[3] > 0.0);
+                .any(|q| q.kind() == Some(crate::render::Kind::Glyph) && q.radii[3] > 0.0);
             if has_outline_glyph || scratch_end - scratch_start != old_len {
                 recycle_staged_shape(&mut spares, n.id, new_shape);
                 ok = false; break;
@@ -790,6 +802,9 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             if slice_overlaps_host_dot_cycles(
                 &scratch[scratch_start..scratch_end],
                 self.paint.host_dot_cycles(),
+            ) || slice_overlaps_host_carets(
+                &scratch[scratch_start..scratch_end],
+                self.paint.host_carets(),
             ) {
                 recycle_staged_shape(&mut spares, n.id, new_shape);
                 ok = false; break;
@@ -867,7 +882,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
             self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             let staged = p.staged_shape.take();
-            let evicted = if let Some(sb) = self.tree.nodes.get(p.node_idx)
+            let evicted = if let Some(sb) = self.tree.get_node(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
                 .and_then(|vc| vc.shape_builder.as_ref())
             {
@@ -930,4 +945,15 @@ struct LoopShapePatch {
 #[doc(hidden)] pub struct LoopShapePlan {
     patches: Vec<LoopShapePatch>,
     scratch: Vec<Instance>,
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+impl LoopShapePlan {
+    /// Invokes `f` for each validated in-place splice instance range planned for this step.
+    #[inline]
+    #[doc(hidden)] pub fn for_each_range(&self, mut f: impl FnMut(std::ops::Range<usize>)) {
+        for p in &self.patches {
+            f(p.abs_start..p.abs_end);
+        }
+    }
 }

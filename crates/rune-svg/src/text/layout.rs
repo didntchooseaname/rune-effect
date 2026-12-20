@@ -4,7 +4,7 @@ use crate::geom::Transform;
 
 use crate::compile::defs::DefsTable;
 use crate::compile::style::{DominantBaseline, InheritedStyle, TextAnchor};
-use crate::css::Stylesheet;
+use crate::css::{ResolvedProps, Stylesheet};
 use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::PathBuf;
 use crate::xml::{Length, NodeId, NodeKind, NsKind, XmlDoc};
@@ -63,6 +63,7 @@ pub(crate) fn compile_text_element(
             face,
             &text,
             base_style.font_size,
+            base_style.font_weight,
             base_style.letter_spacing,
             base_x,
             base_y + base_style.font_size,
@@ -115,6 +116,7 @@ pub(crate) fn compile_text_element(
             face,
             &run.text,
             run.style.font_size,
+            run.style.font_weight,
             run.style.letter_spacing,
             cur_x,
             cur_y,
@@ -192,6 +194,7 @@ pub(crate) fn collect_text_runs(
 
     let mut ws_state = WsStreamState::default();
     let mut pending = PendingPos::default();
+    let mut props = ResolvedProps::new();
 
     while let Some(frame) = stack.pop() {
         match frame {
@@ -205,9 +208,10 @@ pub(crate) fn collect_text_runs(
                 }
             }
             Frame::Child(nid, mut style) => {
-                match &doc.node(nid).kind {
+                match doc.node(nid).kind {
                     NodeKind::Text(raw) => {
-                        let text = stream_svg_ws(raw, style.xml_space_preserve, &mut ws_state);
+                        let text =
+                            stream_svg_ws(doc.str(raw), style.xml_space_preserve, &mut ws_state);
                         if !text.is_empty() {
                             runs.push(TextSpanRun {
                                 text,
@@ -220,7 +224,7 @@ pub(crate) fn collect_text_runs(
                         }
                     }
                     NodeKind::Element { ns: NsKind::Svg, tag, .. } => {
-                        let t = tag.as_ref();
+                        let t = doc.str(tag);
                         if !matches!(t, "tspan" | "tref" | "a" | "textPath") {
                             continue;
                         }
@@ -228,7 +232,7 @@ pub(crate) fn collect_text_runs(
                         if let Some(sp) = doc.xml_attr(nid, "space") {
                             style.xml_space_preserve = sp == "preserve";
                         }
-                        let props = sheet.resolve_props(doc, &ancestors, budget)?;
+                        sheet.resolve_props_into(doc, &ancestors, budget, &mut props)?;
                         let local = style.apply_props(&props, None, vp);
                         if local.display_none || !style.visible {
                             ancestors.pop();

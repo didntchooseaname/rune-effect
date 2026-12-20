@@ -24,7 +24,7 @@ pub use flags::{TextDir, TextDirEvent, TextFlags, step_text_dir};
 pub use shared_spans::{SealedSpanProof, SharedSpans};
 #[doc(hidden)] pub use shared_spans::spans_already_flat;
 pub use rich_copy::{RichCopySpec, wipe_rich_copy_spec};
-#[doc(hidden)] pub use storage::{InlineAnchor, TextCold, TextRare, TrailingLastLine};
+#[doc(hidden)] pub use storage::{InlineAnchor, TextCold, TextExtra, TextRare, TrailingLastLine};
 pub use style_ref::StyleBox;
 #[doc(hidden)] pub use style_ref::StyleRef;
 pub use text_str::{InlineTextStr, IntoTextStr, TextStr};
@@ -100,6 +100,8 @@ impl std::ops::Deref for TextSpec {
 const _: () = assert!(std::mem::size_of::<TextSpec>() == 112);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<TextCold>() <= 96);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<TextRare>() <= 160);
 
 impl TextSpec {
     /// A plain text showing `content`, in the body style.
@@ -134,11 +136,21 @@ impl TextSpec {
         StyleRef::ptr_eq(&a.style_ref, &b.style_ref)
     }
 
+    /// Replaces this text's style assuming the caller already proved `style` differs from it.
+    #[inline]
+    pub(crate) fn set_style_changed(&mut self, style: &TextStyle) {
+        self.style_ref = if self.style_ref.is_none() {
+            StyleRef::intern_non_body(style)
+        } else {
+            StyleRef::from_style_ref(style)
+        };
+    }
+
     /// Replaces this text's style, sharing repeated or default (`BODY`) styles via `StyleRef`.
     #[inline]
     #[doc(hidden)] pub fn set_style(&mut self, style: TextStyle) {
-        if !style_ref::style_bits_eq(self.style, style) {
-            self.style_ref = StyleRef::from_style(style);
+        if !self.style_ref.matches_ref(&style) {
+            self.set_style_changed(&style);
         }
     }
 
@@ -251,6 +263,38 @@ impl TextSpec {
     #[doc(hidden)] pub fn content_str(&self) -> &str {
         debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
         self.cold.positioned.as_ref().map_or(self.content.as_str(), crate::text::PositionedText::text)
+    }
+
+    /// The text's content as UTF-8 bytes without re-validating inline [`TextStr`] storage:
+    /// `positioned.text().as_bytes()` when backed by `PositionedText`, else `self.content.as_bytes()`.
+    /// Callers that may see a plain `text_input` must use [`Self::display_str`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn content_bytes(&self) -> &[u8] {
+        debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
+        if self.cold.is_empty() {
+            return self.content.as_bytes();
+        }
+        self.positioned().map_or_else(|| self.content.as_bytes(), |p| p.text().as_bytes())
+    }
+
+    /// Returns whether `self` and `other` hold identical UTF-8 content without re-validating inline
+    /// [`TextStr`] storage, preserving [`TextStr`]'s pointer-equality fast paths when neither spec
+    /// is backed by `PositionedText`. Callers that may see a plain `text_input` must use
+    /// [`Self::display_str`].
+    #[inline(always)]
+    #[doc(hidden)] pub fn content_eq(&self, other: &Self) -> bool {
+        debug_assert!(!self.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
+        debug_assert!(!other.is_input_plain_content(), "INPUT_PLAIN_CONTENT TextSpec read without sibling InputSpec");
+        if self.cold.is_empty() && other.cold.is_empty() {
+            return self.content == other.content;
+        }
+        match (self.positioned(), other.positioned()) {
+            (None, None) => self.content == other.content,
+            (a, b) => {
+                a.map_or_else(|| self.content.as_bytes(), |p| p.text().as_bytes())
+                    == b.map_or_else(|| other.content.as_bytes(), |p| p.text().as_bytes())
+            }
+        }
     }
 
     /// Drawn text slice: borrows `input.edit.text` directly when `INPUT_PLAIN_CONTENT` is set
@@ -551,12 +595,13 @@ impl TextSpec {
             && (self.by_line || (input && (!self.cold.line_widgets.is_empty() || !self.cold.line_layouts.is_empty())) || matches!(self.dir(), TextDir::Plaintext(_)) || content.contains('\n') || (!self.cold.code_block_style.layout().is_default() && self.cold.blocks.contains(&crate::edit::Block::Code)))
     }
 
-    /// Resets every field to match [`TextSpec::new`]`(TextStr::EMPTY)`, dropping owned string,
-    /// span, style, and cold payloads in place (strictly outside any TLS pool borrow).
+    /// Resets every field except `content` to match [`TextSpec::new`], leaving the caller in
+    /// charge of replacing `content` with [`TextStr::EMPTY`] first to avoid a duplicate write.
     #[inline]
-    #[doc(hidden)] pub fn reset_for_pool(&mut self) {
+    pub(crate) fn reset_for_pool_except_content(&mut self) {
+        debug_assert!(self.content.is_empty() && self.content.is_static());
         let Self {
-            content,
+            content: _,
             spans,
             style_ref,
             cold,
@@ -577,7 +622,6 @@ impl TextSpec {
             by_line,
             reveal_unit,
         } = self;
-        *content = TextStr::EMPTY;
         *spans = SharedSpans::EMPTY;
         *style_ref = StyleRef::NONE;
         *cold = Cold::NONE;
@@ -597,6 +641,14 @@ impl TextSpec {
         *exact_lines = true;
         *by_line = false;
         *reveal_unit = RevealUnit::Word;
+    }
+
+    /// Resets every field to match [`TextSpec::new`]`(TextStr::EMPTY)`, dropping owned string,
+    /// span, style, and cold payloads in place (strictly outside any TLS pool borrow).
+    #[inline]
+    #[doc(hidden)] pub fn reset_for_pool(&mut self) {
+        self.content = TextStr::EMPTY;
+        self.reset_for_pool_except_content();
     }
 }
 

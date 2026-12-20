@@ -42,7 +42,7 @@ pub(crate) struct DeferredTextUndo {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-thread_local! {
+rune_core::tls::thread_local! {
     static ALLOW_DEFER_TEXT_PATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING_UNDO: std::cell::RefCell<Vec<DeferredTextUndo>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -53,8 +53,9 @@ thread_local! {
 ///
 /// Fails closed (`false`) outside a scoped [`Self::for_measurement`] pass (for instance during
 /// isolated retained/remount flattens, drag-preview snapshots, `a11y_active`, `selection_active`,
-/// content-sizing passes, `wasm32`, or whenever a committed [`memo_reuse::FlattenedMemo`] overlaps a
-/// deferred list). Swaps the runtime's reusable `defer_patch_undo` buffer into thread-local storage
+/// content-sizing passes, `wasm32`, whenever a committed [`memo_reuse::FlattenedMemo`] overlaps (or
+/// overlapped before `restore_memo` eviction) a deferred list, or while flattening inside a
+/// `memo_record` subtree). Swaps the runtime's reusable `defer_patch_undo` buffer into thread-local storage
 /// for the duration of `flatten_with_buf` so steady-state ticks avoid reallocating the journal and
 /// interleaved `Runtime`s on the same thread remain isolated.
 pub(crate) struct DeferTextPatchGuard {
@@ -69,19 +70,59 @@ pub(crate) struct DeferTextPatchGuard {
 }
 
 impl DeferTextPatchGuard {
+    /// Returns whether any committed memo span overlaps an active deferred eager-scroll cull list.
+    ///
+    /// Evaluate before `Measurement::restore_memo` so a cache miss that evicts a superseded
+    /// `Built::id` from `memo_reuse.flattened` still gates deferred text patching off for that
+    /// commit and any measurement retry.
     #[inline]
-    pub(crate) fn for_measurement(
-        m: &mut crate::runtime::commit::measurement::Measurement<'_>,
-    ) -> Self {
+    pub(crate) fn has_memo_cull_overlap(
+        m: &crate::runtime::commit::measurement::Measurement<'_>,
+    ) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = m;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            m.committing
+                && m.prev_eager_culls.iter().any(|c| c.has_deferred)
+                && memo_overlaps_deferred_cull(m)
+        }
+    }
+
+    /// Temporarily clears `ALLOW_DEFER_TEXT_PATCH` while entering a `memo_record` subtree so
+    /// brand-new or missed memos fail closed. Returns the prior flag for [`Self::resume`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn suspend() -> bool {
+        ALLOW_DEFER_TEXT_PATCH.with(|c| c.replace(false))
+    }
+
+    /// Restores the flag returned by [`Self::suspend`] when leaving the outermost `memo_record`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn resume(prev: bool) {
+        ALLOW_DEFER_TEXT_PATCH.with(|c| c.set(prev));
+    }
+
+    #[inline]
+    pub(crate) fn for_measurement(
+        m: &mut crate::runtime::commit::measurement::Measurement<'_>,
+        had_memo_cull_overlap: bool,
+    ) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (m, had_memo_cull_overlap);
             Self {}
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            commit_deferred_text_patches(&mut m.memo_reuse.defer_patch_undo);
-            let allow = can_defer_text_patch(m);
+            if commit_deferred_text_patches(&mut m.memo_reuse.defer_patch_undo) {
+                m.memo_reuse.defer_patch_gen = m.memo_reuse.defer_patch_gen.wrapping_add(1);
+            }
+            let allow = can_defer_text_patch(m, had_memo_cull_overlap);
             let prev = ALLOW_DEFER_TEXT_PATCH.with(|c| c.replace(allow));
             let prev_undo = if allow {
                 let scratch = std::mem::take(&mut m.memo_reuse.defer_patch_undo);
@@ -130,7 +171,7 @@ impl Drop for DeferTextPatchGuard {
             let mut abandoned = PENDING_UNDO
                 .try_with(|u| std::mem::replace(&mut *u.borrow_mut(), restore))
                 .unwrap_or_default();
-            commit_deferred_text_patches(&mut abandoned);
+            let _ = commit_deferred_text_patches(&mut abandoned);
         }
     }
 }
@@ -138,19 +179,19 @@ impl Drop for DeferTextPatchGuard {
 /// Drains `undo` on commit (or abandoned guard drop), recycling replaced `Rc<TextSpec>` handles
 /// back into the element pool while retaining `undo`'s vector capacity for subsequent ticks.
 #[inline]
-pub(crate) fn commit_deferred_text_patches(undo: &mut Vec<DeferredTextUndo>) {
+pub(crate) fn commit_deferred_text_patches(undo: &mut Vec<DeferredTextUndo>) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         undo.clear();
+        false
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if undo.is_empty() {
-            return;
+            return false;
         }
-        for u in undo.drain(..) {
-            crate::el::pool::recycle_text_spec_rc(u.prev_spec.into_rc());
-        }
+        crate::el::pool::recycle_text_spec_batch(undo.drain(..).map(|u| u.prev_spec.into_rc()));
+        true
     }
 }
 
@@ -223,7 +264,7 @@ pub(crate) fn restore_moved_and_undo(
     undo: &mut Vec<DeferredTextUndo>,
     taffy: &mut LayoutEngine,
 ) {
-    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes);
+    let old_geom = types::NodeGeom::prev(taffy, prev_overrides, exiting_boxes, hidden_boxes, &[]);
     let new_geom = types::NodeGeom::with_overrides(taffy, new_overrides);
     memo_reuse::restore_moved_nodes(old_nodes, nodes, old_geom, new_geom, reused, departing_glides);
     #[cfg(target_arch = "wasm32")]
@@ -255,29 +296,20 @@ fn flat_overlaps_cull(flat: &memo_reuse::FlattenedMemo, list_idx: usize, list_en
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn can_defer_text_patch(m: &crate::runtime::commit::measurement::Measurement<'_>) -> bool {
-    if !m.committing
-        || m.a11y_active
-        || m.selection_active
-        || m.content_sizing.fits_any()
-        || m.eager_scroll_cull_disabled
-        || !m.prev_eager_culls.iter().any(|c| c.has_deferred)
-    {
-        return false;
-    }
+fn memo_overlaps_deferred_cull(m: &crate::runtime::commit::measurement::Measurement<'_>) -> bool {
     let memo = &*m.memo_reuse;
     if memo.flattened.is_empty()
         && memo.flattened_lists.is_empty()
         && memo.flattened_siblings.is_empty()
     {
-        return true;
+        return false;
     }
     let old_nodes: &[Node] = m.nodes;
     let present_len = m.memo.present_len.min(old_nodes.len());
     for c in m.prev_eager_culls.iter().filter(|c| c.has_deferred) {
         let (ls, le) = (c.list_idx(), c.list_end());
         if !c.has_fresh_rows(old_nodes, present_len, ls) {
-            return false;
+            return true;
         }
         if memo
             .flattened
@@ -292,13 +324,93 @@ fn can_defer_text_patch(m: &crate::runtime::commit::measurement::Measurement<'_>
                 .values()
                 .any(|f| flat_overlaps_cull(f, ls, le))
         {
-            return false;
+            return true;
         }
     }
-    true
+    false
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
+fn can_defer_text_patch(
+    m: &crate::runtime::commit::measurement::Measurement<'_>,
+    had_memo_cull_overlap: bool,
+) -> bool {
+    if had_memo_cull_overlap
+        || !m.committing
+        || m.a11y_active
+        || m.selection_active
+        || m.content_sizing.fits_any()
+        || m.eager_scroll_cull_disabled
+        || !m.prev_eager_culls.iter().any(|c| c.has_deferred)
+    {
+        return false;
+    }
+    !memo_overlaps_deferred_cull(m)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+pub(super) fn short_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len > 16 {
+        return a == b;
+    }
+    if len >= 8 {
+        return match (
+            a.first_chunk::<8>(),
+            b.first_chunk::<8>(),
+            a.last_chunk::<8>(),
+            b.last_chunk::<8>(),
+        ) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
+                    && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1)
+            }
+            _ => false,
+        };
+    }
+    if len >= 4 {
+        return match (
+            a.first_chunk::<4>(),
+            b.first_chunk::<4>(),
+            a.last_chunk::<4>(),
+            b.last_chunk::<4>(),
+        ) {
+            (Some(a0), Some(b0), Some(a1), Some(b1)) => {
+                u32::from_ne_bytes(*a0) == u32::from_ne_bytes(*b0)
+                    && u32::from_ne_bytes(*a1) == u32::from_ne_bytes(*b1)
+            }
+            _ => false,
+        };
+    }
+    match len {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => a[0] == b[0] && a[1] == b[1],
+        3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
+        _ => false,
+    }
+}
+
+#[inline(always)]
+pub(super) fn opt_bytes_eq(a: Option<&[u8]>, b: Option<&[u8]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => short_bytes_eq(x, y),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContentCheck {
+    Unchecked,
+    KnownEqual,
+    KnownDifferDefer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TextMatch {
     Equal,
     DeferPatch,
@@ -367,7 +479,7 @@ fn plain_text_style_eq(
     };
     expected_flags == old_t.flags
         && super::color_bits_eq(old_t.color, expected_color)
-        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches(new_t.style))
+        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches_ref(&new_t.style))
         && *max_lines == old_t.max_lines
         && reveal.to_bits() == old_t.reveal.to_bits()
         && *align == old_t.align
@@ -385,13 +497,23 @@ pub(super) fn match_plain_text(
     new_t: &TextSpec,
     old_t: &TextSpec,
     old_deferred: bool,
-    allow_defer_patch: bool,
+    content: ContentCheck,
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> TextMatch {
-    let same_content = new_t.content_str() == old_t.content_str();
+    let same_content = match content {
+        ContentCheck::Unchecked => new_t.content_eq(old_t),
+        ContentCheck::KnownEqual => {
+            debug_assert!(new_t.content_eq(old_t));
+            true
+        }
+        ContentCheck::KnownDifferDefer => {
+            debug_assert!(!new_t.content_eq(old_t));
+            false
+        }
+    };
     if !same_content
-        && (!allow_defer_patch
+        && (content != ContentCheck::KnownDifferDefer
             || !old_deferred
             || new_t.truncate
             || new_t.truncate_fade

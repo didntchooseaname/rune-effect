@@ -531,6 +531,7 @@ impl TextSystem {
         if idle_rest {
             self.feature_cache.clear();
             self.raster.color_faces.clear();
+            self.raster.hvgl_faces.clear();
             if !self.font_state.isolated {
                 crate::fonts::system_fonts::rest_platform();
             }
@@ -561,7 +562,7 @@ impl TextSystem {
         before: &std::collections::HashSet<u64, S>,
         budget: usize,
     ) -> usize {
-        thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+        rune_core::tls::thread_local! { static PASS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
         let pass = PASS.with(|p| {
             let next = (p.get().wrapping_add(1) & PREPARED_MASK).max(1);
             p.set(next);

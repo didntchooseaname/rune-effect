@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::cold::{Cold, Empty};
 use crate::color::Color;
-use crate::el::{VisualCold, VisualRare};
+use crate::el::{VisualCold, VisualRare, VisualRareExtra};
 
 /// Border, hover and press colours and per-corner radii: interactive boxes set them, most
 /// boxes don't, so they wait inside [`VisualExtra`].
@@ -134,7 +134,7 @@ impl<T> ColdRcPool<T> {
 
 #[inline]
 pub(crate) fn pop_cold_rc<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) -> Option<Rc<T>> {
     key.try_with(|cell| cell.try_borrow_mut().ok()?.pop()).ok().flatten()
 }
@@ -144,7 +144,7 @@ pub(crate) fn pop_cold_rc<T: 'static>(
 /// borrow.
 #[inline]
 pub(crate) fn park_cold_rc<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
     rc: Rc<T>,
     max_len: usize,
     rest_hook: fn(),
@@ -175,7 +175,7 @@ fn register_cold_hooks_cold(rest_hook: fn(), trim_hook: fn()) {
 }
 
 pub(crate) fn trim_cold_rc_pool<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) {
     let drained = key
         .try_with(|cell| cell.try_borrow_mut().ok().map(|mut p| p.trim(COLD_POOL_TRIM_KEEP)))
@@ -185,7 +185,7 @@ pub(crate) fn trim_cold_rc_pool<T: 'static>(
 }
 
 pub(crate) fn clear_cold_rc_pool<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) {
     let drained =
         key.try_with(|cell| cell.try_borrow_mut().ok().map(|mut p| p.clear())).ok().flatten();
@@ -194,7 +194,7 @@ pub(crate) fn clear_cold_rc_pool<T: 'static>(
 
 #[cfg(test)]
 pub(crate) fn cold_rc_pool_stats<T: 'static>(
-    key: &'static std::thread::LocalKey<RefCell<ColdRcPool<T>>>,
+    key: &'static rune_core::tls::LocalKey<RefCell<ColdRcPool<T>>>,
 ) -> (usize, usize, usize) {
     key.try_with(|cell| {
         cell.try_borrow().map_or((0, 0, 0), |p| (p.items.len(), p.retained_bytes(), p.lease.bytes()))
@@ -202,7 +202,7 @@ pub(crate) fn cold_rc_pool_stats<T: 'static>(
     .unwrap_or((0, 0, 0))
 }
 
-thread_local! {
+rune_core::tls::thread_local! {
     static VISUAL_EXTRA_POOL: RefCell<ColdRcPool<VisualExtra>> =
         const { RefCell::new(ColdRcPool::new(&COLD_POOL_GAUGE)) };
 }
@@ -246,6 +246,19 @@ impl Empty for VisualExtra {
             clear_visual_extra_pool,
             trim_visual_extra_pool,
         );
+    }
+
+    #[inline(never)]
+    fn drop_cold_rc(rc: Rc<Self>) {
+        if Rc::strong_count(&rc) == 1 && Rc::weak_count(&rc) == 0 {
+            Self::recycle_cold_rc(rc);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_mut_slow(rc: &mut Rc<Self>) -> &mut Self {
+        Rc::make_mut(rc)
     }
 }
 
@@ -292,6 +305,27 @@ impl VisualColdSlot {
     #[doc(hidden)] pub fn rare_get_mut_if_some(&mut self) -> Option<&mut VisualRare> {
         self.rare_get()?;
         self.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+    }
+
+    /// Borrowed access to an already-allocated [`VisualRareExtra`], returning `None` without
+    /// allocating.
+    #[inline(always)]
+    #[doc(hidden)] pub fn rare_extra_get(&self) -> Option<&VisualRareExtra> {
+        self.rare_get().and_then(|r| r.extra.get())
+    }
+
+    /// Mutable access to an already-allocated [`VisualRareExtra`] only when `pred` holds, returning
+    /// `None` without allocating or CoW-cloning shared `VisualExtra` / `VisualCold` / `VisualRare`
+    /// / `VisualRareExtra` boxes when absent or when the target field is already at its default.
+    #[inline(always)]
+    #[doc(hidden)] pub fn rare_extra_get_mut_if(
+        &mut self,
+        pred: impl FnOnce(&VisualRareExtra) -> bool,
+    ) -> Option<&mut VisualRareExtra> {
+        if !self.rare_extra_get().is_some_and(pred) {
+            return None;
+        }
+        self.rare_get_mut_if_some().and_then(|r| r.extra.get_mut_if_some())
     }
 
     #[inline(always)]

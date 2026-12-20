@@ -236,14 +236,14 @@ impl RuntimeCore {
     /// Cancels any active long-jump glide reveal and companion `sticky::Reveal` targeting `id`.
     #[inline]
     #[doc(hidden)] pub fn cancel_glide_reveal_for(&mut self, id: NodeId) {
-        let path = self.tree.node_index.get(&id).map(|&i| self.tree.nodes[i].path.as_str());
+        let path = self.tree.node_index.get(&id).map(|&i| self.tree.node(i).path.as_str());
         let _ = self.scroll.requests.cancel_reveal_for_viewport(id, path);
     }
 
     /// Cancels any active glide reveal and companion `sticky::Reveal` on `id`, and halts any
     /// programmatic glide left running toward an unrefined estimate.
     #[doc(hidden)] pub fn cancel_and_halt_glide_reveal_for(&mut self, id: NodeId) {
-        let path = self.tree.node_index.get(&id).map(|&i| self.tree.nodes[i].path.as_str());
+        let path = self.tree.node_index.get(&id).map(|&i| self.tree.node(i).path.as_str());
         if self.scroll.requests.cancel_reveal_for_viewport(id, path)
             && let Some(st) = self.scroll.scrolls.get_mut(&id)
             && matches!(st.mode, ScrollMode::Glide { direct: false, .. })
@@ -263,11 +263,11 @@ impl RuntimeCore {
             self.cancel_glide_reveal_for(id);
             return false;
         };
-        if self.tree.nodes[s_idx].hidden() || self.subtree_exiting(s_idx) {
+        if self.tree.node(s_idx).hidden() || self.subtree_exiting(s_idx) {
             self.cancel_glide_reveal_for(id);
             return false;
         }
-        let viewport_h = f64::from(self.node_h(&self.tree.nodes[s_idx]));
+        let viewport_h = f64::from(self.node_h(self.tree.node(s_idx)));
         let Some((offset, mode)) = self.scroll.scrolls.get(&id).map(|st| (st.offset, st.mode)) else {
             self.cancel_glide_reveal_for(id);
             return false;
@@ -506,27 +506,28 @@ impl RuntimeCore {
 
     fn resolve_reveal_geometry(&self, r: &ScrollReveal, exact_virtual: Option<(&str, &str)>) -> Option<RevealGeometry> {
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
-        let target_node = exact_virtual.map_or_else(|| self.resolve_reveal_target(scope, key, highlight), |_| self.live(key).map(|i| (i, self.tree.nodes[i].target, true)))
+        let target_node = exact_virtual.map_or_else(|| self.resolve_reveal_target(scope, key, highlight), |_| self.live(key).map(|i| (i, self.node_target(i), true)))
             .map(|(i, [_, y0, _, y1], is_whole_node)| (i, y0, (y1 - y0).max(0.0), is_whole_node));
         let mut estimated = false;
         let geometry = target_node.and_then(|(i, target_top, target_h, is_whole_node)| {
-            let s = self.viewport_of(i).filter(|&s| in_scope(&self.tree.nodes[s].path, scope))?;
-            let parent = &self.tree.nodes[s];
-            let (laid_top, laid_h) = (target_top - parent.target[1], target_h);
-            let (top, height) = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+            let s = self.viewport_of(i).filter(|&s| in_scope(&self.tree.node(s).path, scope))?;
+            let parent = self.tree.node(s);
+            let parent_top = self.node_target(s)[1];
+            let (laid_top, laid_h) = (target_top - parent_top, target_h);
+            let (top, height) = std::iter::successors(Some(i), |&p| self.tree.node(p).parent())
                 .take_while(|&p| p != s)
                 .find_map(|row| {
-                    let c = self.tree.nodes[row].parent()?;
-                    self.tree.nodes[c].growth.as_ref()?;
-                    let stack = self.motion.stacks.get(&self.tree.nodes[c].id)?;
-                    let rid = self.tree.nodes[row].id;
+                    let c = self.tree.node(row).parent()?;
+                    self.tree.node(c).growth.as_ref()?;
+                    let stack = self.motion.stacks.get(&self.tree.node(c).id)?;
+                    let rid = self.tree.node(row).id;
                     let presented_top = stack.presented_row_top(&stack.order, &self.motion.grows, rid)?;
-                    let r_top = f64::from(self.tree.nodes[c].target[1] - parent.target[1]) + presented_top;
-                    let r_h = self.motion.grows.get(&rid).map_or(self.node_h(&self.tree.nodes[row]), |g| g.h);
+                    let r_top = f64::from(self.node_target(c)[1] - parent_top) + presented_top;
+                    let r_h = self.motion.grows.get(&rid).map_or(self.node_h(self.tree.node(row)), |g| g.h);
                     if i == row && is_whole_node {
                         Some((r_top, f64::from(r_h)))
                     } else {
-                        let in_row = f64::from(target_top - self.tree.nodes[row].target[1]);
+                        let in_row = f64::from(target_top - self.node_target(row)[1]);
                         Some((r_top + in_row, f64::from(target_h)))
                     }
                 })
@@ -534,11 +535,12 @@ impl RuntimeCore {
             let origin = self.virtual_layout_origin_between(i, s);
             let end_pad = f64::from(self.scroll_end_inset_y(s));
             let laid_end = self.scroll_children(s)
-                .map(|c| f64::from(self.tree.nodes[c].target[3] - parent.target[1]) + self.virtual_omitted_under(c, &parent.path) + end_pad)
+                .map(|c| f64::from(self.node_target(c)[3] - parent_top) + self.virtual_omitted_under(c, &parent.path) + end_pad)
                 .reduce(f64::max)
                 .unwrap_or(0.0);
             Some((parent.path.to_string(), top + origin, height, f64::from(self.node_h(parent)), f64::from(laid_top) + origin, f64::from(laid_h), laid_end))
         }).or_else(|| {
+            if target_node.is_some() { return None; }
             let (v, index) = exact_virtual.map_or_else(|| self.resolve_virtual_row(scope, key), |(lp, rk)| self.commit.virtuals.get(lp).and_then(|v| v.index_of(rk).map(|i| (v, i))))?;
             if v.horizontal { return None; }
             estimated = true;
@@ -556,15 +558,15 @@ impl RuntimeCore {
         let margin = self.node(&path).map_or(0.0, |n| f64::from(n.scroll_edges.margin));
         let &id = self.tree.path_ids.get(path.as_str())?;
         let &s_idx = self.tree.node_index.get(&id)?;
-        if self.tree.nodes[s_idx].hidden() { return None; }
+        if self.tree.node(s_idx).hidden() { return None; }
         // Intersect the scroll viewport's vertical span with `visual_viewport_y` / `keyboard_inset`
         // so soft keyboards and shifted visual viewports do not obscure revealed targets.
         let [_, sy] = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, s_idx);
-        let vp_start = f64::from(self.tree.nodes[s_idx].target[1]) + sy;
+        let vp_start = f64::from(self.node_target(s_idx)[1]) + sy;
         let (top_inset, vis_viewport) = self.visible_viewport_band(vp_start, viewport);
         let vis_cover = (cover - top_inset).max(0.0);
         let top_shift = top_inset + vis_cover;
-        let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
+        let stick = self.tree.node(s_idx).scroll.is_some_and(|s| s.stick_bottom);
         let max = super::snap::clamp_max(self.scroll_overflow(s_idx));
         Some(RevealGeometry {
             path,

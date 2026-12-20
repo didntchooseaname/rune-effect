@@ -508,7 +508,10 @@ impl Host {
         let scale = window.scale_factor() as f32;
         {
             let rt = self.app.rt_mut();
-            rt.set_system_dark(crate::platform::preferences::window_dark(&window, self.args.theme.as_deref()));
+            let dark = crate::platform::preferences::window_dark(&window, self.args.theme.as_deref());
+            rt.set_system_dark(dark);
+            #[cfg(target_os = "macos")]
+            rt.set_system_accent(crate::platform::accent::current_for_scheme(self.color_scheme, dark));
             rt.set_viewport((config.width as f32 / scale, config.height as f32 / scale), scale);
             if (self.shown || launcher) && !built {
                 // Reopening paints the settled state in the first frame (guarantee 8).
@@ -579,6 +582,8 @@ impl Host {
         #[cfg(target_os = "macos")]
         let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
         #[cfg(target_os = "macos")]
+        let carets = crate::platform::macos::caret::CaretLayers::new(materials.present_flag());
+        #[cfg(target_os = "macos")]
         let slot_wake = {
             let handle = self.native_handle.clone();
             let mut wake = crate::window::surface::MetalSlotWake::new(Arc::new(move |ticket| {
@@ -602,6 +607,7 @@ impl Host {
             materials,
             native_views,
             dot_cycles,
+            carets,
             help: Default::default(),
             cursor_sync: Default::default(),
             full_screen,

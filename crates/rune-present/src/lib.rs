@@ -177,6 +177,7 @@ pub use timing::fast_paths::PaintKeepMissReason;
 pub use timing::fast_paths::PoseFastPathSnapshot;
 pub use timing::fast_paths::RemountBlockerCounts;
 pub use timing::fast_paths::RemountFastPathSnapshot;
+pub use timing::fast_paths::SpatialFastPathSnapshot;
 pub use timing::fast_paths::UploadFastPathSnapshot;
 pub use timing::fast_paths::UploadRejectCounts;
 pub use timing::gpu::{
@@ -198,6 +199,9 @@ pub use timing::stall::WorkerSample;
 pub use timing::stall::analyze_stall_trial;
 pub use timing::stall::summarize_arm;
 pub use timing::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};
+pub use timing::touch::{
+    TouchEncodeSample, TouchEncodedTiming, TouchPresentStatus, TouchPresentTiming,
+};
 pub use types::CompositingMode;
 pub use types::DEFAULT_CHANNEL_CAPACITY;
 pub use types::DEFAULT_HISTORY_CAPACITY;

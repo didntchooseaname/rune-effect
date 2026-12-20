@@ -249,7 +249,7 @@ impl RuntimeCore {
             n.handlers
                 .get()
                 .is_some_and(|h| h.keymap.as_deref().is_some_and(|k| k.is_active()))
-        });
+        }) || self.has_virtual_keymap();
         let mask = self.kbd.keymap.cx_cell.read_mask();
         let pre_snap = self.kbd.keymap.cx_cell.snapshot();
         self.kbd.keymap.last_read_mask = mask;
@@ -361,6 +361,9 @@ impl RuntimeCore {
         }
         if let Some(i) = self.focused_index().filter(|&i| i < len) {
             (self.allowed(i) && !self.subtree_exiting(i)).then_some(i)
+        } else if self.active_virtual_focus().is_some() {
+            self.active_virtual_focus_host()
+                .filter(|&vl| vl < len && self.allowed(vl) && !self.subtree_exiting(vl))
         } else if self.focused_input().is_some() {
             self.kbd.focus.path().and_then(|path| {
                 std::iter::successors(
@@ -399,7 +402,7 @@ impl RuntimeCore {
                 break;
             }
             chain.push(j);
-            cur = self.tree.nodes.get(j).and_then(|n| n.parent());
+            cur = self.tree.get_node(j).and_then(|n| n.parent());
         }
         chain
     }
@@ -415,7 +418,7 @@ impl RuntimeCore {
         let mut cur = Some(start);
         while let Some(j) = cur {
             if j >= len
-                || self.tree.nodes[j].inert()
+                || self.tree.node(j).inert()
                 || self.subtree_exiting(j)
                 || chain.contains(&j)
             {
@@ -425,10 +428,10 @@ impl RuntimeCore {
             if j == app_root {
                 break;
             }
-            cur = self.tree.nodes.get(j).and_then(|n| n.parent());
+            cur = self.tree.get_node(j).and_then(|n| n.parent());
         }
         if app_root < len
-            && !self.tree.nodes[app_root].inert()
+            && !self.tree.node(app_root).inert()
             && !self.subtree_exiting(app_root)
             && !chain.contains(&app_root)
         {
@@ -447,6 +450,13 @@ impl RuntimeCore {
     /// Collects `(resolved_context, root_to_leaf_layers)` for `chain` (innermost-to-root).
     fn resolve_chain_contexts(&self, chain: &[usize]) -> (KeyContext, Vec<KeyContext>) {
         let mut inner_to_root: Vec<&KeyContext> = Vec::with_capacity(chain.len());
+        if let Some((_, entries)) = self.virtual_keymaps_for_chain(chain) {
+            for entry in entries {
+                if !entry.spec.context.is_empty() {
+                    inner_to_root.push(&entry.spec.context);
+                }
+            }
+        }
         for &j in chain {
             if let Some(ctx) = self.tree.nodes
                 .get(j)
@@ -473,7 +483,7 @@ impl RuntimeCore {
         PendingScope {
             focus_gen: self.kbd.focus_gen,
             focus_path: self.kbd.focus.owned(),
-            layer_path: layer_scope.and_then(|l| self.tree.nodes.get(l)).map(|n| n.path.to_string()),
+            layer_path: layer_scope.and_then(|l| self.tree.get_node(l)).map(|n| n.path.to_string()),
             modal_top: self.kbd.modal_focus.top().map(str::to_owned),
             context,
         }
@@ -492,10 +502,16 @@ impl RuntimeCore {
 
     /// Whether an enabled element on the active focus chain registers an action handler for `id`.
     #[doc(hidden)] pub fn is_action_available(&self, id: &str) -> bool {
-        if id.is_empty() || !self.kbd.keymap.tree_has_keymap {
+        if id.is_empty() || (!self.kbd.keymap.tree_has_keymap && !self.has_virtual_keymap()) {
             return false;
         }
         let chain = self.keymap_focus_chain(self.active_layer_scope());
+        if let Some((vl, entries)) = self.virtual_keymaps_for_chain(&chain)
+            && !self.node_disabled(vl)
+            && entries.iter().any(|e| !e.aria_disabled && e.spec.handler_for(id).is_some())
+        {
+            return true;
+        }
         chain.into_iter().any(|j| {
             !self.node_disabled(j)
                 && self.tree.nodes
@@ -513,11 +529,20 @@ impl RuntimeCore {
         let chain = self.keymap_focus_chain(layer_scope);
         let (context, layers) = self.resolve_chain_contexts(&chain);
         let mut available_actions: Vec<String> = Vec::new();
+        if let Some((vl, entries)) = self.virtual_keymaps_for_chain(&chain)
+            && !self.node_disabled(vl)
+        {
+            for entry in entries.iter().filter(|e| !e.aria_disabled) {
+                for action in &entry.spec.actions {
+                    available_actions.push(action.id.clone());
+                }
+            }
+        }
         for &j in &chain {
             if self.node_disabled(j) {
                 continue;
             }
-            if let Some(spec) = self.tree.nodes.get(j).and_then(|n| n.handlers.get()).and_then(|h| h.keymap.as_deref()) {
+            if let Some(spec) = self.tree.get_node(j).and_then(|n| n.handlers.get()).and_then(|h| h.keymap.as_deref()) {
                 for entry in &spec.actions {
                     available_actions.push(entry.id.clone());
                 }

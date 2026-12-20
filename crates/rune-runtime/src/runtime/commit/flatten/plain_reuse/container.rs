@@ -110,7 +110,6 @@ fn begin_plain_container_body<'e>(
         handlers,
         cold: types::NodeColdSlot::default(),
         vis: Visual::default(),
-        target: [0.0; 4],
         taffy: old_taffy,
         epoch: 0,
         flags: node_flags,
@@ -212,7 +211,7 @@ impl<'e> PlainContainerFrame<'e> {
                 PlainContainerChildren::Owned(children) => {
                     let child = &mut children[j];
                     if !is_plain_container(child)
-                        && child.cold.is_empty()
+                        && child.cold.plain_instant_motion().is_some()
                         && !child.cold.has_memo()
                     {
                         if let Some(reused) = try_reuse_plain_same_slot_owned(child, place, t) {
@@ -230,7 +229,7 @@ impl<'e> PlainContainerFrame<'e> {
                     let slice = *children;
                     let child_ref = &slice[j];
                     if !is_plain_container(child_ref)
-                        && child_ref.cold.is_empty()
+                        && child_ref.cold.plain_instant_motion().is_some()
                         && !child_ref.cold.has_memo()
                     {
                         if let Some(reused) = try_reuse_plain_same_slot(child_ref, place, t) {

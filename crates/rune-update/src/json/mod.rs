@@ -16,8 +16,10 @@ pub(crate) fn jerr(err: JsonError) -> String {
     err.to_string()
 }
 
+const _: Option<&dyn JsonSink> = None;
+
 pub(crate) trait JsonEncode {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String>;
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String>;
 }
 
 pub(crate) trait JsonDecode: Sized {
@@ -105,8 +107,8 @@ impl<'a> Obj<'a> {
     }
 }
 
-pub(crate) fn field<S: JsonSink + ?Sized, T: JsonEncode + ?Sized>(
-    w: &mut JsonWriter<'_, S>,
+pub(crate) fn field<T: JsonEncode + ?Sized>(
+    w: &mut JsonWriter<'_, dyn JsonSink>,
     key: &str,
     val: &T,
 ) -> Result<(), String> {
@@ -114,8 +116,8 @@ pub(crate) fn field<S: JsonSink + ?Sized, T: JsonEncode + ?Sized>(
     val.encode(w)
 }
 
-pub(crate) fn field_opt<S: JsonSink + ?Sized, T: JsonEncode>(
-    w: &mut JsonWriter<'_, S>,
+pub(crate) fn field_opt<T: JsonEncode>(
+    w: &mut JsonWriter<'_, dyn JsonSink>,
     key: &str,
     val: &Option<T>,
 ) -> Result<(), String> {
@@ -125,8 +127,8 @@ pub(crate) fn field_opt<S: JsonSink + ?Sized, T: JsonEncode>(
     Ok(())
 }
 
-pub(crate) fn field_slice<S: JsonSink + ?Sized, T: JsonEncode>(
-    w: &mut JsonWriter<'_, S>,
+pub(crate) fn field_slice<T: JsonEncode>(
+    w: &mut JsonWriter<'_, dyn JsonSink>,
     key: &str,
     val: &[T],
 ) -> Result<(), String> {
@@ -136,8 +138,8 @@ pub(crate) fn field_slice<S: JsonSink + ?Sized, T: JsonEncode>(
     Ok(())
 }
 
-pub(crate) fn field_map<S: JsonSink + ?Sized, V: JsonEncode>(
-    w: &mut JsonWriter<'_, S>,
+pub(crate) fn field_map<V: JsonEncode>(
+    w: &mut JsonWriter<'_, dyn JsonSink>,
     key: &str,
     val: &BTreeMap<String, V>,
 ) -> Result<(), String> {
@@ -147,8 +149,8 @@ pub(crate) fn field_map<S: JsonSink + ?Sized, V: JsonEncode>(
     Ok(())
 }
 
-pub(crate) fn encode_tagged_newtype<S: JsonSink + ?Sized, T: JsonEncode + ?Sized>(
-    w: &mut JsonWriter<'_, S>,
+pub(crate) fn encode_tagged_newtype<T: JsonEncode + ?Sized>(
+    w: &mut JsonWriter<'_, dyn JsonSink>,
     tag: &str,
     val: &T,
 ) -> Result<(), String> {
@@ -159,7 +161,7 @@ pub(crate) fn encode_tagged_newtype<S: JsonSink + ?Sized, T: JsonEncode + ?Sized
 
 pub(crate) fn to_string<T: JsonEncode + ?Sized>(val: &T) -> Result<String, String> {
     let mut out = String::new();
-    let mut w = JsonWriter::compact(&mut out);
+    let mut w = JsonWriter::compact(&mut out as &mut dyn JsonSink);
     val.encode(&mut w)?;
     w.finish().map_err(jerr)?;
     Ok(out)
@@ -167,7 +169,7 @@ pub(crate) fn to_string<T: JsonEncode + ?Sized>(val: &T) -> Result<String, Strin
 
 pub(crate) fn to_vec<T: JsonEncode + ?Sized>(val: &T) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut w = JsonWriter::compact(&mut out);
+    let mut w = JsonWriter::compact(&mut out as &mut dyn JsonSink);
     val.encode(&mut w)?;
     w.finish().map_err(jerr)?;
     Ok(out)
@@ -175,7 +177,7 @@ pub(crate) fn to_vec<T: JsonEncode + ?Sized>(val: &T) -> Result<Vec<u8>, String>
 
 pub(crate) fn to_vec_pretty<T: JsonEncode + ?Sized>(val: &T) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut w = JsonWriter::pretty(&mut out);
+    let mut w = JsonWriter::pretty(&mut out as &mut dyn JsonSink);
     val.encode(&mut w)?;
     w.finish().map_err(jerr)?;
     Ok(out)
@@ -202,7 +204,7 @@ pub(crate) fn from_value<T: JsonDecode>(val: &Value) -> Result<T, String> {
 }
 
 impl JsonEncode for bool {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.bool(*self).map_err(jerr)
     }
 }
@@ -214,7 +216,7 @@ impl JsonDecode for bool {
 }
 
 impl JsonEncode for u8 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.u64(u64::from(*self)).map_err(jerr)
     }
 }
@@ -228,7 +230,7 @@ impl JsonDecode for u8 {
 }
 
 impl JsonEncode for u32 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.u64(u64::from(*self)).map_err(jerr)
     }
 }
@@ -242,7 +244,7 @@ impl JsonDecode for u32 {
 }
 
 impl JsonEncode for u64 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.u64(*self).map_err(jerr)
     }
 }
@@ -255,7 +257,7 @@ impl JsonDecode for u64 {
 }
 
 impl JsonEncode for i32 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.i64(i64::from(*self)).map_err(jerr)
     }
 }
@@ -269,7 +271,7 @@ impl JsonDecode for i32 {
 }
 
 impl JsonEncode for i64 {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.i64(*self).map_err(jerr)
     }
 }
@@ -282,13 +284,13 @@ impl JsonDecode for i64 {
 }
 
 impl JsonEncode for str {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.str(self).map_err(jerr)
     }
 }
 
 impl JsonEncode for String {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.str(self).map_err(jerr)
     }
 }
@@ -302,7 +304,7 @@ impl JsonDecode for String {
 }
 
 impl JsonEncode for PathBuf {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         let s = self
             .to_str()
             .ok_or_else(|| "path is not valid UTF-8".to_owned())?;
@@ -344,7 +346,7 @@ pub(crate) fn dedup_value_last_wins(root: &mut Value) {
 }
 
 impl JsonEncode for Value {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         let mut deduped = self.clone();
         dedup_value_last_wins(&mut deduped);
         w.value(&deduped).map_err(jerr)
@@ -360,7 +362,7 @@ impl JsonDecode for Value {
 }
 
 impl<T: JsonEncode> JsonEncode for Option<T> {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         match self {
             Some(v) => v.encode(w),
             None => w.null().map_err(jerr),
@@ -379,7 +381,7 @@ impl<T: JsonDecode> JsonDecode for Option<T> {
 }
 
 impl<T: JsonEncode> JsonEncode for [T] {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.begin_array().map_err(jerr)?;
         for item in self {
             item.encode(w)?;
@@ -389,7 +391,7 @@ impl<T: JsonEncode> JsonEncode for [T] {
 }
 
 impl<T: JsonEncode> JsonEncode for Vec<T> {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         self.as_slice().encode(w)
     }
 }
@@ -404,7 +406,7 @@ impl<T: JsonDecode> JsonDecode for Vec<T> {
 }
 
 impl JsonEncode for [u8; 32] {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         self.as_slice().encode(w)
     }
 }
@@ -422,7 +424,7 @@ impl JsonDecode for [u8; 32] {
 }
 
 impl<V: JsonEncode> JsonEncode for BTreeMap<String, V> {
-    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+    fn encode(&self, w: &mut JsonWriter<'_, dyn JsonSink>) -> Result<(), String> {
         w.begin_object().map_err(jerr)?;
         for (k, v) in self {
             field(w, k, v)?;
@@ -467,10 +469,15 @@ pub(crate) struct TimingExtra<'a> {
     pub(crate) ready_wait_us: Option<u64>,
     pub(crate) ready_source: Option<&'a str>,
     pub(crate) apply_done_epoch_us: Option<u64>,
+    /// Optional Windows pre-wait/warm/lock breakdown fields (omitted when `None` so Linux and
+    /// macOS output stay byte-for-byte unchanged).
+    pub(crate) pre_wait_us: Option<u64>,
+    pub(crate) warm_us: Option<u64>,
+    pub(crate) lock_us: Option<u64>,
 }
 
-fn write_opt_u64<S: JsonSink + ?Sized>(
-    w: &mut JsonWriter<'_, S>,
+fn write_opt_u64(
+    w: &mut JsonWriter<'_, dyn JsonSink>,
     key: &str,
     val: Option<u64>,
 ) -> Result<(), JsonError> {
@@ -480,8 +487,8 @@ fn write_opt_u64<S: JsonSink + ?Sized>(
     }
 }
 
-fn write_opt_str<S: JsonSink + ?Sized>(
-    w: &mut JsonWriter<'_, S>,
+fn write_opt_str(
+    w: &mut JsonWriter<'_, dyn JsonSink>,
     key: &str,
     val: Option<&str>,
 ) -> Result<(), JsonError> {
@@ -569,7 +576,7 @@ fn encode_timing_json_pretty_inner(
         marks_delta.insert(name, delta);
     }
     let mut out = Vec::with_capacity(if extra.is_some() { 768 } else { 512 });
-    let mut w = JsonWriter::pretty(&mut out);
+    let mut w = JsonWriter::pretty(&mut out as &mut dyn JsonSink);
     w.begin_object()?;
     w.field_u64("pid", u64::from(pid))?;
     w.field_u64("wait_pid", u64::from(wait_pid))?;
@@ -599,6 +606,15 @@ fn encode_timing_json_pretty_inner(
         write_opt_u64(&mut w, "ready_wait_us", extra.ready_wait_us)?;
         write_opt_str(&mut w, "ready_source", extra.ready_source)?;
         write_opt_u64(&mut w, "apply_done_epoch_us", extra.apply_done_epoch_us)?;
+        if let Some(v) = extra.pre_wait_us {
+            w.field_u64("pre_wait_us", v)?;
+        }
+        if let Some(v) = extra.warm_us {
+            w.field_u64("warm_us", v)?;
+        }
+        if let Some(v) = extra.lock_us {
+            w.field_u64("lock_us", v)?;
+        }
     }
     w.key("marks_realtime_us")?;
     w.begin_object()?;
@@ -675,6 +691,9 @@ mod tests {
             ready_wait_us: Some(12_000),
             ready_source: Some("presented"),
             apply_done_epoch_us: Some(1_700_000_000_140_000),
+            pre_wait_us: Some(330),
+            warm_us: Some(110),
+            lock_us: Some(220),
         };
         let bytes = encode_timing_json_pretty_with(
             10,
@@ -719,6 +738,9 @@ mod tests {
             parsed["apply_done_epoch_us"].as_u64(),
             Some(1_700_000_000_140_000)
         );
+        assert_eq!(parsed["pre_wait_us"].as_u64(), Some(330));
+        assert_eq!(parsed["warm_us"].as_u64(), Some(110));
+        assert_eq!(parsed["lock_us"].as_u64(), Some(220));
         assert_eq!(parsed["marks_delta_us"]["helper.entered"].as_u64(), Some(0));
 
         const EXTRA_KEYS: &[&str] = &[
@@ -788,6 +810,17 @@ mod tests {
             assert!(
                 default_doc.root().get(key).is_some_and(Node::is_null),
                 "encode_timing_json_pretty_with(default) must emit null '{key}'"
+            );
+        }
+        // Windows-only optional breakdown keys are omitted when None so macOS/Linux stay identical.
+        for key in ["pre_wait_us", "warm_us", "lock_us"] {
+            assert!(
+                legacy_doc.root().get(key).is_none(),
+                "encode_timing_json_pretty must omit '{key}'"
+            );
+            assert!(
+                default_doc.root().get(key).is_none(),
+                "encode_timing_json_pretty_with(default) must omit '{key}'"
             );
         }
 

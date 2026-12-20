@@ -198,13 +198,8 @@ fn empty_remount_updates_anchored_overlay_after_scroll_with_exact_parity() {
     while rt_cand.frame(DT) | rt_ref.frame(DT) {}
 
     let tip_y = |rt: &Runtime<App>| {
-        rt.core()
-            .tree
-            .nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some("tip"))
-            .unwrap()
-            .target[1]
+        let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("tip")).unwrap();
+        rt.core().node_target(i)[1]
     };
     let y0 = tip_y(&rt_cand);
 
@@ -691,7 +686,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
 
         let remounts0 = rt_cand.stats.remounts;
         rt_cand.stats.bounded_remounts = 0;
@@ -766,7 +761,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
 
         rt_cand.state.sidebar_w.set(196.0);
         rt_ref.state.sidebar_w.set(196.0);
@@ -814,7 +809,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
             );
         }
 
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
         assert!(
             !rt_cand.core().frame.live_size_springs,
             "smoothed live_width spring must settle"

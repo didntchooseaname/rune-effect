@@ -56,7 +56,7 @@ impl Measurement<'_> {
         let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden());
         let extent = match prev_scroll {
             Some(i) if !self.nodes[i].hidden() => {
-                let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes);
+                let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins);
                 let (old, root_old) = if horizontal {
                     (g.w(&self.nodes[i]), g.w(&self.nodes[0]))
                 } else {
@@ -114,6 +114,7 @@ impl Measurement<'_> {
             });
         let inherited_whole_rows = scroll.in_whole_rows
             && el.cold.growth.is_some()
+            && !el.style.no_whole_rows()
             && el.cold.above.is_none()
             && el.cold.scroll.is_none()
             && el.style.display() == Display::Flex
@@ -159,8 +160,8 @@ impl Measurement<'_> {
             v.grid_fixed_cols = gs.cols;
             let avail_w = if !self.pass.trusts_estimates() && let Some(w) = v.grid_measured_width {
                 w
-            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden() && types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).w(&self.nodes[li]) > 0.0 {
-                types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).w(&self.nodes[li])
+            } else if !tx.relayout && let Some(li) = list && !self.nodes[li].hidden() && types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).w(&self.nodes[li]) > 0.0 {
+                types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).w(&self.nodes[li])
             } else if el_bound_w.is_finite() {
                 el_bound_w
             } else if scroll_bound_w.is_finite() {
@@ -189,7 +190,7 @@ impl Measurement<'_> {
                         && !self.nodes[li].hidden()
                         && !self.nodes[sxi].hidden()
                     {
-                        v.grid_left = f64::from(self.nodes[li].target[0] - self.nodes[sxi].target[0]).max(0.0);
+                        v.grid_left = f64::from(self.prev_origins[li][0] - self.prev_origins[sxi][0]).max(0.0);
                     } else if list.is_none() {
                         v.grid_left = 0.0;
                     }
@@ -238,8 +239,9 @@ impl Measurement<'_> {
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
         v.anchor_off_top = !v.no_anchor && (el.cold.scroll_edges.anchor_off_top() || scroll_anchor_off_top);
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
+        v.reveal_selected_enabled = el.cold.focus.reveal_selected;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
-        if self.pass.trusts_estimates() && v.overscan_override.is_none() {
+        if self.pass.trusts_estimates() {
             v.set_scroll_vel(scroll_vel);
         }
         let keep_changed = v.set_keep_mounted_up_to(el.cold.virtual_keep_mounted_up_to);
@@ -251,11 +253,12 @@ impl Measurement<'_> {
         let prior_list_extent = v.extent();
         let (mut offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
+            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
             tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let top_known = list.is_some() || !self.pass.trusts_estimates();
         let can_anchor = nested_anchor::list_may_own_anchor(self.virtuals, path, top_known, raw_scroll_offset);
+        let has_pending_scroll_request = prefix::has_pending_scroll_request(self, scroll_path, tx);
         let v = self.virtuals.get_mut(path).expect("inserted above");
         let source = el.cold.virtual_rows.as_ref();
         let state = self.app.states_ref();
@@ -273,11 +276,15 @@ impl Measurement<'_> {
         let prev_version = v.keys_version;
         let prefix_version = el.cold.virtual_rows_prefix_version.filter(|_| source.is_some());
         let prev_prefix_version = v.keys_prefix_version;
+        let evicted = source.and_then(|r| r.evicted);
+        let prev_evicted = v.keys_evicted;
+        let evicted_unchanged = evicted == prev_evicted;
+        let evicted_delta = match (evicted, prev_evicted) {
+            (Some((s, c)), Some((ps, pc))) if s == ps && c > pc => usize::try_from(c - pc).ok(),
+            _ => None,
+        };
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
         let eager_fill = full_virtual_window || v.fill_mode() == crate::el::VirtualFill::Eager;
-        let has_pending_scroll_request = self.scroll_requests.owns(scroll_path)
-            || self.scroll_requests.reveals().any(|r| r.viewport == scroll_path)
-            || tx.cold().is_some_and(|c| c.scrolls());
         let prev_prefix_total = v.prefix_bootstrap.as_ref().map(|p| p.total_items);
         let prev_append_probes = v.prefix_bootstrap.as_ref().and_then(|p| p.append_probes.clone());
         let selected_row = el.cold.focus.selected_row.as_ref().and_then(|s| s.as_deref());
@@ -312,22 +319,25 @@ impl Measurement<'_> {
                     selected_row,
                 };
                 let f0 = prefix::frame0_prefix_cap(&ctx);
-                let keep = prefix::keep_prefix_target(&ctx, f0.is_some());
+                let keep = evicted_unchanged.then(|| prefix::keep_prefix_target(&ctx, f0.is_some())).flatten();
                 (f0, keep)
             }
             None => (None, None),
         };
         let prefix_target = frame0_prefix_cap.or(keep_prefix_target);
-        let keys_trusted = (!restored
-            && (self.state_unchanged
-                || (frame0_prefix_cap.is_some() && !self.pass.trusts_estimates())))
-            || (version.is_some() && version == prev_version);
+        let keys_trusted = evicted_unchanged
+            && ((!restored
+                && (self.state_unchanged
+                    || (frame0_prefix_cap.is_some() && !self.pass.trusts_estimates())))
+                || (version.is_some() && version == prev_version));
+        let can_evict_append = evicted_delta.is_some() && frame0_prefix_cap.is_none()
+            && el.cold.virtual_rows_append_only && v.grid_cols == 0 && !v.keys.is_empty();
         let mut probed_prefix: Option<usize> = None;
         let same = match source {
             Some(rows) => {
                 let target_count = prefix_target.unwrap_or(rows.count);
                 let logical_matches = prev_prefix_total.is_none_or(|total| total == rows.count);
-                if target_count != v.keys.len() || !logical_matches {
+                if target_count != v.keys.len() || !logical_matches || can_evict_append {
                     false
                 } else if keys_trusted {
                     true
@@ -345,11 +355,12 @@ impl Measurement<'_> {
         };
         v.keys_version = version;
         v.keys_prefix_version = prefix_version;
+        v.keys_evicted = evicted;
         let mut renamed_children = Vec::new();
         let prev_len = v.logical_item_count();
         let anchor_offset = (!held && !pinned && !v.passed() && can_anchor).then_some(offset);
         let prefix_extended = source
-            .filter(|rows| !same && !v.keys.is_empty() && v.has_unhydrated_prefix() && prev_prefix_total == Some(rows.count))
+            .filter(|rows| !same && evicted_unchanged && !v.keys.is_empty() && v.has_unhydrated_prefix() && prev_prefix_total == Some(rows.count))
             .and_then(|rows| {
                 let target = if keys_trusted {
                     prefix_target.filter(|&t| t > v.keys.len())?
@@ -380,8 +391,9 @@ impl Measurement<'_> {
                 Some(anchor)
             });
         let had_prefix_extended = prefix_extended.is_some();
-        let prefix_invariant = version == prev_version
-            || (prefix_version.is_some() && prefix_version == prev_prefix_version);
+        let prefix_invariant = evicted_unchanged
+            && (version == prev_version
+                || (prefix_version.is_some() && prefix_version == prev_prefix_version));
         let appended = source
             .filter(|_| {
                 frame0_prefix_cap.is_none()
@@ -397,6 +409,12 @@ impl Measurement<'_> {
                 }
                 v.try_append_rows(path, rows, state, self.commits, anchor_offset)
             });
+        let evicted_appended = source
+            .filter(|_| can_evict_append && prefix_extended.is_none() && appended.is_none())
+            .and_then(|rows| prefix::try_evict_append(
+                v, path, el, rows, state, evicted_delta?, self.commits, self.committing,
+                anchor_offset, &mut self.splice_undo, &mut *self.memo,
+            ));
         let appended_from = appended.as_ref().map(|_| prev_len);
         let mut prefetched_last: Option<crate::el::virtual_list::RowKey> = None;
         let mut prepended = 0usize;
@@ -404,6 +422,8 @@ impl Measurement<'_> {
             && frame0_prefix_cap.is_none()
             && prefix_extended.is_none()
             && appended.is_none()
+            && evicted_appended.is_none()
+            && !can_evict_append
             && !v.has_unhydrated_prefix()
             && v.grid_cols == 0
             && !v.keys.is_empty()
@@ -481,6 +501,8 @@ impl Measurement<'_> {
             anchor
         } else if let Some(anchor) = appended {
             anchor
+        } else if let Some(anchor) = evicted_appended {
+            anchor
         } else if let Some(anchor) = spliced {
             anchor
         } else {
@@ -551,7 +573,7 @@ impl Measurement<'_> {
             }
             if had_unkeyed {
                 renamed_children = el.children.iter().enumerate()
-                    .filter(|(i, c)| c.key.as_deref() != Some(v.keys[*i].as_str()))
+                    .filter(|(i, c)| c.key.as_bytes() != Some(v.keys[*i].as_bytes()))
                     .map(|(i, _)| (i, v.keys[i].as_str().to_owned()))
                     .collect();
             }
@@ -573,7 +595,7 @@ impl Measurement<'_> {
             undo.promote_full(path, v);
         }
         v.set_estimate(estimate);
-        let committed_cross = list.map(|li| { let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes); if horizontal { g.h(&self.nodes[li]) } else { g.w(&self.nodes[li]) } });
+        let committed_cross = list.map(|li| { let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins); if horizontal { g.h(&self.nodes[li]) } else { g.w(&self.nodes[li]) } });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
         let allow_skip = !restored && (self.state_unchanged || !self.pass.trusts_estimates());
         let exact_need = exact_need_for_virtual(v, path, scroll_path, tx, self.scroll_requests);
@@ -629,7 +651,7 @@ impl Measurement<'_> {
         };
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
+            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals, raw_scroll_offset, held,
             tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let v = self.virtuals.get_mut(path).expect("inserted above");
@@ -646,8 +668,8 @@ impl Measurement<'_> {
         let rescaled = if !self.resize_proportions.is_empty() && let Some(&scroll_id) = self.path_ids.get(scroll_path)
             && let Some(new_scroll) = self.resize_proportions.predict(resize_proportion::PredictInput {
                 committing: self.committing, hold_windows: self.hold_windows, trusts_estimates: self.pass.trusts_estimates(),
-                viewport: self.viewport, root_old_size: self.nodes.first().map(|r| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).size(r)),
-                old_list_h: list.map(|li| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes).h(&self.nodes[li])), scroll_id, scroll_ctx, list_path: path,
+                viewport: self.viewport, root_old_size: self.nodes.first().map(|r| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).size(r)),
+                old_list_h: list.map(|li| types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins).h(&self.nodes[li])), scroll_id, scroll_ctx, list_path: path,
                 heights_changed, held, owned, tx, touch_scroll: *self.touch_scroll, nodes: self.nodes,
             }, v, self.scrolls)
         {

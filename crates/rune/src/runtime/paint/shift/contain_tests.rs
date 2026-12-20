@@ -464,6 +464,7 @@ fn shifted_paint_contained_self_ancestor_reuses_clean_children_bit_exact() {
 
 #[test]
 fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_layer_change() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         extra_layer: bool,
     }
@@ -643,7 +644,7 @@ fn paint_contained_half_quantum_zero_crossing_bails_and_matches_fresh() {
     let child_x = |rt: &Runtime<()>| {
         rt.instances
             .iter()
-            .find(|q| q.params[1] == crate::render::KIND_RECT && (q.rect[2] - 40.0).abs() < 0.5 && (q.fill[3] - 0.9).abs() < 0.02)
+            .find(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.rect[2] - 40.0).abs() < 0.5 && (q.fill[3] - 0.9).abs() < 0.02)
             .expect("uncentered-child rect instance")
             .rect[0]
     };

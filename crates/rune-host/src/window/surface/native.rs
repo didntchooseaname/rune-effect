@@ -32,6 +32,8 @@ use std::sync::Arc;
     #[doc(hidden)] pub native_views: crate::window::shell_hooks::MacosNativeViews,
     /// Core Animation `El::dot_cycle` layers above the Metal layer and below `native_views`.
     #[doc(hidden)] pub dot_cycles: crate::platform::macos::dot_cycle::DotCycleLayers,
+    /// Core Animation hard-blinking caret layers above the Metal layer and below `native_views`.
+    #[doc(hidden)] pub carets: crate::platform::macos::caret::CaretLayers,
     #[doc(hidden)] pub help: crate::platform::macos::help::NativeHelp,
     /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
     #[doc(hidden)] pub cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,
@@ -167,6 +169,9 @@ impl Prime {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     #[allow(dead_code)]
     #[doc(hidden)] pub x11_drag_window: Option<crate::platform::x11::drag_source::WindowGuard>,
+    /// Latest X11 XDND position generation dispatched into the runtime for this window.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+    #[doc(hidden)] pub x11_dnd_gen: std::cell::Cell<u64>,
     /// Hosted `El::native_view` containers (X11 child windows or Wayland subsurfaces), dropped
     /// strictly before `window` and its `wl_surface`.
     #[doc(hidden)] pub native_views: crate::window::shell_hooks::LinuxNativeViews,

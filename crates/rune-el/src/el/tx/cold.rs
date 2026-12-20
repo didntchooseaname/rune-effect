@@ -633,15 +633,20 @@ impl TxCold {
             || self.scroll_releases.iter().any(|k| scroll_selector_targets(scroll_path, k))
     }
 
-    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
-    /// can stay zero-commit while still committing any other queued frame work.
-    #[doc(hidden)] pub fn non_reveal_frame_work(&self) -> bool {
+    /// Whether any non-reveal scroll request is queued (failing closed across selector targets).
+    #[doc(hidden)] pub fn non_reveal_scrolls(&self) -> bool {
         !self.scroll_bottom.is_empty()
             || !self.scroll_pages.is_empty()
             || !self.scroll_offsets.is_empty()
             || !self.scroll_flings.is_empty()
             || !self.scroll_stops.is_empty()
             || !self.scroll_releases.is_empty()
+    }
+
+    /// Frame work excluding focus-reveal `scroll_to` entries so `local_only` keyboard focus moves
+    /// can stay zero-commit while still committing any other queued frame work.
+    #[doc(hidden)] pub fn non_reveal_frame_work(&self) -> bool {
+        self.non_reveal_scrolls()
             || !self.keep_on_screen.is_empty()
             || !self.text_flights.is_empty()
             || !self.launches.is_empty()
@@ -716,5 +721,73 @@ impl TxCold {
             && shortcut_activation_token.is_none()
             && !*retained_only
             && *copy_writes == 0
+    }
+}
+
+/// 8-byte optional [`Box<TxCold>`] whose destructor delegates populated boxes to an outlined,
+/// crate-local helper so caller CGUs dropping [`super::Tx`] emit only a null check and branch
+/// (while keeping `Tx` itself `Drop`-free so `Tx { .., ..Tx::default() }` stays valid).
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct TxColdSlot(Option<Box<TxCold>>);
+
+const _: () = assert!(std::mem::size_of::<TxColdSlot>() == std::mem::size_of::<Option<Box<TxCold>>>());
+
+impl TxColdSlot {
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn as_deref(&self) -> Option<&TxCold> {
+        self.0.as_deref()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn as_deref_mut(&mut self) -> Option<&mut TxCold> {
+        self.0.as_deref_mut()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn take(&mut self) -> Option<Box<TxCold>> {
+        self.0.take()
+    }
+
+    #[inline(always)]
+    pub(super) fn get_or_insert_with(&mut self, f: impl FnOnce() -> Box<TxCold>) -> &mut Box<TxCold> {
+        self.0.get_or_insert_with(f)
+    }
+}
+
+impl From<Option<Box<TxCold>>> for TxColdSlot {
+    #[inline(always)]
+    fn from(cold: Option<Box<TxCold>>) -> Self {
+        Self(cold)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_tx_cold(cold: Box<TxCold>) {
+    drop(cold);
+}
+
+impl Drop for TxColdSlot {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(cold) = self.0.take() {
+            drop_tx_cold(cold);
+        }
     }
 }

@@ -19,6 +19,9 @@ compile_error!(
 ))]
 extern crate rune_window as winit;
 
+#[doc(hidden)]
+pub use rune_core::tls;
+
 #[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
 mod flat_core;
 #[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
@@ -91,12 +94,7 @@ pub mod clock;
 #[cfg(feature = "full-runtime")]
 pub mod compose;
 #[cfg(feature = "full-runtime")]
-#[cfg(feature = "desktop-shell")]
 pub mod credentials;
-#[cfg(feature = "full-runtime")]
-#[cfg(not(feature = "desktop-shell"))]
-#[allow(unused_imports)]
-pub(crate) use rune_shell::credentials;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
 pub mod desktop_pointer;
@@ -439,6 +437,14 @@ pub use frame::stage::RemountBlockerCounts;
 pub use frame::stage::RemountFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::StageBoundary;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchEncodeSample;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchEncodedTiming;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchPresentStatus;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::TouchPresentTiming;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::UploadFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
@@ -826,13 +832,13 @@ pub use compute_module::{
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_core::{
-    BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat, DateOrder, DateSep,
-    DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
-    DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
-    Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
-    color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
-    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, theme, time,
-    tok, tracked,
+    AdapterInfo, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, DateFieldFormat,
+    DateOrder, DateSep, DecimalSymbols, DeviceType, Diagnostic, DiagnosticCode, DiagnosticGuard,
+    DiagnosticSeverity, DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind,
+    NetworkStatus, Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode,
+    clear_diagnostic_hook, color, color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle,
+    latest, locale, machine, marks, network, on_diagnostic, prefs, process, selector, sync,
+    tap_diagnostics, theme, time, tok, tracked,
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_shape as shape;

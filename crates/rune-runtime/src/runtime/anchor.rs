@@ -487,12 +487,12 @@ impl RuntimeCore {
 
     /// Whether node `i` carries an `El::above` / `El::anchored` anchor.
     #[doc(hidden)] pub fn has_anchor(&self, i: usize) -> bool {
-        self.tree.nodes.get(i).is_some_and(|n| n.above.is_some())
+        self.tree.get_node(i).is_some_and(|n| n.above.is_some())
     }
 
     /// The live anchor element `overlay`'s `El::above` / `El::anchored` points to, if any.
     #[doc(hidden)] pub fn anchor_of(&self, overlay: usize) -> Option<usize> {
-        let a = self.tree.nodes.get(overlay)?.above.as_ref()?;
+        let a = self.tree.get_node(overlay)?.above.as_ref()?;
         anchor_index_live_in(&self.tree.nodes, self.key_index_for(&self.tree.nodes), overlay, a, |j| self.subtree_exiting(j))
     }
 
@@ -523,6 +523,7 @@ impl RuntimeCore {
         };
         let d = self.paint.drawn[b];
         let raw = if d != [0.0; 4] {
+            let d = self.spatial_offset_xywh(b, d);
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         } else {
             let geo = self.anchor_geo(inset_win);
@@ -547,7 +548,10 @@ impl RuntimeCore {
         let k = sanitize_zoom(inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0));
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
-        let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
+        let target = if d != [0.0; 4] {
+            let d = self.spatial_offset_xywh(j, d);
+            [d[0], d[1], d[0] + d[2], d[1] + d[3]]
+        } else {
             let geo = self.anchor_geo(inset_win);
             let t = geo.anchored_target(j, 0);
             let mut r = if k == 1.0 { t } else { geo.zoomed_rect(j, t, 0) };
@@ -557,7 +561,7 @@ impl RuntimeCore {
             r
         };
         let bounds = self.anchored_bounds_drawn(i, a.backdrop);
-        let motion = self.tree.nodes[j].parent().and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
+        let motion = self.tree.node(j).parent().and_then(|jp| self.paint.inh_scratch.get(jp)).map_or(ScaleMotion::Still, |h| h.scale_motion);
         self.anchored_inh_at(i, a, target, k, bounds, motion, p, pinh, pcold);
         (target, k, bounds)
     }
@@ -674,7 +678,7 @@ impl RuntimeCore {
         );
         let pivot = attach_point(a, target, [ax, ay, ax + w, ay + h]);
         let pivot = if pivot[0].is_finite() && pivot[1].is_finite() { pivot } else { [ax, ay] };
-        let world = self.scene.world(self.tree.nodes[i].id).unwrap_or(p.rect);
+        let world = self.scene.world(self.tree.node(i).id).unwrap_or(p.rect);
         let (wx, wy) = (
             if world.x.is_finite() { world.x } else { 0.0 },
             if world.y.is_finite() { world.y } else { 0.0 },

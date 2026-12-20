@@ -37,6 +37,19 @@ fn next_row_in_dir(cur: usize, len: usize, scan_dir: isize, clamped: bool, start
     (next != start).then_some(next)
 }
 
+/// Origin of focus when routing a roving `focus_group` key across a virtual list.
+pub(super) enum GroupFocusOrigin {
+    Mounted(usize),
+    Virtual {
+        row_key: crate::el::virtual_list::RowKey,
+        row_index: usize,
+        has_highlight: bool,
+        selected: bool,
+        prev_sibling: Option<String>,
+        next_sibling: Option<String>,
+    },
+}
+
 impl RuntimeCore {
     /// Handles focus-group navigation (`Arrow`, `Home`, `End`, `PageUp`/`PageDown`, and
     /// type-select with `El::virtual_row_labels`) when focus group `g` wraps a single live
@@ -61,6 +74,21 @@ impl RuntimeCore {
         physical_key: Option<crate::PhysicalKeyCode>,
         tx: &mut Tx,
     ) -> Option<FocusKeyOutcome> {
+        self.virtual_focus_group_key_from(app, ev, shown, GroupFocusOrigin::Mounted(focused), g, items, physical_key, tx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn virtual_focus_group_key_from(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        shown: bool,
+        origin: GroupFocusOrigin,
+        g: usize,
+        items: &[usize],
+        physical_key: Option<crate::PhysicalKeyCode>,
+        tx: &mut Tx,
+    ) -> Option<FocusKeyOutcome> {
         let outcome = |cb: bool| if cb { FocusKeyOutcome::Handled } else { FocusKeyOutcome::Local };
         let (vl, list_path) = self.group_virtual_list(g, items)?;
         let (len, row_labels, cur_row) = {
@@ -69,19 +97,37 @@ impl RuntimeCore {
             if len == 0 {
                 return None;
             }
-            let cur_row = (focused != g)
-                .then(|| self.virtual_row_of_node(vl, v, focused))
-                .flatten();
+            let cur_row = match &origin {
+                GroupFocusOrigin::Mounted(focused) => (*focused != g)
+                    .then(|| self.virtual_row_of_node(vl, v, *focused))
+                    .flatten(),
+                GroupFocusOrigin::Virtual { row_key, row_index, .. } => {
+                    v.index_of(row_key.as_str()).or(Some((*row_index).min(len - 1)))
+                }
+            };
             (len, v.row_labels.clone(), cur_row)
         };
-        let has_move_cb = self.tree.nodes[g].focus.on_group_move.is_some();
+        let mounted_focused = match &origin {
+            GroupFocusOrigin::Mounted(f) => Some(*f),
+            GroupFocusOrigin::Virtual { .. } => None,
+        };
+        let (has_highlight, is_selected, prev_sibling, next_sibling) = match origin {
+            GroupFocusOrigin::Mounted(f) => {
+                let n = self.tree.node(f);
+                (n.focus.highlight.is_some(), n.focus.selected, None, None)
+            }
+            GroupFocusOrigin::Virtual { has_highlight, selected, prev_sibling, next_sibling, .. } => {
+                (has_highlight, selected, prev_sibling, next_sibling)
+            }
+        };
+        let has_move_cb = self.tree.node(g).focus.on_group_move.is_some();
         let prev_focus = has_move_cb.then(|| self.kbd.focus.owned()).flatten();
-        let group_path = self.tree.nodes[g].path.to_string();
-        let role = self.tree.nodes[g].role();
-        let (backward, forward) = focus_group_arrow_dir(&self.tree.nodes[g], &ev.key);
+        let group_path = self.tree.node(g).path.to_string();
+        let role = self.tree.node(g).role();
+        let (backward, forward) = focus_group_arrow_dir(self.tree.node(g), &ev.key);
         let page = matches!(ev.key, Key::PageUp | Key::PageDown) && PAGED_ROLES.contains(&role);
-        let clamped = focus_group_clamped(&self.tree.nodes[g]);
-        let wrap_disabled = self.tree.nodes[g].focus.group_wrap == Some(false);
+        let clamped = focus_group_clamped(self.tree.node(g));
+        let wrap_disabled = self.tree.node(g).focus.group_wrap == Some(false);
 
         if !(backward || forward || page || matches!(ev.key, Key::Home | Key::End)) {
             if let Key::Text(t) = &ev.key
@@ -106,6 +152,7 @@ impl RuntimeCore {
         }
 
         self.kbd.type_select.reset();
+        let mut target_path: Option<String> = None;
         let (target_row, prefer_last, scan_dir, clamp_scan) = match (cur_row, &ev.key) {
             (_, Key::Home) => (0, false, 1, true),
             (_, Key::End) => (len - 1, true, -1, true),
@@ -123,6 +170,7 @@ impl RuntimeCore {
                     .and_then(|rk| self.mounted_row_group_items(&group_path, &list_path, &rk))
                     .is_some_and(|(a, b)| a != b);
                 if multi_in_row
+                    && let Some(focused) = mounted_focused
                     && let Some(pos) = items.iter().position(|&j| j == focused)
                 {
                     let paged = self.page_item(items, pos, down);
@@ -164,74 +212,67 @@ impl RuntimeCore {
                     (target, true, -1, true)
                 }
             }
-            (Some(_), _) if self.tree.nodes[focused].focus.highlight.is_some() && !shown => {
-                if backward && !self.tree.nodes[focused].focus.selected && !wrap_disabled {
+            (Some(row), _) if has_highlight && !shown => {
+                if backward && !is_selected && !wrap_disabled {
                     (len - 1, true, -1, clamped)
-                } else {
+                } else if let Some(focused) = mounted_focused {
                     let cb = self.focus_group_item(
-                        app,
-                        &group_path,
-                        &list_path,
-                        prev_focus.as_deref(),
-                        focused,
-                        physical_key,
-                        tx,
+                        app, &group_path, &list_path, prev_focus.as_deref(), focused, physical_key, tx,
                     );
                     return Some(outcome(cb));
+                } else {
+                    (row, false, 1, clamped)
                 }
             }
             (Some(row), _) => {
-                let row_key = self
-                    .commit
-                    .virtuals
-                    .get(&list_path)
-                    .and_then(|v| v.keys.get(row).map(|k| k.as_str().to_owned()));
-                if let Some(rk) = row_key.as_deref()
-                    && let Some(sibling) = self.sibling_in_mounted_row(&group_path, &list_path, rk, focused, forward)
-                {
-                    let cb = self.focus_group_item(
-                        app,
-                        &group_path,
-                        &list_path,
-                        prev_focus.as_deref(),
-                        sibling,
-                        physical_key,
-                        tx,
-                    );
-                    return Some(outcome(cb));
-                }
-                if backward {
+                let same_row = if let Some(focused) = mounted_focused {
+                    let row_key = self.commit.virtuals.get(&list_path)
+                        .and_then(|v| v.keys.get(row).map(|k| k.as_str().to_owned()));
+                    if let Some(rk) = row_key.as_deref()
+                        && let Some(sibling) = self.sibling_in_mounted_row(&group_path, &list_path, rk, focused, forward)
+                    {
+                        let cb = self.focus_group_item(
+                            app, &group_path, &list_path, prev_focus.as_deref(), sibling, physical_key, tx,
+                        );
+                        return Some(outcome(cb));
+                    }
+                    None
+                } else if forward {
+                    next_sibling
+                } else {
+                    prev_sibling
+                };
+                if let Some(sibling) = same_row {
+                    target_path = Some(sibling);
+                    (row, !forward, if forward { 1 } else { -1 }, clamped)
+                } else if backward {
                     if row == 0 {
                         if clamped {
-                            let cb = self.focus_group_item(
-                                app,
-                                &group_path,
-                                &list_path,
-                                prev_focus.as_deref(),
-                                focused,
-                                physical_key,
-                                tx,
-                            );
-                            return Some(outcome(cb));
+                            if let Some(focused) = mounted_focused {
+                                let cb = self.focus_group_item(
+                                    app, &group_path, &list_path, prev_focus.as_deref(), focused, physical_key, tx,
+                                );
+                                return Some(outcome(cb));
+                            }
+                            (0, false, 1, true)
+                        } else {
+                            (len - 1, true, -1, clamped)
                         }
-                        (len - 1, true, -1, clamped)
                     } else {
                         (row - 1, true, -1, clamped)
                     }
                 } else if row + 1 >= len {
                     if clamped {
-                        let cb = self.focus_group_item(
-                            app,
-                            &group_path,
-                            &list_path,
-                            prev_focus.as_deref(),
-                            focused,
-                            physical_key,
-                            tx,
-                        );
-                        return Some(outcome(cb));
+                        if let Some(focused) = mounted_focused {
+                            let cb = self.focus_group_item(
+                                app, &group_path, &list_path, prev_focus.as_deref(), focused, physical_key, tx,
+                            );
+                            return Some(outcome(cb));
+                        }
+                        (len - 1, true, -1, true)
+                    } else {
+                        (0, false, 1, clamped)
                     }
-                    (0, false, 1, clamped)
                 } else {
                     (row + 1, false, 1, clamped)
                 }
@@ -245,6 +286,7 @@ impl RuntimeCore {
                 &list_path,
                 prev_focus.as_deref(),
                 target_row,
+                target_path,
                 prefer_last,
                 scan_dir,
                 clamp_scan,
@@ -265,10 +307,11 @@ impl RuntimeCore {
             return None;
         }
         let nodes = &self.tree.nodes;
+        let g_present = self.tree.is_present(g);
         let mut found: Option<usize> = None;
-        for j in g..nodes.len() {
-            if j != g && !node_in_subtree(nodes, j, g) {
-                break;
+        for j in self.tree.walk_preorder(g) {
+            if g_present && self.tree.is_exiting(j) {
+                continue;
             }
             if !self.commit.virtuals.contains_key(nodes[j].path.as_str()) {
                 continue;
@@ -305,7 +348,7 @@ impl RuntimeCore {
     /// list and has no mounted focusable group items outside that list.
     fn group_virtual_list(&self, g: usize, items: &[usize]) -> Option<(usize, String)> {
         let vl = self.group_virtual_list_index(g, items)?;
-        Some((vl, self.tree.nodes[vl].path.to_string()))
+        Some((vl, self.tree.node(vl).path.to_string()))
     }
 
     /// Returns the logical item index in `v` whose direct row child of `vl` contains `node_idx`.
@@ -328,14 +371,14 @@ impl RuntimeCore {
         let g = self.live(group_path)?;
         let row_path = crate::runtime::commit::path::node_path(list_path, Some(row_key), 0);
         let anchor = self.live(&row_path)?;
-        let nodes = &self.tree.nodes;
+        let a_present = self.tree.is_present(anchor);
         let mut first = None;
         let mut last = None;
-        for j in anchor..nodes.len() {
-            if j != anchor && !node_in_subtree(nodes, j, anchor) {
-                break;
-            }
-            if self.can_focus(j) && self.focus_group(j) == Some(g) {
+        for j in self.tree.walk_preorder(anchor) {
+            if !(a_present && self.tree.is_exiting(j))
+                && self.can_focus(j)
+                && self.focus_group(j) == Some(g)
+            {
                 if first.is_none() {
                     first = Some(j);
                 }
@@ -358,23 +401,29 @@ impl RuntimeCore {
         let g = self.live(group_path)?;
         let row_path = crate::runtime::commit::path::node_path(list_path, Some(row_key), 0);
         let anchor = self.live(&row_path)?;
-        let nodes = &self.tree.nodes;
+        let a_present = self.tree.is_present(anchor);
+        let mut seen_focused = false;
         let mut prev = None;
-        for j in anchor..nodes.len() {
-            if j != anchor && !node_in_subtree(nodes, j, anchor) {
-                break;
+        for j in self.tree.walk_preorder(anchor) {
+            if a_present && self.tree.is_exiting(j) {
+                continue;
+            }
+            if j == focused {
+                seen_focused = true;
+                if !forward {
+                    break;
+                }
+                continue;
             }
             if !self.can_focus(j) || self.focus_group(j) != Some(g) {
                 continue;
             }
             if forward {
-                if j > focused {
+                if seen_focused {
                     return Some(j);
                 }
-            } else if j < focused {
-                prev = Some(j);
             } else {
-                break;
+                prev = Some(j);
             }
         }
         prev
@@ -391,7 +440,7 @@ impl RuntimeCore {
         let vp_extent = self
             .live(&v.scroll_path)
             .map(|s| {
-                let n = &self.tree.nodes[s];
+                let n = self.tree.node(s);
                 f64::from(if v.horizontal { self.node_w(n) } else { self.node_h(n) })
             })
             .filter(|&e| e > 0.0)
@@ -442,7 +491,7 @@ impl RuntimeCore {
     ) -> Option<crate::FocusGroupMove> {
         let v = self.commit.virtuals.get(list_path)?;
         let index = self.virtual_row_of_node(vl, v, target)?;
-        let key = self.tree.nodes[target]
+        let key = self.tree.node(target)
             .key
             .as_deref()
             .map(str::to_owned)
@@ -470,7 +519,7 @@ impl RuntimeCore {
         target: usize,
     ) -> Option<crate::FocusGroupMove> {
         let vl = self.group_virtual_list_index(g, items)?;
-        self.virtual_focus_group_move_at(vl, self.tree.nodes[vl].path.as_str(), target)
+        self.virtual_focus_group_move_at(vl, self.tree.node(vl).path.as_str(), target)
     }
 
     /// Focuses mounted group member `target`, reveals it, and triggers `focus_follows` (`on_press`)
@@ -488,8 +537,8 @@ impl RuntimeCore {
     ) -> bool {
         let moved = self
             .live(group_path)
-            .is_some_and(|g| self.tree.nodes[g].focus.on_group_move.is_some())
-            && prev_focus != Some(self.tree.nodes[target].path.as_str());
+            .is_some_and(|g| self.tree.node(g).focus.on_group_move.is_some())
+            && prev_focus != Some(self.tree.node(target).path.as_str());
         let move_info = moved
             .then(|| self.virtual_focus_group_move(list_path, target))
             .flatten();
@@ -522,14 +571,14 @@ impl RuntimeCore {
             && path_inside(&self.tree.nodes, target, anchor)
         {
             if target != anchor {
-                let target_path = self.tree.nodes[target].path.to_string();
+                let target_path = self.tree.node(target).path.to_string();
                 tx.cold_mut()
                     .scroll_to
                     .push(crate::runtime::ScrollReveal::into_view(None, target_path));
             }
             if let Some(g) = self.live(group_path) {
-                let moved = self.tree.nodes[g].focus.on_group_move.is_some()
-                    && prev_focus != Some(self.tree.nodes[target].path.as_str());
+                let moved = self.tree.node(g).focus.on_group_move.is_some()
+                    && prev_focus != Some(self.tree.node(target).path.as_str());
                 let move_info = moved
                     .then(|| self.virtual_focus_group_move(list_path, target))
                     .flatten();
@@ -551,6 +600,7 @@ impl RuntimeCore {
         list_path: &str,
         prev_focus: Option<&str>,
         start_row: usize,
+        mut target_path: Option<String>,
         mut prefer_last: bool,
         scan_dir: isize,
         clamped: bool,
@@ -573,17 +623,23 @@ impl RuntimeCore {
             }) else {
                 break;
             };
+            let pick_target = |this: &Self, tp: Option<&str>, first: usize, last: usize, prefer_last: bool| {
+                tp.and_then(|p| {
+                    let g = this.live(group_path)?;
+                    this.live(p).filter(|&j| this.can_focus(j) && this.focus_group(j) == Some(g))
+                })
+                .unwrap_or(if prefer_last { last } else { first })
+            };
             if mounted {
-                if let Some((first, last)) =
-                    self.mounted_row_group_items(group_path, list_path, &row_key)
-                {
-                    let target = if prefer_last { last } else { first };
+                if let Some((first, last)) = self.mounted_row_group_items(group_path, list_path, &row_key) {
+                    let target = pick_target(self, target_path.as_deref(), first, last, prefer_last);
                     return Some(sync_cb | self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
                 }
                 let Some(next) = next_row_in_dir(cur, len, scan_dir, clamped, start_row) else {
                     break;
                 };
                 cur = next;
+                target_path = None;
                 prefer_last = scan_dir < 0;
                 continue;
             }
@@ -593,6 +649,7 @@ impl RuntimeCore {
                 group_path: group_path.to_owned(),
                 list_path: list_path.to_owned(),
                 row_key: row_key.clone(),
+                target_path: target_path.clone(),
                 prefer_last,
                 ring: true,
             });
@@ -618,11 +675,9 @@ impl RuntimeCore {
                     app, group_path, list_path, &row_path, prev_focus, physical_key, tx,
                 ));
             }
-            if let Some((first, last)) =
-                self.mounted_row_group_items(group_path, list_path, &row_key)
-            {
+            if let Some((first, last)) = self.mounted_row_group_items(group_path, list_path, &row_key) {
                 self.kbd.pending_virtual_focus = None;
-                let target = if prefer_last { last } else { first };
+                let target = pick_target(self, target_path.as_deref(), first, last, prefer_last);
                 return Some(sync_cb | self.focus_group_item(app, group_path, list_path, prev_focus, target, physical_key, tx));
             }
             if self.live(&row_path).is_some() {
@@ -631,6 +686,7 @@ impl RuntimeCore {
                     break;
                 };
                 cur = next;
+                target_path = None;
                 prefer_last = scan_dir < 0;
                 continue;
             }
@@ -705,6 +761,7 @@ impl RuntimeCore {
                 list_path,
                 prev_focus,
                 row_idx,
+                None,
                 false,
                 0,
                 true,

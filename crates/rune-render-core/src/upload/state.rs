@@ -128,6 +128,10 @@ pub struct Uploads {
     pub lists: Vec<Instance>,
     /// Reused span scratch when promoting 1:1 `Kind::Image` instances on GPU upload.
     pub promoted: Vec<Instance>,
+    /// Same-length flattened view, sorted `(begin, end)` scopes, and active flag for FX-free/FlatCore layers.
+    pub(crate) flat_layers: Vec<Instance>,
+    pub(crate) flat_layer_scopes: Vec<(u32, u32)>,
+    pub(crate) flat_layers_active: bool,
     /// Reused dirty wide-span scratch collected before filtering out compact gray-glyph runs.
     pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
     /// Sorted disjoint root instance ranges skipped from wide GPU uploads when `CompactGlyphGpu`
@@ -171,6 +175,13 @@ pub struct Uploads {
     /// `Support::MasksOnly` across every `prepare*`, `upload_images`, and `attach_text` call
     /// while a CPU painter still shares the runtime's atlases during Windows CPU-to-GPU handover.
     pub retain_cpu_for_handover: bool,
+    /// Lazily boxed CPU shadow and dirty-slot tracker for `Renderer::spatial_buf` (binding 7).
+    pub(crate) spatial: Option<Box<SpatialUploadState>>,
+    /// Lazily boxed persistent per-chunk GPU upload arena (`None` = 0 B heap/VRAM when unused).
+    pub(crate) chunks: Option<Box<chunks::ChunkArena>>,
+    /// Cumulative bytes staged into `Renderer::spatial_buf` across `set_spatial_nodes` calls.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub spatial_write_bytes: u64,
     /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
     #[cfg(any(test, feature = "test-hooks"))]
     pub disable_plain_image_view: bool,
@@ -219,6 +230,9 @@ impl Default for Uploads {
             atlas_rect: Vec::new(),
             lists: Vec::new(),
             promoted: Vec::new(),
+            flat_layers: Vec::new(),
+            flat_layer_scopes: Vec::new(),
+            flat_layers_active: false,
             dirty_spans: Vec::new(),
             orphaned_wide_skipped: Vec::new(),
             occlusion: occlude::Occlusion::default(),
@@ -244,6 +258,10 @@ impl Default for Uploads {
             block_images: compressed::BlockImageState::default(),
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             retain_cpu_for_handover: false,
+            spatial: None,
+            chunks: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            spatial_write_bytes: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             disable_plain_image_view: false,
         }
@@ -277,8 +295,9 @@ impl Uploads {
 
     /// Forgets what the instance buffer holds, so the next frame writes and batches it all.
     pub fn forget_instances(&mut self) {
-        let had = self.baseline.heap_bytes() > 0;
+        let had = self.baseline.heap_bytes() > 0 || self.flat_layers_heap_bytes() > 0;
         self.baseline = Baseline::Empty;
+        self.clear_flat_layers();
         self.block_flags.clear();
         self.bulk_dirty.reset();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
@@ -289,9 +308,75 @@ impl Uploads {
         self.first_layer = None;
         self.occlusion.invalidate();
         self.invalidate_run_bounds();
+        self.invalidate_chunk_arena();
         if had {
             self.sync_gauge();
         }
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_chunk_mode_active(&self) -> bool {
+        self.chunks.as_deref().is_some_and(chunks::ChunkArena::is_active)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_chunk_arena(&self) -> bool {
+        self.chunks.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn deactivate_chunks(&mut self) {
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            arena.deactivate();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_chunk_arena(&mut self) {
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            arena.invalidate();
+        }
+    }
+
+    pub(crate) fn clear_flat_baseline_for_chunks(&mut self) {
+        let had = self.baseline.heap_bytes() > 0 || self.flat_layers_heap_bytes() > 0;
+        self.baseline = Baseline::Empty;
+        self.clear_flat_layers();
+        self.block_flags.clear();
+        self.bulk_dirty.reset();
+        self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
+        self.occlusion.invalidate();
+        self.invalidate_run_bounds();
+        if had {
+            self.sync_gauge();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_spatial_bytes(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.spatial_write_bytes += bytes;
+        }
+        if let Some(sp) = self.spatial.as_deref_mut() {
+            sp.bytes_uploaded = sp.bytes_uploaded.saturating_add(bytes);
+        }
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            arena.spatial_bytes_uploaded = arena.spatial_bytes_uploaded.saturating_add(bytes);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_buffer_residency(&self) -> Option<(u64, u64)> {
+        self.chunks.as_deref().and_then(chunks::ChunkArena::buffer_residency)
     }
 
     #[inline]
@@ -311,16 +396,20 @@ impl Uploads {
         self.next = None;
         self.next_patched.clear();
         self.next_prefix = None;
+        if let Some(a) = self.chunks.as_deref_mut() {
+            a.held_paint = None;
+        }
         self.shadow_stamp = None;
         self.reset_shadow_hysteresis();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.bump_prepare_seq();
-        let prev = self.baseline.heap_bytes();
+        let prev = self.baseline.heap_bytes() + self.flat_layers_heap_bytes();
         self.baseline.demote_to_hashes();
+        self.flat_layers = Vec::new();
         self.block_flags.clear();
         self.bulk_dirty.reset();
         self.invalidate_run_bounds();
-        if self.baseline.heap_bytes() != prev {
+        if self.baseline.heap_bytes() + self.flat_layers_heap_bytes() != prev {
             self.sync_gauge();
         }
     }
@@ -328,6 +417,23 @@ impl Uploads {
     #[inline]
     pub fn shadow_instances(&self) -> Option<&[Instance]> {
         self.baseline.shadow_instances()
+    }
+
+    #[inline]
+    pub(crate) fn effective_shadow_instances(&self) -> Option<&[Instance]> {
+        if !self.flat_layers_active { return self.shadow_instances(); }
+        (self.flat_layers.len() == self.baseline.shadow_instances()?.len()).then_some(self.flat_layers.as_slice())
+    }
+
+    #[inline]
+    fn flat_layers_heap_bytes(&self) -> usize {
+        self.flat_layers.capacity() * std::mem::size_of::<Instance>()
+            + self.flat_layer_scopes.capacity() * std::mem::size_of::<(u32, u32)>()
+    }
+
+    #[inline]
+    fn clear_flat_layers(&mut self) {
+        self.flat_layers = Vec::new(); self.flat_layer_scopes = Vec::new(); self.flat_layers_active = false;
     }
 
     #[inline]
@@ -380,7 +486,10 @@ impl Uploads {
                     * std::mem::size_of::<std::ops::Range<u32>>()
                 + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>()
                 + self.block_flags.capacity()
-                + self.next_patched.capacity() * std::mem::size_of::<u32>();
+                + self.next_patched.capacity() * std::mem::size_of::<u32>()
+                + usize::from(self.spatial.is_some()) * std::mem::size_of::<SpatialUploadState>()
+                + self.flat_layers_heap_bytes()
+                + self.chunks.as_deref().map_or(0, |c| std::mem::size_of::<chunks::ChunkArena>() + c.heap_bytes());
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
@@ -390,6 +499,7 @@ impl Uploads {
         self.atlas_rect = Vec::new();
         self.lists = Vec::new();
         self.promoted = Vec::new();
+        self.clear_flat_layers();
         self.dirty_spans = Vec::new();
         self.orphaned_wide_skipped = Vec::new();
         self.occlusion.give_back();
@@ -416,6 +526,11 @@ impl Uploads {
             }
         }
         self.promoted = Vec::new();
+        if !self.flat_layers_active {
+            self.clear_flat_layers();
+        } else if !matches!(self.baseline, Baseline::Shadow { .. }) {
+            self.flat_layers = Vec::new();
+        }
         self.dirty_spans = Vec::new();
         if self.orphaned_wide_skipped.is_empty() {
             self.orphaned_wide_skipped = Vec::new();
@@ -439,6 +554,9 @@ impl Uploads {
         }
         if self.next.is_none() {
             self.next_patched = Vec::new();
+        }
+        if self.chunks.as_deref().is_some_and(|c| !c.is_active()) {
+            self.chunks = None;
         }
         self.sync_gauge();
     }
@@ -501,6 +619,13 @@ impl Uploads {
         } else {
             self.baseline.shrink_digests();
         }
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            if arena.is_active() {
+                arena.evict_unused_for_idle();
+            } else {
+                self.chunks = None;
+            }
+        }
         self.clear_transient_scratch();
     }
     /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
@@ -522,6 +647,7 @@ impl Uploads {
         demoted
     }
     pub fn give_back_instances(&mut self) {
+        self.chunks = None;
         self.forget_instances();
         self.sync_gauge();
     }

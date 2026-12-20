@@ -40,7 +40,7 @@ use super::*;
 /// with [`El::trailing_on_last_line`](crate::El::trailing_on_last_line).
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true);
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing`], measuring every non-empty unmasked `.secure()` text leaf
@@ -49,14 +49,14 @@ use super::*;
 #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_masked(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true, true);
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, true, true, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing`], releasing preserved layouts on re-measured leaves so
 /// `TextSystem`'s cache holds the sole `Rc` reference and can re-break in place without cloning.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_mut(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false, true);
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, None, departing_glides, None), tables, text, scale, trailing_sizes, false, true, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], also storing freshly measured `Alignment::Start`
@@ -65,21 +65,28 @@ use super::*;
 /// and recording `reused` leaves whose `ParagraphLayout` changed during measurement.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], reused: &[memo_reuse::ReusedSpan], departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides, para_changed: &mut ChangedParagraphs, has_secure: bool) {
-    compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure);
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some((released, range, overrides)), None, None, None), tables, text, scale, trailing_sizes, false, true);
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_with_trailing_live_scratch(taffy, root, room, subtree, nodes, tables, overrides, range, None, text, scale, trailing_sizes, released, &mut scratch);
+}
+
+/// Like [`compute_layout_with_trailing_live`], reusing caller-pooled `scratch` and optionally
+/// iterating pre-indexed ascending `text_nodes` when capturing wrapped-text `prev_widths`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn compute_layout_with_trailing_live_scratch(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text_nodes: Option<&[usize]>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap, scratch: &mut MeasureScratch) {
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some((released, range, overrides)), None, None, None), tables, text, scale, trailing_sizes, false, true, text_nodes, scratch);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
 /// preserving its parent-space origin.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn compute_subtree_layout_with_trailing(taffy: &mut LayoutEngine, subroot: SlotId, room: Size<AvailableSpace>, nodes: &[Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true);
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut scratch);
 }
 
 #[inline]
@@ -244,18 +251,16 @@ fn compute_layout_inner(
     trailing_sizes: &[(usize, [f32; 2])],
     mask_unmasked_secure: bool,
     has_secure: bool,
+    text_nodes: Option<&[usize]>,
+    scratch: &mut MeasureScratch,
 ) {
     text.forget_diff();
-    let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
-    let mut min_content_width_cache: HashMap<usize, (u64, f32)> = HashMap::default();
-    let prev_widths: Vec<(usize, f32)> = if let NodesRef::Mut(ref ns, Some((_, ref range, overrides)), ..) = nodes {
-        let g = types::NodeGeom { layout: taffy, overrides: Some(overrides), exiting: None, hidden: &[], prev: taffy.boxes_clean_since_apply() };
-        (range.start.min(ns.len())..range.end.min(ns.len())).filter_map(|i| {
-            let n = &ns[i];
-            (n.text_spec().is_some_and(|s| s.wrap) && n.text_layout().is_some_and(|l| matches!(l, TextLayout::Single(_) | TextLayout::Columns(_)))).then(|| (i, content_width(n, g)))
-        }).collect()
-    } else { Vec::new() };
-    let mut dropped_in_measure: HashSet<usize> = HashSet::default();
+    scratch.clear();
+    if let NodesRef::Mut(ref ns, Some((_, ref range, overrides)), ..) = nodes {
+        scratch.fill_prev_widths(taffy, ns, overrides, range, text_nodes);
+    }
+    let MeasureScratch { min_content: min_content_cache, min_content_width: min_content_width_cache, prev_widths, dropped_in_measure } = scratch;
+    let prev_widths = prev_widths.as_slice();
     let measure = |inputs: LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let want_baseline = inputs.run_mode == RunMode::PerformLayout;
         let mut leaf_baseline: Option<(f32, f32)> = None;
@@ -272,7 +277,7 @@ fn compute_layout_inner(
             } else {
                 None
             };
-            if nodes.drop_kept_for_measure(i, avail.width, &prev_widths, text, scale, has_secure) {
+            if nodes.drop_kept_for_measure(i, avail.width, prev_widths, text, scale, has_secure) {
                 dropped_in_measure.insert(i);
             }
             let can_store = nodes.can_store_single_line(i) && !dropped_in_measure.contains(&i);
@@ -441,17 +446,15 @@ fn compute_layout_inner(
                 && !node_secure && !nodes[i].has_unmasked_secret() && !spec.redacted
                 && live_ph.is_none() && spec.cold.live.is_none() && !clamped_wrap
                 && !spec.truncate && !spec.truncate_fade && spec.max_lines == 0
-                && spec.spans.is_empty() && !spec.cold.text_columns.is_active()
+                && (spec.spans.is_empty() || spec.spans.proof().is_paint_only()) && !spec.cold.text_columns.is_active()
                 && spec.cold.trailing_last_line.is_none()
                 && CoreStyle::aspect_ratio(style).is_none() && !text.has_measurer();
             if width_only_min {
                 let h = known.height.unwrap_or(0.0);
-                if let Some(&(ep, cw)) = min_content_width_cache.get(&i) && ep == epoch_before {
-                    return Size { width: cw, height: h };
-                }
-                let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
-                let mw = text.try_measure_min_content_width_only(&input, scale, prev_def_width);
-                if let Some(min_w_px) = mw {
+                if let Some(&(ep, cw)) = min_content_width_cache.get(&i) && ep == epoch_before { return Size { width: cw, height: h }; }
+                let mut input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
+                input.spans = &[];
+                if let Some(min_w_px) = text.try_measure_min_content_width_only(&input, scale, prev_def_width) {
                     let lw = text_width(min_w_px) / scale;
                     min_content_width_cache.insert(i, (text.text_epoch(), lw));
                     return Size { width: lw, height: h };
@@ -791,5 +794,134 @@ fn picture_size(known: Size<Option<f32>>, avail: Size<AvailableSpace>, ratio: f3
         h + 2.0 * placeholder_vgap(spec, scale)
     } else {
         h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::text::{CertifiedSpans, FontConfig, TextSystem, text_width};
+    use crate::{Color, Cx, El, Env, GridTrack, Runtime, SharedSpans, Span, TextStyle, el, text};
+
+    const INTER: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Regular.ttf");
+    const INTER_SEMI: &[u8] = include_bytes!("../../../../../rune/assets/Inter-SemiBold.ttf");
+
+    struct Case {
+        sample: String,
+        spans: CertifiedSpans,
+        overlapping: bool,
+        wide: bool,
+    }
+
+    fn make_ts() -> TextSystem {
+        TextSystem::with_config(
+            FontConfig::new()
+                .families("Inter", "Inter")
+                .system_fonts(false)
+                .fonts(&[INTER, INTER_SEMI]),
+        )
+    }
+
+    fn view(s: &Case, _: &mut Cx<Case>) -> El {
+        let mut cell = text(s.sample.as_str())
+            .key("cell")
+            .font(TextStyle::new(10.0, 400.0))
+            .wrap()
+            .wrap_greedy();
+        if s.overlapping {
+            cell.text.as_deref_mut().unwrap().spans = SharedSpans::from_certified(s.spans.clone());
+        } else {
+            cell = cell.spans_certified(s.spans.clone());
+        }
+        if s.wide {
+            el().w(4000.0)
+                .grid_columns(&[
+                    GridTrack::minmax(GridTrack::min_content(), GridTrack::fr(1.0)),
+                    GridTrack::fixed(40.0),
+                ])
+                .child(cell)
+                .child(el().h(20.0))
+        } else {
+            el().w(600.0)
+                .grid_columns(&[GridTrack::min_content(), GridTrack::fr(1.0)])
+                .child(cell)
+                .child(el().h(20.0))
+        }
+    }
+
+    fn measure_cell(sample: &str, spans: &CertifiedSpans, overlapping: bool, wide: bool) -> (f32, u32, u32) {
+        let mut rt = Runtime::with_text(
+            Case {
+                sample: sample.to_owned(),
+                spans: spans.clone(),
+                overlapping,
+                wide,
+            },
+            view,
+            if wide { (4000.0, 200.0) } else { (600.0, 200.0) },
+            Env::new(true, 1.0),
+            make_ts(),
+        );
+        rt.frame(0.0);
+        let width = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("cell"))
+            .expect("cell element")
+            .rect[2];
+        (width, rt.core().text.shaped, rt.core().text.rebroken)
+    }
+
+    #[test]
+    fn paint_only_spans_use_width_only_min_content_and_match_width_zero_break() {
+        let sample = format!("{}end", "alpha beta figure gamma delta epsilon zeta ".repeat(7));
+        assert!(sample.len() >= 256);
+        let style = TextStyle::new(10.0, 400.0);
+
+        // Disjoint color-only spans, including a boundary splitting the `fi` ligature in `figure`.
+        let disjoint_raw = vec![
+            Span::new(0, 5).color(Color::WHITE),
+            Span::new(11, 12).color(Color::BLACK),
+            Span::new(12, 17).color(Color::WHITE),
+        ];
+        let disjoint = CertifiedSpans::from_spans(disjoint_raw.clone());
+        assert!(disjoint.is_paint_only_and_disjoint());
+
+        // Overlapping color-only spans (paint-only, not sorted-disjoint).
+        let overlap_raw = vec![
+            Span::new(0, 12).color(Color::WHITE),
+            Span::new(6, 18).color(Color::BLACK),
+        ];
+        let overlap = CertifiedSpans::from_spans(overlap_raw.clone());
+        assert!(overlap.is_paint_only() && !overlap.is_sorted_disjoint());
+
+        let mut ref_ts = make_ts();
+        let ref_plain = ref_ts.layout_rich(&sample, &[], style, 1.0, Some(0.0));
+        let expected_w = text_width(ref_plain.width());
+        let mut ref_span_ts = make_ts();
+        let ref_disjoint = ref_span_ts.layout_rich(&sample, &disjoint_raw, style, 1.0, Some(0.0));
+        assert_eq!(text_width(ref_disjoint.width()), expected_w);
+
+        let (disjoint_min_w, _, _) = measure_cell(&sample, &disjoint, false, false);
+        assert_eq!(disjoint_min_w, expected_w);
+        let (overlap_min_w, _, _) = measure_cell(&sample, &overlap, true, false);
+        assert_eq!(overlap_min_w, expected_w);
+
+        // On a wide minmax(min-content, 1fr) track where the full line fits, width-only min-content
+        // shapes once unconstrained and avoids materializing a width-0 rebreak.
+        let (_, d_shaped, d_rebroken) = measure_cell(&sample, &disjoint, false, true);
+        assert_eq!((d_shaped, d_rebroken), (1, 0), "disjoint paint-only spans must skip width-0 break");
+        let (_, o_shaped, o_rebroken) = measure_cell(&sample, &overlap, true, true);
+        assert_eq!((o_shaped, o_rebroken), (1, 0), "overlapping paint-only spans must skip width-0 break");
+
+        // Layout-affecting spans must remain excluded from width-only min-content.
+        let bold_raw = vec![Span::new(0, 5).bold()];
+        let bold = CertifiedSpans::from_spans(bold_raw.clone());
+        assert!(!bold.is_paint_only());
+        let mut ref_bold_ts = make_ts();
+        let expected_bold_w = text_width(ref_bold_ts.layout_rich(&sample, &bold_raw, style, 1.0, Some(0.0)).width());
+        let (bold_min_w, _, _) = measure_cell(&sample, &bold, false, false);
+        assert_eq!(bold_min_w, expected_bold_w);
+        let (_, _, b_rebroken) = measure_cell(&sample, &bold, false, true);
+        assert!(b_rebroken >= 1, "bold span must fall back to full width-0 break");
     }
 }

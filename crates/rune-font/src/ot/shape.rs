@@ -18,7 +18,7 @@ use crate::ot::features::{
     Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN, globals_match,
     is_kern_enabled_at,
 };
-use crate::ot::gdef::{Gdef, GlyphClass};
+use crate::ot::gdef::Gdef;
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
 use crate::ot::lang::{LangTags, Language};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
@@ -250,9 +250,12 @@ pub struct ShapePlan {
     complex: ComplexShaper,
     has_rphf: bool,
     has_thai_ot: bool,
-    pub(super) gsub_digests: super::digest::GsubDigests,
+    pub(super) gsub_digests: super::digest::TableDigests,
+    pub(super) gsub_lig_luts: super::gsub_lig::GsubLigLuts,
+    pub(super) gpos_digests: super::digest::TableDigests,
+    pub(super) gpos_pair_luts: super::gpos_pair::GposPairLuts,
     pub(super) gsub_lookups: Vec<LookupEntry>,
-    gpos_lookups: Vec<LookupEntry>,
+    pub(super) gpos_lookups: Vec<LookupEntry>,
     global_features: Vec<FeatureSetting>,
     ranged: RangedPlan,
     #[cfg(feature = "aat")]
@@ -411,13 +414,22 @@ impl ShapePlan {
         let mut global_features = Vec::new();
         try_reserve(&mut global_features, globals.len())?;
         global_features.extend_from_slice(globals);
+        let active_gsub = gsub.filter(|_| !use_morx);
+        let active_gpos = gpos.filter(|_| !use_kerx);
+        let gsub_digests = super::digest::TableDigests::build_gsub(active_gsub, tv, &mut gsub_lookups)?;
+        let gsub_lig_luts = super::gsub_lig::GsubLigLuts::build(active_gsub, tv, gsub_digests.sig(), &gsub_lookups)?;
+        let gpos_digests = super::digest::TableDigests::build_gpos(active_gpos, tv, &mut gpos_lookups)?;
+        let gpos_pair_luts = super::gpos_pair::GposPairLuts::build(active_gpos, tv, gpos_digests.sig(), &gpos_lookups)?;
         Ok(Self {
             script,
             direction,
             complex,
             has_rphf,
             has_thai_ot,
-            gsub_digests: super::digest::GsubDigests::build(gsub.filter(|_| !use_morx), tv, &mut gsub_lookups)?,
+            gsub_digests,
+            gsub_lig_luts,
+            gpos_digests,
+            gpos_pair_luts,
             gsub_lookups,
             gpos_lookups,
             global_features,
@@ -426,6 +438,46 @@ impl ShapePlan {
             aat,
             kern_enabled,
             use_legacy_kern,
+        })
+    }
+
+    /// True when `script`, `direction`, and compiled global `features` match this plan (matching
+    /// the guard in [`crate::Shaper::try_shape`]).
+    #[doc(hidden)]
+    #[inline]
+    pub fn matches_single_glyph_plan(
+        &self,
+        script: Tag,
+        direction: Direction,
+        features: &[Feature],
+    ) -> bool {
+        self.script == script && self.direction == direction && self.matches_features(features)
+    }
+
+    /// True when this plan detected an active `rphf` lookup.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn has_rphf(&self) -> bool {
+        self.has_rphf
+    }
+
+    /// Resolved `GSUB` lookup schedule `(index, value, mask, feat_mask, flags)` in execution order,
+    /// after `LangSys`, `required_feature_index`, and user feature override resolution. `flags`
+    /// packs `only_rtlm` in bit 0 and `stage` in bits 1..=8.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gsub_plan_entries(&self) -> impl Iterator<Item = (u16, u32, u32, u64, u16)> + '_ {
+        self.gsub_lookups.iter().map(|e| {
+            (e.index, e.value, e.mask, e.feat_mask, u16::from(e.only_rtlm) | (u16::from(e.stage) << 1))
+        })
+    }
+
+    /// Resolved `GPOS` lookup schedule `(index, value, mask, feat_mask, flags)` in execution order.
+    #[doc(hidden)]
+    #[inline]
+    pub fn gpos_plan_entries(&self) -> impl Iterator<Item = (u16, u32, u32, u64, u16)> + '_ {
+        self.gpos_lookups.iter().map(|e| {
+            (e.index, e.value, e.mask, e.feat_mask, u16::from(e.only_rtlm) | (u16::from(e.stage) << 1))
         })
     }
 
@@ -511,9 +563,7 @@ impl ShapePlan {
         }
         let cmap = font.cmap()?;
         populate_glyphs(
-            text.char_indices().map(|(i, c)| (i as u32, c)),
-            &cmap,
-            self.direction.is_rtl(),
+            text.char_indices().map(|(i, c)| (i as u32, c)), &cmap, None, self.direction.is_rtl(),
             &mut buf.glyphs,
         )?;
         self.shape_slots(
@@ -552,18 +602,17 @@ impl ShapePlan {
         buf.clear();
         let tv = TableView::new(font, tables);
         let cmap = tv.cmap()?;
+        let ascii_cmap = tv.ascii_cmap_lut();
         populate_glyphs(
-            chars.iter().map(|&(c, cl)| (cl, c)),
-            &cmap,
-            self.direction.is_rtl(),
+            chars.iter().map(|&(c, cl)| (cl, c)), &cmap, ascii_cmap, self.direction.is_rtl(),
             &mut buf.glyphs,
         )?;
         let decoded_ctx;
         let outer = if pre_context.is_empty() && post_context.is_empty() {
             OuterContext::EMPTY
         } else {
-            decoded_ctx =
-                LazyContext::new(pre_context, post_context, &cmap, self.direction.is_rtl());
+            decoded_ctx = LazyContext::new(pre_context, post_context, &cmap, self.direction.is_rtl())
+                .with_ascii_cmap(ascii_cmap);
             OuterContext::new(&decoded_ctx)
         };
         self.shape_slots(tv, &cmap, coords, cluster_level, outer, features, point_size, buf)
@@ -611,7 +660,8 @@ impl ShapePlan {
 
         #[cfg(feature = "aat")]
         self.aat.apply_morx(tv, is_rtl, features, input_len, max_len, &mut buf.glyphs)?;
-        if !self.has_morx() {
+        let ascii_luts = tv.ascii_luts();
+        let cached_gdef = if !self.has_morx() {
             complex::preprocess(
                 self.complex, self.script, cmap, outer, &mut buf.glyphs,
                 &mut buf.complex_scratch, self.has_thai_ot, max_len,
@@ -619,11 +669,13 @@ impl ShapePlan {
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
             complex::run_gsub(
                 self.complex, self.script, cmap, gsub, &self.gsub_lookups,
-                self.gsub_digests.for_view(tv), gdef.as_ref(), outer, has_fraction,
-                &mut buf.glyphs, &mut buf.complex_scratch, &mut buf.next_lig_id,
-                &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
-            )?;
-        }
+                self.gsub_digests.for_view(tv), self.gsub_lig_luts.for_view(tv), gdef.as_ref(),
+                ascii_luts, outer, has_fraction, &mut buf.glyphs, &mut buf.complex_scratch,
+                &mut buf.next_lig_id, &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
+            )?
+        } else {
+            None
+        };
 
         let has_hidden_ignorables = mark_hidden_default_ignorables(cmap, &mut buf.glyphs);
         if input_monotone {
@@ -662,31 +714,13 @@ impl ShapePlan {
             .len()
             .saturating_mul(1024)
             .saturating_add(MAX_LOOKUP_OPS);
-        if !self.gpos_lookups.is_empty() {
-            if let Some(gpos) = tv.gpos()? {
-                buf.prev_non_mark.clear();
-                try_reserve(&mut buf.prev_non_mark, buf.glyphs.len())?;
-                let mut last_non_mark = u32::MAX;
-                for (i, g) in buf.glyphs.iter().enumerate() {
-                    buf.prev_non_mark.push(last_non_mark);
-                    let cls = gdef
-                        .as_ref()
-                        .map_or(GlyphClass::Unclassified, |gd| gd.glyph_class(g.gid));
-                    if !g.hidden_ignorable && cls != GlyphClass::Mark {
-                        last_non_mark = i as u32;
-                    }
-                }
-                for &entry in &self.gpos_lookups {
-                    if gpos_budget == 0 {
-                        break;
-                    }
-                    gpos.apply_lookup(
-                        entry.index, entry.mask, entry.feat_mask, shaping_dir, gdef.as_ref(),
-                        outer, ivs, coords, &buf.prev_non_mark, &mut buf.glyphs,
-                        &mut buf.attach_stack, &mut gpos_budget,
-                    );
-                }
-            }
+        if !self.gpos_lookups.is_empty() && let Some(gpos) = tv.gpos()? {
+            gpos.run_lookups(
+                &self.gpos_lookups, self.gpos_digests.for_view_gpos(tv),
+                self.gpos_pair_luts.for_view(tv), shaping_dir, gdef.as_ref(), ascii_luts,
+                cached_gdef, outer, ivs, coords, &mut buf.prev_non_mark, &mut buf.glyphs,
+                &mut buf.attach_stack, &mut gpos_budget,
+            )?;
         }
         #[cfg(feature = "aat")]
         if self.gpos_lookups.is_empty() {
@@ -772,6 +806,7 @@ impl ShapePlan {
         populate_glyphs(
             chars.iter().map(|&(c, cl)| (cl, c)),
             &cmap,
+            None,
             self.direction.is_rtl(),
             &mut buf.glyphs,
         )?;

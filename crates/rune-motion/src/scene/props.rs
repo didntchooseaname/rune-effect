@@ -38,6 +38,30 @@ impl Scene {
         self.intent(id, bits, anim.curve.logical_duration());
     }
 
+    /// Pulses one of the node's properties toward `active` with `enter`, then schedules `rest`
+    /// with `leave`.
+    ///
+    /// Due delayed segments are applied first; any still-future pending segments (such as a prior
+    /// pulse's delayed return to `rest`) are cancelled before `enter` runs, so re-pulsing while
+    /// already moving toward or holding `active` preserves the in-flight `enter` trajectory
+    /// instead of restarting it.
+    pub fn pulse<T: Animatable>(
+        &mut self,
+        id: NodeId,
+        prop: Prop<T>,
+        active: T,
+        enter: impl Into<Anim>,
+        rest: T,
+        leave: impl Into<Anim>,
+    ) {
+        if self.slot_ref(id).is_none() {
+            return;
+        }
+        self.store.cancel_pending_for(id, prop);
+        self.animate(id, prop, active, enter);
+        self.animate(id, prop, rest, leave);
+    }
+
     /// [`Self::animate`] from the property's current value at `velocity` (units per second)
     /// rather than the velocity it has.
     pub fn animate_with_velocity<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, target: T, velocity: T, anim: impl Into<Anim>) {
@@ -85,6 +109,7 @@ impl Scene {
                         self.resting.nodes[r].frame = frame;
                         self.resting.nodes[r].set_edge_frame(!rect_edges_roundtrip_exact(frame));
                     }
+                    self.bump_frame_land_gen();
                     return;
                 }
                 self.promote_resting(r)
@@ -106,6 +131,7 @@ impl Scene {
             self.end_path(i);
         }
         self.nodes[i].frame = frame;
+        self.bump_frame_land_gen();
         if has_store_frame || self.node_track(i, prop::FRAME.id).is_some() {
             self.nodes[i].set_edge_frame(false);
             self.track_set(i, prop::FRAME, frame);
@@ -180,6 +206,25 @@ impl Scene {
         }
     }
 
+    /// Active-tier check shared by [`Self::is_pose_settled`] and
+    /// [`Self::presented_stationary_top_down`].
+    #[inline]
+    pub(in crate::scene) fn is_active_pose_settled(&self, i: usize, id: NodeId) -> bool {
+        let n = &self.nodes[i];
+        let r = &self.rests[i];
+        n.last.is_presented()
+            && !n.is_dirty()
+            && !n.is_retiring()
+            && !n.has_path()
+            && !n.ride_trailing()
+            && !n.has_ride_vertical()
+            && self.presence_resting(i)
+            && !r.moving
+            && r.origin_x == r.rest_x
+            && r.origin_y == r.rest_y
+            && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+    }
+
     /// True when `id` is present and its last-presented pose is at rest: either in the lazy
     /// resting tier, or in an active slot that is presented, clean, not retiring, not following a
     /// path, not riding a parent's trailing or vertical edge, presence-resting, stationary at its
@@ -193,21 +238,7 @@ impl Scene {
     pub fn is_pose_settled(&self, id: NodeId) -> bool {
         match self.slot_ref(id) {
             Some(SlotRef::Resting(_)) => true,
-            Some(SlotRef::Active(i)) => {
-                let n = &self.nodes[i];
-                let r = &self.rests[i];
-                n.last.is_presented()
-                    && !n.is_dirty()
-                    && !n.is_retiring()
-                    && !n.has_path()
-                    && !n.ride_trailing()
-                    && !n.has_ride_vertical()
-                    && self.presence_resting(i)
-                    && !r.moving
-                    && r.origin_x == r.rest_x
-                    && r.origin_y == r.rest_y
-                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
-            }
+            Some(SlotRef::Active(i)) => self.is_active_pose_settled(i, id),
             None => false,
         }
     }

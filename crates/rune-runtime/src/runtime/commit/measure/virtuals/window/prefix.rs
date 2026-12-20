@@ -37,6 +37,81 @@ pub(super) struct PrefixContext<'a> {
     pub selected_row: Option<&'a str>,
 }
 
+/// Returns `true` when `key` (within optional ancestor `scope` and without a subtree highlight)
+/// names a live, mounted committed node in `m`'s previous tree.
+fn is_live_committed_reveal_target(
+    m: &Measurement<'_>,
+    scope: Option<&str>,
+    key: &str,
+    highlight: Option<&str>,
+) -> bool {
+    if key.is_empty() || highlight.is_some() {
+        return false;
+    }
+    let Some(idx) = m
+        .committed_node(key)
+        .filter(|&i| i < m.present_len.min(m.nodes.len()))
+    else {
+        return false;
+    };
+    let n = &m.nodes[idx];
+    if n.path.as_str() != key
+        || n.is_moved_stub()
+        || n.hidden()
+        || m.exiting_boxes.contains_key(&n.id)
+        || m.layout.mounted_node_index(n.id.0) != Some(idx)
+    {
+        return false;
+    }
+    if scope.is_some()
+        && !n.parent().is_some_and(|p| {
+            crate::runtime::element_path::in_scope(&m.nodes[p].path, scope)
+        })
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `scroll_requests` or `tx` holds a pending scroll request that may require
+/// hydrating `scroll_path`, ignoring non-`at_end` placed reveals and full-path `scroll_to` reveals
+/// whose target is already a live, mounted committed node (inside or outside `scroll_path`).
+///
+/// Even if that node unmounts during this commit, `finish_scroll_requests` calls `reveal_row` and
+/// `hydrate_virtual_prefixes_for_reveal` against the newly committed tree afterward; if a list is
+/// unversioned or changes `virtual_rows_version`, `keep_prefix_target` already rejects continuation.
+pub(super) fn has_pending_scroll_request(m: &Measurement<'_>, scroll_path: &str, tx: &Tx) -> bool {
+    if m.scroll_requests.owns_anchor(scroll_path)
+        || m.scroll_requests.reveals().any(|r| {
+            r.viewport == scroll_path
+                && (r.at_end
+                    || !is_live_committed_reveal_target(
+                        m,
+                        r.scope.as_deref(),
+                        &r.key,
+                        r.highlight.as_deref(),
+                    ))
+        })
+    {
+        return true;
+    }
+    let Some(cold) = tx.cold().filter(|c| c.scrolls()) else {
+        return false;
+    };
+    if cold.non_reveal_scrolls() {
+        return true;
+    }
+    cold.scroll_to.iter().any(|r| {
+        crate::runtime::element_path::in_scope(scroll_path, r.scope.as_deref())
+            && !is_live_committed_reveal_target(
+                m,
+                r.scope.as_deref(),
+                &r.key,
+                r.highlight.as_deref(),
+            )
+    })
+}
+
 /// Returns `true` only when `focused` points inside a direct row of the virtual list at `path`
 /// whose decoded key is absent from `v.keys` (so focusing a sibling input does not disable
 /// demand-driven prefix hydration).
@@ -117,8 +192,24 @@ pub(super) fn frame0_prefix_cap(ctx: &PrefixContext<'_>) -> Option<usize> {
     )?;
     if !ctx.pass.spreads_rows() {
         let target = if ctx.v.viewport_uncovered(ctx.offset, ctx.pinned) {
+            let (mut sum, mut count) = (0.0_f64, 0usize);
+            for r in ctx.v.mounted_row_range().take(64) {
+                if let Some(h) = ctx.v.measured.get(r).and_then(|m| m.to_option())
+                    && h.is_finite()
+                {
+                    sum += f64::from(h);
+                    count += 1;
+                }
+            }
+            let est = if count > 0 {
+                ((sum / count as f64) as f32).clamp(ctx.estimate.min(4.0), ctx.estimate)
+            } else {
+                ctx.estimate
+            };
+            let max_step = ctx.v.keys.len().saturating_add(256 * ctx.target_grid_cols.max(1));
             ctx.v
-                .prefix_hydration_target_with_estimate(ctx.offset, ctx.estimate)
+                .prefix_hydration_target_with_estimate(ctx.offset, est)
+                .min(max_step)
                 .max(cap)
         } else {
             ctx.v.keys.len().max(cap)
@@ -201,4 +292,49 @@ pub(super) fn build_prefix_bootstrap(
         tail_extent,
         append_probes,
     }
+}
+
+/// Attempts the `O(drop_front + added + log N)` evicted-front append fast path, promoting
+/// `splice_undo` lazily and forwarding dropped virtual-row tags to `memo` only after validation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_evict_append(
+    v: &mut VirtualList,
+    path: &str,
+    el: &El,
+    rows: &RowSource,
+    state: StatesRef<'_>,
+    drop_front: usize,
+    commits: u64,
+    committing: bool,
+    anchor_offset: Option<f64>,
+    splice_undo: &mut Option<retained::VirtualSpliceCheckpoint>,
+    memo: &mut crate::memo::MemoCache,
+) -> Option<Option<(RowKey, f64)>> {
+    let has_height_callbacks =
+        el.cold.virtual_row_heights.is_some() || el.cold.virtual_row_estimates.is_some();
+    v.try_evict_append_rows(
+        path,
+        rows,
+        state,
+        drop_front,
+        commits,
+        anchor_offset,
+        has_height_callbacks,
+        |cur| {
+            if let Some(undo) = splice_undo.as_mut() {
+                undo.promote_full(path, cur);
+            }
+        },
+        |dropped_key| {
+            if committing {
+                match dropped_key {
+                    Some(key) => crate::memo::note_dropped_virtual_row_active(
+                        memo,
+                        crate::memo::virtual_row_tag(path, key),
+                    ),
+                    None => crate::memo::note_dropped_virtual_rows_overflow_active(memo),
+                }
+            }
+        },
+    )
 }

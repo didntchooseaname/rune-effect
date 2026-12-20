@@ -139,13 +139,14 @@ impl OverlayCore {
             }
             WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
                 // A new accent, scroller style or Linux portal preference asks every window to redraw.
-                core.accent_changed(app.rt_mut(), crate::system_accent());
-                core.scroll_bars_changed(app.rt_mut(), crate::platform::scroll_bars::current());
-                app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached());
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 if let Some(dark) = crate::platform::preferences::dark() && dark != core.dark {
                     core.theme_changed(app.rt_mut(), dark);
                 }
+                let dark = core.dark;
+                core.accent_changed(app.rt_mut(), crate::platform::accent::current_for(dark));
+                core.scroll_bars_changed(app.rt_mut(), crate::platform::scroll_bars::current());
+                app.rt_mut().set_system_text_scale(crate::platform::text_scale::cached());
                 #[cfg(target_os = "macos")]
                 app.rt_mut().sync_os_hour_cycle(crate::platform::hour_cycle::cached());
                 #[cfg(target_os = "windows")]
@@ -194,7 +195,7 @@ impl OverlayCore {
             WindowEvent::CaptureLost => {
                 core.dispatch_pointer(app, super::super::pointer_inject::InputSource::Native, crate::PointerInput::Cancel);
             }
-            WindowEvent::MouseWheel { delta, phase, .. } if input_enabled => {
+            WindowEvent::MouseWheel { delta, phase, source, .. } if input_enabled => {
                 #[cfg(target_os = "macos")]
                 if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
                     && let Some(pacing) = core.surface.live_mut().and_then(|l| l.pacing.as_mut())
@@ -202,7 +203,7 @@ impl OverlayCore {
                     let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
                     pacing.note_precise_scroll(crate::time::now(), active);
                 }
-                core.native_mouse_wheel(app, delta, phase);
+                core.native_mouse_wheel(app, delta, phase, source);
             }
             WindowEvent::PinchGesture { delta, phase, .. } if input_enabled => {
                 let (phase, cancelled) = host_events::gesture_step(phase);

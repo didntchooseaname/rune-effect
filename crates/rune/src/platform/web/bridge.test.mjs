@@ -15012,7 +15012,7 @@ test('clamped hidden textarea mirror intercepts copy/cut via syncFieldCopy, forw
 });
 
 test('clamped hidden textarea mirror preserves selection bounds on repeating-char replacement and IME cancel', async () => {
-    const { canvas, h: initialH } = setup();
+    const { doc, canvas, h: initialH } = setup();
     bridge.destroy(initialH);
     const events = [];
     const applyClamped = (doc, ev, clampedStart, clampedEnd, selA, selB) => {
@@ -15140,6 +15140,31 @@ test('clamped hidden textarea mirror preserves selection bounds on repeating-cha
             assert.equal(h.clamped, false);
             assert.equal(applyClamped(full, ev, true, false, 0, 20_000).length, 512);
         }
+
+        // 7. Pre-preedit collapsed selectionchange after compositionstart must not overwrite the
+        //    clamped selection or compRange before an identical 512-char commit.
+        bridge.sync(h, 'composer', tail, base, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = tail;
+        h.textarea.setSelectionRange(512, 512);
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0, 'pre-preedit selectionchange must not emit selection on clamped range');
+        assert.deepEqual(h.selection, [0, 512, 'forward']);
+        assert.equal(h.compRange, null);
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: tail });
+        await Promise.resolve();
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: tail });
+        const clampedCommit = events.find(e => e.kind === 'edit');
+        assert.ok(clampedCommit, 'clamped commit after pre-preedit selectionchange must emit edit');
+        assert.equal(clampedCommit.cancel, undefined);
+        assert.equal(clampedCommit.start, 0);
+        assert.equal(clampedCommit.end, 512);
+        assert.equal(clampedCommit.text, tail);
+        assert.equal(h.clamped, false);
+        assert.equal(applyClamped(full, clampedCommit, true, false, 0, 20_000).length, 512);
     } finally {
         bridge.destroy(h);
     }
@@ -15419,6 +15444,7 @@ test('shadow DOM activeElement resolves across select, copy, sync mirror focus, 
         h.field = h.textarea;
         h.base = 0;
         h.value = 'hello';
+        h.domValue = 'hello';
         h.textarea.value = 'hello';
         h.textarea.selectionStart = 1;
         h.textarea.selectionEnd = 4;
@@ -16276,5 +16302,1004 @@ test('mount marks [data-rune-a11y] with translate="no" and class="notranslate" w
         } finally {
             bridge.destroy(h);
         }
+    }
+});
+
+test('forwardPointerToCanvas and forwardWheelToCanvas unconditionally pin own offsetX/offsetY against Chromium HiDPI dispatch scaling (#10252)', () => {
+    const origPEDesc = Object.getOwnPropertyDescriptor(globalThis, 'PointerEvent');
+    const origWEDesc = Object.getOwnPropertyDescriptor(globalThis, 'WheelEvent');
+    let dpr = 2;
+    const blinkOffset = (ev, axis) => {
+        const client = axis === 'x' ? ev.clientX : ev.clientY;
+        if (!ev.target) return client;
+        const r = ev.target.getBoundingClientRect();
+        const origin = axis === 'x' ? r.left + (ev.target.clientLeft || 0) : r.top + (ev.target.clientTop || 0);
+        return (client - origin) / dpr;
+    };
+    class BlinkPointerEvent {
+        constructor(type, init = {}) {
+            Object.assign(this, { type, defaultPrevented: false }, init);
+        }
+        get offsetX() { return blinkOffset(this, 'x'); }
+        get offsetY() { return blinkOffset(this, 'y'); }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+    class BlinkWheelEvent {
+        constructor(type, init = {}) {
+            Object.assign(this, { type, defaultPrevented: false }, init);
+        }
+        get offsetX() { return blinkOffset(this, 'x'); }
+        get offsetY() { return blinkOffset(this, 'y'); }
+        preventDefault() { this.defaultPrevented = true; }
+    }
+
+    const mountWithShield = (rect, border) => {
+        const { doc, canvas, h } = setup();
+        canvas.getBoundingClientRect = () => rect;
+        if (border) {
+            canvas.clientLeft = border.left;
+            canvas.clientTop = border.top;
+        }
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '1');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        clipEl.insertBefore(containerEl, null);
+        bridge.attachNativeView(h, '1', clipEl, containerEl, true);
+        const [nums, clips] = packNvUpdates([
+            { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], z: 1 },
+        ]);
+        nums[12] |= 32; // NV_FLAG_UNDER
+        bridge.syncNativeViews(h, dpr, false, nums, clips, true, "path(evenodd, 'M0 0H1600V900H0Z')");
+        return { canvas, h };
+    };
+
+    const assertPinned = (ev, ox, oy, label) => {
+        assert.equal(Object.hasOwn(ev, 'offsetX'), true, `${label}: offsetX must be an own property`);
+        assert.equal(Object.hasOwn(ev, 'offsetY'), true, `${label}: offsetY must be an own property`);
+        const dx = Object.getOwnPropertyDescriptor(ev, 'offsetX');
+        const dy = Object.getOwnPropertyDescriptor(ev, 'offsetY');
+        assert.equal(dx.configurable, true, `${label}: offsetX must be configurable`);
+        assert.equal(dy.configurable, true, `${label}: offsetY must be configurable`);
+        assert.equal(ev.offsetX, ox, `${label}: offsetX`);
+        assert.equal(ev.offsetY, oy, `${label}: offsetY`);
+    };
+
+    Object.defineProperty(globalThis, 'PointerEvent', { value: BlinkPointerEvent, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'WheelEvent', { value: BlinkWheelEvent, configurable: true, writable: true });
+    try {
+        // 1. Full-viewport canvas at (0, 0) across DPR 1 / 1.5 / 2 / 3 (where pre-dispatch
+        //    offsetX/Y equals clientX/Y and previously skipped Object.defineProperty).
+        const pointerTypes = ['pointerover', 'pointermove', 'pointerdown', 'pointerup', 'pointercancel', 'pointerout'];
+        for (const scale of [1, 1.5, 2, 3]) {
+            dpr = scale;
+            const { canvas, h } = mountWithShield({ left: 0, top: 0, right: 1600, bottom: 900, width: 1600, height: 900 });
+            try {
+                const seen = [];
+                for (const type of [...pointerTypes, 'wheel']) {
+                    canvas.addEventListener(type, ev => {
+                        seen.push(ev);
+                        if (type === 'wheel') ev.preventDefault();
+                    });
+                }
+                const cx = scale === 1.5 ? 1234.5 : 1234;
+                const cy = scale === 1.5 ? 28.25 : 28;
+                for (const type of pointerTypes) {
+                    h.nativeViewsShield.dispatchEvent({
+                        type,
+                        clientX: cx,
+                        clientY: cy,
+                        pointerId: 7,
+                        pointerType: 'mouse',
+                        button: type === 'pointermove' ? -1 : 0,
+                        buttons: type === 'pointerdown' ? 1 : 0,
+                        preventDefault() {},
+                    });
+                }
+                let wheelPrevented = false;
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'wheel',
+                    deltaX: 0,
+                    deltaY: 10,
+                    clientX: cx,
+                    clientY: cy,
+                    preventDefault() { wheelPrevented = true; },
+                });
+                assert.equal(seen.length, pointerTypes.length + 1, `dpr=${scale}: all forwarded events delivered`);
+                for (const ev of seen) {
+                    assertPinned(ev, cx, cy, `dpr=${scale} ${ev.type}`);
+                    if (ev.type === 'pointermove') {
+                        const coalesced = ev.getCoalescedEvents();
+                        assert.equal(coalesced.length, 1);
+                        assertPinned(coalesced[0], cx, cy, `dpr=${scale} coalesced pointermove`);
+                    }
+                }
+                assert.equal(wheelPrevented, true, `dpr=${scale}: wheel preventDefault propagates`);
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 2. Offset + bordered canvas matches padding-box origin (clientX - rect.left - clientLeft),
+        //    including negative coordinates while captured outside the canvas edge.
+        dpr = 2;
+        {
+            const { canvas, h } = mountWithShield(
+                { left: 40, top: 80, right: 840, bottom: 680, width: 800, height: 600 },
+                { left: 2, top: 3 },
+            );
+            try {
+                const seen = [];
+                canvas.addEventListener('pointerdown', ev => seen.push(ev));
+                canvas.addEventListener('pointermove', ev => seen.push(ev));
+                canvas.addEventListener('wheel', ev => seen.push(ev));
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'pointerdown', clientX: 142.5, clientY: 183.25,
+                    pointerId: 8, pointerType: 'mouse', button: 0, buttons: 1, preventDefault() {},
+                });
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'pointermove', clientX: 10, clientY: 20,
+                    pointerId: 8, pointerType: 'mouse', button: -1, buttons: 1,
+                });
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'wheel', deltaX: 0, deltaY: 12, clientX: 142.5, clientY: 183.25, preventDefault() {},
+                });
+                assert.equal(seen.length, 3);
+                assertPinned(seen[0], 100.5, 100.25, 'offset bordered pointerdown');
+                assertPinned(seen[1], -32, -63, 'negative captured pointermove');
+                assertPinned(seen[2], 100.5, 100.25, 'offset bordered wheel');
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+
+        // 3. Plain-object fallback (when PointerEvent/WheelEvent globals are absent) still pins offsets.
+        delete globalThis.PointerEvent;
+        delete globalThis.WheelEvent;
+        {
+            const { canvas, h } = mountWithShield({ left: 0, top: 0, right: 800, bottom: 600, width: 800, height: 600 });
+            try {
+                const seen = [];
+                canvas.addEventListener('pointerdown', ev => seen.push(ev));
+                canvas.addEventListener('wheel', ev => seen.push(ev));
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'pointerdown', clientX: 250, clientY: 90,
+                    pointerId: 9, pointerType: 'mouse', button: 0, buttons: 1, preventDefault() {},
+                });
+                h.nativeViewsShield.dispatchEvent({
+                    type: 'wheel', deltaX: 0, deltaY: 16, clientX: 250, clientY: 90, preventDefault() {},
+                });
+                assert.equal(seen.length, 2);
+                assertPinned(seen[0], 250, 90, 'fallback pointerdown');
+                assertPinned(seen[1], 250, 90, 'fallback wheel');
+            } finally {
+                bridge.destroy(h);
+            }
+        }
+    } finally {
+        if (origPEDesc) Object.defineProperty(globalThis, 'PointerEvent', origPEDesc);
+        else delete globalThis.PointerEvent;
+        if (origWEDesc) Object.defineProperty(globalThis, 'WheelEvent', origWEDesc);
+        else delete globalThis.WheelEvent;
+    }
+});
+
+test('scheduleA11y, scheduleA11yIdle, and scheduleTouchHoldConfirm cancel pre-install handles on the original clock after a mid-flight swap', () => {
+    const { events, h } = setup();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+
+    const makeClock = (startId) => {
+        let nextId = startId;
+        const timers = new Map();
+        const idle = new Map();
+        const rafs = new Map();
+        const cleared = { timer: [], idle: [], raf: [] };
+        return {
+            timers,
+            idle,
+            rafs,
+            cleared,
+            install() {
+                globalThis.setTimeout = (fn) => { const id = nextId++; timers.set(id, fn); return id; };
+                globalThis.clearTimeout = (id) => { cleared.timer.push(id); timers.delete(id); };
+                Object.defineProperty(globalThis, 'requestIdleCallback', {
+                    value: (fn) => { const id = nextId++; idle.set(id, fn); return id; },
+                    configurable: true,
+                    writable: true,
+                });
+                Object.defineProperty(globalThis, 'cancelIdleCallback', {
+                    value: (id) => { cleared.idle.push(id); idle.delete(id); },
+                    configurable: true,
+                    writable: true,
+                });
+                Object.defineProperty(globalThis, 'requestAnimationFrame', {
+                    value: (fn) => { const id = nextId++; rafs.set(id, fn); return id; },
+                    configurable: true,
+                    writable: true,
+                });
+                Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+                    value: (id) => { cleared.raf.push(id); rafs.delete(id); },
+                    configurable: true,
+                    writable: true,
+                });
+            },
+        };
+    };
+
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true, writable: true });
+    try {
+        const nativeClock = makeClock(1);
+        const fakeClock = makeClock(1_000_000_000_001);
+        nativeClock.install();
+
+        // 1. scheduleA11yIdle + stale callback protection across clock swap.
+        bridge.scheduleA11yIdle(h, 1, 100);
+        const [preIdleTimerId] = nativeClock.timers.keys();
+        const [preIdleId] = nativeClock.idle.keys();
+        const staleDue = nativeClock.idle.get(preIdleId);
+
+        fakeClock.install();
+        bridge.scheduleA11yIdle(h, 2, 100);
+        assert.deepEqual(nativeClock.cleared.timer, [preIdleTimerId]);
+        assert.deepEqual(nativeClock.cleared.idle, [preIdleId]);
+        assert.deepEqual(fakeClock.cleared.timer, []);
+        assert.deepEqual(fakeClock.cleared.idle, []);
+
+        // A late pre-install callback must be ignored and must not clear the post-install schedule.
+        staleDue();
+        assert.equal(events.length, 0);
+        assert.equal(fakeClock.timers.size, 1);
+        assert.equal(fakeClock.idle.size, 1);
+        const [postIdleTimerId] = fakeClock.timers.keys();
+        const [postIdleId] = fakeClock.idle.keys();
+        assert.ok(postIdleTimerId >= 1_000_000_000_001);
+        assert.ok(postIdleId >= 1_000_000_000_001);
+
+        // 2. scheduleA11y replaces post-install idle on fake clock, then pre-install swap cancels on native clock.
+        nativeClock.install();
+        bridge.scheduleA11y(h, 3, 150);
+        assert.deepEqual(fakeClock.cleared.timer, [postIdleTimerId]);
+        assert.deepEqual(fakeClock.cleared.idle, [postIdleId]);
+        const [preSettleId] = [...nativeClock.timers.keys()].slice(-1);
+        const staleSettle = nativeClock.timers.get(preSettleId);
+
+        fakeClock.install();
+        bridge.scheduleA11y(h, 4, 150);
+        assert.equal(nativeClock.cleared.timer.at(-1), preSettleId);
+        staleSettle();
+        assert.equal(events.length, 0);
+        const [postSettleId] = fakeClock.timers.keys();
+        fakeClock.timers.get(postSettleId)();
+        assert.deepEqual(events.pop(), { kind: 'a11y_settle', attempt: 4 });
+
+        // 3. scheduleTouchHoldConfirm cancels pre-install rAF on native clock and post-install rAF on fake clock.
+        nativeClock.install();
+        bridge.scheduleTouchHoldConfirm(h, 10);
+        const [preRafId] = nativeClock.rafs.keys();
+
+        fakeClock.install();
+        bridge.scheduleTouchHoldConfirm(h, 11);
+        assert.deepEqual(nativeClock.cleared.raf, [preRafId]);
+        assert.deepEqual(fakeClock.cleared.raf, []);
+        const [postRafId] = fakeClock.rafs.keys();
+        assert.ok(postRafId >= 1_000_000_000_001);
+        bridge.cancelTouchHoldConfirm(h);
+        assert.deepEqual(fakeClock.cleared.raf, [postRafId]);
+    } finally {
+        bridge.destroy(h);
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+        else delete globalThis.scheduler;
+    }
+});
+
+test('scheduleA11yIdle captures requestIdleCallback and cancelIdleCallback together across a synchronous clock swap and tolerates throwing cancel functions', () => {
+    const { events, h } = setup();
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origRaf = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+    const origCancelRaf = Object.getOwnPropertyDescriptor(globalThis, 'cancelAnimationFrame');
+    const origScheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+
+    Object.defineProperty(globalThis, 'scheduler', { value: undefined, configurable: true, writable: true });
+    try {
+        // 1. Synchronous clock swap inside setTimeout must not mismatch requestIdleCallback and cancelIdleCallback.
+        const cancelledFirst = [];
+        const cancelledSecond = [];
+        let firstRicCalls = 0;
+        let secondRicCalls = 0;
+        const setRic = (req, cancel) => {
+            Object.defineProperty(globalThis, 'requestIdleCallback', { value: req, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'cancelIdleCallback', { value: cancel, configurable: true, writable: true });
+        };
+        setRic(
+            () => { firstRicCalls += 1; return 41; },
+            (id) => { cancelledFirst.push(id); },
+        );
+        globalThis.setTimeout = () => {
+            setRic(
+                () => { secondRicCalls += 1; return 9_000_000_000_001; },
+                (id) => { cancelledSecond.push(id); },
+            );
+            return 7;
+        };
+        globalThis.clearTimeout = () => {};
+
+        bridge.scheduleA11yIdle(h, 1, 100);
+        assert.equal(firstRicCalls, 1);
+        assert.equal(secondRicCalls, 0);
+        bridge.cancelA11y(h);
+        assert.deepEqual(cancelledFirst, [41], 'cancels using the cancelIdleCallback paired with the captured requestIdleCallback');
+        assert.deepEqual(cancelledSecond, []);
+
+        // 2. Throwing cancel functions must not suppress a11y_idle delivery or break cancel/destroy.
+        let dueFn = null;
+        setRic(
+            (fn) => { dueFn = fn; return 55; },
+            () => { throw new Error('boom cancelIdleCallback'); },
+        );
+        let clearCalls = 0;
+        globalThis.setTimeout = () => 66;
+        globalThis.clearTimeout = (id) => {
+            if (id === 66) { clearCalls += 1; throw new Error('boom clearTimeout'); }
+        };
+        Object.defineProperty(globalThis, 'requestAnimationFrame', { value: () => 77, configurable: true, writable: true });
+        Object.defineProperty(globalThis, 'cancelAnimationFrame', {
+            value: () => { throw new Error('boom cancelAnimationFrame'); },
+            configurable: true,
+            writable: true,
+        });
+
+        bridge.scheduleA11yIdle(h, 2, 100);
+        assert.doesNotThrow(() => dueFn());
+        assert.deepEqual(events.pop(), { kind: 'a11y_idle', attempt: 2 });
+
+        bridge.scheduleA11yIdle(h, 3, 100);
+        bridge.scheduleTouchHoldConfirm(h, 4);
+        assert.doesNotThrow(() => bridge.destroy(h));
+        assert.ok(clearCalls >= 2, 'throwing clearTimeout stub must be invoked for tested timer IDs');
+    } finally {
+        if (!h.disposed) bridge.destroy(h);
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+        if (origRaf) Object.defineProperty(globalThis, 'requestAnimationFrame', origRaf);
+        else delete globalThis.requestAnimationFrame;
+        if (origCancelRaf) Object.defineProperty(globalThis, 'cancelAnimationFrame', origCancelRaf);
+        else delete globalThis.cancelAnimationFrame;
+        if (origScheduler) Object.defineProperty(globalThis, 'scheduler', origScheduler);
+        else delete globalThis.scheduler;
+    }
+});
+
+test('IME preedit tracks caret and selection moves inside uncommitted text and cleans up selectionchange listener', async () => {
+    const { doc, events, h } = setup();
+    try {
+        // (a) compositionupdate + input across pos = 3, 8, 1, 0 with zero duplicate on trailing selectionchange.
+        bridge.sync(h, 'field', '开头中间末尾', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        assert.deepEqual(h.compRange, [2, 2]);
+        for (const pos of [3, 8, 1, 0]) {
+            events.length = 0;
+            h.textarea.value = '开头zhongwen中间末尾';
+            h.textarea.selectionStart = 2 + pos;
+            h.textarea.selectionEnd = 2 + pos;
+            h.textarea.selectionDirection = 'none';
+            h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'zhongwen' });
+            h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+            await Promise.resolve();
+            h.textarea.dispatchEvent({ type: 'selectionchange' });
+            doc.dispatchEvent({ type: 'selectionchange' });
+            assert.deepEqual(events, [
+                { kind: 'preedit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2 + pos, focus: 2 + pos },
+            ]);
+        }
+        events.length = 0;
+        h.textarea.value = '开头中文中间末尾';
+        h.textarea.selectionStart = 4;
+        h.textarea.selectionEnd = 4;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '中文' });
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+        const commit = events.find(e => e.kind === 'edit');
+        assert.deepEqual(commit, {
+            kind: 'edit', key: 'field', base: 0, expected: '开头中间末尾', start: 3, end: 3, text: '文中', anchor: 4, focus: 4,
+        });
+        assert.equal(commit.expected.slice(0, commit.start) + commit.text + commit.expected.slice(commit.end), '开头中文中间末尾');
+
+        // (b) compositionupdate microtask alone across pos = 3, 8, 1, 0.
+        bridge.sync(h, 'field', '开头中间末尾', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        for (const pos of [3, 8, 1, 0]) {
+            events.length = 0;
+            h.textarea.value = '开头zhongwen中间末尾';
+            h.textarea.selectionStart = 2 + pos;
+            h.textarea.selectionEnd = 2 + pos;
+            h.textarea.selectionDirection = 'forward';
+            h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'zhongwen' });
+            h.textarea.dispatchEvent({ type: 'selectionchange' });
+            assert.equal(events.length, 0, 'selectionchange must wait while compositionupdate microtask is pending');
+            await Promise.resolve();
+            doc.dispatchEvent({ type: 'selectionchange' });
+            assert.deepEqual(events, [
+                { kind: 'preedit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2 + pos, focus: 2 + pos },
+            ]);
+        }
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        // (c) selectionchange (element + document) and select alone across pos = 8, 1, 0, with deduplication.
+        bridge.sync(h, 'field', '开头中间末尾', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = '开头zhongwen中间末尾';
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.selectionDirection = 'none';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'zhongwen' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+
+        events.length = 0;
+        h.textarea.selectionDirection = 'backward';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0, 'direction-only change on collapsed caret must not re-emit');
+
+        for (const [pos, target, type] of [[8, h.textarea, 'selectionchange'], [1, doc, 'selectionchange'], [0, h.textarea, 'select']]) {
+            events.length = 0;
+            h.textarea.selectionStart = 2 + pos;
+            h.textarea.selectionEnd = 2 + pos;
+            h.textarea.selectionDirection = 'forward';
+            target.dispatchEvent({ type });
+            doc.dispatchEvent({ type: 'selectionchange' });
+            h.textarea.dispatchEvent({ type: 'selectionchange' });
+            assert.deepEqual(events, [
+                { kind: 'preedit', key: 'field', base: 0, expected: '开头中间末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2 + pos, focus: 2 + pos },
+            ]);
+        }
+        bridge.cancelIme(h);
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        // (d) Matching prefix/suffix after soft reset (compRange cleared, input restores composition).
+        bridge.sync(h, 'field', '开头zhong末尾', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(h);
+        events.length = 0;
+        h.textarea.value = '开头zhongwenzhong末尾';
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: '开头zhong末尾', start: 2, end: 2, text: 'zhongwen', anchor: 5, focus: 5 },
+            { kind: 'preedit', key: 'field', base: 0, expected: '开头zhong末尾', start: 2, end: 2, text: 'zhongwen', anchor: 2, focus: 2 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        bridge.sync(h, 'field', '开头wen末尾', 0, 5, 5, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(h);
+        events.length = 0;
+        h.textarea.value = '开头wenzhongwen末尾';
+        h.textarea.selectionStart = 8;
+        h.textarea.selectionEnd = 8;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'zhongwen', isComposing: true });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: '开头wen末尾', start: 5, end: 5, text: 'zhongwen', anchor: 8, focus: 8 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // (e) Same-text recomposition "abcdefghij" -> "abc" moving caret to 1 (collapsed-start and selected-start).
+        bridge.sync(h, 'field', 'abcdefghij', 0, 3, 3, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'abc' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'abcdefghij', start: 0, end: 3, text: 'abc', anchor: 3, focus: 3 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 3]);
+        events.length = 0;
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'abcdefghij', start: 0, end: 3, text: 'abc', anchor: 1, focus: 1 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        bridge.sync(h, 'field', 'abcdefghij', 0, 0, 3, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'abc' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'abcdefghij', start: 0, end: 3, text: 'abc', anchor: 1, focus: 1 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // (f) CRLF + supplementary emoji coordinate translation.
+        const crlfEmoji = 'a\r\n🎉b';
+        bridge.sync(h, 'field', crlfEmoji, 0, 5, 5, false);
+        assert.equal(h.textarea.selectionStart, 4);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        events.length = 0;
+        h.textarea.value = 'a\n🎉x😀yb';
+        h.textarea.selectionStart = 7;
+        h.textarea.selectionEnd = 7;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'x😀y' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'x😀y', isComposing: true });
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: crlfEmoji, start: 5, end: 5, text: 'x😀y', anchor: 8, focus: 8 },
+            { kind: 'preedit', key: 'field', base: 0, expected: crlfEmoji, start: 5, end: 5, text: 'x😀y', anchor: 6, focus: 6 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // (g) Non-collapsed forward and backward preedit selection, plus sync/blur reset of compRange.
+        bridge.sync(h, 'field', 'ab', 0, 1, 1, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        events.length = 0;
+        h.textarea.value = 'a日本語b';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 3;
+        h.textarea.selectionDirection = 'forward';
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: '日本語' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '日本語', isComposing: true });
+        h.textarea.selectionDirection = 'backward';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '日本語', anchor: 1, focus: 3 },
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '日本語', anchor: 3, focus: 1 },
+        ]);
+
+        bridge.sync(h, 'other', 'hello', 0, 0, 0, false);
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'ahello';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'a' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'a', isComposing: true });
+        assert.deepEqual(h.compRange, [0, 0]);
+        h.textarea.dispatchEvent({ type: 'blur' });
+        assert.equal(h.compRange, null);
+        assert.equal(h.preeditDomValue, null);
+        assert.equal(h.preeditSel, null);
+
+        // (h) Input-only composing updates refresh h.composition and clear it on empty data / deleteCompositionText.
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+        bridge.sync(h, 'field', 'ab', 0, 1, 1, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'aab';
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'a', isComposing: true });
+        assert.equal(h.composition, 'a');
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: 'a', anchor: 2, focus: 2 },
+        ]);
+        events.length = 0;
+        h.textarea.value = 'ab';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.equal(h.composition, '');
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '', anchor: 1, focus: 1 },
+        ]);
+        h.textarea.value = 'aab';
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'a', isComposing: true });
+        assert.equal(h.composition, 'a');
+        events.length = 0;
+        h.textarea.value = 'ab';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 1;
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'deleteCompositionText', data: null, isComposing: true });
+        assert.equal(h.composition, '');
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'ab', start: 1, end: 1, text: '', anchor: 1, focus: 1 },
+        ]);
+
+        // (i) document selectionchange listener is registered and removed cleanly on destroy.
+        assert.equal(doc.listeners.get('selectionchange')?.length ?? 0, 1);
+        events.length = 0;
+        bridge.destroy(h);
+        assert.equal(doc.listeners.get('selectionchange')?.length ?? 0, 0);
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+    } finally {
+        if (!h.disposed) bridge.destroy(h);
+    }
+});
+
+test('Gboard mid-word setComposingRegion recomposition preserves span and tracks caret', async () => {
+    const { doc, events, h } = setup();
+    try {
+        bridge.sync(h, 'field', 'hello world', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        assert.deepEqual(h.compRange, [2, 2]);
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello world', start: 0, end: 5, text: 'hello', anchor: 2, focus: 2 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 5]);
+        assert.equal(h.composing, true);
+
+        // Subsequent mid-word selectionchange stays inside [0, 5] without resetting IME.
+        events.length = 0;
+        h.textarea.selectionStart = 4;
+        h.textarea.selectionEnd = 4;
+        h.textarea.selectionDirection = 'none';
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello world', start: 0, end: 5, text: 'hello', anchor: 4, focus: 4 },
+        ]);
+        assert.deepEqual(h.compRange, [0, 5]);
+        assert.equal(h.composing, true);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // Duplicate word picks the occurrence spanning the caret.
+        bridge.sync(h, 'field', 'hello hello', 0, 8, 8, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.deepEqual(events, [
+            { kind: 'preedit', key: 'field', base: 0, expected: 'hello hello', start: 6, end: 11, text: 'hello', anchor: 8, focus: 8 },
+        ]);
+        assert.deepEqual(h.compRange, [6, 11]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('collapsed selectionchange forwards space-bar cursor swipes and suppresses echoes and focusInput transitions', () => {
+    const { doc, canvas, events, h } = setup();
+    try {
+        bridge.sync(h, 'field', 'hello world', 0, 5, 5, false);
+        bridge.activate(h);
+        events.length = 0;
+
+        // Non-composing collapsed selectionchange (space-bar cursor swipe) emits selection.
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        h.textarea.selectionDirection = 'none';
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 2, focus: 2 },
+        ]);
+
+        // Async echo at the same collapsed caret (even with different direction) is suppressed.
+        events.length = 0;
+        h.textarea.selectionDirection = 'backward';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+
+        // Post-compositionend collapsed selectionchange also emits once.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: '' });
+        bridge.sync(h, 'field', 'hello world', 0, 2, 2, false);
+        events.length = 0;
+        h.textarea.selectionStart = 9;
+        h.textarea.selectionEnd = 9;
+        h.textarea.selectionDirection = 'none';
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        h.textarea.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 9, focus: 9 },
+        ]);
+
+        // Pre-preedit selectionchange after compositionstart updates compRange and emits selection.
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.selectionStart = 7;
+        h.textarea.selectionEnd = 7;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.compRange, [7, 7]);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'hello world', anchor: 7, focus: 7 },
+        ]);
+        h.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // Synchronous selectionchange during focusInput (before reselect) and trailing echo are suppressed.
+        bridge.sync(h, 'field', 'hello world', 0, 9, 9, false);
+        canvas.focus();
+        events.length = 0;
+        h.textarea.onFocus = () => {
+            h.textarea.selectionStart = 0;
+            h.textarea.selectionEnd = 0;
+            h.textarea.selectionDirection = 'none';
+            doc.dispatchEvent({ type: 'selectionchange' });
+        };
+        bridge.activate(h);
+        h.textarea.onFocus = null;
+        assert.equal(h.textarea.selectionStart, 9);
+        assert.equal(h.textarea.selectionEnd, 9);
+        assert.equal(events.length, 0);
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+
+        // Mid-surrogate selectionchange snaps to UTF-16 boundary in both h.selection and emitted event.
+        bridge.sync(h, 'field', 'a😀b', 0, 4, 4, false);
+        events.length = 0;
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.selection, [1, 1, 'forward']);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'field', base: 0, expected: 'a😀b', anchor: 1, focus: 1 },
+        ]);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('hard cancelIme resets DOM value without blur and drops stale compositionend while soft reset stays silent', async () => {
+    const { doc, events, h } = setup();
+    try {
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+
+        const valueDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(h.textarea), 'value');
+        const valueWrites = [];
+        let fireSyncEndOnEmpty = false;
+        Object.defineProperty(h.textarea, 'value', {
+            configurable: true,
+            get() { return valueDesc.get.call(this); },
+            set(next) {
+                const str = String(next);
+                valueWrites.push(str);
+                const res = valueDesc.set.call(this, next);
+                if (fireSyncEndOnEmpty && str === '') {
+                    h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+                }
+                return res;
+            },
+        });
+        let blurCalls = 0;
+        const origBlur = h.textarea.blur.bind(h.textarea);
+        h.textarea.blur = () => { blurCalls += 1; return origBlur(); };
+
+        // Same-snapshot soft reset (SwiftKey invariant) performs zero DOM .value writes.
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        assert.equal(h.imeSoftReset, true);
+        assert.deepEqual(valueWrites, []);
+        assert.equal(blurCalls, 0);
+
+        // Hard cancelIme + sync where text changed to match DOM value writes '' -> dom without blurring.
+        bridge.sync(h, 'prompt', 'hello world', 0, 11, 11, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'hello worldx';
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'worldx' });
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'worldx', isComposing: true });
+        assert.equal(h.value, 'hello world');
+        assert.equal(h.composing, true);
+
+        events.length = 0;
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello worldx', 0, 2, 2, false);
+        assert.equal(h.imeSoftReset, false);
+        assert.deepEqual(valueWrites, ['', 'hello worldx']);
+        assert.equal(blurCalls, 0);
+        assert.equal(doc.activeElement, h.textarea);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // Stale selectionchange before compositionend is suppressed and reselects 2.
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.deepEqual(h.selection, [2, 2, 'forward']);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // First and duplicate stale compositionend events are both ignored and reselect 2.
+        h.textarea.selectionStart = 12;
+        h.textarea.selectionEnd = 12;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'worldx' });
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'worldx' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 2);
+        assert.equal(h.textarea.selectionEnd, 2);
+
+        // A genuine subsequent space-bar selectionchange swipe after compositionend is emitted.
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'prompt', base: 0, expected: 'hello worldx', anchor: 5, focus: 5 },
+        ]);
+
+        // Caret-only tap while mid-word recomposing (text unchanged, 2 -> 8) still runs hard DOM reset.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        assert.equal(h.preeditDomValue, 'hello world');
+        events.length = 0;
+        valueWrites.length = 0;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 8, 8, false);
+        assert.equal(h.imeSoftReset, false);
+        assert.deepEqual(valueWrites, ['', 'hello world']);
+        assert.equal(blurCalls, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        h.textarea.selectionStart = 2;
+        h.textarea.selectionEnd = 2;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+
+        // Same-offset tap (2 -> 2) during active recomposition with synchronous compositionend inside
+        // setValue('') still suppresses queued stale selectionchange and duplicate async compositionend.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'hello' });
+        await Promise.resolve();
+        events.length = 0;
+        valueWrites.length = 0;
+        fireSyncEndOnEmpty = true;
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        fireSyncEndOnEmpty = false;
+        assert.deepEqual(valueWrites, ['', 'hello world']);
+        assert.equal(events.length, 0);
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 2);
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+
+        // Timeout fallback releases pending suppression when Blink never fires compositionend.
+        bridge.sync(h, 'prompt', 'hello world', 0, 2, 2, false);
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(h);
+        bridge.sync(h, 'prompt', 'hello world', 0, 8, 8, false);
+        events.length = 0;
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 8);
+        await new Promise(r => setTimeout(r, 0));
+        h.textarea.selectionStart = 6;
+        h.textarea.selectionEnd = 6;
+        doc.dispatchEvent({ type: 'selectionchange' });
+        assert.deepEqual(h.selection, [6, 6, 'forward']);
+        assert.deepEqual(events, [
+            { kind: 'selection', key: 'prompt', base: 0, expected: 'hello world', anchor: 6, focus: 6 },
+        ]);
+
+        // Rust's same-snapshot sync echo preserves imeHardResetGen; delayed stale compositionend
+        // is still swallowed and keeps caret at 6.
+        valueWrites.length = 0;
+        bridge.sync(h, 'prompt', 'hello world', 0, 6, 6, false);
+        assert.deepEqual(valueWrites, []);
+        events.length = 0;
+        h.textarea.selectionStart = 11;
+        h.textarea.selectionEnd = 11;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hello' });
+        assert.equal(events.length, 0);
+        assert.equal(h.textarea.selectionStart, 6);
+        assert.equal(h.textarea.selectionEnd, 6);
+
+        // A later sync with no cancelIme does not re-trigger the DOM reset; changing text clears imeHardResetGen.
+        valueWrites.length = 0;
+        bridge.sync(h, 'prompt', 'hello world', 0, 4, 4, false);
+        assert.deepEqual(valueWrites, []);
+        assert.notEqual(h.imeHardResetGen, 0);
+        bridge.sync(h, 'prompt', 'hello world!', 0, 12, 12, false);
+        assert.equal(h.imeHardResetGen, 0);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('pointerdown on touch handle closes showMenu without refocusing textarea', () => {
+    const { doc, body, events, h } = setup({ coarse: true });
+    try {
+        const spec = JSON.stringify({ items: [{ id: 'copy', title: 'Copy' }] });
+        bridge.sync(h, 'editor', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        bridge.syncTouchHandles(h, true, 10, 20, 40, true, 50, 20, 40, true);
+        const startHandle = h.touchHandles.start.el;
+        assert.equal(startHandle.getAttribute('data-rune-touch-handle'), 'start');
+
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+        assert.ok(menu);
+        assert.equal(doc.activeElement, menu);
+
+        let focusCalls = 0;
+        const origFocus = h.textarea.focus.bind(h.textarea);
+        h.textarea.focus = (...args) => { focusCalls += 1; return origFocus(...args); };
+        events.length = 0;
+
+        doc.dispatchEvent({ type: 'pointerdown', target: startHandle, pointerType: 'touch', pointerId: 1 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 0);
+        assert.notEqual(doc.activeElement, h.textarea);
+
+        // Child element inside the touch handle (stem/dot) also skips refocus.
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        events.length = 0;
+        doc.dispatchEvent({ type: 'pointerdown', target: startHandle.children[0], pointerType: 'touch', pointerId: 2 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 0);
+        assert.notEqual(doc.activeElement, h.textarea);
+
+        // Pointerdown outside both menu and touch handles still refocuses the active field.
+        bridge.showMenu(h, spec, 20, 40, 160, false);
+        events.length = 0;
+        doc.dispatchEvent({ type: 'pointerdown', target: body, pointerType: 'touch', pointerId: 3 });
+        assert.equal(body.children.find(el => el.getAttribute('data-rune-menu') !== null), undefined);
+        assert.deepEqual(events, [{ kind: 'menu', id: null }]);
+        assert.equal(focusCalls, 1);
+        assert.equal(doc.activeElement, h.textarea);
+    } finally {
+        bridge.destroy(h);
     }
 });
