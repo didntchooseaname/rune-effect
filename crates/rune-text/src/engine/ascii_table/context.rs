@@ -10,9 +10,9 @@
 
 use std::ops::Range;
 
-use rune_font::GlyphId;
 use rune_font::audit::{Gpos, PositionSubtables};
 
+use super::index::SlotReach;
 use super::{
     ASCII_COUNT, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte, punct,
     scan_plain_ascii, slot_to_byte,
@@ -62,7 +62,7 @@ const fn matches_slot(mask: u128, raw: u8) -> bool {
 
 /// Tests `raw` strictly against printable ASCII (`0x20..=0x7E`) without normalizing `\t` to `' '`.
 #[inline]
-const fn matches_exact_printable(mask: u128, raw: u8) -> bool {
+pub(super) const fn matches_exact_printable(mask: u128, raw: u8) -> bool {
     raw >= ASCII_START && raw <= ASCII_END && has_byte(mask, raw)
 }
 
@@ -311,22 +311,37 @@ impl ContextRuleSet {
     /// Returns `(active_rule_bits, active_in0_mask)` for a run with byte-presence `used_mask`.
     #[inline]
     pub(super) fn active_for(&self, used_mask: u128) -> (u64, u128) {
-        let used = if has_byte(used_mask, b'\t') {
-            used_mask | (1_u128 << b' ')
-        } else {
-            used_mask
-        };
-        if (used & self.anchor_mask) == 0 || (used & self.adj_union_mask) == 0 {
-            return (0, 0);
-        }
-        self.active_for_slow(used)
+        self.active_for_anchored(used_mask, used_mask)
     }
 
-    fn active_for_slow(&self, used: u128) -> (u64, u128) {
+    /// Like [`Self::active_for`], requiring candidate anchors (`rule.in0`) in `anchor_mask` while
+    /// permitting backtrack, remaining-input, and lookahead slots anywhere in `ctx_mask`.
+    #[inline]
+    pub(super) fn active_for_anchored(&self, anchor_mask: u128, ctx_mask: u128) -> (u64, u128) {
+        let anchor = if has_byte(anchor_mask, b'\t') {
+            anchor_mask | (1_u128 << b' ')
+        } else {
+            anchor_mask
+        };
+        if (anchor & self.anchor_mask) == 0 {
+            return (0, 0);
+        }
+        let used = if has_byte(ctx_mask, b'\t') {
+            ctx_mask | (1_u128 << b' ')
+        } else {
+            ctx_mask
+        };
+        if (used & self.adj_union_mask) == 0 {
+            return (0, 0);
+        }
+        self.active_for_slow(anchor, used)
+    }
+
+    fn active_for_slow(&self, anchor: u128, used: u128) -> (u64, u128) {
         let mut active = 0_u64;
         let mut active_in0 = 0_u128;
         for (idx, rule) in self.rules.iter().enumerate() {
-            if (used & rule.in0) == 0 || (used & rule.adj_mask) == 0 {
+            if (anchor & rule.in0) == 0 || (used & rule.adj_mask) == 0 {
                 continue;
             }
             let bl = usize::from(rule.back_len);
@@ -457,6 +472,10 @@ impl ContextRuleSet {
             + std::mem::size_of_val(&*self.ignores)
     }
 
+    #[inline] pub(super) fn rules(&self) -> &[ContextRule] { &self.rules }
+    #[inline] pub(super) fn ignores(&self) -> &[ContextRule] { &self.ignores }
+    #[inline] pub(super) fn slot_rules_for(&self, byte: u8) -> u64 { self.slot_rules[usize::from(byte - ASCII_START)] }
+
     #[cfg(test)]
     pub(super) fn rule_count(&self) -> usize {
         self.rules.len()
@@ -469,7 +488,7 @@ impl ContextRuleSet {
 }
 
 #[inline]
-fn rule_matches_exact_at(
+pub(super) fn rule_matches_exact_at(
     rule: &ContextRule,
     bytes: &[u8],
     i: usize,
@@ -499,7 +518,7 @@ fn rule_matches_exact_at(
 }
 
 #[inline]
-fn rule_matches_at(rule: &ContextRule, bytes: &[u8], i: usize) -> bool {
+pub(super) fn rule_matches_at(rule: &ContextRule, bytes: &[u8], i: usize) -> bool {
     let bl = usize::from(rule.back_len);
     let rl = usize::from(rule.rest_len);
     let ll = usize::from(rule.look_len);
@@ -574,7 +593,7 @@ pub(super) fn outer_ctx_eligible_mask(
     eligible: u128,
     gpos: Option<&Gpos<'_>>,
     gpos_active: &[u16],
-    reachable: &[Vec<GlyphId>],
+    reachable: &[SlotReach],
 ) -> u128 {
     if !gpos_has_contextual(gpos, gpos_active) {
         return eligible;
@@ -761,10 +780,29 @@ impl AsciiShapeTable {
             if whole_text {
                 self.can_shape(run_bytes, used_mask, text_is_plain_ascii, true)
             } else {
-                self.can_shape_in_context(full_bytes, run_range.clone(), used_mask, text_is_plain_ascii)
-                    || self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
-                        punct::can_shape_with_punct_in_context(self, p, full_bytes, run_range, used_mask)
+                let adj_non_ascii = !text_is_plain_ascii
+                    && !run_bytes.is_empty()
+                    && (used_mask
+                        & (self.edge_context_unsafe_mask | self.non_ascii_context_unsafe_mask))
+                        != 0
+                    && ((run_range.start > 0 && full_bytes[run_range.start - 1] >= 0x80)
+                        || (run_range.end < full_bytes.len() && full_bytes[run_range.end] >= 0x80));
+                if !adj_non_ascii
+                    && self.can_shape_in_context(
+                        full_bytes,
+                        run_range.clone(),
+                        used_mask,
+                        text_is_plain_ascii,
+                    )
+                {
+                    true
+                } else {
+                    self.punct.get().and_then(Option::as_deref).is_some_and(|p| {
+                        punct::can_shape_with_punct_in_context(
+                            self, p, full_bytes, run_range, used_mask,
+                        )
                     })
+                }
             }
         } else {
             self.punct.get().and_then(Option::as_deref).is_some_and(|p| {

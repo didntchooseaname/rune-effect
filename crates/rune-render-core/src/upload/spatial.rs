@@ -70,6 +70,7 @@ pub(crate) struct SpatialUploadState {
     active_len: usize,
     all_meta_or: u32,
     any_opaque_unsafe: bool,
+    any_non_identity: bool,
     pub(crate) bytes_uploaded: u64,
 }
 
@@ -83,6 +84,7 @@ impl SpatialUploadState {
             active_len: 1,
             all_meta_or: 0,
             any_opaque_unsafe: false,
+            any_non_identity: false,
             bytes_uploaded: 0,
         }
     }
@@ -92,6 +94,7 @@ impl SpatialUploadState {
         let span = new_len.max(self.active_len);
         let mut all_meta_or = 0u32;
         let mut any_opaque_unsafe = false;
+        let mut any_non_identity = false;
         let mut changed = false;
         for i in 1..span {
             let next = if i < new_len {
@@ -107,6 +110,7 @@ impl SpatialUploadState {
             let word = i >> 6;
             let bit = 1u64 << (i & 63);
             if i < new_len {
+                any_non_identity |= !next.is_identity();
                 let m = next.effective_meta();
                 self.meta[i] = m;
                 all_meta_or |= m;
@@ -124,6 +128,7 @@ impl SpatialUploadState {
         self.active_len = new_len;
         self.all_meta_or = all_meta_or;
         self.any_opaque_unsafe = any_opaque_unsafe;
+        self.any_non_identity = any_non_identity;
         changed
     }
 
@@ -196,6 +201,13 @@ impl Uploads {
         self.spatial.as_deref().is_some_and(|sp| sp.active_len > 1)
     }
 
+    /// Returns `true` when at least one active spatial node slot (`1..`) differs from
+    /// [`SpatialNode::IDENTITY`].
+    #[inline]
+    pub(crate) fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.spatial.as_deref().is_some_and(|sp| sp.active_len > 1 && sp.any_non_identity)
+    }
+
     /// Returns the active prefix of the CPU [`SpatialNode`] shadow table (`nodes[0]` is always
     /// [`SpatialNode::IDENTITY`], and every slot `>= len()` is implicitly `IDENTITY`).
     #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
@@ -236,25 +248,21 @@ impl Uploads {
     }
 
     /// Downgrades a compact glyph segment from `glyph_compact*_unfaded` to `glyph_compact*` when
-    /// any active [`SpatialNode`] blocks unfaded shaders (`unfaded_unsafe`) and either the CPU
-    /// `glyphs` payload was released on idle (`SyncedIdle`) or any glyph in `compact` references a
-    /// disqualifying spatial slot.
+    /// any active [`SpatialNode`] blocks unfaded shaders (`unfaded_unsafe`) and a glyph in
+    /// `compact` references a disqualifying spatial slot. Slots come from `plan`'s CPU payload, or
+    /// from the per-run slots it keeps after idle release (`SyncedIdle`); a range neither covers
+    /// downgrades.
     #[inline]
     pub(crate) fn resolve_compact_unfaded(
         &self,
         unfaded: bool,
         unfaded_unsafe: bool,
-        glyphs: &[crate::draw::compact_glyph::CompactGlyphInstance],
+        plan: &crate::draw::compact_glyph::CompactGlyphPlan,
         compact: Range<u32>,
     ) -> bool {
         unfaded
             && (!unfaded_unsafe
-                || glyphs
-                    .get(compact.start as usize..compact.end as usize)
-                    .is_some_and(|gs| {
-                        gs.iter()
-                            .all(|g| self.spatial_slot_allows_unfaded((g.style_index >> 8) as u16))
-                    }))
+                || plan.spatial_slots_all(compact, |sid| self.spatial_slot_allows_unfaded(sid)))
     }
 
     #[cfg(any(feature = "uber-shaders", test))]
@@ -356,6 +364,14 @@ impl Renderer {
     #[doc(hidden)]
     pub fn has_active_spatial_nodes(&self) -> bool {
         self.uploads.has_active_spatial_nodes()
+    }
+
+    /// Returns `true` when at least one active spatial node slot (`1..`) differs from
+    /// [`SpatialNode::IDENTITY`].
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_non_identity_spatial_nodes(&self) -> bool {
+        self.uploads.has_non_identity_spatial_nodes()
     }
 
     /// Updates the per-frame `@group(0) @binding(7)` [`SpatialNode`] table (`256 × 48 B`).
@@ -527,7 +543,9 @@ mod tests {
 
     #[test]
     fn resolve_compact_unfaded_handles_idle_payload_and_spatial_slots() {
-        use crate::draw::compact_glyph::CompactGlyphInstance;
+        use bytemuck::Zeroable as _;
+
+        use crate::draw::compact_glyph::{CompactGlyphInstance, CompactGlyphPlan};
 
         let glyph = |sid: u16| CompactGlyphInstance {
             style_index: u32::from(sid) << 8,
@@ -551,16 +569,22 @@ mod tests {
         uploads.spatial = Some(Box::new(sp));
         assert!(uploads.spatial_fast_path_blocks().1);
 
-        let all_safe = [glyph(0), glyph(1), glyph(0), glyph(1)];
-        let mixed_fade = [glyph(0), glyph(1), glyph(2), glyph(1)];
-        let mixed_opacity = [glyph(1), glyph(3), glyph(0), glyph(1)];
+        let resident = |glyphs: &[CompactGlyphInstance]| {
+            let mut plan = CompactGlyphPlan::default();
+            plan.glyphs.extend_from_slice(glyphs);
+            plan
+        };
+        let empty = CompactGlyphPlan::default();
+        let all_safe = resident(&[glyph(0), glyph(1), glyph(0), glyph(1)]);
+        let mixed_fade = resident(&[glyph(0), glyph(1), glyph(2), glyph(1)]);
+        let mixed_opacity = resident(&[glyph(1), glyph(3), glyph(0), glyph(1)]);
 
         assert!(!uploads.resolve_compact_unfaded(false, false, &all_safe, 0..4));
         assert!(!uploads.resolve_compact_unfaded(false, true, &all_safe, 0..4));
         // Fast path stays unfaded when no spatial slot blocks it, even with empty `glyphs`.
-        assert!(uploads.resolve_compact_unfaded(true, false, &[], 0..8));
-        // `SyncedIdle` (released CPU payload), truncated, and inverted ranges fail safe.
-        assert!(!uploads.resolve_compact_unfaded(true, true, &[], 0..8));
+        assert!(uploads.resolve_compact_unfaded(true, false, &empty, 0..8));
+        // A plan with neither payload nor kept run slots, truncated, and inverted ranges fail safe.
+        assert!(!uploads.resolve_compact_unfaded(true, true, &empty, 0..8));
         assert!(!uploads.resolve_compact_unfaded(true, true, &all_safe, 0..10));
         #[allow(clippy::reversed_empty_ranges)]
         let inverted = 4..2;
@@ -571,6 +595,31 @@ mod tests {
         assert!(!uploads.resolve_compact_unfaded(true, true, &mixed_opacity, 0..4));
         // Subrange excluding the disqualifying slot stays unfaded.
         assert!(uploads.resolve_compact_unfaded(true, true, &mixed_fade, 0..2));
+
+        // After idle release (`SyncedIdle`) each run resolves from its kept spatial slot.
+        let run = |page: f32, sid: u16| {
+            (0..8).map(move |i| {
+                Instance {
+                    rect: [i as f32 * 9.0, 0.0, 8.0, 14.0],
+                    uv: [4.0, 8.0, 0.0, 0.0],
+                    fill: [1.0; 4],
+                    clip: crate::NO_CLIP,
+                    params: [0.0, crate::KIND_GLYPH, page, 1.0],
+                    ..Instance::zeroed()
+                }
+                .with_spatial_id(sid)
+            })
+        };
+        let instances: Vec<Instance> = run(0.0, 1).chain(run(1.0, 2)).collect();
+        let mut released = CompactGlyphPlan::default();
+        released.pack_with_lcd(&instances, false);
+        assert_eq!(released.runs.len(), 2);
+        released.release_cpu_payload();
+        assert!(released.glyphs.is_empty());
+        assert!(uploads.resolve_compact_unfaded(true, true, &released, 0..8));
+        assert!(uploads.resolve_compact_unfaded(true, true, &released, 2..6));
+        assert!(!uploads.resolve_compact_unfaded(true, true, &released, 8..16));
+        assert!(!uploads.resolve_compact_unfaded(true, true, &released, 4..12));
     }
 
     #[test]
@@ -609,5 +658,33 @@ mod tests {
 
         uploads.spatial.as_deref_mut().expect("spatial").update(&[]);
         assert_eq!(uploads.active_spatial_nodes(), &[SpatialNode::IDENTITY]);
+    }
+
+    #[test]
+    fn has_non_identity_tracks_identity_updates_and_oversized_clear() {
+        let mut uploads = Uploads::default();
+        assert!(!uploads.has_non_identity_spatial_nodes());
+
+        let mut sp = SpatialUploadState::new();
+        let mut all_id = vec![SpatialNode::IDENTITY; 26];
+        all_id[0] = SpatialNode { offset: [99.0, 0.0], ..SpatialNode::IDENTITY };
+        assert!(!sp.update(&all_id));
+        uploads.spatial = Some(Box::new(sp));
+        assert!(uploads.has_active_spatial_nodes());
+        assert!(!uploads.has_non_identity_spatial_nodes());
+
+        let moved = SpatialNode { offset: [4.0, 0.0], ..SpatialNode::IDENTITY };
+        let mut oversized = vec![SpatialNode::IDENTITY; MAX_SPATIAL_NODES + 44];
+        oversized[MAX_SPATIAL_NODES - 1] = moved;
+        assert!(uploads.spatial.as_deref_mut().expect("spatial").update(&oversized));
+        assert!(uploads.has_non_identity_spatial_nodes());
+
+        // Clearing with `&[]` resets every previously non-identity slot back to IDENTITY.
+        let sp_mut = uploads.spatial.as_deref_mut().expect("spatial");
+        assert!(sp_mut.update(&[]));
+        assert_eq!(sp_mut.nodes[MAX_SPATIAL_NODES - 1], SpatialNode::IDENTITY);
+        assert_eq!(collect(sp_mut), vec![(MAX_SPATIAL_NODES - 1)..MAX_SPATIAL_NODES]);
+        assert!(!uploads.has_active_spatial_nodes());
+        assert!(!uploads.has_non_identity_spatial_nodes());
     }
 }

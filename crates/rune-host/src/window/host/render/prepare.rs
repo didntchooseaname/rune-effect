@@ -25,6 +25,10 @@ pub use self::unfocused::{
         && (app.compositor_draws_own() || app.rt().paint.has_compositor_markers())
 }
 
+#[doc(hidden)] pub use crate::frame::host_step::{
+    flat_fallback_spatial_nodes, spatial_forces_whole_frame,
+};
+
 #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
 struct PendingSpatialArm {
     plan: damage::InlinePlan,
@@ -169,7 +173,9 @@ fn arm_window_part_damage(
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
     let dirty_images = host.app.rt().images.dirty_images();
+    #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
     let had_spatial_nodes = renderer.has_active_spatial_nodes();
+    let had_non_identity_spatial = renderer.has_non_identity_spatial_nodes();
     let upload_paint = {
         let rt = host.app.rt_mut();
         #[cfg(all(target_os = "windows", feature = "media"))]
@@ -288,6 +294,7 @@ fn arm_window_part_damage(
             let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
             let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
             let spatial_active = !rt.spatial_nodes().is_empty();
+            let cur_non_identity_spatial = rt.has_non_identity_spatial_nodes();
             let spatial_hints = rt.damage_hints();
             #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
             let spatial_loop_ok = looped
@@ -308,9 +315,12 @@ fn arm_window_part_damage(
                 Some("alpha")
             } else if l.has_offscreen_pass() {
                 Some("hdr10")
-            } else if (had_spatial_nodes || spatial_active || renderer.has_active_spatial_nodes())
-                && !spatial_hints_usable
-            {
+            } else if spatial_forces_whole_frame(
+                had_non_identity_spatial,
+                cur_non_identity_spatial,
+                renderer.has_non_identity_spatial_nodes(),
+                spatial_hints_usable,
+            ) {
                 Some("spatial")
             } else if dirty_images.is_whole() {
                 Some("image")
@@ -510,7 +520,7 @@ fn arm_window_part_damage(
                             allow_scroll,
                             scrolling,
                             most_pct,
-                            spatial_hints.filter(|_| spatial_active && spatial_loop_ok),
+                            spatial_hints.filter(|_| spatial_active && spatial_loop_ok && !compositor_active),
                         )
                     };
                     #[cfg(not(any(feature = "partial-damage", test, feature = "test-hooks")))]
@@ -705,7 +715,7 @@ fn prepare_ui_or_chunks(
             .collect();
         renderer.prepare_chunks(device, queue, &mut rt.text.atlas, spatial_nodes, &refs, size);
     } else {
-        renderer.set_spatial_nodes(rt.spatial_nodes());
+        renderer.set_spatial_nodes(flat_fallback_spatial_nodes(rt));
         let paint = rt.paint_buffers_mut();
         renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
     }
