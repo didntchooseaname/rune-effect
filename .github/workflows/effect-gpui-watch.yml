@@ -1,0 +1,46 @@
+name: effect-gpui-watch
+
+# GPUI is what rune-effect measures itself against (effect/docs/gpui-parity.md). Once a week, this
+# lists what changed there that a person could feel, in one issue of this repository.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: effect-gpui-watch
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      TITLE: "GPUI watch"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: What changed in GPUI
+        id: watch
+        run: |
+          code=0
+          python3 effect/tools/watch/gpui.py --days 7 --out "$RUNNER_TEMP/gpui.md" || code=$?
+          if [ $code -eq 3 ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          [ $code -eq 0 ] || exit $code
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/gpui.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Say so in the issue
+        if: steps.watch.outputs.changed == 'true'
+        run: |
+          # One open issue holds the weeks; once it is closed, the next week opens another.
+          n=$(gh issue list --repo "$REPO" --state open --search "in:title \"$TITLE\"" --json number,title \
+            --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --repo "$REPO" --body-file "$RUNNER_TEMP/gpui.md"
+          else
+            gh issue create --repo "$REPO" --title "$TITLE" --body-file "$RUNNER_TEMP/gpui.md"
+          fi

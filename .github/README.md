@@ -282,7 +282,9 @@ JavaScript runs only when the app's state changes. What moves every frame stays 
 
 ## Staying current
 
-This repository is a fork of [anomalyco/rune](https://github.com/anomalyco/rune). `dev` mirrors Rune, `main` adds `effect/` and never edits Rune's files, so upstream merges are always clean. A daily workflow merges Rune's `dev`, moves the Effect pin, runs the checks and opens a pull request with upstream's breaking changes and any change to Effect UI's host contract. Rune's own workflows test Rune's `dev`, so the fork runs only its `effect-*` workflows and switches off any upstream workflow a merge brings in.
+This repository is a fork of [anomalyco/rune](https://github.com/anomalyco/rune). `dev` mirrors Rune, `main` adds `effect/` and never edits Rune's files, so upstream merges are always clean. A daily workflow merges Rune's `dev`, moves the Effect pin, runs the checks and opens a pull request with upstream's breaking changes and any change to Effect UI's host contract. Rune's own workflows test Rune's `dev`, so the fork runs only its `effect-*` workflows and switches off any upstream workflow a merge brings in. `effect-retry` starts a platform job again when GitHub found no runner for it, twice at most.
+
+GPUI is the reference for speed: `effect-gpui-watch` lists what changed there each week in an issue, and [gpui-parity.md](../effect/docs/gpui-parity.md) says where each side stands.
 
 ## Contributing
 
