@@ -254,7 +254,9 @@ JavaScript runs only when the app's state changes. What moves every frame stays 
 - A `gesture` prop runs a drag in Rust and reports only its start, steps and end; the kit's Slider, SortableList, Drawer and ScrollArea use it.
 - Only the subtrees that changed are rebuilt, and the bundle loads as precompiled bytecode.
 
-`effect/examples/bench` measures table operations (create, replace, update, swap, remove, append, clear) and continuous scrolling and dragging, headless, with `cargo run --profile perf -p example-bench`.
+`effect/examples/bench` measures table operations (create, replace, update, swap, remove, append, clear), scrolling, dragging, typing in a filtered menu, startup and the JavaScript heap. It runs headless, in CPU time, with `cargo run --profile perf -p example-bench` (`--only NAME`, `--runs N`, `--json`, and `--bundle FILE` to run other JavaScript without building again). What it leaves out is the GPU: upload and presentation.
+
+`effect/tools/bench/compare.py OLD NEW` runs two builds in turns and prints what changed. `effect-bench` does so on every pull request, Rune syncs included, and fails when a step got 25 % slower.
 
 ## Status
 

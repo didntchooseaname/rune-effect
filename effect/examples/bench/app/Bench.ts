@@ -4,7 +4,8 @@ import { Rune } from "@effect/ui-rune"
 import { Slider } from "@effect/ui-rune-kit/Slider"
 import { VirtualList } from "@effect/ui-rune-kit/VirtualList"
 
-// The operations of js-framework-benchmark, plus a long virtual list and a slider.
+// The operations of js-framework-benchmark, plus a long virtual list, a slider and a field that
+// filters a menu as it is typed in.
 
 const adjectives = [
   "pretty", "large", "big", "small", "tall", "short", "long", "handsome", "plain", "quaint", "clean", "elegant", "easy",
@@ -17,7 +18,7 @@ const nouns = ["table", "chair", "house", "bbq", "desk", "car", "pony", "cookie"
 const Row = Schema.Struct({ id: Schema.Number, label: Schema.String })
 type Row = typeof Row.Type
 
-const Mode = Schema.Literals(["table", "list", "slider"])
+const Mode = Schema.Literals(["table", "list", "slider", "menu"])
 
 const BenchModel = Schema.Struct({
   rows: Schema.Array(Row),
@@ -25,7 +26,8 @@ const BenchModel = Schema.Struct({
   nextId: Schema.Number,
   seed: Schema.Number,
   mode: Mode,
-  value: Schema.Number
+  value: Schema.Number,
+  query: Schema.String
 })
 type BenchModel = typeof BenchModel.Type
 
@@ -38,7 +40,8 @@ export const BenchMessage = UiSchema.TaggedEnum({
   Select: { id: Schema.Number },
   Remove: { id: Schema.Number },
   Show: { mode: Mode },
-  Slid: { value: Schema.Number }
+  Slid: { value: Schema.Number },
+  Typed: { value: Schema.String }
 })
 type BenchMessage = typeof BenchMessage.Type
 
@@ -63,6 +66,11 @@ const build = (model: BenchModel, count: number): { rows: ReadonlyArray<Row>; ne
 }
 
 const LIST_COUNT = 100_000
+
+/** What the menu filters: every adjective with every colour and noun of the first few. */
+const MENU: ReadonlyArray<string> = adjectives.flatMap((a) =>
+  colours.slice(0, 5).flatMap((c) => nouns.slice(0, 8).map((n) => `${a} ${c} ${n}`))
+)
 
 const button = (h: Rune.H<BenchMessage>, id: string, message: BenchMessage) =>
   h.row.style({ id, px: 8, py: 4, radius: 4, fill: "card", role: "button" }).on("press", message).children(h.text(id))
@@ -121,8 +129,25 @@ const slider = (h: Rune.H<BenchMessage>, model: BenchModel) =>
     })
   )
 
+/** A launcher's work for each letter: a controlled field, a search of the menu and new rows. */
+const menu = (h: Rune.H<BenchMessage>, model: BenchModel) => {
+  const found = MENU.filter((name) => name.includes(model.query))
+  return h.col.style({ id: "menu", gap: 8, pad: 16 }).children(
+    h.input.style({ id: "query", w: 320, h: 32 }).value(model.query).on("input", ({ value }) => BenchMessage.Typed({ value })),
+    h.text.style({ id: "found" }).children(String(found.length)),
+    h.col.children(
+      ...found.slice(0, 12).map((name, i) =>
+        h.row.key(name).style({ h: 28, px: 8, gap: 8, radius: 6, align: "center", selected: i === 0, hoverFill: "hover" }).children(
+          h.view.style({ w: 14, h: 14, radius: 4, fill: "accent" }),
+          h.text.style({ grow: 1 }).children(name)
+        )
+      )
+    )
+  )
+}
+
 export const Bench = Rune.component({ name: "Bench", model: BenchModel, message: BenchMessage }).make({
-  init: () => ({ rows: [], selected: 0, nextId: 1, seed: 42, mode: "table", value: 0 }),
+  init: () => ({ rows: [], selected: 0, nextId: 1, seed: 42, mode: "table", value: 0, query: "" }),
   update: {
     Run: ($, { count }) => {
       const next = build($.model, count)
@@ -149,7 +174,8 @@ export const Bench = Rune.component({ name: "Bench", model: BenchModel, message:
     Select: ($, { id }) => $.evolve({ selected: () => id }),
     Remove: ($, { id }) => $.evolve({ rows: (rows) => rows.filter((row) => row.id !== id) }),
     Show: ($, { mode }) => $.evolve({ mode: () => mode }),
-    Slid: ($, { value }) => $.evolve({ value: () => value })
+    Slid: ($, { value }) => $.evolve({ value: () => value }),
+    Typed: ($, { value }) => $.evolve({ query: () => value })
   },
   view: (h, model) =>
     h.col.style({ w: "full", h: "full", fill: "bg" }).children(
@@ -162,9 +188,16 @@ export const Bench = Rune.component({ name: "Bench", model: BenchModel, message:
         button(h, "swaprows", BenchMessage.Swap()),
         button(h, "show-table", BenchMessage.Show({ mode: "table" })),
         button(h, "show-list", BenchMessage.Show({ mode: "list" })),
-        button(h, "show-slider", BenchMessage.Show({ mode: "slider" }))
+        button(h, "show-slider", BenchMessage.Show({ mode: "slider" })),
+        button(h, "show-menu", BenchMessage.Show({ mode: "menu" }))
       ),
       h.text.style({ id: "count" }).children(String(model.rows.length)),
-      model.mode === "table" ? table(h, model) : model.mode === "list" ? list(h) : slider(h, model)
+      model.mode === "table"
+        ? table(h, model)
+        : model.mode === "list"
+        ? list(h)
+        : model.mode === "slider"
+        ? slider(h, model)
+        : menu(h, model)
     )
 })
