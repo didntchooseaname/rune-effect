@@ -235,6 +235,10 @@ class RuneHttpResponse extends Inspectable.Class implements Response.HttpClientR
     return Effect.fail(transportError(this.request, undefined, "connection upgrades are not supported; use RuneSocket"))
   }
 
+  get trailers(): Effect.Effect<Option.Option<Headers.Headers>, Error.HttpClientError> {
+    return Effect.succeed(Option.none())
+  }
+
   toJSON(): unknown {
     return IncomingMessage.inspect(this, {
       _id: "effect/http/HttpClientResponse",

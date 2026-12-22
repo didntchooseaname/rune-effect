@@ -4,6 +4,7 @@ import * as Aead from "effect/crypto/Aead"
 import * as Digest from "effect/crypto/Digest"
 import * as Kdf from "effect/crypto/Kdf"
 import * as Mac from "effect/crypto/Mac"
+import * as Redacted from "effect/Redacted"
 import * as SecureRandom from "effect/crypto/SecureRandom"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
@@ -173,6 +174,7 @@ export const crypto = (check: Check) =>
         [true, false],
         42,
         "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957",
+        "Unsupported",
         "Unsupported"
       ],
       Effect.gen(function*() {
@@ -188,13 +190,19 @@ export const crypto = (check: Check) =>
           length: 20
         })
         const argon = yield* Effect.flip(kdf.derive(Kdf.argon2id(), bytes("password"), { salt: bytes("saltsalt"), length: 32 }))
+        const peppered = yield* Effect.flip(kdf.derive(
+          Kdf.withPepper(Kdf.argon2id(), Redacted.make(new Uint8Array(32).fill(1))),
+          bytes("password"),
+          { salt: bytes("saltsalt"), length: 32 }
+        ))
         return [
           yield* digest.digestHex(Digest.sha256, bytes("abc")),
           yield* digest.digestHex(Digest.md5, bytes("abc")),
           [yield* mac.verify(key, tag, bytes("message")), yield* mac.verify(key, tag, bytes("other"))],
           hkdf.length,
           Array.from(pbkdf2, (b) => b.toString(16).padStart(2, "0")).join(""),
-          argon.reason._tag
+          argon.reason._tag,
+          peppered.reason._tag
         ]
       })
     )
