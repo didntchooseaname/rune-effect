@@ -2,7 +2,7 @@
 use rune_json::{Value, json};
 
 use crate::tooling::{Args, Ev, Kind};
-use super::{frame::HeadlessLoop, windows::{HostedWindow, WindowPool}};
+use super::{frame::{HeadlessGpu, HeadlessLoop}, windows::{HostedWindow, WindowPool}};
 
 #[doc(hidden)] pub fn window_idle(window: &HostedWindow) -> bool {
     let rt = window.app.rt();
@@ -71,30 +71,144 @@ impl IdleStop {
         .map_err(|e| crate::tooling::path_error(path, &e))
 }
 
+#[cold]
+#[inline(never)]
+fn read_target_once_with<R>(
+    g: &HeadlessGpu,
+    f: impl FnOnce(crate::tooling::record::MappedReadback<'_>) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut rb = crate::tooling::record::Readback::with_format(
+        &g.gpu.device,
+        g.target.width,
+        g.target.height,
+        g.target_format,
+        g.alpha.is_none(),
+        1,
+    );
+    let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
+    rb.copy(&mut encoder, &g.target, ());
+    g.gpu.queue.submit([encoder.finish()]);
+    rb.submitted();
+    rb.try_pop_mapped_with(&g.gpu.device, true, |(), mapped| f(mapped))?
+        .ok_or_else(|| "a frame's readback failed; no image was written".to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn read_target_once(g: &HeadlessGpu) -> Result<Vec<u8>, String> {
+    let (format, premultiplied) = (g.target_format, g.alpha.is_none());
+    read_target_once_with(g, |mapped| {
+        let raw = rune_staging::try_unpad_rows(
+            mapped.data,
+            mapped.row_bytes,
+            mapped.height,
+            mapped.padded_row,
+        )
+        .ok_or_else(|| "failed to allocate GPU readback pixel buffer".to_owned())?;
+        Ok(crate::tooling::record::decode_readback_to_srgb_rgba8(raw, format, premultiplied))
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn capture_early_snapshot(
+    state: &mut HeadlessLoop<'_>,
+    win: &mut HostedWindow,
+    k: usize,
+) -> Result<Vec<u8>, String> {
+    if state.target_rendered_frame == Some(k) {
+        if state.cpu.is_none()
+            && let Some(g) = state.gpu.as_deref()
+            && !g.target.has_readback()
+        {
+            return read_target_once(g);
+        }
+        return state.capture_last_frame_srgb_rgba8(win, k);
+    }
+    // Non-`--until-idle` early exits (such as `Tx::quit()`) may reach `finish_snapshot` with an
+    // initial target allocated without a readback buffer; attach one lazily before rendering `k`.
+    if state.args.until_idle.is_none() {
+        if state.gpu.is_none() && state.cpu.is_none() {
+            state.ensure_pixel_backend(win.app.as_mut())?;
+        }
+        if let Some(hard) = state.cpu.as_deref_mut().and_then(|c| c.prepare_and_check_blocker(win.app.rt_mut())) {
+            state.promote_cpu_to_gpu(win.app.as_mut()).map_err(|err| {
+                format!("CPU renderer cannot draw {} and GPU promotion failed: {err}", hard.name())
+            })?;
+        }
+    }
+    if let Some(g) = state.gpu.as_deref_mut() {
+        if !g.target.has_readback() {
+            let (w, h, fmt) = (g.target.width, g.target.height, g.target_format);
+            let hdr_encode = g.gpu_sink.as_ref().is_some_and(|d| d.encode().is_hdr());
+            g.target = super::gpu_sink::make_headless_target_with_binding(
+                &g.gpu.device,
+                w,
+                h,
+                fmt,
+                false,
+                true,
+                hdr_encode,
+            );
+        }
+        g.renderer.disarm_damage();
+    }
+    state.capture_last_frame_srgb_rgba8(win, k)
+}
+
 /// An implicit end snapshot follows an early stop rather than disappearing at the old cap.
 #[doc(hidden)] pub fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPool, k: usize) -> Result<(), String> {
     if k >= state.snap_frame || state.args.at.is_some() || state.args.at_mark.is_some() { return Ok(()); }
     let Some(cap) = pool.capture else { return Ok(()) };
     if let Some(path) = &state.args.snap {
-        let mut px = if state.active_shutter().is_some()
+        let use_shutter = state.active_shutter().is_some()
             && state.shutter_accum.sample_count() > 0
-            && state.shutter_accum.size() == (state.wp, state.hp)
+            && state.shutter_accum.size() == (state.wp, state.hp);
+        let no_lights = !state.args.chrome_overlay
+            || pool.windows[cap]
+                .app
+                .rt()
+                .headless_chrome_current()
+                .traffic_light_rects_in(state.size.0, crate::labels::rtl())
+                .is_none();
+        if !use_shutter
+            && state.target_rendered_frame == Some(k)
+            && state.cpu.is_none()
+            && no_lights
+            && let Some(g) = state.gpu.as_deref()
+            && !g.target.has_readback()
+            && super::capture::is_passthrough_rgba8(g.target_format)
+            && g.target.width == state.wp
+            && g.target.height == state.hp
         {
-            state.shutter_accum.resolve_srgb_rgba8()
+            let rt = pool.windows[cap].app.rt();
+            let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))?
+                .unwrap_or([0, 0, state.wp, state.hp]);
+            read_target_once_with(g, |mapped| {
+                super::capture::write_mapped_rgba8_snap(path, state.wp, state.hp, &mapped, rect)
+            })?;
         } else {
-            state.capture_last_frame_srgb_rgba8(&mut pool.windows[cap], k)?
-        };
-        let rt = pool.windows[cap].app.rt();
-        if state.args.chrome_overlay
-            && let Some(lights) = rt.headless_chrome_current().traffic_light_rects_in(state.size.0, crate::labels::rtl())
-        {
-            super::paint_traffic_lights(&mut px, state.wp, state.hp, state.scale, &lights);
-            super::chrome::report_traffic_light_overlaps(rt, &lights);
+            let mut px = if use_shutter {
+                state.shutter_accum.resolve_srgb_rgba8()
+            } else {
+                capture_early_snapshot(state, &mut pool.windows[cap], k)?
+            };
+            // Release the CPU painter's full-frame buffer before PNG encoding; `state.gpu` stays live
+            // for `finish_readbacks`, `gpu_sink.finish_all`, device drain, and `report_run_summary`.
+            state.cpu = None;
+            let rt = pool.windows[cap].app.rt();
+            if state.args.chrome_overlay
+                && let Some(lights) = rt.headless_chrome_current().traffic_light_rects_in(state.size.0, crate::labels::rtl())
+            {
+                super::paint_traffic_lights(&mut px, state.wp, state.hp, state.scale, &lights);
+                super::chrome::report_traffic_light_overlaps(rt, &lights);
+            }
+            let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))?
+                .unwrap_or([0, 0, state.wp, state.hp]);
+            let cropped = (rect != [0, 0, state.wp, state.hp]).then(|| crate::tooling::crop::crop(&px, state.wp, rect));
+            crate::render::write_png(path, rect[2], rect[3], cropped.as_deref().unwrap_or(&px))
+                .map_err(|e| crate::tooling::path_error(path, &e))?;
         }
-        let rect = crate::tooling::crop::snap_rect(rt, state.args, state.scale, (state.wp, state.hp))?
-            .unwrap_or([0, 0, state.wp, state.hp]);
-        crate::render::write_png(path, rect[2], rect[3], &crate::tooling::crop::crop(&px, state.wp, rect))
-            .map_err(|e| crate::tooling::path_error(path, &e))?;
     }
     let rt = pool.windows[cap].app.rt();
     if let Some(path) = &state.args.tree {

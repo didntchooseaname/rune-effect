@@ -10,18 +10,61 @@ mod inline;
 mod source_copy;
 
 pub(crate) use blocks::WINDOW_BLOCKS_MIN;
+pub(in crate::markdown) use blocks::math as window_math;
 #[cfg(test)]
 pub(in crate::markdown) use blocks::{estimate_top_block_height, style_estimates_digest};
 pub(super) use chunks::{ChunkIndex, GROUP_BLOCKS, LEAF_SIZE};
 #[cfg(test)]
 pub(super) use chunks::{memo_lookups, reset_memo_lookups};
-pub(super) use code::{VerifiedCodeStream, VerifiedStream, code_overflows_at};
+pub(super) use code::{VerifiedCodeStream, VerifiedStream, code_overflows};
 #[cfg(test)]
 pub(super) use code::{diff_line_builds, reset_diff_line_builds};
 pub(super) use inline::{clear_streamed_greedy_doc, doc_tail_para_closed, greedy_doc_id, has_streamed_greedy_doc};
 #[cfg(test)]
 pub(super) use inline::{ParaJustify, atoms as atoms_of, capture_para_justifies, tail_para_closed};
 pub(super) use source_copy::source_copy;
+
+/// How inline code's two `U+202F` padding spaces (`PAD`) reach `pad` points per side without
+/// ever exceeding `font.size` (which would inflate the line box and drop the baseline below a
+/// list marker).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PadStyle {
+    pub(super) size: Option<f32>,
+    pub(super) letter_spacing: Option<f32>,
+}
+
+/// 4-slot per-[`Renderer`] cache of settled [`PadStyle`] values keyed by `(font, MetricsKey)`.
+/// Backed by [`Cell`] (no `thread_local!`, `!Sync` matching [`Renderer`]).
+#[derive(Default)]
+pub(super) struct PadCache {
+    pub(super) slots: [Cell<Option<(TextStyle, crate::MetricsKey, PadStyle)>>; 4],
+    next: Cell<u8>,
+}
+
+impl PadCache {
+    #[inline]
+    pub(super) fn get(&self, font: TextStyle, key: crate::MetricsKey) -> Option<PadStyle> {
+        for slot in &self.slots {
+            if let Some((f, mk, ps)) = slot.get() && mk == key && f == font {
+                return Some(ps);
+            }
+        }
+        None
+    }
+
+    pub(super) fn insert(&self, font: TextStyle, key: crate::MetricsKey, style: PadStyle) {
+        let idx = self
+            .slots
+            .iter()
+            .position(|s| s.get().is_none_or(|(_, mk, _)| mk != key))
+            .unwrap_or_else(|| {
+                let i = usize::from(self.next.get()) & 3;
+                self.next.set((i as u8 + 1) & 3);
+                i
+            });
+        self.slots[idx].set(Some((font, key, style)));
+    }
+}
 
 pub(super) struct Renderer<'a> {
     /// The document being drawn: every wire, flag, highlighter and cached map on [`Markdown`].
@@ -59,6 +102,12 @@ pub(super) struct Renderer<'a> {
     pub(super) verified_stream: Option<VerifiedStream>,
     /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
+    /// Next table ordinal inside the current top-level block (reset on each top-level block).
+    pub(super) block_tables: Cell<usize>,
+    /// Optional table frame, header-cell, collapse, and column-hiding hooks resolved once.
+    pub(super) table_wire: Option<super::frames::TableWire>,
+    /// Metadata for the table currently being built when `table_wire` is active.
+    pub(super) active_table: RefCell<Option<Rc<table::ActiveTable>>>,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
     pub(super) trailing_last_line: RefCell<Option<(f32, El)>>,
     /// Where the blocks being drawn sit: list depth and a quote's text colour.
@@ -66,6 +115,13 @@ pub(super) struct Renderer<'a> {
     /// Whether this non-streaming render settles a document whose trailing paragraph was already
     /// laid out under `ParaJustify::Greedy` while streaming in this runtime.
     pub(super) settled_greedy_tail: bool,
+    /// Whether nested `rune::memo::cached` entries are reachable across frames (false for
+    /// non-windowed, non-stable documents already wrapped in the outer whole-document digest memo).
+    pub(super) allow_inner_memo: bool,
+    /// 4-slot per-draw cache of settled inline-code [`PadStyle`] keyed by `(font, MetricsKey)`.
+    pub(super) pad_cache: PadCache,
+    /// 2-slot per-draw cache of settled table single-code-cell span templates (header and body).
+    pub(super) code_cell_tpl: table::CodeCellTplCache,
 }
 
 /// A renderer reads every wire, flag and highlighter straight off the document it draws, so
@@ -333,6 +389,23 @@ pub(super) fn finish_view_doc_id((scope, row, ord): (u64, u64, u32)) -> u64 {
     hash_of((4u8, scope, row, ord))
 }
 
+/// Formats an ASCII `<prefix><n>` key into a caller-provided stack buffer without allocating.
+#[inline]
+pub(super) fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = prefix;
+    std::str::from_utf8(&buf[i..]).expect("ASCII key")
+}
+
 /// A renderer over `cfg` and `style` for tests: the per-draw state a real draw starts empty.
 #[cfg(test)]
 pub(super) fn test_renderer<'a>(
@@ -358,8 +431,14 @@ pub(super) fn test_renderer<'a>(
         fence_doc: None,
         verified_stream: None,
         code_frame: None,
+        block_tables: Cell::new(0),
+        table_wire: None,
+        active_table: RefCell::new(None),
         trailing_last_line: RefCell::new(None),
         flow: Cell::default(),
         settled_greedy_tail: false,
+        allow_inner_memo: true,
+        pad_cache: PadCache::default(),
+        code_cell_tpl: Default::default(),
     }
 }

@@ -1,8 +1,19 @@
 use rune_alloc::{SmallBuf, SmallVec};
 
 use super::super::init::{PendingLazyBuf, PreparedInlineClears, RecordedSlot, RecordedSlots};
-use super::{BARRIER_RETAIN_FLOOR, Dx12EncoderScratch, SCRATCH_VEC_RETAIN_CAP};
-use crate::win_com::d3d12::{D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER};
+use super::{
+    BARRIER_RETAIN_FLOOR, Dx12EncoderScratch, PtrRing, RetainedResources, SCRATCH_VEC_RETAIN_CAP,
+    is_read_only_binding_states, push_dedup, push_dedup_owned,
+};
+use crate::win_com::d3d12::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+    D3D12_RESOURCE_STATES,
+};
 
 #[test]
 fn raw_barriers_reuses_allocation_across_steady_flushes_and_resets() {
@@ -212,6 +223,200 @@ fn pending_callback_vecs_reuse_capacity_and_cap_after_burst() {
     assert!(scratch.is_empty());
     assert!(scratch.pending_maps.capacity() <= SCRATCH_VEC_RETAIN_CAP);
     assert!(scratch.pending_work_done.capacity() <= SCRATCH_VEC_RETAIN_CAP);
+}
+
+#[test]
+fn ptr_ring_dedups_evicts_fifo_and_clears() {
+    let mut ring: PtrRing<usize, 4> = PtrRing::default();
+    assert_eq!(ring.len, 0);
+    // Zero is a valid key rather than an empty sentinel.
+    assert!(!ring.contains(0));
+    assert!(ring.insert(0));
+    assert_eq!(ring.len, 1);
+    assert!(ring.contains(0));
+    assert!(!ring.insert(0));
+
+    // Fill remaining slots; duplicate inserts must not advance the eviction cursor.
+    assert!(ring.insert(0x10));
+    assert!(ring.insert(0x20));
+    assert!(ring.insert(0x30));
+    for _ in 0..4 {
+        assert!(!ring.insert(0));
+        assert!(!ring.insert(0x10));
+    }
+
+    // Distinct inserts past capacity evict oldest-first and wrap cleanly across laps.
+    assert!(ring.insert(0x40));
+    assert!(!ring.contains(0));
+    assert!(ring.contains(0x10));
+    assert!(ring.insert(0x50));
+    assert!(!ring.contains(0x10));
+    assert!(ring.insert(0x60));
+    assert!(ring.insert(0x70));
+    assert!(ring.insert(0x80));
+    assert!(!ring.contains(0x40));
+    assert!(ring.contains(0x80));
+
+    ring.clear();
+    assert_eq!(ring.len, 0);
+    assert!(!ring.contains(0x80));
+    assert!(ring.insert(0x80));
+}
+
+#[test]
+fn retained_dedup_ring_skips_clones_and_clears_with_scratch() {
+    use core::cell::Cell;
+
+    struct Tracked<'a>(&'a Cell<usize>);
+    impl Clone for Tracked<'_> {
+        fn clone(&self) -> Self {
+            self.0.set(self.0.get() + 1);
+            Self(self.0)
+        }
+    }
+
+    let clones = Cell::new(0);
+    let item = Tracked(&clones);
+    let mut ring: PtrRing<(usize, usize), 4> = PtrRing::default();
+    let mut kept: Vec<Tracked<'_>> = Vec::new();
+    for key in [(1, 10), (2, 10), (1, 10), (1, 20), (2, 10), (1, 20)] {
+        push_dedup(&mut ring, &mut kept, key, &item);
+    }
+    // Same PSO with a different root signature stays distinct from `(1, 10)`.
+    assert_eq!(kept.len(), 3);
+    assert_eq!(clones.get(), 3);
+
+    let mut scratch = Dx12EncoderScratch::default();
+    assert!(scratch.retained.recent_buffers.insert(0x10));
+    assert!(scratch.retained.recent_textures.insert(0x20));
+    assert!(scratch.retained.recent_views.insert(0x30));
+    assert!(scratch.retained.recent_bind_groups.insert(0x100));
+    assert!(scratch.retained.recent_render_pipelines.insert((0x200, 0x300)));
+    assert!(scratch.retained.recent_compute_pipelines.insert((0x400, 0x500)));
+    assert!(scratch.pass_read_only_groups.insert(0x100));
+    assert!(!scratch.retained.is_empty());
+    assert!(!scratch.is_empty());
+
+    scratch.clear();
+    assert!(scratch.retained.is_empty());
+    assert!(scratch.is_empty());
+    assert!(!scratch.pass_read_only_groups.contains(0x100));
+    assert!(scratch.retained.recent_buffers.insert(0x10));
+    assert!(scratch.retained.recent_textures.insert(0x20));
+    assert!(scratch.retained.recent_views.insert(0x30));
+    assert!(scratch.retained.recent_bind_groups.insert(0x100));
+    let taken = core::mem::take(&mut scratch.retained);
+    assert!(scratch.retained.is_empty());
+    assert!(!taken.is_empty());
+}
+
+#[test]
+fn ptr_ring_eight_slot_arc_dedup_and_owned_drop() {
+    use std::sync::Arc;
+
+    let mut ring: PtrRing<usize, 8> = PtrRing::default();
+    let mut kept: Vec<Arc<u32>> = Vec::new();
+    let arcs: [Arc<u32>; 9] = core::array::from_fn(|i| Arc::new(i as u32));
+
+    for arc in &arcs[..8] {
+        push_dedup(&mut ring, &mut kept, Arc::as_ptr(arc).addr(), arc);
+    }
+    assert_eq!(kept.len(), 8);
+    assert_eq!((ring.len, ring.cursor), (8, 0));
+    for arc in &arcs[..8] {
+        assert_eq!(Arc::strong_count(arc), 2);
+    }
+
+    // Re-inserting any resident Arc skips `Arc::clone` and leaves `cursor` unchanged.
+    for arc in &arcs[..8] {
+        push_dedup(&mut ring, &mut kept, Arc::as_ptr(arc).addr(), arc);
+        assert_eq!(Arc::strong_count(arc), 2);
+    }
+    assert_eq!(kept.len(), 8);
+    assert_eq!(ring.cursor, 0);
+
+    // A 9th distinct Arc evicts slot 0 (oldest), allowing re-insert while slot 1 stays resident.
+    push_dedup(&mut ring, &mut kept, Arc::as_ptr(&arcs[8]).addr(), &arcs[8]);
+    assert_eq!(kept.len(), 9);
+    assert_eq!(Arc::strong_count(&arcs[8]), 2);
+    assert!(!ring.contains(Arc::as_ptr(&arcs[0]).addr()));
+    assert!(ring.contains(Arc::as_ptr(&arcs[1]).addr()));
+
+    push_dedup(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), &arcs[0]);
+    assert_eq!(kept.len(), 10);
+    assert_eq!(Arc::strong_count(&arcs[0]), 3);
+    assert!(!ring.contains(Arc::as_ptr(&arcs[1]).addr()));
+
+    ring.clear();
+    kept.clear();
+    assert_eq!((ring.len, ring.cursor), (0, 0));
+    assert!(ring.insert(Arc::as_ptr(&arcs[8]).addr()));
+    ring.clear();
+    for arc in &arcs {
+        assert_eq!(Arc::strong_count(arc), 1);
+    }
+
+    // Owned dedup moves on miss and drops duplicate without pushing.
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), Arc::clone(&arcs[0]));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(Arc::strong_count(&arcs[0]), 2);
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), Arc::clone(&arcs[0]));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(Arc::strong_count(&arcs[0]), 2);
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[1]).addr(), Arc::clone(&arcs[1]));
+    assert_eq!(kept.len(), 2);
+    assert_eq!(Arc::strong_count(&arcs[1]), 2);
+    ring.clear();
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), Arc::clone(&arcs[0]));
+    assert_eq!(kept.len(), 3);
+    assert_eq!(Arc::strong_count(&arcs[0]), 3);
+
+    // `RetainedResources::default()` starts empty and `clear()` resets each resource ring.
+    let mut retained = RetainedResources::default();
+    assert!(retained.is_empty());
+    assert!(retained.recent_buffers.insert(0x1));
+    assert!(!retained.is_empty());
+    retained.clear();
+    assert!(retained.is_empty());
+    assert!(retained.recent_textures.insert(0x2));
+    assert!(!retained.is_empty());
+    retained.clear();
+    assert!(retained.is_empty());
+    assert!(retained.recent_views.insert(0x3));
+    assert!(!retained.is_empty());
+    retained.clear();
+    assert!(retained.is_empty());
+}
+
+#[test]
+fn read_only_binding_states_accepts_only_combinable_reads() {
+    let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let ro_bufs = [
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        srv,
+    ];
+    let ro_views = [srv, D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_COPY_SOURCE];
+    assert!(is_read_only_binding_states(core::iter::empty(), core::iter::empty()));
+    assert!(is_read_only_binding_states(ro_bufs.into_iter(), ro_views.into_iter()));
+
+    for bad in [
+        D3D12_RESOURCE_STATES(0),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    ] {
+        assert!(!is_read_only_binding_states([bad].into_iter(), core::iter::empty()));
+        assert!(!is_read_only_binding_states(core::iter::empty(), [bad].into_iter()));
+    }
+    assert!(!is_read_only_binding_states(
+        core::iter::empty(),
+        [D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER].into_iter(),
+    ));
 }
 
 #[test]

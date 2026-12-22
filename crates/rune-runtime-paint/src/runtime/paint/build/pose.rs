@@ -125,7 +125,7 @@ impl PresentedOriginStack {
     ) -> Option<rune_motion::Presented> {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let (p, origin, child_intent) =
-            scene.presented_with_parent_origin(node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+            scene_access::presented_with_parent_origin(scene, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
         debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
             self.entries[self.len] = (i, node_id, origin, child_intent);
@@ -148,7 +148,7 @@ impl PresentedOriginStack {
     ) -> Option<[f32; 4]> {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, floor);
         let (edges, origin, child_intent) =
-            scene.offscreen_rect_with_parent_origin(node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+            scene_access::offscreen_rect_with_parent_origin(scene, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
         debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
             self.entries[self.len] = (i, node_id, origin, child_intent);
@@ -177,7 +177,7 @@ impl PresentedOriginStack {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let parent_anc_moving =
             (raw_intent & Self::RIGID_STATE_KNOWN) == 0 || (raw_intent & Self::RIGID_ANC_MOVING) != 0;
-        let (pose, origin, child_intent, anc_moving) = scene.rigid_child_pose_with_parent_origin(
+        let (pose, origin, child_intent, anc_moving) = scene_access::rigid_child_pose_with_parent_origin(scene,
             node_id,
             parent_id,
             parent_origin,
@@ -204,8 +204,7 @@ impl PresentedOriginStack {
 
 #[doc(hidden)] pub use super::cold::{rebase_screen_box, update_sticky_frame};
 #[doc(hidden)] pub use crate::runtime::motion::tracks::{
-    FlightDest, ancestor_scene_offset, apply_size_frac, flight_rest_delta, interaction_scale,
-    size_frac,
+    FlightDest, apply_size_frac, flight_rest_delta, interaction_scale, size_frac,
 };
 
 
@@ -269,7 +268,7 @@ impl PresentedOriginStack {
     if let Some(rests) = rests
         && let Some(end) = scene.path_end(n.id)
     {
-        let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let own_off = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let mut e = end.translated(own_off).edges();
         if row_h >= 0.0 {
             e[3] = e[1] + row_h;
@@ -370,7 +369,7 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
         if !on {
             return (1.0, 1.0, false);
         }
-        let cur = scene.get(n.id, prop).unwrap_or(1.0);
+        let cur = scene_access::get(scene, n.id, prop).unwrap_or(1.0);
         let anim = store.is_animating(n.id, prop);
         let end = if anim { store.target(n.id, prop).unwrap_or(cur) } else { cur };
         (cur, end, anim)
@@ -464,26 +463,26 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
 /// the net (self + parent) offset and test against the parent window's outer clip.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn loop_visible(
-    nodes: &[Node],
-    scene: &Scene,
-    i: usize,
-    counter_parent: Option<usize>,
-    r: [f32; 4],
-    clip: [f32; 4],
-    pinh_clip: [f32; 4],
-    vp: [f32; 4],
-    filter_margin: f32,
-    s: f32,
-    node_turn: Option<Turn>,
-    direct_shape_turn: bool,
+#[doc(hidden)] pub fn loop_visible_in(
+    tree: &crate::runtime::types::TreeState, scene: &Scene, i: usize, counter_parent: Option<usize>,
+    r: [f32; 4], clip: [f32; 4], pinh_clip: [f32; 4], vp: [f32; 4],
+    filter_margin: f32, s: f32, node_turn: Option<Turn>, direct_shape_turn: bool,
 ) -> bool {
-    let n = &nodes[i];
+    loop_visible_inner(tree.node(i), counter_parent.map(|p| tree.node(p).id), scene, r, clip, pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn loop_visible_inner(
+    n: &Node, counter_parent_id: Option<NodeId>, scene: &Scene,
+    r: [f32; 4], clip: [f32; 4], pinh_clip: [f32; 4], vp: [f32; 4],
+    filter_margin: f32, s: f32, node_turn: Option<Turn>, direct_shape_turn: bool,
+) -> bool {
     let (home, swept) = match n.looping.as_ref().map(|l| l.kind) {
         Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
-            let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-            if let Some(p) = counter_parent {
-                let po = scene.get(nodes[p].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            let mut o = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            if let Some(pid) = counter_parent_id {
+                let po = scene_access::get(scene, pid, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                 o.x += po.x;
                 o.y += po.y;
             }

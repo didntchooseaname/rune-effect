@@ -147,8 +147,6 @@ impl NodeCold {
     #[doc(hidden)] pub large_content: Option<Box<crate::el::LargeContentSpec>>,
     /// `El::data`.
     #[doc(hidden)] pub data: Vec<crate::el::data::ElData>,
-    /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
-    #[doc(hidden)] pub retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
     /// `El::window_drag` / `El::no_window_drag` / `El::window_resize` region mode.
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
@@ -166,9 +164,9 @@ impl NodeCold {
 }
 
 /// Maximum recycled `Rc<NodeCold>` allocations retained in TLS (`<= 160 B` payload + `16 B` `Rc`
-/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 184 KiB` on 64-bit; drained to `0 B` on idle
+/// header + `8 B` `Vec` slot = `<= 184 B`, `<= 736 KiB` on 64-bit; drained to `0 B` on idle
 /// `rest()`).
-const MAX_NODE_COLD_POOL_LEN: usize = 1_024;
+const MAX_NODE_COLD_POOL_LEN: usize = 4_096;
 
 /// Warm floor kept on active `trim_unused` (`register_thread_trim_hook`), matching `NodeExtraPool`.
 const TRIM_KEEP_NODE_COLD: usize = 64;
@@ -412,7 +410,6 @@ impl crate::cold::Empty for NodeRare {
         help_anchor: None,
         large_content: None,
         data: Vec::new(),
-        retained_layer: None,
         window_drag: crate::el::WindowDrag::None,
         ime_purpose: crate::ImePurpose::Normal,
         motion_overflow: None,
@@ -465,25 +462,10 @@ impl NodeCold {
             .saturating_add(cow_owned_bytes(self.label.as_ref()))
             .saturating_add(self.help.as_deref().map_or(0, str::len))
             .saturating_add(opt_box_bytes(&self.transition));
-        if let Some(m) = self.a11y.more.as_deref() {
-            bytes = bytes
-                .saturating_add(size_of_val(m))
-                .saturating_add(cow_owned_bytes(m.description.as_ref()))
-                .saturating_add(cow_owned_bytes(m.role_description.as_ref()))
-                .saturating_add(cow_owned_bytes(m.labelled_by.as_ref()))
-                .saturating_add(cow_owned_bytes(m.described_by.as_ref()))
-                .saturating_add(m.value.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.shortcut.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.active.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.href.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.controls.as_deref().map_or(0, str::len))
-                .saturating_add(m.owns.as_deref().map_or(0, str::len))
-                .saturating_add(m.test_id.as_deref().map_or(0, str::len))
-                .saturating_add(
-                    m.settle_announce
-                        .as_deref()
-                        .map_or(0, |a| size_of_val(a).saturating_add(a.text.capacity())),
-                );
+        if let Some(m) = self.a11y.more.as_ref()
+            && (m.strong_count() == 1 || (!memo_active && seen.insert(m.rc_addr())))
+        {
+            bytes = bytes.saturating_add(m.heap_bytes());
         }
         if let Some(f) = self.focus.get()
             && (self.focus.strong_count() == 1
@@ -532,7 +514,6 @@ impl NodeRare {
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
             .saturating_add(self.large_content.as_deref().map_or(0, crate::el::LargeContentSpec::heap_bytes))
             .saturating_add(vec_cap_bytes(&self.data))
-            .saturating_add(opt_box_bytes(&self.retained_layer))
             .saturating_add(opt_box_bytes(&self.hover_within_overflow));
         if let Some(lp) = self.live_placeholder.as_deref() {
             bytes = bytes
@@ -777,7 +758,7 @@ mod pool_tests {
         let (len, retained, lease) = node_cold_pool_stats();
         assert_eq!(len, MAX_NODE_COLD_POOL_LEN);
         #[cfg(target_pointer_width = "64")]
-        assert!(retained <= 256 * 1024);
+        assert!(retained <= 1024 * 1024);
         if procwatch::gauges_enabled() {
             assert_eq!(lease, retained);
         }
@@ -791,5 +772,50 @@ mod pool_tests {
 
         rune_core::rest_hooks::run_thread_rest_hooks();
         assert_eq!(node_cold_pool_stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn retained_bytes_deduplicates_shared_a11y_more() {
+        let base = NodeCold::EMPTY.clone();
+        let mut seen = HashSet::default();
+        let base_bytes = base.retained_bytes(&mut seen, false);
+
+        let el_item = crate::el::el().position_in_set(2, 9);
+        let a11y_bytes = el_item.cold.a11y.heap_bytes();
+        assert!(a11y_bytes > 0 && a11y_bytes <= 64);
+        let addr = el_item.cold.a11y.more.as_ref().unwrap().rc_addr();
+
+        let mut nc_a = NodeCold::EMPTY.clone();
+        nc_a.a11y = el_item.cold.a11y.clone();
+        let mut nc_b = NodeCold::EMPTY.clone();
+        nc_b.a11y = el_item.cold.a11y.clone();
+        assert_eq!(nc_a.a11y.more.as_ref().unwrap().strong_count(), 3);
+
+        // Unseeded `seen` counts shared `a11y.more` once across two `NodeCold`s.
+        seen.clear();
+        assert_eq!(
+            nc_a.retained_bytes(&mut seen, false),
+            base_bytes + a11y_bytes
+        );
+        assert_eq!(nc_b.retained_bytes(&mut seen, false), base_bytes);
+
+        // Pre-seeded `seen` (memo-owned) skips the shared `a11y.more`.
+        seen.clear();
+        seen.insert(addr);
+        assert_eq!(nc_a.retained_bytes(&mut seen, false), base_bytes);
+
+        // `memo_active = true` fallback skips shared `a11y.more`.
+        seen.clear();
+        assert_eq!(nc_a.retained_bytes(&mut seen, true), base_bytes);
+
+        // Dropping sibling owners drops strong count to 1 and counts it even when `memo_active`.
+        drop(el_item);
+        drop(nc_b);
+        assert_eq!(nc_a.a11y.more.as_ref().unwrap().strong_count(), 1);
+        seen.clear();
+        assert_eq!(
+            nc_a.retained_bytes(&mut seen, true),
+            base_bytes + a11y_bytes
+        );
     }
 }

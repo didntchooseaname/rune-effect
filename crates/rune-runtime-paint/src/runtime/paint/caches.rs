@@ -158,9 +158,6 @@ impl PaintStateCachesExt for PaintState {
             idle_rest,
             tree,
         );
-        if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) {
-            self.present = None;
-        }
         if idle_rest {
             self.clear_isolated_caches();
             scratch::clear_range_pool();
@@ -168,11 +165,10 @@ impl PaintStateCachesExt for PaintState {
             if let Some(isolated) = self.isolated_text_quads.get_mut() {
                 let seen = &self.seen;
                 isolated.trim_unused(
-                    |id| tree.node_index.contains_key(&id),
+                    |id| tree.slot_of_id(id).is_some(),
                     |id| {
-                        tree.node_index
-                            .get(&id)
-                            .is_some_and(|&i| seen.get(i).copied().unwrap_or(false))
+                        tree.slot_of_id(id)
+                            .is_some_and(|i| seen.get(i).copied().unwrap_or(false))
                     },
                 );
             }
@@ -280,7 +276,7 @@ impl PaintStateCachesExt for PaintState {
         if let Some(scales) = self.static_scales.get_mut()
             && !scales.is_empty()
         {
-            scales.retain(|id, _| scene.contains(*id));
+            scales.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, *id));
         }
     }
 
@@ -319,10 +315,10 @@ impl PaintStateCachesExt for PaintState {
             if let Some(caches) = self.node_caches.get_mut()
                 && !caches.is_empty()
             {
-                caches.retain(|id, _| scene.contains(*id));
+                caches.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, *id));
             }
             if !resident_caches.is_empty() {
-                resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
+                resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, NodeId(*id)));
             }
         }
     }

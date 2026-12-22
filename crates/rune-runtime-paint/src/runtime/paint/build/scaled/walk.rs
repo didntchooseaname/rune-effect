@@ -8,6 +8,7 @@ use super::super::subtree::{SubtreeCrop, WalkOrder, validate_bounded_subtree_dim
 use super::{IsolatedScaleMode, WalkScope};
 use super::super::*;
 
+mod cold;
 #[doc(hidden)] pub mod node;
 
 /// RAII guard restoring sparse scroll-viewport `drawn` overrides and returning the pooled `layers`
@@ -39,7 +40,6 @@ impl Drop for IsolatedPassGuard<'_> {
     video_clock: super::super::finish::VideoClock,
     video_signature: u64,
     glyph_count: usize,
-    sel_ranges: paint_state::PooledRanges,
     mark_ranges: paint_state::PooledRanges,
     default_ring: Option<usize>,
     emit_caret: bool,
@@ -78,6 +78,8 @@ impl CaptureTarget {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn fit_subtree(&mut self, mode: IsolatedScaleMode, key: &str, screen_r: [f32; 4], eff_scale: f32) -> Result<(), String> {
         let (x0, y0, x1, y1) = (screen_r[0].floor(), screen_r[1].floor(), screen_r[2].ceil(), screen_r[3].ceil());
         let Some(crop) = self.crop else {
@@ -163,24 +165,21 @@ fn overlaps(rect: [f32; 4], clip: [f32; 4], margin: f32) -> bool {
 /// `PaintKeep::recs` holds matching records, otherwise via a single `parent() >= root` scan.
 #[inline]
 #[doc(hidden)] pub fn subtree_end_fast(
-    nodes: &[Node],
+    tree: &crate::runtime::types::TreeState,
     recs: &[paint_keep::PaintRec],
     root: usize,
 ) -> usize {
-    if recs.len() == nodes.len()
+    let n = tree.slot_cap();
+    if recs.len() == n
         && let Some(rec) = recs.get(root)
-        && rec.id == nodes[root].id
+        && rec.id == tree.node(root).id
     {
-        let end = rec.end as usize;
-        if end > root && end <= nodes.len() {
+        let end = rec.end_from(root);
+        if end > root && end <= n {
             return end;
         }
     }
-    let mut end = root + 1;
-    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= root) {
-        end += 1;
-    }
-    end
+    crate::runtime::paint::helpers::tree_subtree_end_excl(tree, root)
 }
 
 /// A presented node with its parent, sticky, anchor and flight transforms applied.
@@ -209,8 +208,8 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
     ) -> Result<([f32; 2], (u32, u32)), String> {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         let s = self.env.scale;
-        let mut sel_ranges = paint_state::PooledRanges::take();
-        self.painted_selection_ranges_into(sel_ranges.as_mut_vec());
+        let mut sel_buf = paint_state::PooledRanges::take();
+        let sel_ranges = self.painted_selection_ranges_sorted_into(sel_buf.as_mut_vec());
         let mut mark_ranges = paint_state::PooledRanges::take();
         self.mark_ranges_into(mark_ranges.as_mut_vec());
         let mut layers = std::mem::take(&mut self.paint.isolated_layers_scratch);
@@ -228,7 +227,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let pass = PaintPass {
             mode,
             scale: s,
-            n_nodes: self.tree.nodes.len(),
+            n_nodes: self.tree.slot_cap(),
             now: self.t,
             #[cfg(feature = "media")]
             video_clock: crate::native_surface::Clock::Virtual(self.clock),
@@ -236,7 +235,6 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             video_clock: super::super::finish::VideoClock,
             video_signature: 0,
             glyph_count: 0,
-            sel_ranges,
             mark_ranges,
             default_ring: self.default_ring_owner(),
             emit_caret: !mode.is_live() && self.caret_window_focused(),
@@ -244,24 +242,41 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             write_drawn,
             tree_order,
             can_cull_subtrees,
-            all_resting: self.scene.is_all_resting(),
+            all_resting: self.scene_is_all_resting(),
             saved_scroll_drawn: Vec::new(),
             layers,
             active_cache: None,
         };
         let mut guard = IsolatedPassGuard { core: self, pass };
-        guard.core.paint_isolated_nodes_inner(&mut guard.pass, order, scope)
+        guard.core.paint_isolated_nodes_with(&mut guard.pass, sel_ranges, order, scope)
     }
 
+    #[inline(never)]
     fn paint_isolated_nodes_inner(
         &mut self,
         pass: &mut PaintPass,
         order: WalkOrder<'_>,
         scope: WalkScope<'_>,
     ) -> Result<([f32; 2], (u32, u32)), String> {
+        self.paint_isolated_nodes_with(pass, crate::runtime::selectable::SortedSelectionRanges::EMPTY, order, scope)
+    }
+}
+
+trait PaintIsolatedNodesWith {
+    fn paint_isolated_nodes_with(&mut self, pass: &mut PaintPass, sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>, order: WalkOrder<'_>, scope: WalkScope<'_>) -> Result<([f32; 2], (u32, u32)), String>;
+}
+
+impl PaintIsolatedNodesWith for RuntimeCore {
+    #[inline(never)]
+    fn paint_isolated_nodes_with(
+        &mut self,
+        pass: &mut PaintPass,
+        sel_ranges: crate::runtime::selectable::SortedSelectionRanges<'_>,
+        order: WalkOrder<'_>,
+        scope: WalkScope<'_>,
+    ) -> Result<([f32; 2], (u32, u32)), String> {
         let mode = pass.mode;
         let s = pass.scale;
-        let flying = !self.motion.flying.is_empty();
         let tree_order = pass.tree_order;
         let root_inh = self.root_inh();
         let base_root_inh = mode.base_root_inh(&mut self.paint.inh_mods, root_inh);
@@ -282,6 +297,11 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let mut pcold_buf: Option<InhCold>;
         let mut pos = 0usize;
         let (order_len, blur_allowed) = (order.len(), self.host.blur_allowed());
+        let flying_set = if order_len > 0 {
+            crate::runtime::paint::cache_layer::FlyingSet::from_flying(&self.motion.flying)
+        } else {
+            crate::runtime::paint::cache_layer::FlyingSet::Empty
+        };
         while pos < order_len {
             let i = order.at(pos, &self.paint.layer_paint_order);
             let is_sub_root = subtree_root == Some(i);
@@ -292,7 +312,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 || has_exiting
                 || self.tree.has_portal
                 || next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
-            let is_flight = flying && self.motion.flying.iter().any(|f| f.0 == node_id);
+            let is_flight = flying_set.contains(node_id);
             let flight_in_place = is_flight
                 && self.tree.node(i).vis.flight_in_place
                 && !self.motion.launches().launched(node_id);
@@ -311,7 +331,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             let presented_opt = if use_origin_stack {
                 origin_stack.get(&self.scene, i, node_id, node_parent, has_children)
             } else {
-                self.scene.presented(node_id)
+                self.scene_presented_at(i, node_id)
             };
 
             let Some(mut p) = presented_opt else {
@@ -332,183 +352,57 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             };
             let n = self.tree.node(i);
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
-            if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
+            if snap_disabled && let Some(exact) = self.scene_exact_rect(n.id) {
                 p.rect = exact;
             }
             let parent_cold = pinh.cold;
             let parent_clip_id = pinh.clip_id;
-            if self.tree.node(i).hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
-                if is_sub_root {
-                    return Err(invalid(format_args!("element {subtree_key:?} is hidden")));
-                }
-                if pass.write_drawn {
-                    self.paint.drawn[i] = [0.0; 4];
-                }
-                if pass.can_cull_subtrees {
-                    pos = subtree_end_fast(&self.tree.nodes, &self.paint.keep.or_init().recs, i);
-                    continue;
-                }
-                if has_children {
-                    pinh.set_anchor_hidden(true);
-                    self.paint.inh_scratch[i] = pinh;
-                }
-                pos += 1;
+            if n.hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child_tree(&self.tree, self.tree.geom(&self.commit.layout), i) {
+                pos = cold::skip_hidden_isolated_node_cold(self, pass, is_sub_root.then_some(subtree_key), (i, pos, has_children), pinh)?;
                 continue;
             }
             let mut pinh_clips = if is_sub_root { (NO_CLIP, NO_CLIP) } else { self.paint.inh_clips_of(&pinh) };
 
-            if !is_sub_root && parent_cold != 0 {
-                let first_fade = self.paint.inh_cold_of(&pinh).first_fade;
-                if first_fade < 1.0 {
-                    if n.parent().is_some_and(|pr| is_first_child(&self.tree, pr, i)) {
-                        pinh.opacity *= first_fade;
-                        self.paint.update_inh_mod(&mut pinh, |m| m.paint_opacity *= first_fade);
-                    }
-                    let mut c = *self.paint.inh_cold_of(&pinh);
-                    c.first_fade = 1.0;
-                    pcold_buf = Some(c);
-                }
-            }
             if !is_sub_root
-                && let Some(span) = n.sticky.as_ref().and_then(|st| st.reveal)
-                && let Some(pr) = n.parent()
+                && ((parent_cold != 0 && self.paint.inh_cold_of(&pinh).first_fade < 1.0)
+                    || n.sticky.as_ref().is_some_and(|st| st.reveal.is_some()))
             {
-                let held = if self.tree.has_sticky {
-                    self.scroll.stuck.get(pr).map_or(0.0, |&st| sticky::max_stuck(st))
-                } else {
-                    0.0
-                };
-                let shown = (held / span).clamp(0.0, 1.0);
-                pinh.opacity *= shown;
-                self.paint.update_inh_mod(&mut pinh, |m| m.paint_opacity *= shown);
+                cold::apply_isolated_sticky_fade_and_reveal_cold(self, i, parent_cold, &mut pinh, &mut pcold_buf);
             }
             let row_dy = (f64::from(self.paint.row_dy.get(i).copied().unwrap_or(0.0)) + self.virtual_growth_origin(i)) as f32;
             pinh.dy += row_dy;
             pinh.grow_rigid(row_dy);
 
-            if !is_sub_root && self.tree.has_above && let Some(a) = self.tree.node(i).above.as_ref() {
-                if a.rect.is_some() {
-                    if let Some(raw_target) = a.explicit_target() {
-                        let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                        let resolved_scale = if let Some(ratio) = mode.ratio() {
-                            self.anchored_inh_rect_scaled(i, a, raw_target, &p, ratio, &mut pinh, &mut pc)
-                        } else {
-                            let saved = self.anchored_inh_rect(i, a, raw_target, &p, &mut pinh, &mut pc);
-                            self.paint.last_anchor_targets.insert(node_id, saved);
-                            Some(saved.1)
-                        };
-                        if let Some(new_scale) = resolved_scale {
-                            self.paint.update_inh_mod(&mut pinh, |m| m.scale = new_scale);
-                            pcold_buf = Some(pc);
-                        } else {
-                            if has_children {
-                                pinh.set_anchor_hidden(true);
-                                pinh.opacity = 0.0;
-                                self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
-                                self.paint.inh_scratch[i] = pinh;
-                            }
-                            pos += 1;
-                            continue;
-                        }
-                    } else if self.subtree_exiting(i)
-                        && let Some((mut target, mut k, mut bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
-                    {
-                        if let Some(r) = mode.ratio() {
-                            (target, k, bounds) = (target.map(|v| v * r), k * r, bounds.map(|v| v * r));
-                        }
-                        let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                        self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, &p, &mut pinh, &mut pc);
-                        self.paint.update_inh_mod(&mut pinh, |m| m.scale = k);
-                        pcold_buf = Some(pc);
-                    } else {
-                        if has_children {
-                            pinh.set_anchor_hidden(true);
-                            pinh.opacity = 0.0;
-                            self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
-                            self.paint.inh_scratch[i] = pinh;
-                        }
-                        pos += 1;
-                        continue;
-                    }
-                } else if let Some(j) = anchor_index_live_in(
-                    &self.tree.nodes,
-                    self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()),
-                    i,
-                    a,
-                    |idx| self.subtree_exiting(idx),
-                ) {
-                    let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    let new_scale = if let Some(ratio) = mode.ratio() {
-                        self.anchored_inh_scaled(i, j, a, &p, ratio, &mut pinh, &mut pc)
-                    } else {
-                        let saved = self.anchored_inh(i, j, a, &p, &mut pinh, &mut pc);
-                        self.paint.last_anchor_targets.insert(node_id, saved);
-                        saved.1
-                    };
-                    self.paint.update_inh_mod(&mut pinh, |m| m.scale = new_scale);
-                    pcold_buf = Some(pc);
-                } else if self.subtree_exiting(i)
-                    && let Some((mut target, mut k, mut bounds)) = self.paint.last_anchor_targets.get(&node_id).copied()
-                {
-                    if let Some(r) = mode.ratio() {
-                        (target, k, bounds) = (target.map(|v| v * r), k * r, bounds.map(|v| v * r));
-                    }
-                    let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                    self.anchored_inh_at(i, a, target, k, bounds, ScaleMotion::Still, &p, &mut pinh, &mut pc);
-                    self.paint.update_inh_mod(&mut pinh, |m| m.scale = k);
-                    pcold_buf = Some(pc);
-                } else {
-                    if has_children {
-                        pinh.set_anchor_hidden(true);
-                        pinh.opacity = 0.0;
-                        self.paint.update_inh_mod(&mut pinh, |m| { m.paint_opacity = 0.0; m.hit_opacity = 0.0; });
-                        self.paint.inh_scratch[i] = pinh;
-                    }
-                    pos += 1;
-                    continue;
-                }
+            if !is_sub_root && self.tree.has_above && self.tree.node(i).above.is_some()
+                && !cold::apply_isolated_anchored_overlay_cold(
+                    self, (i, node_id, mode, has_children), &p, &mut pinh, &mut pcold_buf,
+                )
+            {
+                pos += 1;
+                continue;
             }
 
             let kids_fade = if !is_sub_root && self.tree.has_sticky {
-                let kf = self.apply_sticky_inh_at_scale(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &pass.layers, s, mode.ratio());
-                if let Some(ratio) = mode.ratio().filter(|&r| r != 1.0)
-                    && let Some(band) = node_parent
-                        .and_then(|p| crate::runtime::scroll::edge::sticky_band_for(&self.scroll.sticky_bands, p))
-                {
-                    if let Some(top) = band.top
-                        && self.sticky_y_of(i).is_some_and(|(e, ..)| e == crate::el::StickyEdge::Top)
-                    {
-                        pinh_clips.1[1] = (top * ratio).max(pinh_clips.0[1]);
-                    }
-                    if self.sticky_x_of(i).is_some() {
-                        if let Some(left) = band.left {
-                            pinh_clips.1[0] = (left * ratio).max(pinh_clips.0[0]);
-                        }
-                        if let Some(right) = band.right {
-                            pinh_clips.1[2] = (right * ratio).min(pinh_clips.0[2]);
-                        }
-                    }
-                }
-                kf
+                cold::apply_isolated_sticky_inh_cold(
+                    self, (i, node_parent, s, mode.ratio()),
+                    &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &pass.layers,
+                )
             } else {
                 1.0
             };
 
             if raised {
-                let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                self.reopen_raised_layers(node_parent, subtree_root, &mut pinh, &mut pinh_clips, &mut pc, &mut pass.layers, s);
-                pcold_buf = Some(pc);
+                cold::reopen_isolated_raised_layers_cold(
+                    self, (node_parent, subtree_root, s), &mut pinh, &mut pinh_clips, &mut pcold_buf, &mut pass.layers,
+                );
             }
 
             let flight_dest = if is_flight {
-                let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                let (root_dy, target_y) = (self.root_y_offset(), self.commit.flight_target_y(&self.tree.nodes, self.tree.geom(&self.commit.layout), i));
-                let dest = self.motion.flight_inh(
-                    &self.tree.nodes, &mut self.paint, &self.scene, self.commit.commit_gen(), &self.scroll, node_id,
-                    node_parent, !is_sub_root && !flight_in_place, presented_y, target_y, root_dy, s, mode.target_scale(s), self.viewport, false, &mut pinh, &mut pinh_clips, &mut pc,
-                );
-                pcold_buf = Some(pc);
-                dest
+                cold::apply_isolated_flight_inh_cold(
+                    self,
+                    cold::FlightInhCtx { i, node_id, node_parent, lifted: !is_sub_root && !flight_in_place, presented_y, s, target_scale: mode.target_scale(s) },
+                    &mut pinh, &mut pinh_clips, &mut pcold_buf,
+                )
             } else {
                 None
             };
@@ -518,7 +412,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                 subtree_key: is_sub_root.then_some(subtree_key),
                 p, pinh, pinh_clips, parent_cold, parent_clip_id, kids_fade, snap_disabled, is_flight, flight_dest, has_children,
             };
-            if let Some(skip_end) = self.paint_isolated_node(pass, &mut target, node, &mut pcold_buf, next)? {
+            if let Some(skip_end) = self::node::paint_isolated_node_sorted(self, pass, &mut target, node, &mut pcold_buf, next, sel_ranges)? {
                 pos = skip_end;
                 continue;
             }

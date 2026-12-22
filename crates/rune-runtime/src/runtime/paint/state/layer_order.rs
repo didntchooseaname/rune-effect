@@ -35,6 +35,7 @@ impl PaintState {
     /// Subtree (preorder) paint order, then each flying, raised, or lifted-anchor element's
     /// subtree on top. A sticky element paints after its normal siblings (and before overlay
     /// siblings), so it covers the rows it's stuck over.
+    #[inline]
     #[doc(hidden)] pub fn update_layer_paint_order(
         &mut self,
         tree: &types::TreeState,
@@ -44,8 +45,28 @@ impl PaintState {
         sticky_of: impl Fn(usize) -> bool,
         exiting: impl Fn(usize) -> bool,
     ) {
+        self.update_layer_paint_order_dyn(
+            tree,
+            key_index,
+            flying,
+            &is_launched,
+            &sticky_of,
+            &exiting,
+        );
+    }
+
+    #[inline(never)]
+    fn update_layer_paint_order_dyn(
+        &mut self,
+        tree: &types::TreeState,
+        key_index: Option<&crate::runtime::key_index::KeyIndex>,
+        flying: &[(NodeId, MRect)],
+        is_launched: &dyn Fn(NodeId) -> bool,
+        sticky_of: &dyn Fn(usize) -> bool,
+        exiting: &dyn Fn(usize) -> bool,
+    ) {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
-        let n = tree.nodes.len();
+        let n = tree.slot_cap();
         assert!(n < u32::MAX as usize, "tree exceeds u32::MAX nodes ({n})");
         self.order_first.clear();
         self.order_first.resize(n + 1, NONE);
@@ -54,7 +75,7 @@ impl PaintState {
         // Siblings paint by `El::paint_order`, then (with sticky elements about) sticky ones over
         // the rows they're stuck over and anchored overlays and modals over both.
         let rank = |i: usize| {
-            let nd = &tree.nodes[i];
+            let nd = tree.node(i);
             let paint_order = if tree.has_paint_order { i32::from(nd.vis.paint_order) } else { 0 };
             let place: u16 = if !tree.has_sticky {
                 0
@@ -72,31 +93,36 @@ impl PaintState {
             (paint_order, place)
         };
         let prepend = |first: &mut [u32], next: &mut [u32], i: usize| {
-            let parent = tree.nodes[i].parent().map_or(0, |p| p + 1);
+            let parent = tree.parent_of(i).map_or(0, |p| p + 1);
             next[i] = first[parent];
             first[parent] = i as u32;
         };
         let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
             self.order_ranks.clear();
-            for i in (0..n).rev() {
+            // Reuse `order_lifted` (cleared immediately below) to hold non-default slot IDs in
+            // reverse DFS order so `order_ranks` stores `(rank, rev_dfs_pos)` and ties break by
+            // forward DFS order rather than raw recycled `SlotId`.
+            self.order_lifted.clear();
+            for (i, _) in tree.walk_nodes_rev() {
                 let r = rank(i);
                 if r != (0, 0) {
-                    self.order_ranks.push((r, i as u32));
+                    let pos = self.order_lifted.len() as u32;
+                    self.order_lifted.push(i as u32);
+                    self.order_ranks.push((r, pos));
                 }
             }
             if !self.order_ranks.is_empty() {
                 used_ranked = true;
-                // Reuse `order_lifted` (cleared immediately below) for descending non-default indices.
-                self.order_lifted.clear();
-                self.order_lifted.extend(self.order_ranks.iter().map(|&(_, i)| i));
-                rune_core::sort::small_sort_unstable_by(&mut self.order_ranks, |a, b| a < b);
+                rune_core::sort::small_sort_unstable_by(&mut self.order_ranks, |a, b| {
+                    a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+                });
                 let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
-                for &(_, i) in self.order_ranks[split..].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
+                for &(_, pos) in self.order_ranks[split..].iter().rev() {
+                    prepend(&mut self.order_first, &mut self.order_next, self.order_lifted[pos as usize] as usize);
                 }
                 let mut skip = 0usize;
-                for i in (0..n).rev() {
+                for (i, _) in tree.walk_nodes_rev() {
                     if self.order_lifted.get(skip) == Some(&(i as u32)) {
                         skip += 1;
                     } else {
@@ -104,13 +130,13 @@ impl PaintState {
                     }
                 }
                 debug_assert_eq!(skip, self.order_lifted.len());
-                for &(_, i) in self.order_ranks[..split].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
+                for &(_, pos) in self.order_ranks[..split].iter().rev() {
+                    prepend(&mut self.order_first, &mut self.order_next, self.order_lifted[pos as usize] as usize);
                 }
             }
         }
         if !used_ranked {
-            for i in (0..n).rev() {
+            for (i, _) in tree.walk_nodes_rev() {
                 prepend(&mut self.order_first, &mut self.order_next, i);
             }
         }
@@ -121,12 +147,12 @@ impl PaintState {
         self.order_lifted.extend(
             flying
                 .iter()
-                .filter_map(|(id, _)| tree.node_index.get(id).copied())
-                .filter(|&i| !tree.nodes[i].vis.flight_in_place || is_launched(tree.nodes[i].id))
+                .filter_map(|(id, _)| tree.slot_of_id(*id))
+                .filter(|&i| !tree.node(i).vis.flight_in_place || is_launched(tree.node(i).id))
                 .map(|i| i as u32),
         );
         if tree.has_raise {
-            self.order_lifted.extend((0..n).filter(|&i| tree.nodes[i].vis_flags.raise()).map(|i| i as u32));
+            self.order_lifted.extend(tree.walk_nodes().filter(|(_, nd)| nd.vis_flags.raise()).map(|(i, _)| i as u32));
         }
         rune_core::sort::sort_u32(&mut self.order_lifted);
         self.order_lifted.dedup();
@@ -163,7 +189,7 @@ impl PaintState {
                         cur = self.order_next[cu];
                         break;
                     }
-                    match tree.nodes[cu].parent() {
+                    match tree.parent_of(cu) {
                         Some(parent) => cur = parent as u32,
                         None => {
                             cur = NONE;
@@ -174,16 +200,16 @@ impl PaintState {
             }
             self.order_above.clear();
             self.order_above.extend(
-                (0..n)
-                    .filter(|&i| tree.nodes[i].above.is_some() || tree.nodes[i].portal_meta().is_some())
-                    .map(|i| i as u32),
+                tree.walk_nodes()
+                    .filter(|(_, nd)| nd.above.is_some() || nd.portal_meta().is_some())
+                    .map(|(i, _)| i as u32),
             );
             let pass_of = |mut k: usize, pos: &[u32]| -> u32 {
                 loop {
                     if pos[k] != 0 {
                         return pos[k];
                     }
-                    let Some(p) = tree.nodes[k].parent() else { return 0 };
+                    let Some(p) = tree.parent_of(k) else { return 0 };
                     k = p;
                 }
             };
@@ -192,7 +218,7 @@ impl PaintState {
             let key_index = match key_index {
                 Some(ix) => Some(ix),
                 None if self.order_above.len() > crate::runtime::key_index::SCAN_READS => {
-                    built_index = crate::runtime::key_index::KeyIndex::of(&tree.nodes);
+                    built_index = crate::runtime::key_index::KeyIndex::of_tree(tree);
                     Some(&built_index)
                 }
                 None => None,
@@ -201,13 +227,13 @@ impl PaintState {
                 let mut changed = false;
                 for &i_u32 in &self.order_above {
                     let i = i_u32 as usize;
-                    let anchor_dep = tree.nodes[i].above.as_ref().and_then(|a| {
-                        crate::runtime::anchor::scope_index_live_in(&tree.nodes, key_index, i, a, &exiting)
+                    let anchor_dep = tree.node(i).above.as_ref().and_then(|a| {
+                        crate::runtime::anchor::scope_index_live_in_tree(tree, key_index, i, a, exiting)
                     });
-                    let boundary_dep = tree.nodes[i].above.as_ref().filter(|a| a.rect.is_some()).and_then(|_| {
-                        crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, i, &exiting)
+                    let boundary_dep = tree.node(i).above.as_ref().filter(|a| a.rect.is_some()).and_then(|_| {
+                        crate::runtime::anchor::boundary_index_live_tree(tree, key_index, i, exiting)
                     });
-                    let owner_dep = tree.nodes[i].portal_owner_path().and_then(|owner| {
+                    let owner_dep = tree.node(i).portal_owner_path().and_then(|owner| {
                         tree.index_of_path(owner).filter(|&j| j != i && !exiting(j) && !tree.is_descendant(j, i))
                     });
                     for j in anchor_dep.into_iter().chain(boundary_dep).chain(owner_dep) {
@@ -227,7 +253,7 @@ impl PaintState {
                     if self.order_lifted_pos[u] == 0 {
                         continue;
                     }
-                    let Some(p) = tree.nodes[u].parent() else { continue };
+                    let Some(p) = tree.parent_of(u) else { continue };
                     if pass_of(p, &self.order_lifted_pos) > self.order_lifted_pos[u] {
                         self.order_lifted_pos[u] = next_pass;
                         next_pass += 1;
@@ -272,7 +298,7 @@ impl PaintState {
                         i = self.order_next[iu];
                         break;
                     }
-                    match tree.nodes[iu].parent() {
+                    match tree.parent_of(iu) {
                         Some(parent) => i = parent as u32,
                         None => {
                             i = NONE;
@@ -282,7 +308,7 @@ impl PaintState {
                 }
             }
         }
-        if self.layer_paint_order.iter().copied().eq(0..n as u32) {
+        if self.layer_paint_order.iter().copied().eq(tree.walk_nodes().map(|(i, _)| i as u32)) {
             self.layer_paint_order.clear();
             self.lifted_anchors.clear();
         }
@@ -334,9 +360,9 @@ fn place_exit_slots(
 ) {
     let mut placed: Vec<(u32, u32)> = Vec::with_capacity(tree.exit_slots.len());
     for (&exit_id, &before_id) in &tree.exit_slots {
-        let Some(&e) = tree.node_index.get(&exit_id) else { continue };
-        let Some(&s) = tree.node_index.get(&before_id) else { continue };
-        if e >= n || s >= n || e == s || tree.nodes[e].parent() != tree.nodes[s].parent() {
+        let Some(e) = tree.slot_of_id(exit_id) else { continue };
+        let Some(s) = tree.slot_of_id(before_id) else { continue };
+        if e >= n || s >= n || e == s || tree.parent_of(e) != tree.parent_of(s) {
             continue;
         }
         if (tree.has_sticky || tree.has_paint_order) && rank(e) != rank(s) {
@@ -347,10 +373,38 @@ fn place_exit_slots(
     if placed.is_empty() {
         return;
     }
-    rune_core::sort::sort_u32_pairs(&mut placed);
+    if placed.len() > 1 {
+        let ex = tree.exiting_slots_slice();
+        let ex_pos = |e: u32| ex.iter().position(|&s| s == e as usize).unwrap_or(usize::MAX);
+        rune_core::sort::small_sort_unstable_by(&mut placed, |&(ea, sa), &(eb, sb)| {
+            (ex_pos(ea), ea, sa) < (ex_pos(eb), eb, sb)
+        });
+        // Order chained anchors (`b -> c`, `c -> d`) anchor-first (`c -> d` before `b -> c`)
+        // while keeping independent same-anchor pairs (`b -> d`, `c -> d`) in `exiting_slots` order.
+        let mut ordered: Vec<(u32, u32)> = Vec::with_capacity(placed.len());
+        let mut done = vec![false; placed.len()];
+        for _ in 0..placed.len() {
+            let mut progressed = false;
+            for idx in 0..placed.len() {
+                if done[idx] { continue; }
+                let s = placed[idx].1;
+                let blocked = placed.iter().enumerate().any(|(j, &(ej, _))| !done[j] && ej == s);
+                if !blocked {
+                    done[idx] = true;
+                    ordered.push(placed[idx]);
+                    progressed = true;
+                }
+            }
+            if !progressed { break; }
+        }
+        for (idx, item) in placed.iter().copied().enumerate() {
+            if !done[idx] { ordered.push(item); }
+        }
+        placed = ordered;
+    }
     if placed.len() <= 8 {
         for (e, s) in placed {
-            let parent = tree.nodes[e as usize].parent().map_or(0, |p| p + 1);
+            let parent = tree.parent_of(e as usize).map_or(0, |p| p + 1);
             move_before(first, next, parent, e, s);
         }
         return;
@@ -371,7 +425,7 @@ fn place_exit_slots(
         if next[eu] == s {
             continue;
         }
-        let parent = tree.nodes[eu].parent().map_or(0, |p| p + 1);
+        let parent = tree.parent_of(eu).map_or(0, |p| p + 1);
         let pe = prev[eu];
         let ae = next[eu];
         if pe != NONE { next[pe as usize] = ae; } else { first[parent] = ae; }

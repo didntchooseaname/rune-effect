@@ -42,14 +42,15 @@ pub struct FitLine {
     pub width: f32,
 }
 
-/// Solves total-fit line breaks directly over [`ShapedParagraph`] using `rune_justify::solve`.
-pub fn plan_total_fit(
+/// Solves total-fit line breaks directly over [`ShapedParagraph`] using `rune_justify::solve`,
+/// returning entries in strictly ascending `(para_idx, line_in_para)` order with no duplicate keys.
+pub(crate) fn plan_total_fit_vec(
     shaped: &ShapedParagraph,
     text: &str,
     cfg: &TotalFitConfig<'_>,
     room_for: impl Fn(usize, bool) -> Option<f32>,
-) -> FxHashMap<(usize, usize), FitLine> {
-    let mut out = FxHashMap::default();
+) -> Vec<((usize, usize), FitLine)> {
+    let mut out = Vec::new();
     let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options);
     let mut para_idx = 0_usize;
     let mut glue_next = false;
@@ -59,7 +60,8 @@ pub fn plan_total_fit(
         b.inline_box.is_transparent_overlay() && b.inline_box.keep_with_next
     });
 
-    for (item_pos, &item) in shaped.logical_items.iter().enumerate() {
+    for item_pos in 0..shaped.logical_item_count() {
+        let item = shaped.logical_item(item_pos);
         match item {
             LogicalItem::InlineBox(bi) => {
                 let ib = shaped.inline_boxes[bi as usize].inline_box;
@@ -116,6 +118,16 @@ pub fn plan_total_fit(
     }
     para.finish(para_idx, &room_for, &mut out);
     out
+}
+
+/// Solves total-fit line breaks directly over [`ShapedParagraph`] using `rune_justify::solve`.
+pub fn plan_total_fit(
+    shaped: &ShapedParagraph,
+    text: &str,
+    cfg: &TotalFitConfig<'_>,
+    room_for: impl Fn(usize, bool) -> Option<f32>,
+) -> FxHashMap<(usize, usize), FitLine> {
+    plan_total_fit_vec(shaped, text, cfg, room_for).into_iter().collect()
 }
 
 enum NoWrapRanges<'a> {
@@ -229,7 +241,7 @@ impl FitBuilder {
     fn flush_gap(&mut self) {
         if self.gap.1 > 0 { self.p.push_gap(self.gap.0, self.gap.1); self.gap = (0.0, 0); }
     }
-    fn finish(mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut FxHashMap<(usize, usize), FitLine>) {
+    fn finish(mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut Vec<((usize, usize), FitLine)>) {
         // Only attach trailing spaces to a word if no words were pushed yet (all-space paragraph);
         // after a real word ("word " / "hello   "), trailing spaces hang and must NOT emit an
         // ungapped trailing word without a preceding `push_gap`.
@@ -249,7 +261,7 @@ impl FitBuilder {
         let base = f64::from(self.base);
         let mut push = |k: usize, start: usize, end: usize, spacing: f64| {
             let (nat, sp) = (self.p.natural(start, end), self.p.opportunities(start, end));
-            out.insert((para_idx, k), FitLine { cap: (nat + sp * base) as f32 + 0.5, width: (nat + sp * spacing) as f32 });
+            out.push(((para_idx, k), FitLine { cap: (nat + sp * base) as f32 + 0.5, width: (nat + sp * spacing) as f32 }));
         };
         let (Some(first), Some(rest)) = (room_for(para_idx, true), room_for(para_idx, false)) else {
             push(0, 0, self.p.len(), 0.0);
@@ -323,10 +335,18 @@ pub(super) fn apply_line_l1(
     is_wrapped: bool,
     isolate_cursor: &mut IsolateCursor,
 ) -> bool {
+    let has_nonzero = |items: &[PendingItem]| {
+        items.iter().any(|it| match *it {
+            PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => {
+                bidi_level.to_u8() != 0
+            }
+        })
+    };
     if is_wrapped && isolate_cursor.has_unclosed(&shaped.isolate_events, logical_items) {
-        return logical_items.iter().any(|it| match *it {
-            PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
-        });
+        return has_nonzero(logical_items);
+    }
+    if para_level.to_u8() == 0 && !has_nonzero(logical_items) {
+        return false;
     }
     let mut committed: Option<(usize, u32)> = None;
     'scan: for i in (0..logical_items.len()).rev() {
@@ -397,9 +417,7 @@ pub(super) fn apply_line_l1(
             }
         }
     }
-    logical_items.iter().any(|it| match *it {
-        PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
-    })
+    has_nonzero(logical_items)
 }
 
 /// Computes trailing hanging whitespace advance, justification end cluster, and hanging separator count.
@@ -461,6 +479,12 @@ pub(super) fn compute_hanging_whitespace(
 /// Sums exact unsplit atom advances over `start..end`, falling back to per-cluster shares
 /// for ligatures split across style slices so adjacent slices never double-count or drop width.
 pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) -> f32 {
+    if shaped.ligature_advances().is_empty() {
+        return shaped.clusters[start..end].iter().fold(0.0_f32, |s, c| {
+            debug_assert!(!c.is_ligature_cont());
+            s + c.advance
+        });
+    }
     let (mut sum, mut ci) = (0.0_f32, start);
     let total_clusters = shaped.clusters.len();
     while ci < end {
@@ -491,7 +515,6 @@ pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) 
 pub fn align_lines(
     shaped: &ShapedParagraph,
     lines: &mut [LineRecord],
-    line_byte_ranges: &[(u32, u32)],
     line_extras: &mut Vec<LineExtra>,
     default_line_width: f32,
     alignment: Alignment,
@@ -501,7 +524,6 @@ pub fn align_lines(
     align_line_range(
         shaped,
         lines,
-        line_byte_ranges,
         line_extras,
         0..len,
         0,
@@ -515,7 +537,6 @@ pub fn align_lines(
 pub(super) fn align_line_range(
     shaped: &ShapedParagraph,
     lines: &mut [LineRecord],
-    line_byte_ranges: &[(u32, u32)],
     line_extras: &mut Vec<LineExtra>,
     range: std::ops::Range<usize>,
     extra_sort_start: usize,
@@ -523,10 +544,18 @@ pub(super) fn align_line_range(
     alignment: Alignment,
     options: AlignmentOptions,
 ) {
+    if matches!(alignment, Alignment::Start | Alignment::Left)
+        && options.last_line_alignment.is_none()
+        && !shaped.base_level.is_rtl()
+        && shaped.para_base_levels.is_empty()
+        && line_extras.is_empty()
+    {
+        return;
+    }
     let mut appended_unsorted = false;
     for line_idx in range {
         let line = &mut lines[line_idx];
-        let line_byte_start = line_byte_ranges.get(line_idx).map_or(0, |&(s, _)| s);
+        let line_byte_start = line.byte_start;
         let is_rtl = shaped.paragraph_level_at_byte(line_byte_start).is_rtl();
         let extra_pos = line.extra_pos(line_idx as u32, line_extras);
         let (indent, hanging, line_width, num_gaps) = if let Some(ep) = extra_pos {

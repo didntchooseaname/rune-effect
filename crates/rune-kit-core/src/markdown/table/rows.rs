@@ -1,5 +1,6 @@
 //! The same row, including its memo key and selection wiring, in either a whole table or a window.
 use super::*;
+use crate::markdown::render::fmt_prefixed_usize;
 
 #[derive(Clone, Copy)]
 pub(super) struct Rows<'a> {
@@ -26,14 +27,15 @@ impl Rows<'_> {
         let radius = if card && !round { 0.0 } else { (s.table_radius - geom.inset).max(0.0) };
         let bottom = if t.rows.is_empty() { radius } else { 0.0 };
         let clip = round && if card { geom.fixed.is_none() } else { !outline_clipped };
-        let extra = if card {
-            hash_of((1u8, clip, radius.to_bits(), live))
-        } else {
-            hash_of((3u8, clip, radius.to_bits(), bottom.to_bits(), live))
-        };
         renderer.memoized_table_row(
             true,
             || {
+                let wire_extra = renderer.table_header_digest_extra()?;
+                let extra = if card {
+                    hash_of((1u8, clip, radius.to_bits(), live, wire_extra))
+                } else {
+                    hash_of((3u8, clip, radius.to_bits(), bottom.to_bits(), live, wire_extra))
+                };
                 renderer.settled_table_row_digest(
                     &t.head,
                     pre.map(|p| &p.head),
@@ -64,8 +66,19 @@ impl Rows<'_> {
     }
 
     pub(super) fn body(self, renderer: &Renderer<'_>, geom: &Geometry, i: usize, outline_clipped: bool) -> El {
+        self.body_with_font(renderer, geom, i, renderer.body_font(), outline_clipped)
+    }
+
+    pub(super) fn body_with_font(
+        self,
+        renderer: &Renderer<'_>,
+        geom: &Geometry,
+        i: usize,
+        font: TextStyle,
+        outline_clipped: bool,
+    ) -> El {
         let Self { t, pre, row_maps, .. } = self;
-        renderer.body_row_el(
+        renderer.body_row_el_with_font(
             i,
             t.rows.len(),
             t.open,
@@ -74,6 +87,7 @@ impl Rows<'_> {
             row_maps.get(i).map_or(&[][..], Vec::as_slice),
             pre.and_then(|p| p.rows.get(i)),
             geom,
+            font,
             false,
             outline_clipped,
         )
@@ -100,8 +114,37 @@ impl Renderer<'_> {
         top_card_rule: bool,
         outline_clipped: bool,
     ) -> El {
+        self.body_row_el_with_font(
+            i,
+            row_count,
+            open,
+            align,
+            cells,
+            maps,
+            pre,
+            geom,
+            self.body_font(),
+            top_card_rule,
+            outline_clipped,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn body_row_el_with_font(
+        &self,
+        i: usize,
+        row_count: usize,
+        open: bool,
+        align: &[Align],
+        cells: &[Inline],
+        maps: &[SpanMap],
+        pre: Option<&memo::PreRow>,
+        geom: &Geometry,
+        font: TextStyle,
+        top_card_rule: bool,
+        outline_clipped: bool,
+    ) -> El {
         let s = self.s;
-        let font = self.body_font();
         let mut key_buf = [0u8; 24];
         let key = fmt_prefixed_usize(&mut key_buf, b'r', i);
         let live = self.has_streaming_motion();
@@ -110,16 +153,16 @@ impl Renderer<'_> {
         let card_rule = if top_card_rule { i > 0 } else { !last };
         let rounded = last && geom.ring.is_some() && s.table_row_hover.is_some() && !outline_clipped;
         let radius = (s.table_radius - geom.inset).max(0.0);
-        let extra = if card {
-            hash_of((2u8, card_rule, top_card_rule, live))
-        } else if rounded {
-            hash_of((4u8, true, radius.to_bits(), live))
-        } else {
-            hash_of((4u8, false, live))
-        };
         self.memoized_table_row(
             !self.streaming || !open || !last,
             || {
+                let extra = if card {
+                    hash_of((2u8, card_rule, top_card_rule, live))
+                } else if rounded {
+                    hash_of((4u8, true, radius.to_bits(), live))
+                } else {
+                    hash_of((4u8, false, live))
+                };
                 self.settled_table_row_digest(
                     cells,
                     pre,
@@ -164,22 +207,6 @@ impl Renderer<'_> {
             },
         )
     }
-}
-
-#[inline]
-fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    i -= 1;
-    buf[i] = prefix;
-    std::str::from_utf8(&buf[i..]).expect("ASCII row key")
 }
 
 impl Renderer<'_> {

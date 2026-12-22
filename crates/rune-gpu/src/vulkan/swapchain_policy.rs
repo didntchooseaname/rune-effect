@@ -1,13 +1,16 @@
 //! Pure Vulkan swapchain policy helpers: extent validation/clamping, incremental-present rectangle
 //! clamping and state machine, mutable alias view-format resolution, and surface mode selectors.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
+use super::super::device::VulkanDeviceShared;
 use super::super::vk_ffi as vk;
 use super::super::{VulkanError, texture_format_to_vk, texture_usage_to_vk};
+use super::{AcquireOutcome, VulkanSwapchain};
 use crate::types::{
-    CompositeAlphaMode, PresentMode, SurfaceColorSpace, SurfaceConfiguration, TextureFormat,
-    TextureUsages,
+    CompositeAlphaMode, DeviceKey, PresentMode, SurfaceColorSpace, SurfaceConfiguration,
+    SurfaceStatus, TextureFormat, TextureUsages,
 };
 
 /// Clamps a `[left, top, right, bottom]` pixel rectangle to `extent`, returning `None` if empty.
@@ -379,8 +382,12 @@ pub(super) fn plan_swapchain_create(
     };
     let present_mode = select_present_mode(config.present_mode, modes);
     // `clipped = VK_TRUE` lets drivers discard obscured swapchain pixels, which would corrupt
-    // preserving sub-rect copies when those regions are later uncovered.
-    let allows_preserving = allow_preserving && present_mode == vk::PresentModeKHR::FIFO;
+    // preserving sub-rect copies when those regions are later uncovered. `MAILBOX` is safe here
+    // alongside `FIFO` because Wayland paces commits via `wl_surface.frame`, `clipped = VK_FALSE`
+    // retains replaced images' `PRESENT_SRC_KHR` texels, and indexed `CopyRing` replays per-image
+    // `image_seq` history rather than assuming sequential FIFO order.
+    let allows_preserving = allow_preserving
+        && matches!(present_mode, vk::PresentModeKHR::FIFO | vk::PresentModeKHR::MAILBOX);
     let create_info = vk::SwapchainCreateInfoKHR {
         flags,
         surface,
@@ -444,6 +451,71 @@ pub(super) const fn acquired_image_layout(image_preserved: bool) -> vk::ImageLay
     if image_preserved { vk::ImageLayout::PRESENT_SRC_KHR } else { vk::ImageLayout::UNDEFINED }
 }
 
+/// Cached device and configuration of a live [`VulkanSwapchain`] for skipping exact unchanged
+/// `VulkanSurface::configure` calls.
+pub(crate) struct ActiveSwapchainConfig {
+    device: DeviceKey,
+    config: SurfaceConfiguration,
+    /// Latched when `acquire` or `present` reports `Suboptimal`, `Outdated`, `Lost`, or an error
+    /// so a recovery `configure` with the same configuration always recreates the swapchain
+    /// without forcing `acquire` to turn `Suboptimal` into `Outdated`.
+    dirty: AtomicBool,
+}
+
+impl ActiveSwapchainConfig {
+    #[inline]
+    pub(crate) fn new(device: DeviceKey, config: SurfaceConfiguration) -> Self {
+        Self { device, config, dirty: AtomicBool::new(false) }
+    }
+
+    #[inline]
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn can_reuse(
+        &self,
+        swapchain: &VulkanSwapchain,
+        device: &Arc<VulkanDeviceShared>,
+        config: &SurfaceConfiguration,
+    ) -> bool {
+        config.width > 0
+            && config.height > 0
+            && !device.is_lost()
+            && !device.error_hub.is_destroyed_or_lost()
+            && !swapchain.retired.load(Ordering::Acquire)
+            && !swapchain.generation.needs_recreate.load(Ordering::Acquire)
+            && !self.dirty.load(Ordering::Acquire)
+            && swapchain.generation.extent.width == config.width
+            && swapchain.generation.extent.height == config.height
+            && Arc::ptr_eq(&swapchain.generation.device, device)
+            && self.device == device.key
+            && self.config == *config
+    }
+}
+
+/// Returns `true` when an `acquire` outcome requires a subsequent `configure` with the same
+/// configuration to recreate the swapchain rather than short-circuiting.
+#[inline]
+pub(crate) fn acquire_requires_recreate(result: &Result<AcquireOutcome, VulkanError>) -> bool {
+    match result {
+        Ok(AcquireOutcome::Acquired(tex)) => tex.is_suboptimal(),
+        Ok(AcquireOutcome::Status(SurfaceStatus::Outdated | SurfaceStatus::Lost)) | Err(_) => true,
+        Ok(AcquireOutcome::Status(_)) => false,
+    }
+}
+
+/// Returns `true` when a `present` outcome requires a subsequent `configure` with the same
+/// configuration to recreate the swapchain rather than short-circuiting.
+#[inline]
+pub(crate) fn present_requires_recreate(result: &Result<SurfaceStatus, VulkanError>) -> bool {
+    !matches!(
+        result,
+        Ok(SurfaceStatus::Good | SurfaceStatus::Timeout | SurfaceStatus::Occluded)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_swapchain_create_sets_clipped_false_only_for_preserving_fifo() {
+    fn plan_swapchain_create_sets_clipped_false_only_for_preserving_fifo_and_mailbox() {
         let caps = vk::SurfaceCapabilitiesKHR {
             min_image_count: 2,
             max_image_count: 8,
@@ -532,13 +604,15 @@ mod tests {
             view_formats: Vec::new(),
         };
 
-        let non_pres = plan_swapchain_create(
-            vk::SurfaceKHR::from_raw(0x88), &cfg_for(PresentMode::Fifo), &caps, &formats, &all_modes,
-            false, false, vk::SwapchainKHR::null(),
-        ).unwrap().expect("plan");
-        assert!(!non_pres.allows_preserving && non_pres.create_info.clipped == vk::TRUE);
+        for mode in [PresentMode::Fifo, PresentMode::Mailbox] {
+            let non_pres = plan_swapchain_create(
+                vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
+                false, false, vk::SwapchainKHR::null(),
+            ).unwrap().expect("plan");
+            assert!(!non_pres.allows_preserving && non_pres.create_info.clipped == vk::TRUE);
+        }
 
-        for mode in [PresentMode::Fifo, PresentMode::AutoVsync] {
+        for mode in [PresentMode::Fifo, PresentMode::AutoVsync, PresentMode::Mailbox] {
             let plan = plan_swapchain_create(
                 vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
                 false, true, vk::SwapchainKHR::null(),
@@ -546,7 +620,7 @@ mod tests {
             assert!(plan.allows_preserving && plan.create_info.clipped == vk::FALSE);
         }
 
-        for mode in [PresentMode::Mailbox, PresentMode::Immediate, PresentMode::FifoRelaxed] {
+        for mode in [PresentMode::Immediate, PresentMode::FifoRelaxed, PresentMode::AutoNoVsync] {
             let plan = plan_swapchain_create(
                 vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
                 false, true, vk::SwapchainKHR::null(),

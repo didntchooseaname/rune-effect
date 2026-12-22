@@ -9,7 +9,7 @@ use rune_motion::NodeId;
 
 use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
-use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
+use crate::runtime::types::CommitDelta;
 use crate::runtime::paint as paint_mod;
 use crate::runtime::paint::PaintSlotExt;
 use rune_runtime::runtime::paint::state::PaintState;
@@ -30,32 +30,16 @@ fn on_identity_nodes_gen(ps: &mut PaintState, before_gen: u64, after_gen: u64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn note_same_id_topo(
+fn note_commit_delta(
     ps: &mut PaintState,
     prev_gen: u64,
     cur_gen: u64,
-    len: usize,
-    base_clean_epochs: bool,
-    skip_spans: &[CleanApplySpan],
-    reused: &[ReusedSpan],
-    virtual_lists: &[usize],
-    live_nodes: &[usize],
+    slot_cap: usize,
+    delta: &CommitDelta,
     text_fill_gen: u64,
 ) {
     if let Some(keep) = ps.keep.get_mut() {
-        let clean_epochs_proven = keep.matches_cur_nodes_gen(prev_gen) && base_clean_epochs;
-        keep.note_same_id_topo(
-            prev_gen,
-            cur_gen,
-            len,
-            clean_epochs_proven,
-            skip_spans,
-            reused,
-            virtual_lists,
-            live_nodes,
-            text_fill_gen,
-        );
+        keep.note_commit_delta(prev_gen, cur_gen, slot_cap, delta, text_fill_gen);
     }
 }
 
@@ -206,12 +190,20 @@ fn has_node_caches(ps: &PaintState) -> bool {
 }
 
 fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &HashMap<u64, u64>) {
-    if ps.node_caches.get().is_some_and(|m| {
-        m.iter()
-            .any(|(id, c)| c.awaiting_elision && resident_caches.get(&id.0) == Some(&c.signature))
-    }) && let Some(fast) = ps.fast.get_mut()
-    {
-        fast.clear_idle_stamp();
+    if let Some(m) = ps.node_caches.get_mut() {
+        let mut clear = false;
+        for (id, c) in m.iter_mut() {
+            let is_res = resident_caches.get(&id.0) == Some(&c.signature);
+            if c.awaiting_elision && is_res {
+                clear = true;
+            } else if c.elided && !c.pixels.is_empty() && !is_res {
+                c.elided = false;
+                clear = true;
+            }
+        }
+        if clear && let Some(fast) = ps.fast.get_mut() {
+            fast.clear_idle_stamp();
+        }
     }
 }
 
@@ -274,6 +266,22 @@ fn on_animated_images_paused_changed(ps: &mut PaintState, paused: bool) {
 
 fn keep_built_srgb_blend(ps: &PaintState) -> Option<bool> {
     ps.keep.get().and_then(|keep| keep.built_srgb_blend)
+}
+
+fn keep_rec_has_instances(ps: &PaintState, i: usize, nodes_len: usize) -> bool {
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    {
+        ps.keep
+            .get()
+            .filter(|keep| keep.key.is_some() && keep.recs.len() == nodes_len)
+            .and_then(|keep| keep.recs.get(i))
+            .is_some_and(|r| !r.inst_empty())
+    }
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    {
+        let _ = (ps, i, nodes_len);
+        false
+    }
 }
 
 fn keep_retained_bytes(ps: &PaintState) -> usize {
@@ -441,7 +449,7 @@ fn idle_skip_counts(ps: &PaintState) -> (u64, u64, u64) {
 static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     set_keep_off_once,
     on_identity_nodes_gen,
-    note_same_id_topo,
+    note_commit_delta,
     clear_same_id_topo,
     carry_painted_rev_epoch,
     image_resume_pending,
@@ -467,6 +475,7 @@ static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     keep_subtree_end_for_gen,
     on_animated_images_paused_changed,
     keep_built_srgb_blend,
+    keep_rec_has_instances,
     keep_retained_bytes,
     snap_rigid,
     snap_rigid_x,

@@ -5,7 +5,7 @@ mod overflow;
 
 use super::super::*;
 use super::Renderer;
-pub(in crate::markdown) use overflow::{VerifiedCodeStream, VerifiedStream, code_overflows_at};
+pub(in crate::markdown) use overflow::{VerifiedCodeStream, VerifiedStream, code_overflows};
 #[cfg(test)]
 use overflow::{test_overflow_cache_counts, test_rest_code_caches};
 
@@ -13,6 +13,9 @@ use overflow::{test_overflow_cache_counts, test_rest_code_caches};
 const SHELLS: [&str; 7] = ["bash", "sh", "shell", "zsh", "fish", "console", "terminal"];
 /// Plain-text fence names, which [`MarkdownStyle::plain_code_text`] colours as a fence with none.
 const PLAIN_TEXT: [&str; 4] = ["text", "txt", "plain", "plaintext"];
+
+/// Columns a wrapped code line's continuations hang past that line's own leading whitespace.
+const CODE_WRAP_INDENT_COLS: u8 = 2;
 
 const DIFF_LINE_MEMO_TAG: u8 = 10;
 const DIFF_LINE_MEMO_MIN: usize = 32;
@@ -173,14 +176,8 @@ impl Renderer<'_> {
         let needs_tab_pad = !matches!(s.code_block.family, Family::Mono | Family::SystemMono) && code.contains('\t');
         let body = if shell.is_some() {
             tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
-        } else if !needs_tab_pad && let Some(themed) = self.themed_syntax_spans(code, source, verified) {
-            match themed {
-                crate::syntax::ThemedSpans::Color(cspans) if cspans.is_empty() => rich(code, Vec::new()),
-                crate::syntax::ThemedSpans::Color(cspans) => rich(code, Vec::new()).color_spans_shared(cspans),
-                crate::syntax::ThemedSpans::Full(spans) if spans.is_empty() => rich(code, Vec::new()),
-                crate::syntax::ThemedSpans::Full(spans) => El::rich_shared(code, spans),
-            }
-            .text_highlights(highlights)
+        } else if !needs_tab_pad && let Some(spans) = self.shared_syntax_spans(code, source, verified) {
+            spans.apply_to_el(rich(code, Vec::new())).text_highlights(highlights)
         } else {
             let spans = self.certified_syntax_spans_with(code, source, verified);
             tabbed(code, spans, highlights, s.code_block)
@@ -193,7 +190,13 @@ impl Renderer<'_> {
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped
         // and keeps `shape_key`/`style_key` identical across wrap toggles so already-shaped lines
         // rebreak in place without reshaping.
-        let body = if wrapped || self.scroll_wide {
+        // A wrapped line's continuations hang two columns past its own indentation, so they read
+        // as part of that line rather than as new statements at column 0. Layout only: the text,
+        // selection, copy and span offsets are unchanged, and the indent is outside `shape_key`,
+        // so toggling wrap still rebreaks shaped lines in place.
+        let body = if wrapped {
+            body.wrap_anywhere().wrap_greedy().hanging_indent_leading_whitespace(CODE_WRAP_INDENT_COLS)
+        } else if self.scroll_wide {
             body.wrap_anywhere().wrap_greedy()
         } else if self.wrap_anywhere {
             body.wrap_anywhere()
@@ -201,7 +204,10 @@ impl Renderer<'_> {
             body
         };
         let body = self.with_reveal(body).copy_breaks(2, 2);
-        // `.highlights`' `border: 0.5px` takes its device pixel each side, inside which the padding sits.
+        // The 0.5 pt hairline paints over the card's edge without taking layout width (it still
+        // clips scrolled lines inside it), so the text gets the same inner width at every scale:
+        // a border snapped to one device pixel per side would cost 2 pt at 1x and 1 pt at 2x, and
+        // wrap the same line at one scale but not another.
         // Code reads left to right in any document, as `markdown.css` isolates it.
         // When `inline_lang && self.scroll_wide`, place the named `group` on `frame` and
         // `role("code")` on the padded inner box (not `scroll`, which web page mode emits as
@@ -211,7 +217,7 @@ impl Renderer<'_> {
             Some(lang) => col().role("group").label(lang),
             None => col().role("code"),
         };
-        let frame = frame.dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
+        let frame = frame.dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border);
         let frame = if self.has_streaming_motion() { frame.growth_card(0.0, 36.0) } else { frame };
         if self.scroll_wide {
             // Keep `frame -> scroll -> pad -> body` (or `frame -> scroll-scroll-area -> scroll ->
@@ -283,34 +289,53 @@ impl Renderer<'_> {
         })
     }
 
-    /// Cached themed spans for `code` in a single `SHARED_SPAN_CACHE` lookup for settled fences,
-    /// or a single incremental streaming lookup returning compact [`ColorSpan`](rune::ColorSpan)s
-    /// when unweighted and cached shared full [`Span`](rune::Span)s when a weighted token appears.
-    fn themed_syntax_spans(
+    /// Certified themed [`rune::SharedSpans`] for `code` in a single `SHARED_SPAN_CACHE` lookup
+    /// for settled fences, or a single incremental streaming lookup returning certified
+    /// `ColorSharedVec` / `SharedCertifiedVec` so [`code_card`](Self::code_card) attaches via
+    /// [`rune::SharedSpans::apply_to_el`] with zero re-verification scans on hits.
+    fn shared_syntax_spans(
         &self,
         code: &str,
         source: Option<&Source>,
         verified: Option<crate::syntax::VerifiedSyntaxStream>,
-    ) -> Option<crate::syntax::ThemedSpans> {
+    ) -> Option<rune::SharedSpans> {
         let src = source.filter(|_| self.s.highlight)?;
         let lang = src.lang.as_deref();
         #[cfg(feature = "syntax")]
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
+            return Some(rune::SharedSpans::EMPTY);
         }
         #[cfg(not(feature = "syntax"))]
         if self.highlighter.is_builtin() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        if self.streaming && src.open {
+            Some(self.highlighter.shared_spans_streaming(lang, prefix, &self.s.syntax, 0, verified))
+        } else {
+            Some(self.highlighter.shared_certified_spans(lang, prefix, &self.s.syntax, 0))
+        }
+    }
+
+    #[cfg(all(test, feature = "syntax"))]
+    fn themed_syntax_spans(&self, code: &str, source: Option<&Source>, verified: Option<crate::syntax::VerifiedSyntaxStream>) -> Option<crate::syntax::ThemedSpans> {
+        let src = source.filter(|_| self.s.highlight)?;
+        let lang = src.lang.as_deref();
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
             return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
         }
         let prefix = code.get(..src.coloured)?;
         if prefix.is_empty() {
             return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
         }
-        if self.streaming && src.open {
-            Some(self.highlighter.themed_spans_streaming(lang, prefix, &self.s.syntax, 0, verified))
+        Some(if self.streaming && src.open {
+            self.highlighter.themed_spans_streaming(lang, prefix, &self.s.syntax, 0, verified)
         } else {
-            Some(self.highlighter.shared_themed_spans(lang, prefix, &self.s.syntax, 0))
-        }
+            self.highlighter.shared_themed_spans(lang, prefix, &self.s.syntax, 0)
+        })
     }
 
     /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` when none of its
@@ -400,7 +425,8 @@ impl Renderer<'_> {
         }
         let mut line_start = 0usize;
         let last = src.bytes().filter(|&b| b == b'\n').count();
-        let memo_base = (open && all_hl.is_empty() && last >= DIFF_LINE_MEMO_MIN).then(|| self.base_hash());
+        let memo_base =
+            (self.allow_inner_memo && open && all_hl.is_empty() && last >= DIFF_LINE_MEMO_MIN).then(|| self.base_hash());
         for (n, raw_line) in src.split('\n').enumerate() {
             let raw_len = raw_line.len();
             let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);

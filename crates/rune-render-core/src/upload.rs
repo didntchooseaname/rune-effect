@@ -486,36 +486,6 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_inner_for_pose_arm(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        atlas: &mut dyn GlyphAtlas,
-        instances: &[Instance],
-        viewport: (u32, u32),
-        byte_source: bool,
-    ) -> bool {
-        // FlatCore rejects pose arming so wide-only pose passes never bypass compact glyph filtering.
-        if matches!(self.uber, variant::Uber::FlatCore) {
-            self.disarm_pose();
-            return false;
-        }
-        self.prepare_inner_impl(
-            device,
-            queue,
-            atlas,
-            instances,
-            viewport,
-            byte_source,
-            false,
-            false,
-            true,
-            true,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn prepare_inner(
         &mut self,
         device: &rune_gpu::Device,
@@ -607,6 +577,8 @@ impl Renderer {
                 atlas_structural_gen_before,
             )
         });
+        let gen_before = self.uploads.buffer_gen;
+        let had_shadow = matches!(self.uploads.baseline, Baseline::Shadow { .. });
         let write_out = self.write_instances(
             device,
             &staging,
@@ -666,6 +638,14 @@ impl Renderer {
                 self.uploads.sync_gauge();
             }
         }
+        let unchanged_len = if buffer_reallocated || self.uploads.buffer_gen != gen_before {
+            0
+        } else if (write_out.matched_ui || (is_ui && had_shadow)) && !write_out.uploaded_any {
+            instances.len()
+        } else {
+            write_out.first_changed.unwrap_or(0)
+        };
+        self.uploads.unchanged_prefix = (self.uploads.buffer_gen, unchanged_len);
         {
             let _layers = StageGuard::enter(FrameStage::Layers);
             if register_hooks {

@@ -111,6 +111,7 @@ impl BuiltNode {
 fn repeats_control(
     view: SemanticView<'_>,
     i: usize,
+    resolved_role: Role,
     slot: &Slot,
     spoken: &mut SpokenCache,
     rels: &Relations<'_>,
@@ -122,7 +123,16 @@ fn repeats_control(
     if n.is_secure()
         || n.input.is_some()
         || view.can_focus(i)
-        || n.handlers.get().is_some_and(|h| h.has_primary())
+        || n.handlers.get().is_some_and(|h| {
+            h.has_primary()
+                || h.custom_a11y_actions
+                    .as_deref()
+                    .is_some_and(|a| !a.is_empty())
+        })
+        || matches!(
+            n.a11y.live,
+            Some(crate::LiveRegion::Polite | crate::LiveRegion::Assertive)
+        )
         || n.a11y.more.as_deref().is_some_and(|m| {
             m.proxy.focused || m.proxy.actions.is_some_and(|bits| bits.contains(&true))
         })
@@ -142,7 +152,16 @@ fn repeats_control(
                     .as_deref()
                     .is_some_and(|b| b.replace.is_none() && b.label.is_some())
             });
-            !words.is_empty() && t.cold.links.is_empty() && !named_icon && name.contains(words)
+            !words.is_empty()
+                && t.cold.links.is_empty()
+                && !named_icon
+                && (name.contains(words)
+                    || (resolved_role == Role::Label
+                        && matches!(slot.role, Role::Button | Role::DefaultButton)
+                        && node::acc_author_name(view.node(c), |k| {
+                            rels.keyed(view, c, k).map(|j| node::words(view, j))
+                        })
+                        .is_some()))
         }
         None => {
             n.label
@@ -204,13 +223,12 @@ fn control_words(
         w.flags.set(WalkFlags::SECURE);
     }
     if !w.flags.has(WalkFlags::GONE)
-        && (n.is_moved_stub()
-            || n.a11y.hidden
+        && (n.a11y.hidden
             || n.hidden()
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
-            || crate::runtime::is_elided_inline_child(view.nodes(), view.geom(), i))
+            || crate::runtime::is_elided_inline_child_tree(view.tree(), view.geom(), i))
     {
         w.flags.set(WalkFlags::GONE);
     }
@@ -232,7 +250,7 @@ fn control_words(
         node::role(view, i)
     };
     let Some(resolved_role) = resolved_role
-        .filter(|_| !repeats_control(view, i, &out.slots[w.slot], out.spoken, ctx.rels))
+        .filter(|&r| !repeats_control(view, i, r, &out.slots[w.slot], out.spoken, ctx.rels))
     else {
         return VisitResult {
             emitted: false,
@@ -255,7 +273,7 @@ fn control_words(
             print = mix(print, size as u64 + 1);
         }
         if roles::table_container(resolved_role)
-            && n.a11y.more.as_ref().and_then(|m| m.row_count).is_none()
+            && n.a11y.row_count().is_none()
         {
             print = mix(print, list.logical_item_count() as u64 + 1);
         }
@@ -264,13 +282,13 @@ fn control_words(
         .then(|| virtual_set_pos(view, i, parent_role))
         .flatten();
     if let Some((pos, _, _)) = virtual_pos
-        && n.a11y.more.as_ref().and_then(|m| m.set).is_none()
+        && n.a11y.set().is_none()
     {
         print = mix(print, pos.saturating_sub(1) as u64 + 1);
     }
     if resolved_role == Role::Row
         && roles::table_container(parent_role)
-        && n.a11y.more.as_ref().and_then(|m| m.row_index).is_none()
+        && n.a11y.row_index().is_none()
         && let Some(index) = virtual_row_index(view, i)
     {
         print = mix(print, index as u64 + 1);
@@ -298,12 +316,7 @@ fn control_words(
         out.long_fields
             .push((i, *w, text::lines_box_print(view, i, w)));
     }
-    let explicit_size = n
-        .a11y
-        .more
-        .as_ref()
-        .and_then(|m| m.set)
-        .map(|(_, size)| size);
+    let explicit_size = n.a11y.set().map(|(_, size)| size);
     let callback_size = virtual_pos
         .filter(|&(_, _, from_cb)| from_cb && parent_element == n.parent())
         .and_then(|(_, size, _)| size);
@@ -377,7 +390,7 @@ fn control_words(
     modal_mask: Option<&A11yModalMask>,
     rels: &Relations<'_>,
 ) -> Found {
-    let n_nodes = view.nodes().len();
+    let (n_nodes, slot_cap) = (view.live_len(), view.slot_cap());
     let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
     let root_walk = Walk {
         clip_y: [0.0, view.viewport().1],
@@ -394,7 +407,7 @@ fn control_words(
         set_size: None,
     });
     let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
-    let mut walk_buf = vec![root_walk; n_nodes];
+    let mut walk_buf = vec![root_walk; slot_cap];
     let mut scrollers = Vec::new();
     let mut sticky_nodes = Vec::new();
     let mut long_fields = Vec::new();

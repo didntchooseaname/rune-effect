@@ -413,11 +413,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
             }
         }
         if let Some(r) = row_ancestor
-            && let Some(ri) = self.tree.node(r)
-                .a11y
-                .more
-                .as_deref()
-                .and_then(|m| m.row_index)
+            && let Some(ri) = self.tree.node(r).a11y.row_index()
         {
             o["rri"] = json!(ri);
         }
@@ -532,8 +528,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
             || self.subtree_exiting(j)
             || n.vis.opacity <= 0.01
             || n.a11y.hidden
-            || n.is_moved_stub()
-            || !self.scene.contains(n.id)
+            || !self.scene_contains_at(j, n.id)
             || (n.is_secure() && n.input.is_none())
     }
 
@@ -640,12 +635,13 @@ impl WebA11yFocusHelpers for RuntimeCore {
                 }
             }
         } else {
-            let end = self.subtree_end(scope_root);
+            let end = super::helpers::core_skip_subtree_unsynced(self, scope_root, self.tree.slot_cap());
             let mut j = scope_root + 1;
             while j < end {
+                if !self.tree.is_alive(j) { j += 1; continue; }
                 match visit(j) {
                     std::ops::ControlFlow::Continue(true) => j += 1,
-                    std::ops::ControlFlow::Continue(false) => j = self.subtree_end(j).min(end),
+                    std::ops::ControlFlow::Continue(false) => j = super::helpers::core_skip_subtree_unsynced(self, j, end),
                     std::ops::ControlFlow::Break(()) => break,
                 }
             }

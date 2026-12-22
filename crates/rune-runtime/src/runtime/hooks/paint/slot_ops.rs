@@ -14,8 +14,8 @@ use rune_motion::NodeId;
 
 use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
-use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
 use crate::runtime::paint::state::PaintState;
+use crate::runtime::types::CommitDelta;
 
 use super::load_slot;
 
@@ -39,7 +39,7 @@ pub struct IdleFastSnapshot {
 pub struct PaintSlotHooks {
     #[doc(hidden)] pub set_keep_off_once: fn(&mut PaintState),
     #[doc(hidden)] pub on_identity_nodes_gen: fn(&mut PaintState, u64, u64),
-    #[doc(hidden)] pub note_same_id_topo: fn(&mut PaintState, u64, u64, usize, bool, &[CleanApplySpan], &[ReusedSpan], &[usize], &[usize], u64),
+    #[doc(hidden)] pub note_commit_delta: fn(&mut PaintState, u64, u64, usize, &CommitDelta, u64),
     #[doc(hidden)] pub clear_same_id_topo: fn(&mut PaintState),
     #[doc(hidden)] pub carry_painted_rev_epoch: fn(&mut PaintState, NodeId, u32, u32) -> Option<u64>,
     #[doc(hidden)] pub image_resume_pending: fn(&PaintState) -> bool,
@@ -65,6 +65,7 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub keep_subtree_end_for_gen: fn(&PaintState, usize, usize, u64) -> Option<usize>,
     #[doc(hidden)] pub on_animated_images_paused_changed: fn(&mut PaintState, bool),
     #[doc(hidden)] pub keep_built_srgb_blend: fn(&PaintState) -> Option<bool>,
+    #[doc(hidden)] pub keep_rec_has_instances: fn(&PaintState, usize, usize) -> bool,
     #[doc(hidden)] pub keep_retained_bytes: fn(&PaintState) -> usize,
     #[doc(hidden)] pub snap_rigid: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub snap_rigid_x: fn(&mut PaintState, NodeId),
@@ -94,7 +95,7 @@ pub struct PaintSlotHooks {
 pub const DEFAULT_PAINT_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     set_keep_off_once: |_| {},
     on_identity_nodes_gen: |_, _, _| {},
-    note_same_id_topo: |_, _, _, _, _, _, _, _, _, _| {},
+    note_commit_delta: |_, _, _, _, _, _| {},
     clear_same_id_topo: |_| {},
     carry_painted_rev_epoch: |_, _, _, _| None,
     image_resume_pending: |_| false,
@@ -120,6 +121,7 @@ pub const DEFAULT_PAINT_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     keep_subtree_end_for_gen: |_, _, _, _| None,
     on_animated_images_paused_changed: |_, _| {},
     keep_built_srgb_blend: |_| None,
+    keep_rec_has_instances: |_, _, _| false,
     keep_retained_bytes: |_| 0,
     snap_rigid: |_, _| {},
     snap_rigid_x: |_, _| {},
@@ -173,10 +175,9 @@ fn slot_ops() -> &'static PaintSlotHooks {
 }
 
 #[inline] #[doc(hidden)] pub fn set_keep_off_once(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (slot_ops().set_keep_off_once)(ps); } }
-#[inline] #[doc(hidden)] pub fn on_identity_nodes_gen(ps: &mut PaintState, before_gen: u64, after_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().on_identity_nodes_gen)(ps, before_gen, after_gen); } }
-#[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn note_same_id_topo(ps: &mut PaintState, prev_gen: u64, cur_gen: u64, len: usize, base_clean_epochs: bool, skip_spans: &[CleanApplySpan], reused: &[ReusedSpan], virtual_lists: &[usize], live_nodes: &[usize], text_fill_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().note_same_id_topo)(ps, prev_gen, cur_gen, len, base_clean_epochs, skip_spans, reused, virtual_lists, live_nodes, text_fill_gen); } }
-#[inline] #[doc(hidden)] pub fn clear_same_id_topo(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (slot_ops().clear_same_id_topo)(ps); } }
+#[inline] #[doc(hidden)] pub fn on_identity_nodes_gen(ps: &mut PaintState, before_gen: u64, after_gen: u64) { if ps.dirty_epochs_clean_gen == Some(before_gen) { ps.dirty_epochs_clean_gen = Some(after_gen); } if ps.keep.as_slot().is_some() { (slot_ops().on_identity_nodes_gen)(ps, before_gen, after_gen); } }
+#[inline] #[doc(hidden)] pub fn note_commit_delta(ps: &mut PaintState, prev_gen: u64, cur_gen: u64, slot_cap: usize, delta: &CommitDelta, text_fill_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().note_commit_delta)(ps, prev_gen, cur_gen, slot_cap, delta, text_fill_gen); } }
+#[inline] #[doc(hidden)] pub fn clear_same_id_topo(ps: &mut PaintState) { ps.dirty_epochs_clean = false; ps.dirty_epochs_clean_gen = None; if ps.keep.as_slot().is_some() { (slot_ops().clear_same_id_topo)(ps); } }
 #[inline] #[doc(hidden)] pub fn carry_painted_rev_epoch(ps: &mut PaintState, id: NodeId, old_epoch: u32, new_epoch: u32) -> Option<u64> { if ps.fast.as_slot().is_none() { return None; } (slot_ops().carry_painted_rev_epoch)(ps, id, old_epoch, new_epoch) }
 #[inline] #[doc(hidden)] pub fn image_resume_pending(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (slot_ops().image_resume_pending)(ps) }
 #[inline] #[doc(hidden)] pub fn had_any_surface(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (slot_ops().had_any_surface)(ps) }
@@ -201,6 +202,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn keep_subtree_end_for_gen(ps: &PaintState, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> { if ps.keep.as_slot().is_none() { return None; } (slot_ops().keep_subtree_end_for_gen)(ps, o, nodes_len, nodes_gen) }
 #[inline] #[doc(hidden)] pub fn on_animated_images_paused_changed(ps: &mut PaintState, paused: bool) { if !paused || ps.fast.as_slot().is_some() || ps.keep.as_slot().is_some() { (slot_ops().on_animated_images_paused_changed)(ps, paused); } }
 #[inline] #[doc(hidden)] pub fn keep_built_srgb_blend(ps: &PaintState) -> Option<bool> { if ps.keep.as_slot().is_none() { return None; } (slot_ops().keep_built_srgb_blend)(ps) }
+#[inline] #[doc(hidden)] pub fn keep_rec_has_instances(ps: &PaintState, i: usize, nodes_len: usize) -> bool { if ps.keep.as_slot().is_none() { return false; } (slot_ops().keep_rec_has_instances)(ps, i, nodes_len) }
 #[inline] #[doc(hidden)] pub fn keep_retained_bytes(ps: &PaintState) -> usize { if ps.keep.as_slot().is_none() { return 0; } (slot_ops().keep_retained_bytes)(ps) }
 #[inline] #[doc(hidden)] pub fn snap_rigid(ps: &mut PaintState, id: NodeId) { if ps.pixel_snap.as_slot().is_some() { (slot_ops().snap_rigid)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn snap_rigid_x(ps: &mut PaintState, id: NodeId) { if ps.pixel_snap.as_slot().is_some() { (slot_ops().snap_rigid_x)(ps, id); } }

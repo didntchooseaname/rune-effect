@@ -18,6 +18,7 @@ const FLAG_HAS_ANCHOR: u16 = 1 << 8;
 const FLAG_HAS_RIDE_VERTICAL: u16 = 1 << 9;
 const FLAG_HAS_RESTING_CHILDREN: u16 = 1 << 10;
 const FLAG_EDGE_FRAME: u16 = 1 << 11;
+pub(super) const FLAG_PARKED: u16 = 1 << 12;
 
 /// Default normalized transform anchor `(0.5, 0.5)` matching [`Effect::IDENTITY`].
 const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
@@ -174,6 +175,16 @@ impl Node {
         self.set_flag(FLAG_EDGE_FRAME, on);
     }
 
+    #[inline]
+    pub(super) const fn is_parked(&self) -> bool {
+        self.flag(FLAG_PARKED)
+    }
+
+    #[inline]
+    pub(super) fn set_parked(&mut self, on: bool) {
+        self.set_flag(FLAG_PARKED, on);
+    }
+
     /// Presented local frame when no `prop::FRAME` track is allocated, matching edge-lane
     /// reconstruction (`(x + w) - x`, `(y + h) - y`) after instant frame updates.
     #[inline]
@@ -256,10 +267,13 @@ impl Scene {
     }
 }
 
-/// Routes `u32` sorts through the workspace-shared [`rune_alloc::sort::sort_u32`] helper.
+/// Routes unsorted `u32` slices through the workspace-shared [`rune_alloc::sort::sort_u32`]
+/// helper, skipping the out-of-line call when already ascending.
 #[inline]
 pub(in crate::scene) fn sort_u32(slice: &mut [u32]) {
-    rune_alloc::sort::sort_u32(slice);
+    if !slice.is_sorted() {
+        rune_alloc::sort::sort_u32(slice);
+    }
 }
 
 /// Routes `(u64, u32)` sorts through the workspace-shared [`rune_alloc::sort::sort_u64_u32_pairs`]
@@ -276,23 +290,35 @@ pub(in crate::scene) fn sort_slots_by_order(slots: &mut [u32], order_pos: &[u32]
     if slots.len() < 2 {
         return;
     }
+    if slots.is_sorted_by_key(|&slot| order_pos[slot as usize]) {
+        debug_assert!(
+            slots.iter().all(|&slot| order[order_pos[slot as usize] as usize] == slot)
+        );
+        return;
+    }
+    let mut identity = true;
     for slot in slots.iter_mut() {
-        let pos = order_pos[*slot as usize];
-        debug_assert_eq!(order[pos as usize], *slot);
+        let s = *slot;
+        let pos = order_pos[s as usize];
+        debug_assert_eq!(order[pos as usize], s);
+        identity &= pos == s;
         *slot = pos;
     }
-    sort_u32(slots);
-    for pos in slots.iter_mut() {
-        *pos = order[*pos as usize];
+    rune_alloc::sort::sort_u32(slots);
+    if !identity {
+        for pos in slots.iter_mut() {
+            *pos = order[*pos as usize];
+        }
     }
 }
 
-/// Sorts `slots` in place by ascending `keys[slot]` via [`sort_u64_u32_pairs`], keeping small
-/// sibling runs on the stack without allocating.
+/// Sorts `slots` in place by ascending `(keys[slot], slot)` via [`sort_u64_u32_pairs`],
+/// skipping already-sorted runs and keeping small unsorted sibling runs on the stack without
+/// allocating.
 pub(in crate::scene) fn sort_slots_by_u64_keys(slots: &mut [u32], keys: &[u64]) {
     const INLINE: usize = 32;
     let len = slots.len();
-    if len < 2 {
+    if len < 2 || slots.is_sorted_by_key(|&slot| (keys[slot as usize], slot)) {
         return;
     }
     if len <= INLINE {

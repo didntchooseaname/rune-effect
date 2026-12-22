@@ -1,6 +1,6 @@
 //! Access to packed node state, cold metadata, and the placeholder used during commit reuse.
 
-use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeKey, NodePath, NodeTables, RowLayout, Visual};
+use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeGeomFlags, NodeId, NodeKey, NodeLayoutFlags, NodePath, NodeTables, ParentIdx, RowLayout, Visual};
 
 impl Node {
     #[inline]
@@ -215,7 +215,12 @@ impl Node {
     #[inline(always)] #[doc(hidden)] pub const fn freeze_while_selected(&self) -> bool { self.flags.has(NodeFlags::FREEZE_WHILE_SELECTED) }
     #[inline(always)] #[doc(hidden)] pub const fn in_secure(&self) -> bool { self.flags.has(NodeFlags::IN_SECURE) }
     #[inline(always)] #[doc(hidden)] pub const fn deferred_offscreen(&self) -> bool { self.flags.has(NodeFlags::DEFERRED_OFFSCREEN) }
-    #[inline(always)] #[doc(hidden)] pub fn set_deferred_offscreen(&mut self, on: bool) { self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on); }
+    #[inline(always)] #[doc(hidden)] pub fn set_deferred_offscreen(&mut self, on: bool) {
+        self.flags.set(NodeFlags::DEFERRED_OFFSCREEN, on);
+        if on { self.layout_flags.set_layout_released(false); }
+    }
+    #[inline(always)] #[doc(hidden)] pub const fn layout_released(&self) -> bool { self.layout_flags.layout_released() }
+    #[inline(always)] #[doc(hidden)] pub fn set_layout_released(&mut self, on: bool) { self.layout_flags.set_layout_released(on); }
 
     /// Whether this node is exempt from system Smart Invert ([`Cx::invert_colors`](crate::Cx::invert_colors)):
     /// an explicit [`El::ignores_invert_colors`](crate::El::ignores_invert_colors) wins, else
@@ -231,28 +236,27 @@ impl Node {
             })
     }
 
-    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
-    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
-    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
+    /// Zero-allocation placeholder stored in dead, free, or parked slot entries.
+    /// Dropping a tombstone performs zero heap or TLS-pool work.
     #[inline]
-    #[doc(hidden)] pub fn moved_stub(old: &Self) -> Self {
+    #[doc(hidden)] pub fn tombstone() -> Self {
         Node {
-            id: old.id,
+            id: NodeId(0),
             path: NodePath::empty(),
             key: NodeKey::NONE,
-            handlers: Default::default(),
+            handlers: crate::cold::Cold::NONE,
             cold: NodeColdSlot::NONE,
             vis: Visual::default(),
-            taffy: old.taffy,
-            epoch: old.epoch,
-            flags: NodeFlags::moved_stub(old.flags),
-            parent_idx: old.parent_idx,
+            taffy: rune_layout::SlotId(u32::MAX),
+            epoch: 0,
+            flags: NodeFlags(0),
+            parent_idx: ParentIdx::NONE,
             role_tag: crate::el::RoleTag::GROUP,
             vis_flags: crate::el::VisualFlags::default(),
             hover_within_idx: NodeTables::NO_HOVER_WITHIN,
-            motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
-            geom_flags: old.geom_flags,
-            layout_flags: old.layout_flags.without_inline_cold(),
+            motion_idx: NodeTables::DEFAULT_MOTION,
+            geom_flags: NodeGeomFlags::ZERO,
+            layout_flags: NodeLayoutFlags::default(),
             lang_idx: NodeTables::NO_LANG,
         }
     }
@@ -336,11 +340,6 @@ impl Node {
     #[inline]
     #[doc(hidden)] pub fn hover_motion(&self, tables: &NodeTables) -> Option<(Anim, Anim)> {
         tables.node_hover_motion(self)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn is_moved_stub(&self) -> bool {
-        self.flags.has(NodeFlags::MOVED_STUB)
     }
 
     #[inline]
@@ -519,5 +518,23 @@ impl Node {
     /// a key path such as `msg-42/body` (see `flight::selects`).
     #[doc(hidden)] pub fn named(&self, selector: &str) -> bool {
         self.path == selector || crate::flight::selects(selector, &self.path, self.key.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_tombstone_is_empty_and_drops_cleanly() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<Node>(), 104);
+        let t = Node::tombstone();
+        assert_eq!(t.id, NodeId(0));
+        assert!(!t.in_secure());
+        assert!(t.parent().is_none());
+        assert_eq!(t.taffy, rune_layout::SlotId(u32::MAX));
+        assert!(t.cold.is_empty());
+        drop(t);
     }
 }

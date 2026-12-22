@@ -99,7 +99,7 @@ mod transform;
 pub use bidi::{block_dir, inline_dir, prose_dir, table_dir};
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
-pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame};
+pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame, TableFrame, TableHeaderCell};
 pub use image::{ImageFrame, MissingImage};
 pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
 pub use renderers::{
@@ -135,12 +135,12 @@ use cache::{
     CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta,
 };
 use cache::{
-    CopySourceOwner, compute_src_digest, copy_src_string, doc_cached_verified, doc_cached_with_transform,
+    CopySourceOwner, compute_src_digest, copy_src_string, doc_cached_for_render, doc_cached_verified,
     insert_src_hints, lookup_src_hints, stream_cached_verified, stream_cached_with_transform,
 };
 pub(super) use frames::CodeWire;
 use frames::FrameWire;
-use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TaskWire};
+use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TableCollapsedFn, TableColumnHiddenFn, TableFrameFn, TableHeaderCellFn, TaskWire};
 #[cfg(test)]
 use parser::parse_doc;
 #[cfg(test)]
@@ -269,6 +269,12 @@ pub struct Markdown {
     code_wrap: Option<CodeWrapFn>,
     code_wrap_key: Option<u64>,
     quote_frame: Option<QuoteWire>,
+    table_frame: Option<TableFrameFn>,
+    table_header_cell: Option<TableHeaderCellFn>,
+    table_frame_key: Option<u64>,
+    table_collapsed: Option<TableCollapsedFn>,
+    table_column_hidden: Option<TableColumnHiddenFn>,
+    table_state_key: Option<u64>,
     link_favicon: Option<link_icon::FaviconWire>,
     link_pill: Option<links::LinkPillWire>,
     emoji: Option<emoji::EmojiWire>,
@@ -332,6 +338,8 @@ impl Markdown {
             && self.diff_frame.is_none()
             && (self.code_wrap.is_none() || self.code_wrap_key.is_some())
             && self.quote_frame.is_none()
+            && ((self.table_frame.is_none() && self.table_header_cell.is_none()) || self.table_frame_key.is_some())
+            && ((self.table_collapsed.is_none() && self.table_column_hidden.is_none()) || self.table_state_key.is_some())
             && (self.link_favicon.is_none() || self.link_keys.link_favicon.is_some())
             && self.link_pill.is_none()
             && self.emoji.is_none()
@@ -382,11 +390,11 @@ impl Markdown {
             );
             rune::memo::cached(h, || {
                 let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
-                self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
+                self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail, true)
             })
         } else {
             let fence_doc = doc_id.or_else(|| view_doc_slot.map(render::finish_view_doc_id));
-            self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail)
+            self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail, false)
         };
         let root = if let Some(k) = root_key { root.key(k) } else { root };
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
@@ -416,6 +424,10 @@ impl Markdown {
             || self.code_frame.is_some()
             || self.diagram_frame.is_some()
             || self.code_wrap.is_some()
+            || self.table_frame.is_some()
+            || self.table_header_cell.is_some()
+            || self.table_collapsed.is_some()
+            || self.table_column_hidden.is_some()
             || self.on_link.is_some()
             || self.on_link_secondary.is_some()
             || self.on_link_hover.is_some()
@@ -481,10 +493,14 @@ impl Markdown {
             self.highlights.hash(&mut h);
             opt_doc_id.hash(&mut h);
             opt_reveal_lines.hash(&mut h);
+            let has_table_frame = self.table_frame.is_some() || self.table_header_cell.is_some();
+            let has_table_state = self.table_collapsed.is_some() || self.table_column_hidden.is_some();
             let frame_keys = (
                 self.code_frame.as_ref().and(self.code_frame_key),
                 self.diagram_frame.as_ref().and(self.diagram_frame_key),
                 self.code_wrap.as_ref().and(self.code_wrap_key),
+                has_table_frame.then_some(self.table_frame_key).flatten(),
+                has_table_state.then_some(self.table_state_key).flatten(),
             );
             let link_ident = (
                 self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
@@ -506,15 +522,34 @@ impl Markdown {
         doc_id: Option<u64>,
         fence_doc: Option<u64>,
         settled_greedy_tail: bool,
+        root_cached: bool,
     ) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
-        let ((blocks, sources, tasks, starts, maps), meta, chunks, copy_snap, keys) =
-            self.prepare_document(src_ref, self.selectable && self.copy_source && borrowed_src.is_some());
-        let dirs = bidi::Dirs::default();
-        let root_dir =
-            chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta)).or(self.tentative);
+        let stable_paths = self.stable_block_paths && !self.windowed;
+        // Under an outer digest memo, nested `memo::cached` keys are bound to the outer digest, so
+        // they cannot hit when the root misses and never run when the root hits. Keep them on for
+        // windowed views (row closures run lazily outside the root scope) and stable chunk paths.
+        let allow_inner_memo = !(root_cached && !self.windowed && !stable_paths);
+        let need_meta = allow_inner_memo
+            || self.text_links.is_some()
+            || self.windowed
+            || self.streaming
+            || self.stream_key.is_some();
+        let ((blocks, sources, tasks, starts, maps), meta, chunks, copy_snap, keys) = self.prepare_document(
+            src_ref,
+            self.selectable && self.copy_source && borrowed_src.is_some(),
+            need_meta,
+        );
+        let has_meta = meta.len() == blocks.len();
+        let dirs = if has_meta { bidi::Dirs::default() } else { bidi::Dirs::new(&blocks) };
+        let root_dir = if has_meta {
+            chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta))
+        } else {
+            blocks.iter().find_map(|b| dirs.of(b))
+        }
+        .or(self.tentative);
         if blocks.is_empty() && (self.streaming || settled_greedy_tail) {
             render::clear_streamed_greedy_doc(doc_id);
         }
@@ -549,11 +584,12 @@ impl Markdown {
             fence_doc,
             verified_stream,
             settled_greedy_tail,
+            allow_inner_memo,
             tail_para_closed,
             ..self.renderer(style, sources, tasks)
         };
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
-        let stable = self.stable_block_paths && !self.windowed && !blocks.is_empty();
+        let stable = stable_paths && !blocks.is_empty();
         let chunked = !windowed_blocks && keys.is_empty()
             && (stable || (blocks.len() > render::LEAF_SIZE && chunks.is_some()));
         // The settled parser needs no incremental summaries. An empty index renders the
@@ -572,7 +608,7 @@ impl Markdown {
             bidi::directed(
                 r.blocks_with_chunks(
                     &blocks,
-                    Some(&meta),
+                    has_meta.then_some(meta.as_slice()),
                     render_chunks,
                     &maps,
                     &starts,
@@ -650,6 +686,8 @@ mod resize_memo_tests;
 mod streaming_chunk_tests;
 #[cfg(test)]
 mod streaming_motion_tests;
+#[cfg(test)]
+mod streaming_reveal_window_tests;
 #[cfg(test)]
 mod streaming_table_perf_tests;
 #[cfg(test)]

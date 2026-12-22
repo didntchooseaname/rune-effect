@@ -18,12 +18,13 @@ use rune_win32::Win32::UI::Input::Pointer::{
     POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, HTCAPTION, HTRIGHT, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED, SIZE_MAXSHOW,
-    SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow,
-    TranslateMessage, WM_CANCELMODE, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SIZE,
-    WM_SYSCOMMAND,
+    DestroyWindow, DispatchMessageW, HTCAPTION, HTRIGHT, IsWindowVisible, MSG, PM_NOREMOVE,
+    PM_REMOVE, PeekMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED,
+    SIZE_MAXSHOW, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_MINIMIZE, SW_SHOWNOACTIVATE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_CANCELMODE, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCOMMAND,
 };
 use rune_win32::core::BOOL;
 
@@ -42,13 +43,13 @@ use super::pointer::{
 use super::state::{PendingOsDrag, WindowFlags, WindowState};
 use super::window::{Win32Window, normalize_drag_threshold, pack_points, system_drag_threshold};
 
-struct WndProcTestLoop {
-    active: Win32ActiveLoop,
+pub(super) struct WndProcTestLoop {
+    pub(super) active: Win32ActiveLoop,
     hwnds: Vec<HWND>,
 }
 
 impl WndProcTestLoop {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // SAFETY: `GetCurrentThreadId` takes no arguments.
         let thread_id = unsafe { GetCurrentThreadId() };
         let thread_msg_target = create_event_target_window();
@@ -63,7 +64,7 @@ impl WndProcTestLoop {
         Self { active, hwnds: Vec::new() }
     }
 
-    fn create_window(&mut self, attrs: WindowAttributes) -> Win32Window {
+    pub(super) fn create_window(&mut self, attrs: WindowAttributes) -> Win32Window {
         let win = Win32Window::new(&self.active, attrs.with_visible(false).with_active(false))
             .expect("live Win32 test window creation failed");
         self.hwnds.push(win.hwnd());
@@ -96,7 +97,7 @@ impl Drop for WndProcTestLoop {
     }
 }
 
-struct HandlerGuard<'a>(&'a EventLoopRunner);
+pub(super) struct HandlerGuard<'a>(pub(super) &'a EventLoopRunner);
 impl Drop for HandlerGuard<'_> {
     fn drop(&mut self) { self.0.clear_event_handler(); }
 }
@@ -617,4 +618,82 @@ fn live_win32_caption_drag_defers_until_system_threshold_and_cancels_cleanly() {
     unsafe {
         super::ignore(SendMessageW(hwnd, WM_LBUTTONUP, 0, pt(50, 20)));
     }
+}
+
+#[test]
+fn external_hide_syncs_visibility_and_allows_set_visible_restore() {
+    const SW_OTHERZOOM: isize = 2;
+
+    let mut lp = WndProcTestLoop::new();
+    let win = lp.create_window(
+        WindowAttributes::default().with_inner_size(LogicalSize::new(64.0, 64.0)),
+    );
+    let hwnd = win.hwnd();
+    cloak_window(hwnd);
+
+    let assert_vis = |expected: bool, label: &str| {
+        assert_eq!(win.is_visible(), Some(expected), "{label}: is_visible");
+        // SAFETY: lock-free Win32 visibility query on a live test HWND.
+        assert_eq!(unsafe { IsWindowVisible(hwnd) } != 0, expected, "{label}: IsWindowVisible");
+        let st = win.window_state_lock();
+        assert_eq!(st.window_flags().contains(WindowFlags::VISIBLE), expected, "{label}: VISIBLE flag");
+        assert_eq!(st.atomics.visible(), expected, "{label}: atomics.visible");
+    };
+
+    // 1. Initial cloaked show syncs native visibility, cached flag, and atomics.
+    win.set_visible(true);
+    lp.pump_messages();
+    assert_vis(true, "initial show");
+
+    // 2. Direct `ShowWindow(SW_HIDE)` clears cached visibility and atomics.
+    // SAFETY: hides the cloaked live test HWND directly.
+    super::ignore(unsafe { ShowWindow(hwnd, SW_HIDE) });
+    lp.pump_messages();
+    assert_vis(false, "external ShowWindow(SW_HIDE)");
+
+    // 3. `set_visible(true)` restores visibility instead of treating cached state as a no-op.
+    win.set_visible(true);
+    lp.pump_messages();
+    assert_vis(true, "restore after ShowWindow(SW_HIDE)");
+
+    // 4. Direct `SetWindowPos(..., SWP_HIDEWINDOW)` hides and `set_visible(true)` restores.
+    // SAFETY: hides the cloaked live test HWND without moving, sizing, or activating.
+    super::ignore(unsafe {
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    });
+    lp.pump_messages();
+    assert_vis(false, "external SWP_HIDEWINDOW");
+    win.set_visible(true);
+    lp.pump_messages();
+    assert_vis(true, "restore after SWP_HIDEWINDOW");
+
+    // 5. Non-zero `WM_SHOWWINDOW` reason (`SW_OTHERZOOM`) does not clobber cached visibility.
+    // SAFETY: dispatches synthetic `WM_SHOWWINDOW` notification to the live test HWND.
+    super::ignore(unsafe { SendMessageW(hwnd, WM_SHOWWINDOW, 0, SW_OTHERZOOM) });
+    lp.pump_messages();
+    assert_vis(true, "SW_OTHERZOOM ignored");
+
+    // 6. Minimized then externally hidden stays minimized/hidden and `set_visible(true)` restores visibility.
+    // SAFETY: minimizes then hides the cloaked live test HWND.
+    unsafe {
+        super::ignore(ShowWindow(hwnd, SW_MINIMIZE));
+        super::ignore(ShowWindow(hwnd, SW_HIDE));
+    }
+    lp.pump_messages();
+    assert_eq!(win.is_minimized(), Some(true), "minimized before external hide");
+    assert_vis(false, "minimized then SW_HIDE");
+    win.set_visible(true);
+    lp.pump_messages();
+    assert_vis(true, "restore visibility after minimize + SW_HIDE");
+
+    // SAFETY: hides the cloaked test window before teardown.
+    super::ignore(unsafe { ShowWindow(hwnd, SW_HIDE) });
 }

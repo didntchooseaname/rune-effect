@@ -14,7 +14,11 @@ use crate::runtime::commit::measure::scratch::{
     ordered_paths_bytes, rest_slot, shrink_ordered_paths, take_slot, trim_slot,
 };
 use crate::runtime::commit::path::segment_matches_key;
-use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_omitted_under_in};
+use crate::runtime::motion::tracks::{
+    MotionState, virtual_layout_origin_between_tree, virtual_omitted_under_tree,
+};
+use crate::runtime::virtual_list::enclosing_growth::{self, TreeGrowthMode};
+use crate::runtime::{HashMap, types};
 
 /// Returns `true` when `list_path` may hold a scroll anchor for `raw_scroll_offset`.
 ///
@@ -94,40 +98,61 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
 #[inline]
 #[doc(hidden)] pub fn scrollport_logical_end(
     cache: &mut HashMap<(usize, bool), f64>,
-    nodes: &[Node],
-    geom: super::types::NodeGeom<'_>,
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
     virtuals: &HashMap<String, VirtualList>,
     si: usize,
     horizontal: bool,
 ) -> f64 {
     *cache.entry((si, horizontal)).or_insert_with(|| {
-        let vp_path = &nodes[si].path;
-        super::children(nodes, si)
+        let vp_path = &tree.node(si).path;
+        tree.children(si)
+            .filter(|&c| tree.is_present(c))
             .map(|c| {
-                let ct = geom.target(nodes, c);
+                let cn = tree.node(c);
+                let ct = geom.target_tree(tree, c);
                 if horizontal {
-                    f64::from(ct[0] + geom.w(&nodes[c]))
+                    f64::from(ct[0] + geom.w(cn))
                 } else {
-                    f64::from(ct[1] + geom.h(&nodes[c]))
-                        + virtual_omitted_under_in(nodes, virtuals, c, vp_path)
+                    f64::from(ct[1] + geom.h(cn))
+                        + virtual_omitted_under_tree(tree, virtuals, c, vp_path)
                 }
             })
             .fold(0.0f64, f64::max)
     })
 }
 
+#[inline]
+fn inner_list_top(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    virtuals: &HashMap<String, VirtualList>,
+    list_idx: usize,
+    scroll_idx: usize,
+    horizontal: bool,
+) -> f64 {
+    let (nt, st) = (geom.target_tree(tree, list_idx), geom.target_tree(tree, scroll_idx));
+    let (c_pos, s_pos) = if horizontal { (nt[0], st[0]) } else { (nt[1], st[1]) };
+    let origin_above = if horizontal {
+        0.0
+    } else {
+        virtual_layout_origin_between_tree(tree, virtuals, list_idx, Some(scroll_idx))
+    };
+    (f64::from(c_pos - s_pos) + origin_above).max(0.0)
+}
+
 /// Returns `true` when `row_idx` contains (without crossing a nested `.scroll` container) a live
 /// nested [`VirtualList`] sharing `(scroll_path, horizontal)` whose mounted window does not yet
-/// cover the scroll viewport's current position inside it (`viewport_uncovered(local_off, false)`,
+/// cover the scroll viewport's projected position inside it (`viewport_uncovered(local_off, pinned)`,
 /// or an empty window while `local_off` still falls inside the list's extent and needs rows).
 ///
 /// Scrolled-past-overscan nested lists legitimately evict all rows (`range.is_empty()`) with
-/// `local_off >= extent()` and `!needs_window(local_off, false)`, so they remain settled and allow
+/// `local_off >= extent()` and `!needs_window(local_off, pinned)`, so they remain settled and allow
 /// the enclosing outer row to measure cleanly.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn row_has_unsettled_nested_virtual(
-    nodes: &[Node],
-    geom: super::types::NodeGeom<'_>,
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
     virtuals: &HashMap<String, VirtualList>,
     row_idx: usize,
     scroll_idx: usize,
@@ -135,16 +160,15 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
     horizontal: bool,
     raw_off: f64,
     held: bool,
+    motion: Option<&MotionState>,
+    mode: TreeGrowthMode<'_>,
 ) -> bool {
-    let mut j = row_idx;
-    while j < nodes.len() && (j == row_idx || nodes[j].parent() >= Some(row_idx)) {
-        let n = &nodes[j];
+    let active_motion = (!horizontal).then(|| motion.filter(|m| !m.stacks.is_empty())).flatten();
+    let mut cursor = tree.walk_present_from_skip(row_idx);
+    while let Some(j) = cursor.next() {
+        let n = tree.node(j);
         if n.scroll.is_some() || n.scroll_axes.x() {
-            let skip_root = j;
-            j += 1;
-            while j < nodes.len() && nodes[j].parent() >= Some(skip_root) {
-                j += 1;
-            }
+            cursor.skip_subtree(j);
             continue;
         }
         if !n.hidden()
@@ -153,66 +177,69 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
             && inner.scroll_path == scroll_path
             && inner.horizontal == horizontal
         {
-            let local_off = if held {
+            let proj = active_motion
+                .map(|m| enclosing_growth::project_in_tree_state(tree, geom, j, scroll_idx, m, mode))
+                .filter(|p| p.unsettled);
+            let (local_off, inner_pinned) = if let Some(proj) = proj {
+                // Measure runs outer-before-inner, so compute `inner`'s fresh layout top from
+                // `geom` instead of its stale `inner.top`, and keep `eff_top` unclamped so
+                // deeply negative `ride_bottom` shifts resolve past `raw_off`.
+                let eff_top = inner_list_top(tree, geom, virtuals, j, scroll_idx, false) + proj.dy;
+                ((raw_off - eff_top).max(0.0), false)
+            } else if held {
+                let sn = tree.node(scroll_idx);
                 let vp = if inner.viewport > 0.0 {
                     inner.viewport
                 } else if horizontal {
-                    geom.w(&nodes[scroll_idx])
+                    geom.w(sn)
                 } else {
-                    geom.h(&nodes[scroll_idx])
+                    geom.h(sn)
                 };
-                (inner.extent()
+                let off = (inner.extent()
                     + inner.tail
                     + f64::from(inner.viewport_end_inset.max(0.0))
                     - f64::from(vp))
-                .max(0.0)
+                .max(0.0);
+                (off, false)
             } else {
-                let (nt, st) = (geom.target(nodes, j), geom.target(nodes, scroll_idx));
-                let (c_pos, s_pos) = if horizontal { (nt[0], st[0]) } else { (nt[1], st[1]) };
-                let origin_above = if horizontal {
-                    0.0
-                } else {
-                    virtual_layout_origin_between_in(nodes, virtuals, j, Some(scroll_idx))
-                };
-                let inner_top = (f64::from(c_pos - s_pos) + origin_above).max(0.0);
-                (raw_off - inner_top).max(0.0)
+                let inner_top = inner_list_top(tree, geom, virtuals, j, scroll_idx, horizontal);
+                ((raw_off - inner_top).max(0.0), false)
             };
             let empty_wanted = inner.range.is_empty()
                 && !inner.keys.is_empty()
                 && local_off < inner.extent()
-                && (inner.viewport <= 0.0 || inner.needs_window(local_off, false));
-            if empty_wanted || inner.viewport_uncovered(local_off, false) {
+                && (inner.viewport <= 0.0 || inner.needs_window(local_off, inner_pinned));
+            if empty_wanted || inner.viewport_uncovered(local_off, inner_pinned) {
                 return true;
             }
         }
-        j += 1;
     }
     false
 }
 
-/// Direct child indices of non-grid virtual list `ci` (`path`) whose subtrees currently contain an
+/// Direct child slots of non-grid virtual list `ci` (`path`) whose subtrees currently contain an
 /// unsettled nested virtual list sharing the same `(scroll_path, horizontal)`.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn unsettled_nested_rows(
-    nodes: &[Node],
-    geom: super::types::NodeGeom<'_>,
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
     virtuals: &HashMap<String, VirtualList>,
     path: &str,
     ci: usize,
-    path_ids: &HashMap<super::types::NodePath, super::NodeId>,
-    node_index: &super::NodeIndex,
     scrolls: &HashMap<super::NodeId, super::ScrollState>,
     scroll_requests: &super::scroll::requests::Requests,
     pin_bottom: bool,
+    motion: Option<&MotionState>,
+    mode: TreeGrowthMode<'_>,
 ) -> Vec<usize> {
     let Some(v) = virtuals.get(path) else { return Vec::new() };
     if v.is_grid() {
         return Vec::new();
     }
-    let Some(si) = super::node_at(path_ids, node_index, nodes, &v.scroll_path, |_| true) else {
+    let Some(si) = super::node_at(tree, &v.scroll_path, |_| true) else {
         return Vec::new();
     };
-    let scroll = &nodes[si];
+    let scroll = tree.node(si);
     if scroll.hidden() {
         return Vec::new();
     }
@@ -227,8 +254,8 @@ use crate::runtime::{HashMap, Node, virtual_layout_origin_between_in, virtual_om
         && sticky
         && (pin_bottom || (!kept && scrolls.get(&scroll.id).is_none_or(|s| s.pinned())));
     let mut out = Vec::new();
-    for c in super::children(nodes, ci) {
-        if row_has_unsettled_nested_virtual(nodes, geom, virtuals, c, si, &v.scroll_path, horizontal, raw_off, held) {
+    for c in tree.children(ci).filter(|&c| tree.is_present(c)) {
+        if row_has_unsettled_nested_virtual(tree, geom, virtuals, c, si, &v.scroll_path, horizontal, raw_off, held, motion, mode) {
             out.push(c);
         }
     }

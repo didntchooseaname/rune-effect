@@ -51,6 +51,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn capture_text_flight(&mut self, source: String, target: String) {
         let c = self.core_mut();
+        c.ensure_released_text_for_selector(&source, false);
         c.motion.capture_text_flight(&c.tree, c.tree.geom(&c.commit.layout), &mut c.paint, &mut c.text, c.env.scale, c.viewport, c.t, source, target);
     }
 
@@ -110,7 +111,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn record_rewind(&mut self) {
         let c = self.core();
-        c.motion.record_rewind(c.clock, c.viewport, &c.tree.nodes, &c.paint);
+        c.motion.record_rewind_tree(c.clock, c.viewport, &c.tree, &c.paint);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

@@ -1,7 +1,7 @@
 //! Inline `BrokenParagraph` glyph-mask replay (`SIMP-3`), replacing the out-of-band `GlyphCache`.
 //!
 //! Each `BrokenParagraph` with `<= 32,768` visible glyphs carries its `16 B` [`BrokenGlyph`] pen
-//! geometry, `8 B` `Cell<PackedMask>` atlas-mask slots, and `104 B` `Cell<MaskEpochStamp>` inline.
+//! geometry, `8 B` `Cell<PackedMask>` atlas-mask slots, and `104 B` `Cell<MaskEpochStamp>` in a lazily boxed cache.
 //! Warm frames replay directly out of `BrokenParagraph` with zero `HashMap` lookups, zero `Weak`
 //! handles, and 0-ULP parity with [`TextSystem::glyphs_in_lines`].
 
@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::first_line_in_band;
-use crate::atlas::place::{Face, Placed, RunPlacePlan, atlas_quad};
+use crate::atlas::place::{Face, Placed, ResolvedAtlasRun, RunPlacePlan, atlas_quad};
 use crate::engine::breaker::{
     MASK_COLOR, MASK_EMPTY, MASK_PLACED, MaskEpochStamp, PackedMask,
 };
@@ -90,7 +90,7 @@ impl TextSystem {
         let k_bits = k.to_bits();
         let frame = self.frame_counter;
 
-        let mut stamp = layout.mask_stamp.get();
+        let mut stamp = inline.mask_stamp.get();
         // A raster factor in motion changes every frame: stream directly until zoom rests,
         // preserving existing resting masks without churn.
         if stamp.owner_id == owner_id
@@ -99,6 +99,7 @@ impl TextSystem {
             && stamp.apple == apple
             && frame.wrapping_sub(stamp.last_k_frame) <= 1
         {
+            drop(inline);
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
 
@@ -199,6 +200,9 @@ impl TextSystem {
                 quarters,
             );
             let mut cur_face: Option<Face> = None;
+            let mut cur_atlas: Option<ResolvedAtlasRun> = None;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            let mut cur_platform = false;
 
             for gi in g_start_u..g_end_u {
                 let g = glyphs[gi];
@@ -209,6 +213,7 @@ impl TextSystem {
                     baseline = (origin[1] + meta.baseline * k).round();
                     plan = RunPlacePlan::new(baseline, srun.font_size * k, glide, quarters);
                     cur_face = None;
+                    cur_atlas = None;
                 }
                 let at = if k == 1.0 {
                     [origin[0] + g.pen_x, baseline + g.y]
@@ -254,11 +259,16 @@ impl TextSystem {
                     }
                 }
                 let meta = runs[g.run_meta as usize];
-                let face = cur_face.get_or_insert_with(|| {
+                let face: &Face = cur_face.get_or_insert_with(|| {
                     let srun = &shaped.runs[meta.run_index as usize];
                     let sf = &shaped.faces[srun.face_id as usize];
+                    let font = crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index);
+                    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+                    {
+                        cur_platform = crate::fonts::platform_face::is(&font);
+                    }
                     Face {
-                        font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index),
+                        font,
                         size: srun.font_size,
                         coords_key: meta.coords_key,
                         skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 },
@@ -268,7 +278,18 @@ impl TextSystem {
                 });
                 let coords = shaped.run_coords(meta.run_index as usize);
                 let gid = inline.glyph_id(gi);
-                let placed = self.push_glyph(face, coords, gid, at, k, ink, out_byte, out);
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+                let placed = if cur_platform {
+                    self.push_glyph(face, coords, gid, at, k, ink, out_byte, out)
+                } else {
+                    let run = cur_atlas.get_or_insert_with(|| self.raster.prepare_atlas_run(self.smoothing, face, k));
+                    self.raster.push_glyph_atlas_run(&mut self.atlas, run, face, coords, gid, at, ([fx, fy], sub), ink, out_byte, out)
+                };
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+                let placed = {
+                    let run = cur_atlas.get_or_insert_with(|| self.raster.prepare_atlas_run(self.smoothing, face, k));
+                    self.raster.push_glyph_atlas_run(&mut self.atlas, run, face, coords, gid, at, ([fx, fy], sub), ink, out_byte, out)
+                };
                 if stamp.atlas_clock != self.atlas.clock {
                     invalidate_stale_pages(&mut stamp, masks, &self.atlas);
                 }
@@ -297,7 +318,7 @@ impl TextSystem {
                 inks = active_inks(&self.raster, skia);
             }
         }
-        layout.mask_stamp.set(stamp);
+        inline.mask_stamp.set(stamp);
     }
 }
 

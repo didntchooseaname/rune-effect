@@ -65,11 +65,7 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
-            return None;
-        }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        QueueWriteBufferView::new(self, buffer, offset, size)
     }
 
     pub fn write_texture(
@@ -95,8 +91,10 @@ impl Queue {
         }
     }
 
-    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
-        let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
+    #[inline]
+    pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex { self.submit_vec(command_buffers.into_iter().filter_map(|cb| cb.raw).collect()) }
+    #[inline(never)]
+    fn submit_vec(&self, cbs: Vec<super::super::command::VulkanCommandBuffer>) -> SubmissionIndex {
         // P0-2: ONLY attach swapchain acquire sync when the submitted command buffers actually
         // touch that exact swapchain `VkImage` — intervening uploads or other windows' submits
         // never steal an acquired frame. Peek without removing so failed submits (such as mapped

@@ -895,6 +895,20 @@ fn app_adapter_selector_priority_policy_and_automatic_fallback() {
         None, Vec::new, false, false, false, mk_enum(true, true), |_| Err("no request".into()), sw_label,
     ).unwrap();
     assert_eq!((picked.name.as_str(), reason), ("llvmpipe", Reason::AppAdapter));
+
+    // Invalid (OOB) or software selector fallback with explicit or default power preference must
+    // return NoHardwareAdapter without calling request() when only software adapters exist.
+    for power in [Some(HighPerformance), Some(LowPower), None] {
+        for sel in [AppSelector::Preselected(Some(99)), AppSelector::Preselected(Some(0)), AppSelector::Callback(&pick_oob), AppSelector::Callback(&pick_sw)] {
+            let err = pick_sel(
+                None, sel, power, None, None, Vec::new, false, true, true,
+                || (vec![sw.clone()], vec![(sw.clone(), true)]),
+                |_| panic!("request() must not run for software-only fallback under hardware_only"),
+                sw_label,
+            ).unwrap_err();
+            assert!(matches!(err, PickError::NoHardwareAdapter(_)), "power={power:?} got {err:?}");
+        }
+    }
 }
 
 #[test]
@@ -957,4 +971,18 @@ fn hybrid_kepler_nvk_prefers_healthy_igpu_and_honors_pin_and_forced_gpu() {
         None, Some(NoPref), None, None, Vec::new, false, true, true, mk_sw_intel, |_| Ok(other_sw.clone()), defer_label,
     ).unwrap();
     assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::EnvPower));
+}
+
+#[test]
+fn pick_error_from_request_separates_probe_failure_from_not_found() {
+    use super::PickError;
+    let probe = crate::RequestAdapterError::ProbeFailed { backend: crate::Backend::Vulkan, message: "oom".into() };
+    assert!(matches!(PickError::from_request(probe), PickError::ProbeFailed(ref m) if m.contains("oom")));
+    let nf = crate::RequestAdapterError::NotFound {
+        active_backends: crate::Backends::empty(), requested_backends: crate::Backends::VULKAN,
+        supported_backends: crate::Backends::VULKAN, no_fallback_backends: crate::Backends::empty(),
+        no_adapter_backends: crate::Backends::VULKAN, incompatible_surface_backends: crate::Backends::empty(),
+    };
+    assert!(matches!(PickError::from_request(nf), PickError::Unavailable(_)));
+    assert!(matches!(PickError::from_request(crate::RequestAdapterError::EnvNotSet), PickError::Unavailable(_)));
 }
