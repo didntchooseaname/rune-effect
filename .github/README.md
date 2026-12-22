@@ -249,7 +249,7 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 JavaScript runs only when the app's state changes. What moves every frame stays in Rust:
 
 - Animations (`enter`, `exit`, `layout`, springs) are played by Rune.
-- `VirtualList` and `VirtualGrid` sit on Rune's `virtual_rows`: scrolling runs no JavaScript, and the app is asked for rows only when the range it needs moves.
+- `VirtualList` and `VirtualGrid` sit on Rune's `virtual_rows`: scrolling runs no JavaScript, and the app is asked for rows only when the range it needs moves. `Rune.lazy` around a row then keeps those already drawn: it halves the cost of the frames that ask.
 - `translate`, `opacity`, `scale`, `rotate` and fractional sizes are live values, updated without rebuilding the view.
 - A `gesture` prop runs a drag in Rust and reports only its start, steps and end; the kit's Slider, SortableList, Drawer and ScrollArea use it.
 - Only the subtrees that changed are rebuilt, and the bundle loads as precompiled bytecode.

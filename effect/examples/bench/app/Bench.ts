@@ -2,7 +2,7 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { Slider } from "@effect/ui-rune-kit/Slider"
-import { VirtualList } from "@effect/ui-rune-kit/VirtualList"
+import { VirtualList, type VirtualListItem } from "@effect/ui-rune-kit/VirtualList"
 
 // The operations of js-framework-benchmark, plus a long virtual list, a slider and a field that
 // filters a menu as it is typed in.
@@ -88,6 +88,12 @@ const table = (h: Rune.H<BenchMessage>, model: BenchModel) =>
     )
   )
 
+const line = (h: Rune.H<BenchMessage>, item: VirtualListItem, i: number) =>
+  item({ element: h.row.key(String(i)).style({ px: 8, gap: 8, align: "center" }), index: i }).children(
+    h.text.style({ w: 60 }).children(String(i)),
+    h.text(`Item ${i}`)
+  )
+
 const list = (h: Rune.H<BenchMessage>) =>
   h.col.style({ grow: 1 }).children(
     VirtualList(h, {
@@ -97,12 +103,7 @@ const list = (h: Rune.H<BenchMessage>) =>
       view: (v) =>
         v.viewport(h.scroll.style({ id: "list", grow: 1 })).children(
           v.list(h.col).children(
-            ...v.items.map((i) =>
-              v.item({ element: h.row.key(String(i)).style({ px: 8, gap: 8, align: "center" }), index: i }).children(
-                h.text.style({ w: 60 }).children(String(i)),
-                h.text(`Item ${i}`)
-              )
-            )
+            ...v.items.map((i) => Rune.lazy(h, line, v.item, i))
           )
         )
     })

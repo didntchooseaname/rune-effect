@@ -2202,6 +2202,19 @@ export type Tags<Msg> =
     readonly [K in VoidTag | ContentVoidTag]: VoidElement<Msg, never, EventsOf<K>, RuneNode, K, TagStyleMap[K]>
   }
 
+/**
+ * `h.lazy` for a row, a tab or a line: the element `draw` made the last time, while its arguments are
+ * the same ones. `h.lazy` itself may give a text, which Rune's containers don't take.
+ *
+ * The rest of the view goes on with what it already holds, so all that `draw` shows and all that its
+ * handlers read must be arguments, and `draw` a function of the module.
+ */
+export const lazy = <Msg, A extends ReadonlyArray<unknown>, R = never>(
+  h: H<Msg>,
+  draw: (h: H<Msg>, ...args: A) => View.Element<Msg, R> | View.ElementBuilder<Msg, R, any, any>,
+  ...args: A
+): View.Element<Msg, R> => (h.lazy as (draw: unknown, ...args: ReadonlyArray<unknown>) => any).call(h, draw, ...args)
+
 export interface Elements extends View.Elements {
   readonly Tags: Tags<this["Msg"]>
   readonly Host: Host

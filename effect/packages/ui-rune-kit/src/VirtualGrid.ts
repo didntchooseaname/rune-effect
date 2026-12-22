@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as Subscription from "effect/ui/Subscription"
 import * as UiSchema from "effect/ui/UiSchema"
-import { indexed, layout } from "./internal/parts.ts"
+import { layout, styled } from "./internal/parts.ts"
 import {
   alignOf,
   type Axis,
@@ -166,9 +166,8 @@ export const VirtualGrid = Rune.component({
           "rows",
           (r) => VirtualGridMessage.ChangedRows(r)
         )),
-      row: indexed(p.part(layout, (b, index: number) =>
-        b.style({ role: "row", index, h: sizeOf(rowAxis, index), pl: before, pr: after }))),
-      cell: indexed(p.part(layout, (b, index: number) => b.style({ role: "gridcell", index, w: sizeOf(columnAxis, index) })))
+      row: styled(layout, (index) => ({ role: "row", index, h: sizeOf(rowAxis, index), pl: before, pr: after })),
+      cell: styled(layout, (index) => ({ role: "gridcell", index, w: sizeOf(columnAxis, index) }))
     }
   }
 })
