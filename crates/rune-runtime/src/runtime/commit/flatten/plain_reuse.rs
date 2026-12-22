@@ -279,7 +279,7 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn plain_node_matches(
     el: &El,
     old: &Node,
@@ -330,6 +330,7 @@ fn plain_node_matches(
     old_flags.set(types::NodeFlags::GROUP_FADE, false);
     old_flags.set(types::NodeFlags::VIRTUAL_MOUNT, false);
     old_flags.set(types::NodeFlags::DEFERRED_OFFSCREEN, false);
+    old_flags.set(types::NodeFlags::IMPLICIT_STATIC, false);
     if old_flags != expected_flags
         || old.hover_within_idx != parent_hover_within_idx
         || old.lang_idx != parent_lang_idx
@@ -354,10 +355,10 @@ fn plain_node_matches(
         },
         _ => return false,
     }
-    taffy.can_reuse(old.id.0, old.taffy) && {
-        let old_style = taffy.style(old.taffy);
-        el.style.bits_eq(old_style) || el.style == *old_style
-    }
+    debug_assert!(taffy.can_reuse(old.id.0, old.taffy));
+    debug_assert!(!taffy.is_used_this_commit(old.id.0));
+    let old_style = taffy.style(old.taffy);
+    el.style.bits_eq(old_style) || el.style == *old_style
 }
 
 pub(super) struct MatchedPlainRoot {
@@ -436,11 +437,13 @@ pub(super) fn match_plain_root(
             return false;
         }
         let r = tree.node(slot);
+        let taffy_slot = SlotId(slot as u32);
         r.cold.get().is_none()
             && !r.has_inline_transition()
             && r.parent() == Some(parent_idx)
+            && r.taffy == taffy_slot
             && r.key.as_deref().is_some_and(|rk| short_bytes_eq(rk.as_bytes(), k))
-            && !taffy.is_used_this_commit(r.id.0)
+            && taffy.can_reuse(r.id.0, taffy_slot)
             && node_prep::in_commit_scope(tree, scope_parent, slot)
     };
     let slot = match el.key.as_bytes() {
@@ -476,11 +479,13 @@ pub(super) fn match_plain_root(
             let old_root = tree.node(cand);
             // `old_root.cold.get().is_none()` also proves `old_root` was not a relocated portal
             // root (every portal root populates `NodeRare::portal.meta`).
+            let taffy_slot = SlotId(cand as u32);
             if old_root.cold.get().is_some()
                 || old_root.has_inline_transition()
                 || old_root.key.is_some()
                 || old_root.parent() != Some(parent_idx)
-                || taffy.is_used_this_commit(old_root.id.0)
+                || old_root.taffy != taffy_slot
+                || !taffy.can_reuse(old_root.id.0, taffy_slot)
                 || !node_prep::in_commit_scope(tree, scope_parent, cand)
                 || !unkeyed_path_matches(old_root.path.as_str(), path_buf, at.index)
             {
@@ -490,9 +495,6 @@ pub(super) fn match_plain_root(
         }
     };
     let old_root = tree.node(slot);
-    if old_root.taffy != SlotId(slot as u32) {
-        return None;
-    }
     let mut root_flags = types::NodeFlags::default();
     root_flags.set_in_row(at.in_row);
     root_flags.set(types::NodeFlags::INSTANT_CHANGES, parent_node.instant_changes());
@@ -603,7 +605,7 @@ fn match_plain_same_slot(
                 || old_child.cold.get().is_some()
                 || !old_child.layout_flags.plain_motion_matches(&child.cold)
                 || !opt_bytes_eq(old_child.key.as_deref().map(str::as_bytes), child.key.as_bytes())
-                || taffy.is_used_this_commit(old_child.id.0)
+                || !taffy.can_reuse(old_child.id.0, SlotId(cs as u32))
             {
                 return None;
             }
@@ -665,7 +667,7 @@ fn match_plain_same_slot(
     Some((matched, child_slots, patch_mask))
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn reuse_plain_in_place(
     matched: &MatchedPlainRoot,
     child_slots: &[types::NodeSlot],
@@ -855,6 +857,36 @@ mod tests {
             defer_patch::match_plain_text(&wrapped_same, &old_keyed, false, ContentCheck::KnownEqual, scale_bits, None),
             TextMatch::Mismatch
         );
+
+        // Truncated single-line text rejects hard line breaks (even when both specs share identical
+        // content and empty `cold`), accepts plain inline/heap ASCII, and wrapped text allows breaks.
+        for (sample, has_break) in [
+            ("R12C34", false),
+            ("Item 00000 - amber lantern orchard quiet harbor", false),
+            ("line1\nline2", true),
+            ("Item 00000 - amber\u{2028}lantern orchard quiet", true),
+        ] {
+            let mut old_tr = TextSpec::new(TextStr::from(sample));
+            old_tr.truncate = true;
+            old_tr.set_shape(Some((scale_bits, 7)));
+            let mut new_tr = TextSpec::new(TextStr::from(sample));
+            new_tr.truncate = true;
+            let expected = if has_break { TextMatch::Mismatch } else { TextMatch::Equal };
+            for check in [ContentCheck::Unchecked, ContentCheck::KnownEqual] {
+                assert_eq!(
+                    defer_patch::match_plain_text(&new_tr, &old_tr, false, check, scale_bits, None),
+                    expected,
+                    "sample={sample:?} check={check:?}"
+                );
+            }
+            old_tr.wrap = true;
+            new_tr.wrap = true;
+            assert_eq!(
+                defer_patch::match_plain_text(&new_tr, &old_tr, false, ContentCheck::KnownEqual, scale_bits, None),
+                TextMatch::Equal,
+                "wrapped sample={sample:?}"
+            );
+        }
     }
 
     #[test]

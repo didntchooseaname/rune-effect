@@ -34,7 +34,7 @@ pub use slot::{BoxLayout, SlotChildIter, SlotId};
 #[cfg(test)]
 pub(crate) use slot::SlotMeta as TestSlotMeta;
 pub(crate) use cull::{CullCacheKey, CulledColumnCache, UniformCulledRun};
-pub(crate) use slot::SlotMeta;
+pub(crate) use slot::{SlotMeta, finite_inset_side};
 pub(crate) use uniform::{
     UniformDirtyEvent, UniformGridCache, invalidate_uniform_grid_ancestor,
 };
@@ -182,7 +182,7 @@ pub struct LayoutStore {
     pub(crate) box_written_slots: Vec<u64>,
     pub(crate) boxes_clean_since_apply: bool,
     pub(crate) prev_boxes: RefCell<Vec<(u32, BoxLayout)>>,
-    pub(crate) prev_boxes_sorted_len: Cell<usize>,
+    pub(crate) prev_box_index: RefCell<prev::PrevBoxIndex>,
     pub(crate) retired_boxes: RefCell<Vec<(u64, BoxLayout)>>,
     pub(crate) retired_boxes_sorted: Cell<bool>,
 
@@ -253,7 +253,7 @@ impl LayoutStore {
             box_written_slots: Vec::new(),
             boxes_clean_since_apply: false,
             prev_boxes: RefCell::new(Vec::new()),
-            prev_boxes_sorted_len: Cell::new(0),
+            prev_box_index: RefCell::new(prev::PrevBoxIndex::default()),
             retired_boxes: RefCell::new(Vec::new()),
             retired_boxes_sorted: Cell::new(true),
             cache_overflows: CacheOverflowPool::new(),
@@ -317,7 +317,7 @@ impl LayoutStore {
         self.box_written_slots.clear();
         self.boxes_clean_since_apply = false;
         self.prev_boxes.get_mut().clear();
-        *self.prev_boxes_sorted_len.get_mut() = 0;
+        self.prev_box_index.get_mut().reset();
         self.retired_boxes.get_mut().clear();
         *self.retired_boxes_sorted.get_mut() = true;
         self.cache_overflows.clear();
