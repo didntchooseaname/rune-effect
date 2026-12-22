@@ -17,7 +17,7 @@ export const layerSecureRandom: Layer.Layer<SecureRandom.SecureRandom> = SecureR
 
 const digestOf = (algorithm: Digest.Algorithm, data: Uint8Array): Uint8Array =>
   algorithm.implementation !== undefined
-    ? algorithm.implementation(data)
+    ? algorithm.implementation().update(data).digest()
     : natives().crypto.digest(algorithm.name, data)
 
 export const layerDigest: Layer.Layer<Digest.Digest> = Layer.succeed(Digest.Digest, {
@@ -38,10 +38,13 @@ const isIntegerIn = (n: number, min: number, max: number): boolean => Number.isS
 
 type DeriveOptions = Parameters<Kdf.Kdf["Service"]["derive"]>[2]
 
+const isArgon2id = (algorithm: Kdf.Algorithm): algorithm is Kdf.Argon2id | Kdf.PepperedArgon2id =>
+  algorithm._tag === "Argon2id" || algorithm._tag === "PepperedArgon2id"
+
 // The checks `Kdf.layerWebCrypto` makes, so failures read the same on every platform.
 const problem = (algorithm: Kdf.Algorithm, options: DeriveOptions): string | undefined => {
   if (algorithm._tag !== "Hkdf" && options.info !== undefined) return "info only applies to HKDF"
-  if (algorithm._tag === "Argon2id") return undefined
+  if (isArgon2id(algorithm)) return undefined
   if (algorithm.hash.name === "MD5") return `${algorithm._tag} needs a SHA hash, not MD5`
   if (algorithm._tag === "Hkdf") {
     const max = 255 * algorithm.hash.outputLength
@@ -61,6 +64,8 @@ export const layerKdf: Layer.Layer<Kdf.Kdf> = Layer.succeed(Kdf.Kdf, Kdf.Kdf.of(
       switch (algorithm._tag) {
         case "Argon2id":
           return kdfFailure(new CryptoError.Unsupported({ description: "RuneCrypto.layerKdf does not provide argon2id" }))
+        case "PepperedArgon2id":
+          return kdfFailure(new CryptoError.Unsupported({ description: "RuneCrypto.layerKdf does not support a pepper" }))
         case "Hkdf":
           return Effect.sync(() =>
             crypto.hkdf(algorithm.hash.name, secret, options.salt, options.info ?? new Uint8Array(0), options.length)
