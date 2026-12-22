@@ -12,7 +12,7 @@ impl RuntimeCore {
         if self.commit.eager_scroll_cull.is_empty()
             || !self.commit.layout.supports_subtree_layout()
             || !self.tree.built
-            || self.paint.seen().len() != self.tree.nodes.len()
+            || self.paint.seen().len() != self.tree.slot_cap()
         {
             return;
         }
@@ -22,9 +22,9 @@ impl RuntimeCore {
         let layout = &mut self.commit.layout;
         let mut any_changed = false;
         for entry in self.commit.eager_scroll_cull.viewports_mut() {
-            let (Some(&vp_idx), Some(&list_idx)) = (
-                tree.node_index.get(&entry.vp_id),
-                tree.node_index.get(&entry.list_id),
+            let (Some(vp_idx), Some(list_idx)) = (
+                tree.slot_of_id(entry.vp_id),
+                tree.slot_of_id(entry.list_id),
             ) else {
                 continue;
             };
@@ -53,7 +53,8 @@ impl RuntimeCore {
             while let Some(cur) = row_opt {
                 row_opt = std::iter::successors(tree.next_sibling(cur), |&s| tree.next_sibling(s))
                     .find(|&s| tree.is_present(s));
-                let r_cur = tree.geom(layout).local(&tree.nodes, cur);
+                let n_cur = tree.node(cur);
+                let r_cur = tree.geom(layout).local_with_parent(n_cur, n_cur.parent().and_then(|p| tree.get_node(p)));
                 let (ry, rh) = (r_cur.y, r_cur.h);
                 let in_vis = (ry + rh) >= vis_y0 && ry <= vis_y1;
                 let seen_any = tree
@@ -113,6 +114,7 @@ impl RuntimeCore {
         if any_changed {
             self.commit.eager_scroll_cull.release_gen =
                 self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
+            self.paint.dirty_epochs_clean = false;
         }
     }
 }

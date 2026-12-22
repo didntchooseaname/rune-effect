@@ -6,7 +6,6 @@
 
 use rune_core::HashMap;
 use std::hash::Hasher;
-use std::sync::OnceLock;
 
 pub use crate::ResidentTileEntry;
 use crate::{
@@ -14,6 +13,13 @@ use crate::{
     LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, MAX_SHADER_TEXTURES, NO_CLIP,
     ShaderPending, ShaderSpec, shader_consts,
 };
+
+mod cull;
+mod rgba;
+
+#[doc(hidden)]
+pub use cull::SubtreeTileCuller;
+pub use rgba::{premul_to_straight_rgba, straight_alpha};
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying a custom element
 /// shader (distinct from `0.0` plain layers and `1.0` `El::cache` layers).
@@ -182,38 +188,19 @@ pub struct CaptureTile {
 
 impl<S: Clone> SubtreeCapture<S> {
     /// Returns a cloned capture shifted so device-pixel sub-rectangle `(x, y, width, height)`
-    /// maps to `(0, 0, width, height)`, translating attached layer-effect draws and refreshing
+    /// maps to `(0, 0, width, height)`, culling off-tile instances and disjoint or empty layer
+    /// scopes, translating and remapping attached layer-effect and backdrop draws, and refreshing
     /// their packed opening-layer `state_hash` markers.
     #[doc(hidden)]
     pub fn shifted_tile(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
-        let mut out = self.clone();
-        out.size = (width, height);
-        if x == 0 && y == 0 {
-            return out;
-        }
-        let (dx, dy) = (-(x as f32), -(y as f32));
-        for inst in &mut out.instances {
-            inst.translate(dx, dy);
-        }
-        macro_rules! shift_draws {
-            ($draws:expr) => {
-                for d in &mut $draws {
-                    d.translate(dx, dy);
-                    if let Some(inst) = out.instances.get_mut(d.layer_instance as usize) {
-                        inst.uv = crate::pack_u64_f32(d.state_hash);
-                    }
-                }
-            };
-        }
-        shift_draws!(out.element_shaders);
-        shift_draws!(out.layer_masks);
-        shift_draws!(out.layer_motion_blurs);
-        shift_draws!(out.layer_scroll_fade_blurs);
-        shift_draws!(out.layer_drop_shadows);
-        for d in &mut out.effect_backdrops {
-            d.translate(dx, dy);
-        }
-        out
+        cull::shifted_tile(self, x, y, width, height)
+    }
+
+    /// Builds a reusable [`SubtreeTileCuller`] that precomputes sidecar sort order and
+    /// 64-instance block summaries once for repeated [`SubtreeTileCuller::shifted_tile`] calls.
+    #[doc(hidden)]
+    pub fn tile_culler(&self) -> SubtreeTileCuller<'_, S> {
+        cull::tile_culler(self)
     }
 }
 
@@ -695,49 +682,4 @@ pub fn is_unit_aligned_image(inst: &Instance) -> bool {
 pub fn is_promotable_unit_image(inst: &Instance) -> bool {
     is_unit_aligned_image(inst)
         && (((inst.params[2] + 0.5) as u32) & shader_consts::IMAGE_FLAG_NEAREST) == 0
-}
-
-fn srgb_decode_lut() -> &'static [f32; 256] {
-    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    LUT.get_or_init(|| std::array::from_fn(|c| rune_core::color::srgb_decode(c as f32 / 255.0)))
-}
-
-/// Un-premultiplies `*Srgb` target RGBA8 pixels in linear light into straight sRGB bytes.
-pub fn straight_alpha(pixels: &mut [u8]) {
-    let decode = srgb_decode_lut();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let alpha = f32::from(pixel[3]) / 255.0;
-        if alpha == 0.0 {
-            pixel[..3].fill(0);
-        } else if alpha < 1.0 {
-            for c in &mut pixel[..3] {
-                let linear = decode[usize::from(*c)] / alpha;
-                *c = (rune_core::color::srgb_encode(linear.clamp(0.0, 1.0)) * 255.0).round() as u8;
-            }
-        }
-    }
-}
-
-/// Converts premultiplied RGBA8/BGRA8 target pixels in place into straight-alpha sRGB RGBA8
-/// pixels suitable for `Pixels::set`.
-pub fn premul_to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
-    if bgra {
-        for p in pixels.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
-        }
-    }
-    if srgb_target {
-        straight_alpha(pixels);
-    } else {
-        for p in pixels.as_chunks_mut::<4>().0 {
-            let a = p[3];
-            if a == 0 {
-                p[..3].fill(0);
-            } else if a != 255 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-                }
-            }
-        }
-    }
 }

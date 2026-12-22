@@ -20,7 +20,7 @@ impl SceneStamp {
 
     #[inline]
     #[doc(hidden)] pub fn capture(scene: &rune_motion::Scene, n: &Node) -> Self {
-        let Some(p) = scene.presented(n.id) else {
+        let Some(p) = scene_access::presented(scene, n.id) else {
             return Self::NONE;
         };
         if p.phase != rune_motion::Phase::Present || scene.store().is_node_animating(n.id) {
@@ -41,15 +41,15 @@ impl SceneStamp {
             &[p.opacity, p.blur, p.transform.scale.x, p.transform.scale.y, p.transform.rotate],
         );
         if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-            let hv = scene.get(n.id, crate::runtime::motion::props::P_HOVER).unwrap_or(0.0);
+            let hv = scene_access::get(scene, n.id, crate::runtime::motion::props::P_HOVER).unwrap_or(0.0);
             h.write_u32(hv.to_bits());
         }
         if n.vis.tracks_press()
             || n.has_press_scale() || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some())
         {
-            let pr = scene.get(n.id, crate::runtime::motion::props::P_PRESS).unwrap_or(0.0);
-            let ox = scene.get(n.id, crate::runtime::motion::props::P_PRESS_OX).unwrap_or(0.0);
-            let oy = scene.get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0);
+            let pr = scene_access::get(scene, n.id, crate::runtime::motion::props::P_PRESS).unwrap_or(0.0);
+            let ox = scene_access::get(scene, n.id, crate::runtime::motion::props::P_PRESS_OX).unwrap_or(0.0);
+            let oy = scene_access::get(scene, n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0);
             bits(&mut h, &[pr, ox, oy]);
         }
         h.finish()
@@ -197,6 +197,13 @@ impl PaintKeep {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn copy_scene_stamp_one(&mut self, i: usize, o: usize) {
+        if i < self.cur_scene_stamps.len() {
+            self.cur_scene_stamps[i] = self.prev_scene_stamps.get(o).copied().unwrap_or(SceneStamp::NONE);
+        }
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn invalidate_scene_stamps(&mut self, i: usize, len: usize) {
         if !self.cur_scene_stamps.is_empty() && i + len <= self.cur_scene_stamps.len() {
             self.cur_scene_stamps[i..i + len].fill(SceneStamp::NONE);
@@ -206,13 +213,14 @@ impl PaintKeep {
     /// Returns `Some(delta_origin)` when node `i` lies strictly inside a single stepped virtual
     /// list, `Some(f64::NAN)` on nested ambiguity (fail closed), or `None` when unstepped.
     #[inline]
-    #[doc(hidden)] pub fn stepped_origin_for(&self, i: usize) -> Option<f64> {
+    #[doc(hidden)] pub fn stepped_origin_for(&self, tree: &crate::runtime::types::TreeState, i: usize) -> Option<f64> {
         if self.stepped_virtual_origins.is_empty() {
             return None;
         }
         let mut found: Option<f64> = None;
-        for &(start, end, delta) in &self.stepped_virtual_origins {
-            if i > start as usize && i < end as usize {
+        for &(start, delta) in &self.stepped_virtual_origins {
+            let root = start as usize;
+            if i != root && tree.is_present(root) == tree.is_present(i) && tree.contains_descendant(root, i) {
                 if found.is_some() {
                     return Some(f64::NAN);
                 }
@@ -319,7 +327,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         // churn, and swaps never copy stale peak capacity.
         self.instances.clear();
         let prev_inst = k.instances.len();
-        reserve_twin_headroom(&mut self.instances, prev_inst.max(usize::from(!self.tree.nodes.is_empty())), 64);
+        reserve_twin_headroom(&mut self.instances, prev_inst.max(usize::from(!self.tree.is_empty())), 64);
         reserve_twin_headroom(&mut k.instances, prev_inst, 64);
         use std::mem::swap;
         if self.track_marks {
@@ -337,6 +345,12 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut self.scroll.sticky_frame, &mut k.sticky_frame);
         swap(&mut k.recs, &mut k.prev);
         swap(&mut k.shift, &mut k.prev_shift);
+        swap(&mut k.cur_topo, &mut k.prev_topo);
+        swap(&mut k.cur_topo_gen, &mut k.prev_topo_gen);
+        swap(&mut k.cur_dense_sub, &mut k.prev_dense_sub);
+        k.cur_dense_sub.clear();
+        k.prev_dense_preorder = k.cur_dense_preorder;
+        k.cur_dense_preorder = false;
         // Reserve twin headroom across swap buffers (never copying stale peak capacity).
         swap_twin(&mut k.rec_extras, &mut k.prev_rec_extras, true, 64);
         swap_twin(&mut self.hit.hits, &mut k.hits, false, 64);
@@ -347,7 +361,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true, 32);
         swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true, 32);
         swap(&mut self.paint.inh_mods, &mut k.inh_mods); self.paint.inh_mods.clear();
-        let mod_need = k.inh_mods.len().max(usize::from(!self.tree.nodes.is_empty()));
+        let mod_need = k.inh_mods.len().max(usize::from(!self.tree.is_empty()));
         reserve_twin_headroom(&mut self.paint.inh_mods, mod_need, 32);
         k.prev_inh_mods_mutated = self.paint.inh_mods_anim_base.is_some();
         self.paint.inh_mods_anim_base = None;
@@ -363,7 +377,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.cur_bank_stamps.clear();
         k.swapped_from_bank = false;
         k.bank.on_swap();
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.slot_cap();
         #[cfg(any(test, feature = "test-helpers"))]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
         resize_no_zerofill(&mut k.recs, n_nodes, PaintRec::default());
@@ -371,17 +385,21 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         {
             let poison_rec = PaintRec { id: NodeId(u64::MAX - 1), ..PaintRec::default() };
-            k.recs[..kept_recs].fill(poison_rec);
-            k.shift[..kept_shift].fill(shift::ShiftRec {
+            let poison_shift = shift::ShiftRec {
                 inh_base: u64::MAX,
                 ..shift::ShiftRec::default()
-            });
+            };
+            for s in 0..kept_recs {
+                k.recs[s] = if self.tree.is_alive(s) { poison_rec } else { PaintRec::default() };
+            }
+            for s in 0..kept_shift {
+                k.shift[s] = if self.tree.is_alive(s) { poison_shift } else { shift::ShiftRec::default() };
+            }
         }
         k.open.clear();
         k.open_starts.clear();
         k.has_lifted = false;
         k.in_lifted = false;
-        k.retained.swap();
         k.clip_remap.clear();
         k.clip_remap.resize(k.inh_clips.len(), 0);
         k.cold_remap.clear();
@@ -396,6 +414,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.sticky_remap.resize(k.sticky_frame.frames_len(), 0);
         k.prev_vp = k.vp;
         k.prev_nodes_gen = k.cur_nodes_gen.take();
+        k.prev_root_slot = k.cur_root_slot.take();
         k.prev_max_id = k.cur_max_id;
         k.cur_max_id = 0;
         k.hi = 0;
@@ -416,7 +435,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.stepped_virtual_origins.clear();
         if !self.commit.virtuals.is_empty() && !self.motion.stacks.is_empty() {
             for &cid in self.motion.stacks.keys() {
-                let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
+                let Some(ci) = self.tree.slot_of_id(cid) else { continue };
                 if ci >= n { continue; }
                 let cn = self.tree.node(ci);
                 if cn.virtual_list()
@@ -461,13 +480,9 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let Some(&list_idx) = self.tree.node_index.get(&cid) else { continue };
+            let Some(list_idx) = self.tree.slot_of_id(cid) else { continue };
             if list_idx >= n { continue; }
-            let mut list_end = list_idx + 1;
-            while list_end < n && self.tree.node(list_end).parent().is_some_and(|p| p >= list_idx) {
-                list_end += 1;
-            }
-            k.stepped_virtual_origins.push((list_idx as u32, list_end as u32, delta_origin));
+            k.stepped_virtual_origins.push((list_idx as u32, delta_origin));
         }
         if k.stepped_virtual_origins.is_empty() {
             return;
@@ -480,19 +495,22 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         let store = self.scene.store();
         let stepped_count = k.stepped_virtual_origins.len();
         for s_idx in 0..stepped_count {
-            let (start_u, end_u, delta_origin) = k.stepped_virtual_origins[s_idx];
-            let (list_idx, list_end) = (start_u as usize, end_u as usize);
+            let (start_u, delta_origin) = k.stepped_virtual_origins[s_idx];
+            let list_idx = start_u as usize;
             let overlaps = (0..stepped_count).any(|other| {
                 if other == s_idx {
                     return false;
                 }
-                let (os, oe, _) = k.stepped_virtual_origins[other];
-                os < end_u && start_u < oe
+                let other_idx = k.stepped_virtual_origins[other].0 as usize;
+                list_idx == other_idx
+                    || self.tree.contains_descendant(list_idx, other_idx)
+                    || self.tree.contains_descendant(other_idx, list_idx)
             });
             if overlaps {
                 continue;
             }
-            for j in (list_idx + 1)..list_end {
+            let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(&self.tree, list_idx);
+            while let Some(j) = sub.next(&self.tree) {
                 if (k.scan_flags[j] & SCAN_MOVED) == 0 {
                     continue;
                 }
@@ -541,7 +559,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
 }
 
 #[inline]
-fn resize_no_zerofill<T: Clone>(v: &mut Vec<T>, n: usize, default: T) {
+pub(super) fn resize_no_zerofill<T: Clone>(v: &mut Vec<T>, n: usize, default: T) {
     reserve_twin_headroom(v, n, 64);
     if v.len() > n { v.truncate(n); } else if v.len() < n { v.resize(n, default); }
 }

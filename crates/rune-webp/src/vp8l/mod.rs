@@ -23,7 +23,7 @@ const MAX_COLOR_CACHE_BITS: u32 = 11;
 const MIN_HUFFMAN_GROUP_BITS: u64 = 20;
 
 /// RFC 9649 Section 3.4.1 2D backward-reference distance map (`(dx, dy)` offsets).
-const DISTANCE_MAP: [(i8, i8); 120] = [
+static DISTANCE_MAP: [(i8, i8); 120] = [
     (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
     (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
     (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),
@@ -95,12 +95,7 @@ pub(crate) fn decode_rgba8(
     dst: &mut [u8],
 ) -> Result<(), WebpError> {
     let hdr = parse_header(data, limits)?;
-    let expected = limits.check_image_bytes(hdr.width, hdr.height, 4)?;
-    if dst.len() != expected {
-        return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
-    }
-    let parsed = parse_payload_stream(&data[5..], hdr.width, hdr.height, limits)?;
-    finish_payload_stream(parsed, hdr.height, limits, dst)
+    decode_payload_rgba_into(&data[5..], hdr.width, hdr.height, limits, dst)
 }
 
 /// Decodes a complete `VP8L` chunk (including its 5-byte header) directly into a single newly
@@ -153,7 +148,7 @@ fn unpack_rgba8_to_rgb8(rgba: &[u8], dst: &mut [u8]) {
 }
 
 #[inline]
-fn push_rgba8_to_rgb8(rgba: &[u8], dst: &mut Vec<u8>) {
+pub(crate) fn push_rgba8_to_rgb8(rgba: &[u8], dst: &mut Vec<u8>) {
     let mut buf = [0u8; 64 * 3];
     for chunk in rgba.chunks(64 * 4) {
         let count = chunk.len() / 4;
@@ -174,10 +169,51 @@ pub(crate) fn decode_payload_rgba(
     height: u32,
     limits: DecodeLimits,
 ) -> Result<Vec<u8>, WebpError> {
-    let parsed = parse_payload_stream(payload, width, height, limits)?;
-    let mut dst = try_alloc_filled(parsed.out_bytes, 0u8, limits.max_bytes)?;
-    finish_payload_stream(parsed, height, limits, &mut dst)?;
-    Ok(dst)
+    let mut parsed = parse_payload_stream(payload, width, height, limits)?;
+    let total_pixels = parsed.out_bytes / size_of::<[u8; 4]>();
+    let h = height as usize;
+    let stream_pixels = parsed.cur_width as usize * h;
+    let mut pixels = try_reserve_typed::<[u8; 4]>(total_pixels, limits.max_bytes)?;
+    decode_image_stream(
+        &mut parsed.br,
+        parsed.cur_width,
+        stream_pixels,
+        parsed.header,
+        &mut pixels,
+        limits,
+    )?;
+    if parsed.cur_width < width {
+        pixels.resize(total_pixels, [0u8; 4]);
+    }
+    apply_inverse_transforms(&parsed.transforms[..parsed.num_transforms], &mut pixels, h)?;
+    Ok(pixels.into_flattened())
+}
+
+/// Decodes a headerless `VP8L` payload directly into caller-supplied packed `RGBA8` `dst`.
+pub(crate) fn decode_payload_rgba_into(
+    payload: &[u8],
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+    dst: &mut [u8],
+) -> Result<(), WebpError> {
+    let expected = limits.check_image_bytes(width, height, size_of::<[u8; 4]>())?;
+    if dst.len() != expected {
+        return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
+    }
+    let mut parsed = parse_payload_stream(payload, width, height, limits)?;
+    let h = height as usize;
+    let pixels = dst.as_chunks_mut::<4>().0;
+    let stream_pixels = parsed.cur_width as usize * h;
+    decode_image_stream(
+        &mut parsed.br,
+        parsed.cur_width,
+        stream_pixels,
+        parsed.header,
+        &mut pixels[..stream_pixels],
+        limits,
+    )?;
+    apply_inverse_transforms(&parsed.transforms[..parsed.num_transforms], pixels, h)
 }
 
 fn parse_payload_stream(
@@ -197,23 +233,13 @@ fn parse_payload_stream(
     Ok(ParsedPayloadStream { br, transforms, num_transforms, cur_width, header, out_bytes })
 }
 
-fn finish_payload_stream(
-    mut parsed: ParsedPayloadStream<'_>,
-    height: u32,
-    limits: DecodeLimits,
-    dst: &mut [u8],
+fn apply_inverse_transforms(
+    transforms: &[Option<Transform>],
+    pixels: &mut [[u8; 4]],
+    height: usize,
 ) -> Result<(), WebpError> {
-    let h = height as usize;
-    let pixels = dst.as_chunks_mut::<4>().0;
-    decode_image_stream(
-        &mut parsed.br,
-        parsed.cur_width,
-        parsed.header,
-        &mut pixels[..parsed.cur_width as usize * h],
-        limits,
-    )?;
-    for transform in parsed.transforms[..parsed.num_transforms].iter().rev().flatten() {
-        transform.apply_inverse(pixels, h)?;
+    for transform in transforms.iter().rev().flatten() {
+        transform.apply_inverse(pixels, height)?;
     }
     Ok(())
 }
@@ -309,8 +335,8 @@ fn decode_subimage_alloc(
         .ok_or(WebpError::MemoryLimitExceeded { needed: None, max: budget.max() })?;
     budget.charge(bytes)?;
     let header = read_stream_header(br, width, height, false, limits, budget)?;
-    let mut pixels = try_alloc_filled(count, [0u8; 4], limits.max_bytes)?;
-    decode_image_stream(br, width, header, &mut pixels, limits)?;
+    let mut pixels = try_reserve_typed::<[u8; 4]>(count, limits.max_bytes)?;
+    decode_image_stream(br, width, count, header, &mut pixels, limits)?;
     Ok(pixels)
 }
 
@@ -369,37 +395,299 @@ fn read_stream_header(
     Ok(StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups })
 }
 
-fn decode_image_stream(
+/// Sequential `RGBA8` pixel sink allowing `decode_image_stream` to append straight into a
+/// pre-reserved `Vec<[u8; 4]>` without pre-zeroing or write into a caller-supplied slice.
+trait PixelSink {
+    fn write_px(&mut self, pos: usize, px: [u8; 4]);
+    fn copy_cached(
+        &mut self,
+        pos: usize,
+        dist: usize,
+        length: usize,
+        cache: &mut [[u8; 4]],
+        cache_bits: u32,
+    );
+    fn fill_prev(&mut self, pos: usize, length: usize);
+    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize);
+    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize);
+}
+
+impl PixelSink for Vec<[u8; 4]> {
+    #[inline]
+    fn write_px(&mut self, _pos: usize, px: [u8; 4]) {
+        self.push(px);
+    }
+
+    #[inline]
+    fn copy_cached(
+        &mut self,
+        pos: usize,
+        dist: usize,
+        length: usize,
+        cache: &mut [[u8; 4]],
+        cache_bits: u32,
+    ) {
+        let mut src = pos - dist;
+        for _ in 0..length {
+            let px = self[src];
+            self.push(px);
+            cache[hash_rgba(px, cache_bits)] = px;
+            src += 1;
+        }
+    }
+
+    #[inline]
+    fn fill_prev(&mut self, pos: usize, length: usize) {
+        let px = self[pos - 1];
+        self.resize(pos + length, px);
+    }
+
+    #[inline]
+    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let src = pos - dist;
+        self.extend_from_within(src..src + length);
+    }
+
+    #[inline]
+    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let src_start = pos - dist;
+        let mut rem = length;
+        while rem > 0 {
+            let avail = self.len() - src_start;
+            let take = rem.min(avail);
+            self.extend_from_within(src_start..src_start + take);
+            rem -= take;
+        }
+    }
+}
+
+impl PixelSink for [[u8; 4]] {
+    #[inline]
+    fn write_px(&mut self, pos: usize, px: [u8; 4]) {
+        self[pos] = px;
+    }
+
+    #[inline]
+    fn copy_cached(
+        &mut self,
+        pos: usize,
+        dist: usize,
+        length: usize,
+        cache: &mut [[u8; 4]],
+        cache_bits: u32,
+    ) {
+        let mut src = pos - dist;
+        for i in 0..length {
+            let px = self[src];
+            self[pos + i] = px;
+            cache[hash_rgba(px, cache_bits)] = px;
+            src += 1;
+        }
+    }
+
+    #[inline]
+    fn fill_prev(&mut self, pos: usize, length: usize) {
+        let px = self[pos - 1];
+        self[pos..pos + length].fill(px);
+    }
+
+    #[inline]
+    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let src = pos - dist;
+        self.copy_within(src..src + length, pos);
+    }
+
+    #[inline]
+    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let src_start = pos - dist;
+        let mut cur_pos = pos;
+        let mut rem = length;
+        while rem > 0 {
+            let take = rem.min(cur_pos - src_start);
+            self.copy_within(src_start..src_start + take, cur_pos);
+            cur_pos += take;
+            rem -= take;
+        }
+    }
+}
+
+/// Top-up helper requiring `byte_pos + 8 <= data.len()`; keeps `bits` in `56..=63` (or leaves
+/// `bits == 64` untouched on entry) without shifting by 64. Uncounted high bits in `[bits, 64)`
+/// remain a prefix of `data[byte_pos..]`, so a subsequent OR reproduces identical bits until
+/// [`mask_and_sync`] clears them.
+#[inline]
+fn refill_if_needed(data: &[u8], byte_pos: &mut usize, buf: &mut u64, bits: &mut u32) {
+    if *bits < 56 {
+        let p = *byte_pos;
+        let word = u64::from_le_bytes([
+            data[p],
+            data[p + 1],
+            data[p + 2],
+            data[p + 3],
+            data[p + 4],
+            data[p + 5],
+            data[p + 6],
+            data[p + 7],
+        ]);
+        *buf |= word << *bits;
+        *byte_pos = p + (((63 - *bits) >> 3) as usize);
+        *bits |= 56;
+    }
+}
+
+#[inline]
+fn mask_and_sync(br: &mut BitReader<'_>, byte_pos: usize, buf: u64, bits: u32) {
+    let masked = if bits < 64 { buf & ((1u64 << bits) - 1) } else { buf };
+    br.set_raw_parts(byte_pos, masked, bits);
+}
+
+#[inline]
+fn copy_backref<S: PixelSink + ?Sized>(
+    br: &mut BitReader<'_>,
+    g: &HuffmanGroup,
+    code: u32,
+    width: usize,
+    num_pixels: usize,
+    pos: usize,
+    out: &mut S,
+    cache: &mut [[u8; 4]],
+    cache_bits: u32,
+) -> Result<usize, WebpError> {
+    let length = read_copy_value(code - NUM_LITERAL_CODES, br)? as usize;
+    let dist_sym = u32::from(g.decode(g.dist, br)?);
+    let plane_code = read_copy_value(dist_sym, br)?;
+    let dist = plane_code_to_distance(width, plane_code);
+    if dist == 0 || dist > pos || length > num_pixels - pos {
+        return Err(WebpError::InvalidBitstream);
+    }
+    if cache_bits > 0 {
+        out.copy_cached(pos, dist, length, cache, cache_bits);
+    } else if dist == 1 {
+        out.fill_prev(pos, length);
+    } else if dist >= length {
+        out.copy_nonoverlapping(pos, dist, length);
+    } else {
+        out.copy_overlapping(pos, dist, length);
+    }
+    Ok(length)
+}
+
+fn decode_single_group<S: PixelSink + ?Sized>(
+    br: &mut BitReader<'_>,
+    width: usize,
+    num_pixels: usize,
+    g: &HuffmanGroup,
+    out: &mut S,
+    cache: &mut [[u8; 4]],
+    cache_bits: u32,
+) -> Result<(), WebpError> {
+    let mut pos = 0usize;
+    let entries = g.entries.as_slice();
+    let (green, red, blue, alpha) = (g.green, g.red, g.blue, g.alpha);
+    let needs_alpha_refill = g.literal_max_bits > 56;
+    // Reserve 7 extra bytes when literal_max_bits > 56 so an optional mid-literal refill before
+    // alpha stays in bounds after the initial refill advances byte_pos by at most 7 bytes.
+    let min_tail = if needs_alpha_refill { 15 } else { 8 };
+
+    let (data, mut byte_pos, mut buf, mut bits) = br.as_raw_parts();
+    if let Some(limit) = data.len().checked_sub(min_tail) {
+        while pos < num_pixels && byte_pos <= limit {
+            refill_if_needed(data, &mut byte_pos, &mut buf, &mut bits);
+            let code = u32::from(HuffmanGroup::decode_fast(entries, green, &mut buf, &mut bits));
+            if code < NUM_LITERAL_CODES {
+                let r = HuffmanGroup::decode_fast(entries, red, &mut buf, &mut bits) as u8;
+                let b = HuffmanGroup::decode_fast(entries, blue, &mut buf, &mut bits) as u8;
+                if needs_alpha_refill && bits < 15 {
+                    refill_if_needed(data, &mut byte_pos, &mut buf, &mut bits);
+                }
+                let a = HuffmanGroup::decode_fast(entries, alpha, &mut buf, &mut bits) as u8;
+                let px = [r, code as u8, b, a];
+                out.write_px(pos, px);
+                if cache_bits > 0 {
+                    cache[hash_rgba(px, cache_bits)] = px;
+                }
+                pos += 1;
+            } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
+                mask_and_sync(br, byte_pos, buf, bits);
+                pos += copy_backref(br, g, code, width, num_pixels, pos, out, cache, cache_bits)?;
+                let parts = br.as_raw_parts();
+                byte_pos = parts.1;
+                buf = parts.2;
+                bits = parts.3;
+            } else {
+                let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
+                let Some(&px) = cache.get(key) else {
+                    return Err(WebpError::InvalidBitstream);
+                };
+                // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
+                out.write_px(pos, px);
+                pos += 1;
+            }
+        }
+        mask_and_sync(br, byte_pos, buf, bits);
+    }
+
+    while pos < num_pixels {
+        let code = u32::from(g.decode(green, br)?);
+        if code < NUM_LITERAL_CODES {
+            let r = g.decode(red, br)? as u8;
+            let b = g.decode(blue, br)? as u8;
+            let a = g.decode(alpha, br)? as u8;
+            let px = [r, code as u8, b, a];
+            out.write_px(pos, px);
+            if cache_bits > 0 {
+                cache[hash_rgba(px, cache_bits)] = px;
+            }
+            pos += 1;
+        } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
+            pos += copy_backref(br, g, code, width, num_pixels, pos, out, cache, cache_bits)?;
+        } else {
+            let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
+            let Some(&px) = cache.get(key) else {
+                return Err(WebpError::InvalidBitstream);
+            };
+            // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
+            out.write_px(pos, px);
+            pos += 1;
+        }
+    }
+    Ok(())
+}
+
+fn decode_image_stream<S: PixelSink + ?Sized>(
     br: &mut BitReader<'_>,
     width: u32,
+    num_pixels: usize,
     header: StreamHeader,
-    out: &mut [[u8; 4]],
+    out: &mut S,
     limits: DecodeLimits,
 ) -> Result<(), WebpError> {
     let StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups } = header;
     let mut cache = try_alloc_filled(cache_size, [0u8; 4], limits.max_bytes)?;
-
     let w = width as usize;
-    let num_pixels = out.len();
-    let tile_mask = if huffman_bits > 0 { (1usize << huffman_bits) - 1 } else { 0 };
+    if huffman_bits == 0 {
+        return decode_single_group(br, w, num_pixels, &groups[0], out, &mut cache, cache_bits);
+    }
+
+    let tile_mask = (1usize << huffman_bits) - 1;
     let mut pos = 0usize;
     let mut x = 0usize;
     let mut y = 0usize;
-    let mut group_idx = if huffman_bits > 0 { meta_group(meta_img[0]) } else { 0 };
+    let mut group_idx = meta_group(meta_img[0]);
 
     while pos < num_pixels {
-        if huffman_bits > 0 && (x & tile_mask) == 0 {
+        if (x & tile_mask) == 0 {
             group_idx = meta_group(meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)]);
         }
         let g = &groups[group_idx];
-        let code = u32::from(g.green.decode(br)?);
+        let code = u32::from(g.decode(g.green, br)?);
 
         if code < NUM_LITERAL_CODES {
-            let red = g.red.decode(br)? as u8;
-            let blue = g.blue.decode(br)? as u8;
-            let alpha = g.alpha.decode(br)? as u8;
+            let red = g.decode(g.red, br)? as u8;
+            let blue = g.decode(g.blue, br)? as u8;
+            let alpha = g.decode(g.alpha, br)? as u8;
             let px = [red, code as u8, blue, alpha];
-            out[pos] = px;
+            out.write_px(pos, px);
             if cache_bits > 0 {
                 cache[hash_rgba(px, cache_bits)] = px;
             }
@@ -410,43 +698,17 @@ fn decode_image_stream(
                 y += 1;
             }
         } else if code < NUM_LITERAL_CODES + NUM_LENGTH_CODES {
-            let length = read_copy_value(code - NUM_LITERAL_CODES, br)? as usize;
-            let dist_sym = u32::from(g.dist.decode(br)?);
-            let plane_code = read_copy_value(dist_sym, br)?;
-            let dist = plane_code_to_distance(w, plane_code);
-            if dist > pos || length > num_pixels - pos {
-                return Err(WebpError::InvalidBitstream);
+            let length =
+                copy_backref(br, g, code, w, num_pixels, pos, out, &mut cache, cache_bits)?;
+            pos += length;
+            x += length;
+            if x >= w {
+                y += x / w;
+                x %= w;
             }
-            if cache_bits > 0 {
-                for _ in 0..length {
-                    let px = out[pos - dist];
-                    out[pos] = px;
-                    cache[hash_rgba(px, cache_bits)] = px;
-                    pos += 1;
-                }
-            } else if dist == 1 {
-                let px = out[pos - 1];
-                out[pos..pos + length].fill(px);
-                pos += length;
-            } else if dist >= length {
-                out.copy_within(pos - dist..pos - dist + length, pos);
-                pos += length;
-            } else {
-                for _ in 0..length {
-                    out[pos] = out[pos - dist];
-                    pos += 1;
-                }
-            }
-            if huffman_bits > 0 {
-                x += length;
-                if x >= w {
-                    y += x / w;
-                    x %= w;
-                }
-                if pos < num_pixels {
-                    group_idx =
-                        meta_group(meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)]);
-                }
+            if pos < num_pixels {
+                group_idx =
+                    meta_group(meta_img[(y >> huffman_bits) * meta_w + (x >> huffman_bits)]);
             }
         } else {
             let key = (code - NUM_LITERAL_CODES - NUM_LENGTH_CODES) as usize;
@@ -454,7 +716,7 @@ fn decode_image_stream(
                 return Err(WebpError::InvalidBitstream);
             };
             // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
-            out[pos] = px;
+            out.write_px(pos, px);
             pos += 1;
             x += 1;
             if x == w {
@@ -499,3 +761,7 @@ fn plane_code_to_distance(width: usize, plane_code: u32) -> usize {
         if dist < 1 { 1 } else { dist as usize }
     }
 }
+
+#[cfg(test)]
+#[path = "huffman_fast_tests.rs"]
+mod huffman_fast_tests;

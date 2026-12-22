@@ -1,54 +1,45 @@
 //! CSS Grid entry dispatcher and container setup (`UniformGrid` -> general unnamed Grid).
 
-use crate::geom::{AbstractAxis, AvailableSpace, MaybeMath, MaybeResolve, ResolveOrZero, Size};
+use crate::geom::{
+    AbstractAxis, AvailableSpace, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size,
+};
 use crate::length::GridTrack;
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio};
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
-use crate::types::{BoxSizing, Direction, LayoutInput, LayoutOutput, Overflow, RequestedAxis, RunMode, SizingMode};
+use crate::types::{
+    AlignContent, BoxSizing, Direction, LayoutInput, LayoutOutput, Overflow, RequestedAxis,
+    RunMode, SizingMode,
+};
 
 use super::{
     GridResumeState, GridStep, auto_place, finite_or_zero, finite_pos_or_zero, step_grid, track,
     uniform,
 };
 
+#[derive(Clone, Copy)]
+struct GridBoxMetrics {
+    border: Rect<f32>,
+    content_inset: Rect<f32>,
+    scrollbar_gutter: Point<f32>,
+    min_size: Size<Option<f32>>,
+    max_size: Size<Option<f32>>,
+    known_outer: Size<Option<f32>>,
+    align_content: AlignContent,
+    justify_content: AlignContent,
+    direction: Direction,
+    is_scroll: bool,
+}
+
 fn grid_has_oof_children(solver: &mut LayoutSolver<'_, '_>, node: SlotId) -> bool {
     let m = solver.store.meta[node.0 as usize];
-    let start = m.child_start as usize;
-    let len = m.child_len() as usize;
-    let key = node.0 as u64;
-    if !solver.store.uniform_grids.is_empty()
-        && let Some(ug) = solver.store.uniform_grids.get(&key)
-        && ug.sig.child_count == len
-        && let Some(dirty) = ug.dirty.dirty_slice()
-    {
-        let mut has_oof = false;
-        for &ord in dirty {
-            if (ord as usize) >= len {
-                has_oof = true;
-                break;
-            }
-            let c = solver.store.curr_children[start + ord as usize] as usize;
-            if solver.store.styles[c].position().is_out_of_flow() {
-                has_oof = true;
-                break;
-            }
-        }
-        if has_oof {
-            solver.store.uniform_grids.remove(&key);
-            return solver.store.curr_children[start..start + len]
-                .iter()
-                .any(|&c| solver.store.styles[c as usize].position().is_out_of_flow());
-        }
-        return false;
-    }
-    let has_oof = solver.store.curr_children[start..start + len]
-        .iter()
-        .any(|&c| solver.store.styles[c as usize].position().is_out_of_flow());
-    if has_oof && !solver.store.uniform_grids.is_empty() {
-        solver.store.uniform_grids.remove(&key);
-    }
-    has_oof
+    uniform::scan_cached_oof_children(
+        solver.store,
+        node.0 as u64,
+        m.child_start as usize,
+        m.child_len() as usize,
+        false,
+    )
 }
 
 pub(crate) fn enter_grid(
@@ -100,91 +91,118 @@ pub(crate) fn enter_grid(
         Direction::Ltr => content_inset.right = finite_or_zero(content_inset.right + scrollbar_gutter.x),
         Direction::Rtl => content_inset.left = finite_or_zero(content_inset.left + scrollbar_gutter.x),
     }
-    let align_content = st.align_content();
-    let justify_content = st.justify_content();
-    let gap_style = st.gap();
-    let flow = st.grid_auto_flow();
+    let bx = GridBoxMetrics {
+        border,
+        content_inset,
+        scrollbar_gutter,
+        min_size,
+        max_size,
+        known_outer,
+        align_content: st.align_content(),
+        justify_content: st.justify_content(),
+        direction,
+        is_scroll,
+    };
 
-    let has_oof = grid_has_oof_children(solver, node);
-    let keep_detail = solver.store.retain_grid_info || has_oof;
     let eff_inputs = LayoutInput { known_dimensions: known_outer, ..inputs };
-
-    if !keep_detail && let Some((ust, oc)) = uniform::try_enter_uniform_grid(solver, node, eff_inputs) {
-        match (ust, oc) {
-            (None, done @ StepOutcome::Done(_)) => return (None, done),
-            (Some(u), push @ StepOutcome::PushChild { .. }) => {
-                return (
-                    Some(GridResumeState {
-                        node,
-                        input: eff_inputs,
-                        border,
-                        content_inset,
-                        scrollbar_gutter,
-                        min_size,
-                        max_size,
-                        known_outer,
-                        inner_size: Size::NONE,
-                        avail_space: inputs.available_space,
-                        align_content,
-                        justify_content,
-                        direction,
-                        is_scroll,
-                        keep_detail: false,
-                        col_auto_fit: false,
-                        row_auto_fit: false,
-                        col_neg_implicit: 0,
-                        col_explicit: 0,
-                        col_count: 0,
-                        row_neg_implicit: 0,
-                        row_explicit: 0,
-                        row_count: 0,
-                        col_base: 0,
-                        col_end: 0,
-                        row_base: 0,
-                        row_end: 0,
-                        item_base: 0,
-                        item_end: 0,
-                        container_size: Size::ZERO,
-                        step: GridStep::Uniform(u),
-                    }),
-                    push,
-                );
-            }
-            _ => unreachable!(),
+    let keep_detail = if solver.store.retain_grid_info {
+        grid_has_oof_children(solver, node);
+        true
+    } else {
+        match uniform::try_enter_uniform_grid(solver, node, eff_inputs) {
+            uniform::UniformAttempt::Entered(ust, oc) => match (ust, oc) {
+                (None, done @ StepOutcome::Done(_)) => return (None, done),
+                (Some(u), push @ StepOutcome::PushChild { .. }) => {
+                    return (
+                        Some(GridResumeState {
+                            node,
+                            input: eff_inputs,
+                            border: bx.border,
+                            content_inset: bx.content_inset,
+                            scrollbar_gutter: bx.scrollbar_gutter,
+                            min_size: bx.min_size,
+                            max_size: bx.max_size,
+                            known_outer: bx.known_outer,
+                            inner_size: Size::NONE,
+                            avail_space: inputs.available_space,
+                            align_content: bx.align_content,
+                            justify_content: bx.justify_content,
+                            direction: bx.direction,
+                            is_scroll: bx.is_scroll,
+                            keep_detail: false,
+                            col_auto_fit: false,
+                            row_auto_fit: false,
+                            col_neg_implicit: 0,
+                            col_explicit: 0,
+                            col_count: 0,
+                            row_neg_implicit: 0,
+                            row_explicit: 0,
+                            row_count: 0,
+                            col_base: 0,
+                            col_end: 0,
+                            row_base: 0,
+                            row_end: 0,
+                            item_base: 0,
+                            item_end: 0,
+                            container_size: Size::ZERO,
+                            step: GridStep::Uniform(u),
+                        }),
+                        push,
+                    );
+                }
+                _ => unreachable!(),
+            },
+            uniform::UniformAttempt::Fallback { has_oof } => has_oof,
         }
-    }
+    };
 
-    let inset_sum = content_inset.sum_axes().map(finite_or_zero);
-    let inner_size = known_outer.maybe_sub(inset_sum).maybe_max(Size::ZERO);
+    enter_general_grid(solver, node, eff_inputs, &bx, keep_detail)
+}
+
+#[cold]
+#[inline(never)]
+fn enter_general_grid(
+    solver: &mut LayoutSolver<'_, '_>,
+    node: SlotId,
+    eff_inputs: LayoutInput,
+    bx: &GridBoxMetrics,
+    keep_detail: bool,
+) -> (Option<GridResumeState>, StepOutcome) {
+    let idx = node.0 as usize;
+    let inset_sum = bx.content_inset.sum_axes().map(finite_or_zero);
+    let inner_size = bx.known_outer.maybe_sub(inset_sum).maybe_max(Size::ZERO);
     let avail_space = Size {
-        width: known_outer
+        width: bx.known_outer
             .width
             .map(|w| AvailableSpace::Definite((w - inset_sum.width).max(0.0)))
-            .unwrap_or_else(|| inputs.available_space.width.maybe_sub(inset_sum.width).maybe_max(0.0))
-            .maybe_clamp(min_size.width.maybe_sub(inset_sum.width), max_size.width.maybe_sub(inset_sum.width)),
-        height: known_outer
+            .unwrap_or_else(|| eff_inputs.available_space.width.maybe_sub(inset_sum.width).maybe_max(0.0))
+            .maybe_clamp(bx.min_size.width.maybe_sub(inset_sum.width), bx.max_size.width.maybe_sub(inset_sum.width)),
+        height: bx.known_outer
             .height
             .map(|h| AvailableSpace::Definite((h - inset_sum.height).max(0.0)))
-            .unwrap_or_else(|| inputs.available_space.height.maybe_sub(inset_sum.height).maybe_max(0.0))
-            .maybe_clamp(min_size.height.maybe_sub(inset_sum.height), max_size.height.maybe_sub(inset_sum.height)),
+            .unwrap_or_else(|| eff_inputs.available_space.height.maybe_sub(inset_sum.height).maybe_max(0.0))
+            .maybe_clamp(bx.min_size.height.maybe_sub(inset_sum.height), bx.max_size.height.maybe_sub(inset_sum.height)),
     };
+    let store = &mut *solver.store;
+    let st = &store.styles[idx];
+    let gap_style = st.gap();
+    let flow = st.grid_auto_flow();
     let col_gap_px = gap_style.width.resolve_or_zero(inner_size.width.or(avail_space.width.into_option())).max(0.0);
     let row_gap_px = gap_style.height.resolve_or_zero(inner_size.height.or(avail_space.height.into_option())).max(0.0);
 
-    let store = &mut *solver.store;
-    let gs = store.styles[idx].grid_style();
+    let gs = st.grid_style();
     let exp_cols = auto_place::expand_axis(
         gs.and_then(|g| g.cols.as_ref()),
         inner_size.width,
-        min_size.width.maybe_sub(inset_sum.width),
-        max_size.width.maybe_sub(inset_sum.width).or(avail_space.width.into_option()),
+        bx.min_size.width.maybe_sub(inset_sum.width),
+        bx.max_size.width.maybe_sub(inset_sum.width).or(avail_space.width.into_option()),
         col_gap_px,
     );
     let exp_rows = auto_place::expand_axis(
         gs.and_then(|g| g.rows.as_ref()),
         inner_size.height,
-        min_size.height.maybe_sub(inset_sum.height),
-        max_size.height.maybe_sub(inset_sum.height).or(avail_space.height.into_option()),
+        bx.min_size.height.maybe_sub(inset_sum.height),
+        bx.max_size.height.maybe_sub(inset_sum.height).or(avail_space.height.into_option()),
         row_gap_px,
     );
     let (col_auto_fit, row_auto_fit) = (exp_cols.is_auto_fit, exp_rows.is_auto_fit);
@@ -214,18 +232,18 @@ pub(crate) fn enter_grid(
     let mut state = GridResumeState {
         node,
         input: eff_inputs,
-        border,
-        content_inset,
-        scrollbar_gutter,
-        min_size,
-        max_size,
-        known_outer,
+        border: bx.border,
+        content_inset: bx.content_inset,
+        scrollbar_gutter: bx.scrollbar_gutter,
+        min_size: bx.min_size,
+        max_size: bx.max_size,
+        known_outer: bx.known_outer,
         inner_size,
         avail_space,
-        align_content,
-        justify_content,
-        direction,
-        is_scroll,
+        align_content: bx.align_content,
+        justify_content: bx.justify_content,
+        direction: bx.direction,
+        is_scroll: bx.is_scroll,
         keep_detail,
         col_auto_fit,
         row_auto_fit,
@@ -253,6 +271,6 @@ pub(crate) fn enter_grid(
     };
     match step_grid(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => (None, done),
-        push @ StepOutcome::PushChild { .. } => (Some(state), push),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
     }
 }

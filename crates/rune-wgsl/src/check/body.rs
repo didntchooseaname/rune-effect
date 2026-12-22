@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use super::eval::{self, MAX_CHECK_DEPTH};
 use super::matrix::{
@@ -23,15 +23,16 @@ mod texture_type_tests;
 
 #[derive(Clone, Debug)]
 pub(super) struct Binding {
-    ty: Type,
+    pub(super) ty: Type,
     view: Option<(AddressSpace, AccessMode)>,
-    const_val: Option<Option<ConstValue>>,
+    pub(super) const_val: Option<Option<ConstValue>>,
     abs_vec: (bool, bool),
     is_ms_tex: bool,
 }
 
 #[derive(Clone)]
 pub(super) struct FnSig {
+    index: u32,
     param_tys: Vec<Type>,
     param_ms: Vec<bool>,
     ret_ty: Type,
@@ -43,7 +44,7 @@ pub(super) fn validate_all_bodies(
     globals: &[super::GlobalBindingInfo],
 ) -> Result<(), WgslError> {
     let mut fn_sigs: HashMap<&str, FnSig> = HashMap::with_capacity(ast.functions.len());
-    for f in &ast.functions {
+    for (idx, f) in ast.functions.iter().enumerate() {
         let ret_ty = match &f.return_ty {
             Some(rt) => ctx.resolve_type(rt, f.span)?,
             None => Type::Void,
@@ -54,7 +55,8 @@ pub(super) fn validate_all_bodies(
             param_tys.push(ctx.resolve_type(&p.ty, p.span)?);
             param_ms.push(tex_builtins::is_ast_multisampled_tex(ast, &p.ty));
         }
-        fn_sigs.insert(&f.name, FnSig { param_tys, param_ms, ret_ty });
+        let index = u32::try_from(idx).expect("WGSL function count exceeds u32::MAX");
+        fn_sigs.insert(&f.name, FnSig { index, param_tys, param_ms, ret_ty });
     }
 
     let mut global_bindings: HashMap<&str, (usize, Binding)> = HashMap::with_capacity(globals.len());
@@ -73,10 +75,11 @@ pub(super) fn validate_all_bodies(
     let (abs_vecs, const_types) = tex_builtins::with_probe_abs_vecs(ast, ctx, || resolve_const_types(ast, ctx));
     let const_types = const_types?;
     validate_call_graph(&ast.functions)?;
-    let mut fn_usage: HashMap<&str, (Vec<usize>, Vec<&str>)> =
-        HashMap::with_capacity(ast.functions.len());
+    let mut fn_usage = super::io::FnUsageCsr::new(&ast.functions);
     let mut deriv_fns: HashMap<&str, (String, Span)> = HashMap::new();
     let mut scopes: Vec<(&str, Binding)> = Vec::new();
+    let mut used_globals: Vec<usize> = Vec::new();
+    let mut called_fns: Vec<u32> = Vec::new();
 
     for f in &ast.functions {
         let stage = f.attrs.iter().find_map(|a| match a.name.as_str() {
@@ -85,11 +88,14 @@ pub(super) fn validate_all_bodies(
             "compute" => Some(WgslStage::Compute),
             _ => None,
         });
-        let ret_ty = fn_sigs[f.name.as_str()].ret_ty.clone();
+        // Duplicate function names are rejected in `validate_module` before calling here.
+        let sig = &fn_sigs[f.name.as_str()];
+        let ret_ty = sig.ret_ty.clone();
         scopes.clear();
-        for (p, &is_ms_tex) in f.params.iter().zip(&fn_sigs[f.name.as_str()].param_ms) {
-            let pt = ctx.resolve_type(&p.ty, p.span)?;
-            scopes.push((p.name.as_str(), Binding { ty: pt, view: None, const_val: None, abs_vec: (false, false), is_ms_tex }));
+        used_globals.clear();
+        called_fns.clear();
+        for ((p, pt), &is_ms_tex) in f.params.iter().zip(&sig.param_tys).zip(&sig.param_ms) {
+            scopes.push((p.name.as_str(), Binding { ty: pt.clone(), view: None, const_val: None, abs_vec: (false, false), is_ms_tex }));
         }
         let mut bc = BodyChecker {
             ctx,
@@ -104,8 +110,8 @@ pub(super) fn validate_all_bodies(
             continuing_loop_floor: 0,
             switch_depth: 0,
             depth: 0,
-            used_globals: Vec::new(),
-            called_fns: Vec::new(),
+            used_globals,
+            called_fns,
             first_deriv: None,
         };
         bc.check_block(&f.body)?;
@@ -118,8 +124,10 @@ pub(super) fn validate_all_bodies(
         if let Some(deriv) = bc.first_deriv {
             deriv_fns.insert(f.name.as_str(), deriv);
         }
-        fn_usage.insert(f.name.as_str(), (bc.used_globals, bc.called_fns));
+        fn_usage.push(&bc.used_globals, &bc.called_fns);
         scopes = bc.scopes;
+        used_globals = bc.used_globals;
+        called_fns = bc.called_fns;
     }
     super::io::validate_entry_point_derivatives(ast, &fn_usage, &deriv_fns)?;
     super::io::validate_entry_point_bindings(ast, globals, &fn_usage)
@@ -139,7 +147,7 @@ pub(super) struct BodyChecker<'a> {
     switch_depth: u32,
     depth: u32,
     used_globals: Vec<usize>,
-    called_fns: Vec<&'a str>,
+    called_fns: Vec<u32>,
     first_deriv: Option<(String, Span)>,
 }
 
@@ -193,51 +201,30 @@ impl<'a> BodyChecker<'a> {
         self.globals.get(name.as_str()).is_some_and(|(_, b)| b.is_ms_tex)
     }
 
-    fn local_const_env(&self) -> (BTreeMap<String, ConstValue>, HashSet<String>, HashSet<String>) {
-        let mut consts = self.ctx.consts.clone();
-        let mut composites = self.ctx.composite_consts.clone();
-        let mut f16_names: HashSet<String> = self
-            .const_types
-            .iter()
-            .filter_map(|(&k, t)| {
-                (*t == Type::Scalar(Scalar::F16) && self.ctx.consts.contains_key(k))
-                    .then(|| k.to_owned())
-            })
-            .collect();
-        for (k, b) in &self.scopes {
-            let k = *k;
-            f16_names.remove(k);
-            match b.const_val {
-                Some(Some(v)) => {
-                    composites.remove(k);
-                    consts.insert(k.to_owned(), v);
-                    if b.ty == Type::Scalar(Scalar::F16) { f16_names.insert(k.to_owned()); }
-                }
-                Some(None) => {
-                    consts.remove(k);
-                    composites.insert(k.to_owned());
-                }
-                None => {
-                    consts.remove(k);
-                    composites.remove(k);
-                }
-            }
+    fn const_env(&self, span: Span) -> eval::ConstEnv<'_> {
+        eval::ConstEnv {
+            consts: &self.ctx.consts,
+            composite_consts: &self.ctx.composite_consts,
+            f16_names: eval::F16Lookup::Types(self.const_types),
+            locals: &self.scopes,
+            overrides: None,
+            structs: &self.ctx.structs,
+            aliases: &self.ctx.aliases,
+            span,
         }
-        (consts, composites, f16_names)
     }
 
-    fn lookup(&mut self, name: &str) -> Option<Binding> {
-        if let Some(b) = self.find_local(name) { return Some(b.clone()); }
+    fn lookup(&mut self, name: &str) -> Option<(&Type, Option<(AddressSpace, AccessMode)>)> {
+        for (k, b) in self.scopes.iter().rev() {
+            if *k == name {
+                return Some((&b.ty, b.view));
+            }
+        }
         if let Some((idx, g)) = self.globals.get(name) {
             self.used_globals.push(*idx);
-            return Some(g.clone());
+            return Some((&g.ty, g.view));
         }
-        if let Some(ty) = self.const_types.get(name) {
-            let const_val = self.ctx.consts.get(name).copied().map(Some)
-                .or_else(|| self.ctx.composite_consts.contains(name).then_some(None));
-            return Some(Binding { ty: ty.clone(), view: None, const_val, abs_vec: (false, false), is_ms_tex: false });
-        }
-        None
+        self.const_types.get(name).map(|ty| (ty, None))
     }
 
     fn insert_local(&mut self, name: &'a str, binding: Binding) {
@@ -305,13 +292,12 @@ impl<'a> BodyChecker<'a> {
                     None => None,
                 };
                 let hint = declared.as_ref().and_then(eval::scalar_type_hint);
-                let (consts, composites, f16_names) = self.local_const_env();
-                let const_val = eval::validate_const_expr_f16(
-                    &consts, &composites, &self.ctx.structs, &self.ctx.aliases,
-                    &f16_names, init, hint.as_ref().or(ty.as_ref()), *span, self.depth,
-                )?.map(|(v, _)| v);
+                let const_val = self
+                    .const_env(*span)
+                    .check(init, hint.as_ref().or(ty.as_ref()), self.depth)?
+                    .map(|(v, _)| v);
                 let final_ty = if let Some(d) = declared {
-                    let lookup = |n: &str| consts.get(n).copied();
+                    let lookup = |n: &str| self.lookup_scalar_const(n);
                     if !ops::types_compatible_with_expr_in(&d, &init_ty, init, &lookup) {
                         return Err(WgslError::at(
                             *span,
@@ -323,7 +309,7 @@ impl<'a> BodyChecker<'a> {
                     init_ty
                 };
                 self.reject_runtime_array(name, &final_ty, *span)?;
-                let abs_vec = if ty.is_none() { ops::vec_abstractness(&|n| consts.get(n).copied(), &|n| self.lookup_abs_vec(n), init) } else { (false, false) };
+                let abs_vec = if ty.is_none() { ops::vec_abstractness(&|n| self.lookup_scalar_const(n), &|n| self.lookup_abs_vec(n), init) } else { (false, false) };
                 self.insert_local(name.as_str(), Binding { ty: final_ty, view: None, const_val: Some(const_val), abs_vec, is_ms_tex: false });
                 Ok(())
             }
@@ -522,7 +508,6 @@ impl<'a> BodyChecker<'a> {
                 return Err(WgslError::at(span, format!("switch selector must be i32 or u32, got {other:?}")));
             }
         };
-        let (consts, _, f16_names) = self.local_const_env();
         let (mut default_count, mut inferred) = (0u32, (!sel_is_ai).then_some(sel_scalar));
         let (mut seen_i32, mut seen_u32, mut seen_ai) = (HashSet::new(), HashSet::new(), Vec::new());
         self.switch_depth += 1;
@@ -536,7 +521,7 @@ impl<'a> BodyChecker<'a> {
                 }
             }
             for sel in &c.selectors {
-                let val = match eval::eval_const_in_f16(&consts, &f16_names, sel, None, span, self.depth) {
+                let val = match self.const_env(span).eval_scalar(sel, self.depth) {
                     Ok(v) => v,
                     Err(e) => { res = Err(e); break 'cases; }
                 };
@@ -563,7 +548,7 @@ impl<'a> BodyChecker<'a> {
         }
         if sel_is_ai
             && let Some(target_s) = inferred
-            && let Ok(ConstValue::AbstractInt(v)) = eval::eval_const_in_f16(&consts, &f16_names, selector, None, span, self.depth)
+            && let Ok(ConstValue::AbstractInt(v)) = self.const_env(span).eval_scalar(selector, self.depth)
         {
             let ok = match target_s {
                 Scalar::U32 => u32::try_from(v).is_ok(),
@@ -611,7 +596,7 @@ impl<'a> BodyChecker<'a> {
         match expr {
             Expr::Ident(name) => self
                 .lookup(name)
-                .map(|b| (b.ty, b.view))
+                .map(|(ty, view)| (ty.clone(), view))
                 .ok_or_else(|| WgslError::at(span, format!("undefined identifier '{name}'"))),
             Expr::Unary { op: UnOp::Deref, expr } => match self.check_expr(expr, span)? {
                 Type::Ptr { space, inner, access } => Ok((*inner, Some((space, access)))),
@@ -670,8 +655,8 @@ impl<'a> BodyChecker<'a> {
             Expr::Lit(Literal::Float(_, Some('h'))) => Ok(Type::Scalar(Scalar::F16)),
             Expr::Lit(Literal::Float(_, _)) => Ok(Type::Scalar(Scalar::F32)),
             Expr::Ident(name) => {
-                if let Some(b) = self.lookup(name) {
-                    return Ok(b.ty);
+                if let Some((ty, _)) = self.lookup(name) {
+                    return Ok(ty.clone());
                 }
                 Err(WgslError::at(span, format!("undefined identifier '{name}'")))
             }
@@ -720,7 +705,7 @@ impl<'a> BodyChecker<'a> {
                         format!("cannot call shadowed local '{callee}' as a function"),
                     ));
                 }
-                if let Some((&callee_name, sig)) = self.fn_sigs.get_key_value(callee.as_str()) {
+                if let Some(sig) = self.fn_sigs.get(callee.as_str()) {
                     if args.len() != sig.param_tys.len() {
                         return Err(WgslError::at(span, format!("function '{callee}' expects {} arguments, got {}", sig.param_tys.len(), args.len())));
                     }
@@ -736,7 +721,7 @@ impl<'a> BodyChecker<'a> {
                         }
                     }
                     let ret_ty = sig.ret_ty.clone();
-                    self.called_fns.push(callee_name);
+                    self.called_fns.push(sig.index);
                     return Ok(ret_ty);
                 }
                 if let Some(sl) = self.ctx.structs.get(callee) {
@@ -787,5 +772,25 @@ impl<'a> BodyChecker<'a> {
             return Ok(Some(ty));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_and_validate;
+
+    #[test]
+    fn override_shadowing_const_preserves_f16_status() {
+        let to_f16 = "enable f16;\nconst H: f32 = 65504.0;\noverride H: f16 = 1.0h;\nfn g() { const C = H * 2.0; }\n";
+        let err = parse_and_validate(to_f16)
+            .expect_err("override narrowing const H to f16 must trigger f16 overflow");
+        assert!(
+            err.message.contains("floating-point const arithmetic overflow or NaN"),
+            "unexpected error: {err}",
+        );
+
+        let to_f32 = "enable f16;\nconst H: f16 = 65504.0h;\noverride H: f32 = 1.0;\nfn g() { const C = H * 2.0; }\n";
+        parse_and_validate(to_f32)
+            .expect("override widening const H to f32 must clear f16 overflow check");
     }
 }

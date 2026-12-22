@@ -143,10 +143,6 @@ fn same_element_shader(
         && !rt.has_pending_subtree_captures()
         && !rt.has_pending_after_presented()
         && !rt.has_dirty_versioned_shape()
-        && !rt.has_active_retained_layers()
-        && !rt.has_busy_retained_layers()
-        && !rt.has_uncomposited_retained_frame()
-        && !rt.paint.has_presenter()
         && !rt.has_pull_video_surface()
         && rt.system_materials().is_empty()
         && rt.native_views().is_empty()
@@ -345,29 +341,18 @@ impl Presented {
     /// Whether `rt` has no active motion, pending dirty/input/live/async-fallback/capture/host-frame
     /// work, active video/icon/shader clocks, or display-rate timer demanding another frame.
     #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    #[doc(hidden)] pub fn runtime_idle(
-        rt: &RuntimeCore,
-        moving: bool,
-        next_tick: Option<crate::time::Instant>,
-    ) -> bool {
-        !(moving
-            || rt.stale()
-            || rt.has_pending_input()
-            || rt.keys_queued()
-            || rt.drag_ends_pending()
-            || rt.live_pending()
-            || rt.text.async_fallbacks_ready()
-            || rt.host.window_frame.is_some()
-            || rt.host.window_opacity.is_some()
-            || rt.has_pending_frame_captures()
-            || rt.has_pending_subtree_captures()
-            || rt.has_pending_after_presented()
-            || rt.paint.shader_clocks_active()
-            || rt.paint.videos_active()
-            || rt.paint.animated_icons()
-            || rt.tooltip_fading()
-            || super::pacing::timer_wants_frame_core(rt, next_tick))
+    #[inline] #[doc(hidden)] pub fn runtime_idle(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>) -> bool {
+        Self::runtime_idle_with_opacity(rt, moving, next_tick, true)
+    }
+    /// Like [`Self::runtime_idle`], optionally ignoring `rt.host.window_opacity`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline] #[doc(hidden)] pub fn runtime_idle_with_opacity(rt: &RuntimeCore, moving: bool, next_tick: Option<crate::time::Instant>, include_opacity: bool) -> bool {
+        !(moving || rt.stale() || rt.has_pending_input() || rt.keys_queued() || rt.drag_ends_pending()
+            || rt.live_pending() || rt.text.async_fallbacks_ready() || rt.host.window_frame.is_some()
+            || (include_opacity && rt.host.window_opacity.is_some()) || rt.has_pending_frame_captures()
+            || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
+            || rt.paint.shader_clocks_active() || rt.paint.videos_active() || rt.paint.animated_icons()
+            || rt.tooltip_fading() || super::pacing::timer_wants_frame_core(rt, next_tick))
     }
 
     #[inline]
@@ -729,7 +714,6 @@ impl Presented {
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
-            && !rt.wants_pending_pose_arm()
             && !super::pacing::timer_wants_frame_core(rt, next_tick)
             && self.same_surface(rt, config, surface)
     }
@@ -773,7 +757,6 @@ impl Presented {
         allow_sole_virtual_fill: bool,
     ) -> bool {
         self.shown
-            && !rt.wants_pending_pose_arm()
             && !rt.has_pending_input()
             && !rt.keys_queued()
             && !rt.drag_ends_pending()

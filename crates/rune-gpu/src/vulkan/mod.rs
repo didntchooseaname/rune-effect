@@ -88,6 +88,17 @@ pub(crate) fn lock_unpoison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexG
 }
 
 #[inline]
+pub(crate) fn try_lock_unpoison<T>(
+    mutex: &std::sync::Mutex<T>,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+#[inline]
 pub(crate) fn check_same_device(
     a: &std::sync::Arc<VulkanDeviceShared>,
     b: &std::sync::Arc<VulkanDeviceShared>,
@@ -134,6 +145,24 @@ impl VulkanError {
                 Self::OutOfMemory
             }
             _ => Self::Vulkan { op, code },
+        }
+    }
+
+    /// Whether this error confirms that no usable Vulkan loader or compatible driver exists
+    /// (permanent absence) rather than a transient initialization, enumeration, or device failure.
+    #[must_use]
+    pub fn is_permanent_absence(&self) -> bool {
+        match self {
+            Self::Loader(_) => true,
+            Self::Vulkan { code, .. } => *code == vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+            Self::DeviceLost
+            | Self::OutOfMemory
+            | Self::BufferMapped
+            | Self::InvalidArgument(_)
+            | Self::Shader(_)
+            | Self::Surface(_)
+            | Self::Unsupported(_)
+            | Self::WrongSubmissionIndex { .. } => false,
         }
     }
 }

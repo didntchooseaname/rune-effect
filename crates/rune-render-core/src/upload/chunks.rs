@@ -1,7 +1,7 @@
 //! Persistent per-chunk GPU vertex-buffer arena (`ChunkArena`) and [`DrawChunkRef`].
 //!
-//! Lazily boxed inside [`super::Uploads`] (`0 B` heap and `0 B` VRAM when unused or when
-//! `RUNE_SPATIAL_NODES=0`). Each eligible content-local draw chunk keeps a persistent bucketed
+//! Lazily boxed inside [`super::Uploads`] (`0 B` heap and `0 B` VRAM when unused or disabled in
+//! tests). Each eligible content-local draw chunk keeps a persistent bucketed
 //! slice inside a dedicated [`GrowBuffer`] along with cached per-chunk [`RunKind`] and
 //! [`BatchBind`] tables. On a pure-scroll frame where every chunk's `(revision, len, epoch)`
 //! matches, `Renderer::prepare_chunks` skips instance hashing, reclassification, batching, and
@@ -420,6 +420,8 @@ pub struct ChunkArena {
     frame: u64,
     active: bool,
     pub(crate) active_chunks: Vec<ActiveChunk>,
+    id_scratch: Vec<u64>,
+    demand_scratch: Vec<layout::ChunkDemand>,
     pub(crate) held_paint: Option<(u64, usize)>,
     pub chunk_hits: u64,
     pub chunk_misses: u64,
@@ -447,6 +449,8 @@ impl ChunkArena {
             frame: 0,
             active: false,
             active_chunks: Vec::new(),
+            id_scratch: Vec::new(),
+            demand_scratch: Vec::new(),
             held_paint: None,
             chunk_hits: 0,
             chunk_misses: 0,
@@ -559,12 +563,17 @@ impl ChunkArena {
     }
 
     #[inline]
-    pub fn is_hit(&self, chunk: &DrawChunkRef<'_>) -> bool {
-        self.slots.get(&chunk.chunk_id).is_some_and(|s| {
+    pub(super) fn hit_slot(&self, chunk: &DrawChunkRef<'_>) -> Option<&ChunkSlot> {
+        self.slots.get(&chunk.chunk_id).filter(|s| {
             s.epoch == self.global_chunk_epoch
                 && s.revision == chunk.revision
                 && s.len as usize == chunk.instances.len()
         })
+    }
+
+    #[inline]
+    pub fn is_hit(&self, chunk: &DrawChunkRef<'_>) -> bool {
+        self.hit_slot(chunk).is_some()
     }
 
     #[inline]
@@ -658,14 +667,15 @@ impl ChunkArena {
         count
     }
 
-    /// Drops slots not referenced on the latest active frame during visible idle rest.
+    /// Drops slots not referenced on the latest active frame during visible idle rest, dropping
+    /// the wide GPU buffer when no surviving slot needs wide capacity (`OwnedBuffer` defers
+    /// WebGPU destruction past open tracked encoders).
     pub(crate) fn evict_unused_for_idle(&mut self) {
         let frame = self.frame;
         let Self {
             slots,
             wide,
             compact,
-            active_chunks,
             ..
         } = self;
         slots.retain(|_, s| {
@@ -682,7 +692,20 @@ impl ChunkArena {
                 *compact = None;
             }
         }
-        active_chunks.shrink_to_fit();
+        if self.slots.values().all(|s| s.cap == 0) {
+            self.buffer = None;
+            self.wide.clear();
+            self.wide.free.shrink_to_fit();
+            if self.slots.is_empty() {
+                self.deactivate();
+                self.slots.shrink_to_fit();
+            }
+        }
+        self.active_chunks.shrink_to_fit();
+        self.id_scratch.clear();
+        self.id_scratch.shrink_to_fit();
+        self.demand_scratch.clear();
+        self.demand_scratch.shrink_to_fit();
     }
 
     /// Returns `true` when fragmentation exceeds 50% above `1 MiB` and no drawn encoder is
@@ -737,6 +760,8 @@ impl ChunkArena {
                 .active_chunks
                 .capacity()
                 .saturating_mul(size_of::<ActiveChunk>())
+            + self.id_scratch.capacity().saturating_mul(size_of::<u64>())
+            + self.demand_scratch.capacity().saturating_mul(size_of::<layout::ChunkDemand>())
     }
 
     #[inline]

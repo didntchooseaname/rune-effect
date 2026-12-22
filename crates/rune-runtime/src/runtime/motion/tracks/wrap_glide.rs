@@ -61,7 +61,7 @@ impl Node {
             || !t.spans.is_empty() || !c.links.is_empty() || !c.pills.is_empty() || !c.highlights.is_empty()
             || !c.span_boxes.is_empty() || !c.span_styles.is_empty() || !c.text_decorations.is_empty()
             || !c.double_strikes.is_empty() || !c.double_underlines.is_empty() || !c.overlines.is_empty()
-            || !c.line_fills.is_empty() || !c.strikes.is_empty() || !c.rings.is_empty() || !c.isolates.is_empty() || !c.replacements.is_empty()
+            || !c.line_fills.is_empty() || !c.strikes.is_empty() || !c.rings.is_empty() || !c.isolates_slice().is_empty() || !c.replacements.is_empty()
             || c.live.is_some() || t.has_glyph_effects() || t.has_text_gradient() || t.has_text_path()
             || text_layout::needs_inline_placement(t)
         {
@@ -120,13 +120,13 @@ impl MotionState {
         let Some(target) = n.glide_layout() else { return };
         let Some(spec) = n.text_spec() else { return };
         let b = spec.content_str();
-        let (source, a) = if let Some(src) = old.glide_layout() {
+        let (source, a) = if !std::ptr::eq(old, n) && let Some(src) = old.glide_layout() {
             let Some(before) = old.text_spec() else { return };
             if before.style != spec.style || before.align != spec.align { return; }
             let a = before.content_str();
             if a != b && !(incoming && b.starts_with(a)) { return; }
             (src, a)
-        } else if old.is_moved_stub() {
+        } else if std::ptr::eq(old, n) {
             if let Some((src, style, align)) = departing_glides.get(&n.id) {
                 if *style != spec.style || *align != spec.align { return; }
                 (src, b)

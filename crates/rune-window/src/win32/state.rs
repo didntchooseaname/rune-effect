@@ -11,7 +11,8 @@ use rune_win32::Win32::Foundation::{HWND, RECT};
 use rune_win32::Win32::Graphics::Gdi::InvalidateRgn;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GWL_EXSTYLE, GWL_STYLE, GetMenu, GetSystemMenu,
-    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsZoomed,
+    GetWindowLongW, GetWindowPlacement, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
+    IsZoomed,
     MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, SC_CLOSE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREPOSITION, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
@@ -33,10 +34,11 @@ pub(crate) use self::cursor_sync::{OsCursorSyncPlan, RectTuple, plan_os_cursor_s
 
 use super::dll;
 use super::event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID;
-use super::fullscreen::apply_fullscreen_diff;
+use super::fullscreen::{apply_fullscreen_diff, fullscreen_swp_activate_flag};
 use super::icon::{SelectedCursor, WinIcon};
 use super::show_plan::{
     execute_maximize_action, plan_apply_diff_show, show_window_maximized_no_activate,
+    show_window_with_startup_recovery,
 };
 
 /// Saved pre-fullscreen window geometry for atomic restoration.
@@ -273,6 +275,10 @@ pub(crate) struct WindowState {
     pub(crate) redraw_requested: bool,
     pub(crate) dragging: bool,
     pub(crate) pending_drag: Option<PendingOsDrag>,
+    pub(crate) active_pointer_down: Option<(u32, (i32, i32))>,
+    pub(crate) promoted_drag_pointer: Option<u32>,
+    pub(crate) active_rune_pointers: Vec<u32>,
+    pub(crate) forwarded_drag_pointers: Vec<u32>,
     pub(crate) skip_taskbar: bool,
 }
 
@@ -374,6 +380,10 @@ impl WindowState {
             redraw_requested: false,
             dragging: false,
             pending_drag: None,
+            active_pointer_down: None,
+            promoted_drag_pointer: None,
+            active_rune_pointers: Vec::new(),
+            forwarded_drag_pointers: Vec::new(),
             skip_taskbar: false,
         }
     }
@@ -434,6 +444,26 @@ impl WindowState {
         let old_flags = self.window_flags;
         f(&mut self.window_flags);
         self.finish_window_flags_update(old_flags);
+    }
+
+    /// Updates cached `WindowFlags::VISIBLE` and `atomics.visible` from a Win32 visibility message,
+    /// then reconciles the OS cursor without holding `state`.
+    pub(crate) fn sync_external_visibility(state: &Mutex<Self>, window: HWND, visible: bool) {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, visible));
+        }
+        MouseProperties::sync_os_cursor_for_window(state, window, !visible);
+    }
+
+    /// Reconciles cached visibility with live `WS_VISIBLE` before applying `ShowWindow` on delta,
+    /// dropping `state` inside `set_window_flags` before Win32 dispatches synchronous messages.
+    pub(crate) fn apply_set_visible(state: &Mutex<Self>, window: HWND, visible: bool) {
+        // SAFETY: queries live `WS_VISIBLE` on `window` without holding `state`.
+        let live_visible = unsafe { IsWindowVisible(window) } != 0;
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_window_flags_in_place(|f| f.set(WindowFlags::VISIBLE, live_visible));
+        Self::set_window_flags(guard, window, |f| f.set(WindowFlags::VISIBLE, visible));
     }
 
     #[inline]
@@ -534,11 +564,11 @@ impl WindowFlags {
             return;
         }
 
-        let activate = self.contains(Self::MARKER_ACTIVATE);
+        let activate = self.contains(Self::MARKER_ACTIVATE) && !new.contains(Self::NO_ACTIVATE);
         let plan = plan_apply_diff_show(self, new, diff);
         if let Some(cmd) = plan.show_before_z_order {
             // SAFETY: `window` is a valid HWND owned by this UI thread.
-            crate::win32::ignore(unsafe { ShowWindow(window, cmd) });
+            unsafe { show_window_with_startup_recovery(window, new, cmd, activate) };
         }
 
         if diff.intersects(Self::ALWAYS_ON_TOP | Self::ALWAYS_ON_BOTTOM) {
@@ -567,7 +597,7 @@ impl WindowFlags {
         }
 
         // SAFETY: executes planned maximize/restore transitions on the UI thread.
-        unsafe { execute_maximize_action(window, plan.maximize) };
+        unsafe { execute_maximize_action(window, new, plan.maximize, !self.contains(Self::VISIBLE)) };
 
         if diff.contains(Self::MINIMIZED) {
             if new.contains(Self::VISIBLE) {
@@ -661,14 +691,11 @@ impl WindowFlags {
                     crate::win32::ignore(SetWindowPlacement(window, &placement));
                 }
             }
-            let mut swp = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
-            if !new.contains(Self::VISIBLE)
-                || !new.intersects(
-                    Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN,
-                )
-            {
-                swp |= SWP_NOACTIVATE;
-            }
+            let swp = SWP_NOZORDER
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_FRAMECHANGED
+                | fullscreen_swp_activate_flag(new);
             crate::win32::ignore(SetWindowPos(window, ptr::null_mut(), 0, 0, 0, 0, swp));
             crate::win32::ignore(SendMessageW(
                 window,

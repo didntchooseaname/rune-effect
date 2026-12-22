@@ -9,6 +9,14 @@ fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
     }
 }
 
+fn opt_rc_val_eq<T: ?Sized + PartialEq>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+        _ => false,
+    }
+}
+
 fn opt_box_eq<T: PartialEq>(a: &Option<Box<T>>, b: &Option<Box<T>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -77,7 +85,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         shadows,
         hover_motion,
         press_motion,
-        offset_motion,
+        gradient,
         radial,
         border_sides,
         group_color,
@@ -109,7 +117,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
             _ => false,
         }
-        && opt_box_eq(&a.offset_motion, offset_motion)
+        && opt_rc_val_eq(&a.gradient, gradient)
         && opt_box_eq(&a.radial, radial)
         && a.border_sides == *border_sides
         && a.border_layout == *border_layout
@@ -144,7 +152,7 @@ fn same_visual_rare_extra(
         icon_stroke_scale,
         icon_anim_rate,
         icon_playback,
-        gradient,
+        offset_motion,
         outline,
         shape,
         shape_builder,
@@ -237,7 +245,7 @@ fn same_visual_rare_extra(
         && a.border_dash_phase == *border_dash_phase
         && opt_box_eq(&a.blur_motion, blur_motion) && a.clip_corners == *clip_corners && a.cutouts == *cutouts
         && a.icon_stroke_scale == *icon_stroke_scale && a.icon_anim_rate == *icon_anim_rate && a.icon_playback == *icon_playback
-        && opt_box_eq(&a.gradient, gradient)
+        && opt_box_eq(&a.offset_motion, offset_motion)
         && a.outline == *outline && opt_rc_eq(&a.shape, shape)
         && match (&a.shape_builder, shape_builder) {
             (None, None) => true,
@@ -394,6 +402,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_selection_skip_eager,
         virtual_overscan,
         virtual_keep_mounted_up_to,
+        virtual_initial_quiet_prefix,
         virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
@@ -405,7 +414,6 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_visible_inset,
         virtual_items,
         retained,
-        retained_layer,
         glide,
         help_icons,
         help_cut_target,
@@ -480,6 +488,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
         && a.virtual_keep_mounted_up_to == *virtual_keep_mounted_up_to
+        && a.virtual_initial_quiet_prefix == *virtual_initial_quiet_prefix
         && a.virtual_fill == *virtual_fill
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),
@@ -507,11 +516,6 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_visible_inset == *virtual_visible_inset
         && opt_rc_eq(&a.virtual_items, virtual_items)
         && opt_rc_eq(&a.retained, retained)
-        && match (&a.retained_layer, retained_layer) {
-            (Some(x), Some(y)) => x.same_bits(y),
-            (None, None) => true,
-            _ => false,
-        }
         && a.glide == *glide
         && a.help_icons == *help_icons
         && a.help_cut_target == *help_cut_target

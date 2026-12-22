@@ -585,7 +585,7 @@ impl ArmedSpace {
     #[doc(hidden)] pub focus_lost_sent: bool,
     /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
     #[doc(hidden)] pub focus_lost_dirty: bool,
-    #[doc(hidden)] pub focus_cb_dirty: bool,
+    #[doc(hidden)] pub focus_cb_dirty: bool, #[doc(hidden)] pub pending_nav_key: bool,
     /// Tab visits every control; off, only text fields and lists (macOS Full Keyboard
     /// Access off). Native hosts sample the system setting; headless runtimes default on.
     #[doc(hidden)] pub full_keyboard_access: bool,
@@ -613,6 +613,9 @@ impl ArmedSpace {
     #[doc(hidden)] pub in_back_gesture: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     #[doc(hidden)] pub native_view_focus: crate::native_view::focus::NativeViewFocus,
+    /// Reusable scratch topology buffer for `sync_requested_focus`'s temporary node swap.
+    #[doc(hidden)] pub swap_topo: Vec<crate::runtime::types::SlotTopo>,
+    pub(crate) focus_index: crate::runtime::input::focus::FocusIndexCache,
 }
 
 impl KeyboardState {
@@ -640,7 +643,7 @@ impl KeyboardState {
             keys_lost: false,
             focus_lost_sent: false,
             focus_lost_dirty: false,
-            focus_cb_dirty: false,
+            focus_cb_dirty: false, pending_nav_key: false,
             full_keyboard_access: true,
             tab_visits_controls: false,
             media_keys: false,
@@ -662,6 +665,8 @@ impl KeyboardState {
             synced_inputs: rune_core::fx::FxHashMap::default(),
             synced_inputs_gen: 0,
             modal_scope: None,
+            swap_topo: Vec::new(),
+            focus_index: Default::default(),
         }
     }
 
@@ -707,20 +712,20 @@ impl KeyboardState {
     #[inline]
     #[doc(hidden)] pub fn highlight_visible(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        self.focus.shown() && self.focus.is(&nodes[i].path)
+        self.focus.shown() && self.focus.is(&tree.node(i).path)
     }
 
     /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
     #[inline]
     #[doc(hidden)] pub fn focus_within(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        let path = nodes[i].path.as_str();
+        let path = tree.node(i).path.as_str();
         self.focus.path().is_some_and(|f| {
             f.strip_prefix(path)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -770,20 +775,9 @@ impl KeyboardState {
         }
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn focus_returned(&self) -> bool {
-        self.focus_returned
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) {
-        self.focus_returned = returned;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool {
-        std::mem::take(&mut self.focus_returned)
-    }
+    #[inline] #[doc(hidden)] pub fn focus_returned(&self) -> bool { self.focus_returned }
+    #[inline] #[doc(hidden)] pub fn set_focus_returned(&mut self, returned: bool) { self.focus_returned = returned; }
+    #[inline] #[doc(hidden)] pub fn take_focus_returned(&mut self) -> bool { std::mem::take(&mut self.focus_returned) }
 
     /// Updates the last-reported modifiers and returns them if they changed.
     #[inline]

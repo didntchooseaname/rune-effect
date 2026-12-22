@@ -12,8 +12,8 @@ mod enter;
 use cold::{pack_cold_owned_with, pack_cold_ref};
 use node_prep::{inherit_hover_within, take_foreground};
 use source::{
-    ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
-    merge_path_handlers, picture_key, picture_side,
+    ChildEnv, ColdMeta, DoneNode, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
+    picture_key, picture_side,
 };
 #[doc(hidden)] pub use source::{FlattenTarget, Place};
 #[doc(hidden)] pub use source::{fit_room, fitted, pixel_ratio};
@@ -47,7 +47,7 @@ struct MemoRecord {
 
 struct NodeExit {
     #[doc(hidden)] pub id: NodeId,
-    old_taffy: Option<SlotId>,
+    slot: SlotId,
     me: usize,
     #[doc(hidden)] pub style: CompactStyle,
     measure: Option<u64>,
@@ -55,6 +55,9 @@ struct NodeExit {
     has_memo_record: bool,
     children_dirty: bool,
     child_mark: usize,
+    child_slots_mark: usize,
+    node_count: usize,
+    next_old_child: Option<types::NodeSlot>,
     saved_path: Option<String>,
     prev_len: usize,
     frozen_before: usize,
@@ -64,7 +67,7 @@ struct NodeExit {
 }
 
 enum NodeOutcome<K> {
-    Done((SlotId, bool)),
+    Done(DoneNode),
     Continue(NodeExit, Option<MemoRecord>, K, Option<crate::memo::BuiltRc>),
 }
 
@@ -74,18 +77,23 @@ enum NodeOutcome<K> {
     at: Place,
     t: &mut FlattenTarget<'_, '_>,
 ) -> (SlotId, bool) {
-    match enter_node(el, at, t) {
-        NodeOutcome::Done(res) => res,
+    let res = match enter_node(el, at, None, t) {
+        NodeOutcome::Done(done) => (done.slot, done.dirty),
         NodeOutcome::Continue(exit, memo_record, children, retained) => {
             E::drive_children(exit, memo_record, children, retained, t)
         }
+    };
+    if at.parent.is_none() {
+        t.tree.set_root_slot(Some(res.0.0 as usize));
     }
+    res
 }
 
 #[inline(never)]
 fn enter_node<E: FlattenEl>(
     mut el: E,
     at: Place,
+    hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> NodeOutcome<E::Children> {
     let Place {
@@ -97,73 +105,30 @@ fn enter_node<E: FlattenEl>(
     let scale = t.scale;
     let enter::PrefixState {
         memo_record,
-        old_idx,
-        trace_namespace,
-        memo,
-        lang_overflow,
+        old_slot,
         lang,
-        mirror,
-        mirror_shadows,
         header,
-    } = match enter::enter_node_prefix(el.as_el(), at, t) {
+    } = match enter::enter_node_prefix(el.as_el(), at, hint_slot, t) {
         Ok(state) => state,
         Err(done) => return NodeOutcome::Done(done),
     };
-    let mut frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)> = None;
     let (mut s, mut input) = el.new_scratch(header.in_secure);
     if let Some(sx) = parent_sx {
         apply_scroll_x_child(el.style_mut(&mut s), sx);
     }
-    if header.inherited_whole_rows && el.as_el().cold.growth.is_some() {
-        let st = el.style(&s);
-        if !st.whole_rows() && !st.no_whole_rows()
-            && st.display() == Display::Flex
-            && st.flex_direction() == FlexDirection::Column
-            && st.flex_wrap() == FlexWrap::NoWrap
-        {
-            el.style_mut(&mut s).set_whole_rows();
-        }
+    if header.inherited_whole_rows
+        && el.as_el().cold.growth.is_some()
+        && needs_whole_rows(el.style(&s))
+    {
+        el.style_mut(&mut s).set_whole_rows();
     }
     let demoted = input.is_some() && { let nc = el.as_el().handlers.cursor.is_none(); demote_input::try_demote(&mut input, el.text_mut(&mut s), nc, header.in_secure) };
-    let (measure, secure_measure) = {
+    let (mut measure, secure_measure, frozen_live_state) = {
         let text = el.text_mut(&mut s);
         if text.is_some() {
-            let old_text = old_idx
-                .map(|oi| &t.memo_ctx.old_nodes[oi])
-                .filter(|old| old.input.is_none())
-                .and_then(Node::text_spec);
-            let defer_shape = t.memo_ctx.committing
-                && old_idx.is_some_and(|oi| t.memo_ctx.old_nodes[oi].deferred_offscreen())
-                && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
-            let mut m = prepare_text(
-                text,
-                input.as_deref(),
-                old_text,
-                scale,
-                header.directed.then_some(header.flow), lang, header.in_secure, defer_shape,
-            );
-            if let Some(frozen_map) = t.memo_ctx.frozen_texts
-                && let Some(live_state) =
-                    crate::runtime::hooks::apply_frozen_in_flatten(
-                        frozen_map,
-                        header.path.as_str(),
-                        header.freeze_while_selected,
-                        header.in_secure,
-                        header.selection_off,
-                        header.inert,
-                        input.is_some(),
-                        t.memo_ctx.committing,
-                        scale,
-                        text,
-                    )
-            {
-                t.memo_ctx.frozen_applied += 1;
-                frozen_live_state = Some(live_state);
-                m = text_measure_key(text.as_deref(), None, scale);
-            }
-            m
+            prepare_node_text(text, input.as_deref(), old_slot, lang, &header, t)
         } else {
-            (None, false)
+            (None, false, None)
         }
     };
     if t.memo_ctx.foreground.is_some() {
@@ -180,47 +145,30 @@ fn enter_node<E: FlattenEl>(
     if let Some(metrics) = el.as_el().cold.list_disc {
         device::disc(el.style_mut(&mut s), metrics, scale);
     }
-    if mirror {
-        crate::el::mirror_visual(el.vis_mut(&mut s), header.pin);
-        if el
+    if header.mirror {
+        let has_grad = el
             .as_el()
             .text
             .as_deref()
-            .is_some_and(TextSpec::has_text_gradient)
-            && let Some(t) = el.text_mut(&mut s)
-            && let Some(grad) = t.cold.text_gradient.as_deref_mut()
-        {
-            grad.mirror_x();
-        }
+            .is_some_and(TextSpec::has_text_gradient);
+        let (text_m, vis_m) = el.text_and_vis_mut(&mut s);
+        mirror_node(vis_m, text_m, header.pin, has_grad);
     }
     let (hover_within_idx, hover_within_overflow) = inherit_hover_within(
         el.vis(&s),
         el.as_el().cold.above.as_ref(),
         parent,
-        t.nodes,
-        t.memo_ctx.tables,
+        t.tree,
     );
-    let pixel_aspect = el
-        .vis(&s)
-        .pixels
-        .as_ref()
-        .filter(|_| {
-            el.vis(&s).pixels_wrap.is_none() && {
-                let st = el.style(&s);
-                let sz = st.size();
-                st.aspect_ratio().is_none() && sz.width.is_auto() != sz.height.is_auto()
-            }
-        })
-        .map(pixel_ratio);
-    let picture = pixel_aspect
-        .filter(|&r| r > 0.0)
-        .map(|ratio| (ratio, picture_side(el.style_mut(&mut s))));
-    if let Some((ratio, Picture::Styled)) = picture {
-        el.style_mut(&mut s).set_aspect_ratio(Some(ratio));
+    let pixel_aspect = if el.vis(&s).pixels.is_some() {
+        resolve_pixel_aspect(el.vis(&s), el.style(&s))
+    } else {
+        None
+    };
+    if let Some(ratio) = pixel_aspect.filter(|&r| r > 0.0) {
+        let pic_measure = apply_picture_ratio(el.style_mut(&mut s), ratio);
+        measure = measure.or(pic_measure);
     }
-    let measure = measure.or(picture
-        .filter(|p| p.1 == Picture::Measured)
-        .map(|p| picture_key(p.0)));
     let aspect_fit = {
         let af = el.as_el().cold.aspect_fit;
         (af > 0.0).then(|| {
@@ -228,114 +176,25 @@ fn enter_node<E: FlattenEl>(
             Box::new((af, el.replace_style(&mut s, room)))
         })
     };
-    let child_sx = {
-        let r = el.as_el();
-        let c = &*r.cold;
-        if c.scroll.is_some() && c.scroll_axes.x() {
-            let scroll_axes = c.scroll_axes;
-            let total_children =
-                r.cold.memo_ref().map_or(0, |b| b.children.children.len()) + r.children.len();
-            if total_children == 1 {
-                el.style_mut(&mut s).set_flex_direction(FlexDirection::Row);
-                Some(ScrollXChild::Single {
-                    vertical: scroll_axes.y(),
-                })
-            } else {
-                if !scroll_axes.y() {
-                    el.style_mut(&mut s).set_flex_direction(FlexDirection::Row);
-                }
-                Some(ScrollXChild::Many {
-                    vertical: scroll_axes.y(),
-                })
-            }
-        } else {
-            None
+    let child_sx = if el
+        .as_el()
+        .cold
+        .get()
+        .is_some_and(|c| c.scroll.is_some() && c.scroll_axes.x())
+    {
+        let (sx, set_row) = resolve_scroll_x_child(el.as_el());
+        if set_row {
+            el.style_mut(&mut s).set_flex_direction(FlexDirection::Row);
         }
-    };
-    let el_r = el.as_el();
-    let (role_tag, clear_ro) = demote_input::demoted_role(el_r.role, demoted);
-    let custom_role = (role_tag == crate::el::RoleTag::CUSTOM).then(|| el_r.role_name());
-    let vis_flags = el_r.vis_flags;
-    let static_scale = el_r.scale;
-    let time_scale = el_r.cold.time_scale;
-    let option_as_alt = el_r.cold.option_as_alt;
-    let ime_purpose = el_r.cold.ime_purpose;
-    let window_drag = el_r.window_drag_mode();
-    let virtual_list = el_r.cold.virtual_estimate.is_some();
-    let virtual_items = el_r.cold.virtual_items.is_some();
-    let mut focus = el_r.cold.focus.clone();
-    if (focus.disabled || focus.opt_out) && (focus.enabled || !focus.opt_out) {
-        let f = &mut *focus;
-        f.enabled = false;
-        f.opt_out = true;
-    }
-    let on_path = el_r.cold.get().and_then(|c| c.on_path.clone());
-    let child_count = if on_path.is_some() {
-        el_r.cold
-            .memo_ref()
-            .map_or(0, |b| b.children.children.len())
-            + el_r.children.len()
+        Some(sx)
     } else {
-        0
+        None
     };
     if parent.is_some()
         && let Some(c) = el.as_el().cold.get()
         && !c.live.is_empty()
     {
-        let mut live_w: Option<Dimension> = None;
-        let mut live_h: Option<Dimension> = None;
-        let old_node = t
-            .memo_ctx
-            .committing
-            .then(|| old_idx.map(|oi| &t.memo_ctx.old_nodes[oi]))
-            .flatten();
-        let prev_old = (!t.memo_ctx.lands).then_some(old_node).flatten();
-        for b in &c.live {
-            let is_height = match b.property {
-                crate::live::Property::Width => false,
-                crate::live::Property::Height => true,
-                _ => continue,
-            };
-            let has_prev = |old: &Node| {
-                old.cold
-                    .get()
-                    .is_some_and(|oc| oc.live.iter().any(|pb| pb.same_identity(b)))
-            };
-            // Keep an in-flight smoothed spring's last laid-out Taffy length across unrelated commits
-            // (and debug live_only checks) instead of jumping to its resting target.
-            let dim = if b.is_auto_open() {
-                Some(Dimension::auto())
-            } else if b.enter.is_some_and(|a| !a.is_instant())
-                && let Some(old) = prev_old.filter(|o| has_prev(o))
-            {
-                let sz = t.taffy.style(old.taffy).size();
-                let cur = if is_height { sz.height } else { sz.width };
-                if b.mode() == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
-                    let oh = types::NodeGeom { layout: t.taffy, overrides: t.memo_ctx.prev_overrides, exiting: None, hidden: t.memo_ctx.hidden_boxes, origins: &[], prev: true }.h(old);
-                    super::live_size::sanitize_live_size(oh).map(length)
-                } else {
-                    Some(cur)
-                }
-            } else if b.is_declarative()
-                && b.peek_f32().is_some_and(f32::is_nan)
-                && let Some(old) = old_node.filter(|o| has_prev(o))
-            {
-                let sz = t.taffy.style(old.taffy).size();
-                Some(if is_height { sz.height } else { sz.width })
-            } else {
-                let raw = match t.memo_ctx.live_clock {
-                    Some((clock, now)) => Some(b.peek_f32_at(clock, now)),
-                    None => b.peek_f32(),
-                };
-                raw.and_then(super::live_size::sanitize_live_size)
-                    .map(length)
-            };
-            if is_height {
-                live_h = dim;
-            } else {
-                live_w = dim;
-            }
-        }
+        let (live_w, live_h) = resolve_live_size(&c.live, old_slot, t);
         if let Some(w) = live_w {
             el.style_mut(&mut s).set_width(w);
         }
@@ -346,7 +205,7 @@ fn enter_node<E: FlattenEl>(
     let retained_siblings_built = (retained::retained_region_active()
         && parent_sx.is_none()
         && child_sx.is_none()
-        && on_path.is_none()
+        && header.on_path.is_none()
         && t.memo_ctx.retained.is_some())
     .then(|| {
         el.as_el()
@@ -357,65 +216,9 @@ fn enter_node<E: FlattenEl>(
             .cloned()
     })
     .flatten();
-    let (key, mut handlers, mut text, vis, cold, style, children) = el.finish(s);
-    if header.selection_off {
-        crate::el::apply_selection_off(&mut text, &mut handlers);
-    }
-    let (mut extra_children, scroll_chrome) = if let Some(bind) = on_path {
-        let mut patch = crate::el::PathBind::default();
-        bind(&header.path, &mut patch);
-        merge_path_handlers(&mut handlers, &mut patch);
-        (patch.children, patch.scroll_chrome)
-    } else {
-        (Vec::new(), None)
-    };
-    if extra_children.len() > 1 {
-        extra_children.reverse();
-    }
-    let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(header.motion);
-    let allow_cold_recycle = !header.in_secure
-        && input.as_deref().is_none_or(|i| !i.secure && !i.edit.is_secure())
-        && text.as_deref().is_none_or(|t| !types::node_pack::text_is_secure(t));
-    let mut cold = if E::cold_is_empty(&cold)
-        && custom_role.is_none()
-        && trace_namespace.is_none()
-        && memo.is_none()
-        && window_drag == crate::el::WindowDrag::None
-        && ime_purpose == crate::ImePurpose::Normal
-        && motion_overflow.is_none() && hover_within_overflow.is_none() && lang_overflow.is_none()
-        && pixel_aspect.is_none()
-        && aspect_fit.is_none()
-        && input.is_none()
-        && scroll_chrome.is_none()
-        && focus.is_empty()
-        && static_scale.to_bits() == 1.0f32.to_bits()
-        && time_scale.to_bits() == 1.0f32.to_bits()
-    {
-        crate::cold::Cold::default()
-    } else {
-        E::pack_cold(
-            cold,
-            ColdMeta {
-                custom_role,
-                trace_namespace,
-                memo,
-                window_drag,
-                ime_purpose,
-                motion_overflow, hover_within_overflow, lang_overflow,
-                mirror,
-                mirror_shadows,
-                pixel_aspect,
-                aspect_fit,
-                input,
-                focus,
-                static_scale,
-                time_scale,
-                scroll_chrome,
-            },
-            allow_cold_recycle,
-        )
-    };
-    if clear_ro { demote_input::clear_cold_read_only(&mut cold); }
+    let (key, handlers, text, vis, cold, style, children) = el.finish(s);
+    let cold_is_empty = E::cold_is_empty(&cold);
+    let mut cold = Some(cold);
     let exit = enter::push_flattened_node(
         enter::PushNode {
             header,
@@ -424,45 +227,247 @@ fn enter_node<E: FlattenEl>(
             handlers,
             text,
             vis,
-            cold,
+            cold_is_empty,
             style: style.into_owned(),
-            role_tag,
-            vis_flags,
-            option_as_alt,
-            virtual_list,
-            virtual_items,
+            demoted,
+            input,
+            pixel_aspect,
+            aspect_fit,
             hover_within_idx,
-            motion_idx,
+            hover_within_overflow,
             measure,
             secure_measure,
             frozen_live_state,
             child_sx,
-            child_count,
-            extra_children,
+        },
+        &mut |meta: ColdMeta, allow_recycle: bool| {
+            cold.take()
+                .map_or_else(crate::cold::Cold::default, |c| {
+                    E::pack_cold(c, meta, allow_recycle)
+                })
         },
         t,
     );
     if E::children_is_empty(&children) && exit.extra_children.is_empty() {
         E::recycle_empty_children(children);
-        return NodeOutcome::Done(finish_node(exit, memo_record, t));
+        return NodeOutcome::Done(finish_node(exit, memo_record, &[], t));
     }
     NodeOutcome::Continue(exit, memo_record, children, retained_siblings_built)
+}
+
+#[cold]
+#[inline(never)]
+fn needs_whole_rows(st: &CompactStyle) -> bool {
+    !st.whole_rows()
+        && !st.no_whole_rows()
+        && st.display() == Display::Flex
+        && st.flex_direction() == FlexDirection::Column
+        && st.flex_wrap() == FlexWrap::NoWrap
+}
+
+#[inline(never)]
+fn prepare_node_text(
+    text: &mut Option<crate::cold::SharedBox<TextSpec>>,
+    input: Option<&InputSpec>,
+    old_slot: Option<types::NodeSlot>,
+    lang: Option<crate::text::Language>,
+    header: &enter::NodeHeader,
+    t: &mut FlattenTarget<'_, '_>,
+) -> (Option<u64>, bool, Option<enter::FrozenLiveState>) {
+    let scale = t.scale;
+    let old_node = old_slot.and_then(|s| t.tree.get_node(s));
+    let old_text = old_node
+        .filter(|old| old.input.is_none())
+        .and_then(Node::text_spec);
+    let defer_shape = t.memo_ctx.committing
+        && old_node.is_some_and(Node::deferred_offscreen)
+        && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
+    let mut m = prepare_text(
+        text,
+        input,
+        old_text,
+        scale,
+        header.directed.then_some(header.flow),
+        lang,
+        header.in_secure,
+        defer_shape,
+    );
+    let mut frozen_live_state = None;
+    if let Some(frozen_map) = t.memo_ctx.frozen_texts
+        && let Some(live_state) = crate::runtime::hooks::apply_frozen_in_flatten(
+            frozen_map,
+            header.path.as_str(),
+            header.freeze_while_selected,
+            header.in_secure,
+            header.selection_off,
+            header.inert,
+            input.is_some(),
+            t.memo_ctx.committing,
+            scale,
+            text,
+        )
+    {
+        t.memo_ctx.frozen_applied += 1;
+        frozen_live_state = Some(live_state);
+        m = text_measure_key(text.as_deref(), None, scale);
+    }
+    (m.0, m.1, frozen_live_state)
+}
+
+#[cold]
+#[inline(never)]
+fn mirror_node(
+    vis: &mut Visual,
+    text: &mut Option<crate::cold::SharedBox<TextSpec>>,
+    pin: crate::el::Pin,
+    has_text_gradient: bool,
+) {
+    crate::el::mirror_visual(vis, pin);
+    if has_text_gradient
+        && let Some(t) = text
+        && let Some(grad) = t.cold.text_gradient.as_deref_mut()
+    {
+        grad.mirror_x();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_pixel_aspect(vis: &Visual, st: &CompactStyle) -> Option<f32> {
+    let pixels = vis.pixels.as_ref()?;
+    if vis.pixels_wrap.is_some() || st.aspect_ratio().is_some() {
+        return None;
+    }
+    let sz = st.size();
+    (sz.width.is_auto() != sz.height.is_auto()).then(|| pixel_ratio(pixels))
+}
+
+#[cold]
+#[inline(never)]
+fn apply_picture_ratio(style: &mut CompactStyle, ratio: f32) -> Option<u64> {
+    match picture_side(style) {
+        Picture::Styled => {
+            style.set_aspect_ratio(Some(ratio));
+            None
+        }
+        Picture::Measured => Some(picture_key(ratio)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_scroll_x_child(el: &El) -> (ScrollXChild, bool) {
+    let vertical = el.cold.scroll_axes.y();
+    let total_children =
+        el.cold.memo_ref().map_or(0, |b| b.children.children.len()) + el.children.len();
+    if total_children == 1 {
+        (ScrollXChild::Single { vertical }, true)
+    } else {
+        (ScrollXChild::Many { vertical }, !vertical)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_live_size(
+    live: &[crate::live::Bound],
+    old_slot: Option<types::NodeSlot>,
+    t: &FlattenTarget<'_, '_>,
+) -> (Option<Dimension>, Option<Dimension>) {
+    let mut live_w: Option<Dimension> = None;
+    let mut live_h: Option<Dimension> = None;
+    let old_node = t
+        .memo_ctx
+        .committing
+        .then(|| old_slot.and_then(|s| t.tree.get_node(s)))
+        .flatten();
+    let prev_old = (!t.memo_ctx.lands).then_some(old_node).flatten();
+    for b in live {
+        let is_height = match b.property {
+            crate::live::Property::Width => false,
+            crate::live::Property::Height => true,
+            _ => continue,
+        };
+        let has_prev = |old: &Node| {
+            old.cold
+                .get()
+                .is_some_and(|oc| oc.live.iter().any(|pb| pb.same_identity(b)))
+        };
+        // Keep an in-flight smoothed spring's last laid-out Taffy length across unrelated commits
+        // (and debug live_only checks) instead of jumping to its resting target.
+        let dim = if b.is_auto_open() {
+            Some(Dimension::auto())
+        } else if b.enter.is_some_and(|a| !a.is_instant())
+            && let Some(old) = prev_old.filter(|o| has_prev(o))
+        {
+            let sz = t.taffy.style(old.taffy).size();
+            let cur = if is_height { sz.height } else { sz.width };
+            if b.mode() == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
+                let oh = types::NodeGeom {
+                    layout: t.taffy,
+                    overrides: Some(&t.tree.local_overrides),
+                    exiting: None,
+                    hidden: &t.tree.hidden_boxes,
+                    origins: &[],
+                    prev: true,
+                }
+                .h(old);
+                super::live_size::sanitize_live_size(oh).map(length)
+            } else {
+                Some(cur)
+            }
+        } else if b.is_declarative()
+            && b.peek_f32().is_some_and(f32::is_nan)
+            && let Some(old) = old_node.filter(|o| has_prev(o))
+        {
+            let sz = t.taffy.style(old.taffy).size();
+            Some(if is_height { sz.height } else { sz.width })
+        } else {
+            let raw = match t.memo_ctx.live_clock {
+                Some((clock, now)) => Some(b.peek_f32_at(clock, now)),
+                None => b.peek_f32(),
+            };
+            raw.and_then(super::live_size::sanitize_live_size)
+                .map(length)
+        };
+        if is_height {
+            live_h = dim;
+        } else {
+            live_w = dim;
+        }
+    }
+    (live_w, live_h)
+}
+
+#[inline]
+pub(super) fn node_is_reusable(n: &Node) -> bool {
+    !n.is_secure()
+        && !n.virtual_items()
+        && n.handlers.get().is_none_or(|h| h.modal.is_none())
+        && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
+            r.aspect_fit.is_none()
+                && r.above.is_none()
+                && r.portal.is_none()
+                && (r.growth.is_none() || n.virtual_list())
+        })
 }
 
 #[inline(never)]
 fn finish_node(
     exit: NodeExit,
     memo_record: Option<MemoRecord>,
+    new_children: &[types::NodeSlot],
     t: &mut FlattenTarget<'_, '_>,
-) -> (SlotId, bool) {
+) -> DoneNode {
     let NodeExit {
         id,
-        old_taffy,
+        slot,
         me,
         style,
         measure,
         secure_measure,
         child_mark,
+        node_count,
         saved_path,
         prev_len,
         frozen_before,
@@ -474,13 +479,15 @@ fn finish_node(
     } else {
         t.path_buf.truncate(prev_len);
     }
+    t.tree.replace_children(me, new_children, t.undo, t.delta);
     let force_measure_dirty = secure_measure
-        || t.nodes[me]
+        || t.tree
+            .node(me)
             .text_spec()
             .is_some_and(inline::has_auto_line_widgets);
-    let (slot, dirty) = t.taffy.sync_node_hinted(
+    let (synced_slot, dirty) = t.taffy.sync_node_hinted(
         id.0,
-        old_taffy,
+        Some(slot),
         me as u32,
         style,
         measure,
@@ -488,17 +495,22 @@ fn finish_node(
         child_mark,
         children_dirty,
     );
-    t.nodes[me].taffy = slot;
+    debug_assert_eq!(synced_slot, slot);
+    t.tree.node_mut(me).taffy = synced_slot;
     if let Some(rec) = memo_record {
         let needs_row_check =
             rec.list.is_some() || rec.built.is_some_and(|(_, expanded)| expanded);
-        let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&t.nodes[me..]);
+        let rows_reusable = !needs_row_check
+            || t.tree
+                .walk_present_from(me)
+                .all(|s| node_is_reusable(t.tree.node(s)));
         if rows_reusable && t.memo_ctx.frozen_applied == frozen_before {
             if let Some((built_id, _)) = rec.built {
                 t.memo_ctx.pending.push(memo_reuse::PendingFlat {
                     target: memo_reuse::FlatTarget::Memo(built_id),
-                    start: me,
-                    len: t.nodes.len() - me,
+                    root_slot: me,
+                    sibling_roots: rune_core::SmallVec::new(),
+                    node_count,
                     inherited: rec.inherited,
                     hover_within: rec.hover_within,
                 });
@@ -506,13 +518,14 @@ fn finish_node(
             if let Some(list_id) = rec.list {
                 t.memo_ctx.pending.push(memo_reuse::PendingFlat {
                     target: memo_reuse::FlatTarget::List(list_id),
-                    start: me,
-                    len: t.nodes.len() - me,
+                    root_slot: me,
+                    sibling_roots: rune_core::SmallVec::new(),
+                    node_count,
                     inherited: rec.inherited,
                     hover_within: rec.hover_within,
                 });
             }
         }
     }
-    (slot, dirty)
+    DoneNode { slot: synced_slot, dirty, count: node_count, reused: false }
 }

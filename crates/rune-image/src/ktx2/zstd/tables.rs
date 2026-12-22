@@ -20,7 +20,7 @@ pub(super) const PREDEF_OF: [i16; 29] = [
     1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
 ];
 
-pub(super) const LL_BASE: [u32; 36] = [
+pub(super) static LL_BASE: [u32; 36] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
     128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
 ];
@@ -29,7 +29,7 @@ pub(super) const LL_BITS: [u8; 36] = [
     12, 13, 14, 15, 16,
 ];
 
-pub(super) const ML_BASE: [u32; 53] = [
+pub(super) static ML_BASE: [u32; 53] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
     28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027,
     2051, 4099, 8195, 16387, 32771, 65539,
@@ -578,7 +578,7 @@ impl<'a> RevBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill_8(&mut self) {
         let chunk = &self.data[self.byte_pos - 8..self.byte_pos];
         let raw = u64::from_le_bytes([
@@ -611,7 +611,7 @@ impl<'a> RevBitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn read_bits(&mut self, n: u8) -> Result<u32, ImageError> {
         if n == 0 {
             return Ok(0);
@@ -653,7 +653,7 @@ impl<'a> RevBitReader<'a> {
         self.bits -= n_u32;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn consume(&mut self, n: u8) -> Result<(), ImageError> {
         if n == 0 {
             return Ok(());

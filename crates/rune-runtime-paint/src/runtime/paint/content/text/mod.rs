@@ -30,6 +30,41 @@ impl PaintContentTextCoreExt for RuntimeCore {
         mark_ranges: &[(usize, usize, usize)],
         glyph_count: &mut usize,
     ) -> Option<usize> {
+        self.paint_leaf_text_inner(i, b, group, text_color, link_fx, super::SelRanges::Unsorted(sel_ranges), mark_ranges, glyph_count)
+    }
+}
+
+#[inline]
+pub(crate) fn paint_leaf_text_with(
+    core: &mut RuntimeCore,
+    i: usize,
+    b: &LeafBox,
+    group: f32,
+    text_color: Color,
+    link_fx: links::LinkFx,
+    sel_ranges: super::SelRanges<'_>,
+    mark_ranges: &[(usize, usize, usize)],
+    glyph_count: &mut usize,
+) -> Option<usize> {
+    core.paint_leaf_text_inner(i, b, group, text_color, link_fx, sel_ranges, mark_ranges, glyph_count)
+}
+
+trait PaintLeafTextInner {
+    fn paint_leaf_text_inner(&mut self, i: usize, b: &LeafBox, group: f32, text_color: Color, link_fx: links::LinkFx, sel_ranges: super::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)], glyph_count: &mut usize) -> Option<usize>;
+}
+
+impl PaintLeafTextInner for RuntimeCore {
+    fn paint_leaf_text_inner(
+        &mut self,
+        i: usize,
+        b: &LeafBox,
+        group: f32,
+        text_color: Color,
+        link_fx: links::LinkFx,
+        sel_ranges: super::SelRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+        glyph_count: &mut usize,
+    ) -> Option<usize> {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
             r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
@@ -61,6 +96,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
         let has_path = self.tree.node(i).text_spec().is_some_and(TextSpec::has_text_path);
         let mut opening = None;
         let mut rtl_opening = false;
+        self.ensure_text_layout(i);
         let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
             let n = self.tree.node(i);
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
@@ -249,7 +285,10 @@ impl PaintContentTextCoreExt for RuntimeCore {
                 self.paint_text_decorations(&mut leaf, base, None);
             }
             let start = self.instances.len();
-            self.paint_selectable_text(&mut leaf, sel_ranges, mark_ranges);
+            match sel_ranges {
+                super::SelRanges::Unsorted(r) => self.paint_selectable_text(&mut leaf, r, mark_ranges),
+                super::SelRanges::Sorted(r) => self.paint_selectable_text_sorted(&mut leaf, r, mark_ranges),
+            }
             self.paint_text_glyphs(&leaf, &link_fx, opening.as_mut(), glyph_count);
             if let (Some(base), Some(open)) = (deco, &opening) {
                 // Only the glyph pass knows each word's ink. Keep the foreground
@@ -261,9 +300,6 @@ impl PaintContentTextCoreExt for RuntimeCore {
                 self.instances.append(&mut self.paint.quad_inst_scratch);
             }
             self.paint_text_carets(&leaf);
-        }
-        if self.paint.is_capturing_retained() {
-            self.record_captured_text_coverage(&leaf);
         }
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
@@ -326,7 +362,13 @@ fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
     if spec.is_input_plain_content() || spec.case().is_some() {
         return false;
     }
-    let Some(rare) = spec.cold.get().and_then(|c| c.rare.get()) else {
+    let Some(cold) = spec.cold.get() else {
+        return true;
+    };
+    if !cold.isolates_slice().is_empty() {
+        return false;
+    }
+    let Some(rare) = cold.rare.get() else {
         return true;
     };
     rare.source.is_none()
@@ -342,7 +384,6 @@ fn has_plain_paragraph_bytes(spec: &TextSpec) -> bool {
         && rare.case_ranges.is_empty()
         && rare.concealed.is_empty()
         && rare.replacements.is_empty()
-        && rare.isolates.is_empty()
         && rare.soft_breaks.is_empty()
         && !has_applied_isolate_marks(spec.content.as_str(), &rare.uncopied)
 }

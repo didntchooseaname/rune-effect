@@ -18,7 +18,7 @@ pub(crate) fn preorder_cmp(tree: &TreeState, a: usize, b: usize) -> Ordering {
     if a == b {
         return Ordering::Equal;
     }
-    let n = tree.nodes.len();
+    let n = tree.live_len();
     let depth = |mut s: usize| -> usize {
         let mut d = 0usize;
         while d < n
@@ -107,12 +107,32 @@ pub(crate) fn walk_preorder_inclusive(
 }
 
 /// Stackless reverse pre-order walk of `root`'s subtree, stopping early on [`ControlFlow::Break`].
+#[inline]
 pub(crate) fn for_each_rev_preorder<T>(
     tree: &TreeState,
     root: usize,
     mut visit: impl FnMut(usize) -> ControlFlow<T>,
 ) -> Option<T> {
-    tree.get_node(root)?;
+    let mut out = None;
+    for_each_rev_preorder_dyn(tree, root, &mut |cur| match visit(cur) {
+        ControlFlow::Break(v) => {
+            out = Some(v);
+            true
+        }
+        ControlFlow::Continue(()) => false,
+    });
+    out
+}
+
+#[inline(never)]
+fn for_each_rev_preorder_dyn(
+    tree: &TreeState,
+    root: usize,
+    visit: &mut dyn FnMut(usize) -> bool,
+) -> bool {
+    if tree.get_node(root).is_none() {
+        return false;
+    }
     let descend_right = |mut u: usize| -> usize {
         while let Some(c) = tree.last_child(u) {
             u = c;
@@ -121,16 +141,18 @@ pub(crate) fn for_each_rev_preorder<T>(
     };
     let mut cur = descend_right(root);
     loop {
-        if let ControlFlow::Break(v) = visit(cur) {
-            return Some(v);
+        if visit(cur) {
+            return true;
         }
         if cur == root {
-            return None;
+            return false;
         }
         cur = if let Some(prev) = tree.prev_sibling(cur) {
             descend_right(prev)
+        } else if let Some(parent) = tree.parent_of(cur) {
+            parent
         } else {
-            tree.parent_of(cur)?
+            return false;
         };
     }
 }
@@ -285,11 +307,118 @@ impl Ord for TreeOrder {
     }
 }
 
+#[derive(Default)]
+struct PreorderRankCache {
+    key: (u64, usize, usize, usize, bool),
+    ranks: Vec<u32>,
+}
+
+rune_core::tls::thread_local! {
+    static PREORDER_RANK_CACHE: std::cell::RefCell<PreorderRankCache> =
+        const { std::cell::RefCell::new(PreorderRankCache { key: (u64::MAX, 0, 0, 0, false), ranks: Vec::new() }) };
+}
+
+fn build_tree_order_with<'a>(
+    virtuals: &crate::runtime::HashMap<String, VirtualList>,
+    len: usize,
+    node_at: impl Fn(usize) -> &'a Node,
+    rank_of: impl Fn(usize) -> usize,
+    start_node: usize,
+    leaf_a: OrderStep,
+    leaf_b: Option<OrderStep>,
+) -> TreeOrder {
+    let mut rev = [OrderStep(0, 0); INLINE_STEPS];
+    let mut n = 0usize;
+    let mut overflow: Option<Vec<OrderStep>> = None;
+    let mut push = |step: OrderStep| {
+        if let Some(v) = &mut overflow {
+            v.push(step);
+        } else if n < INLINE_STEPS {
+            rev[n] = step;
+            n += 1;
+        } else {
+            let mut v = Vec::with_capacity(INLINE_STEPS + 4);
+            v.extend_from_slice(&rev);
+            v.push(step);
+            overflow = Some(v);
+        }
+    };
+    if let Some(b) = leaf_b {
+        push(b);
+    }
+    push(leaf_a);
+    if start_node < len {
+        let mut cur = start_node;
+        while let Some(p) = node_at(cur).parent() {
+            if let Some(v) = virtuals.get(node_at(p).path.as_str()) {
+                let row_index = node_at(cur)
+                    .key
+                    .as_deref()
+                    .and_then(|k| v.index_of(k))
+                    .unwrap_or(0);
+                push(OrderStep::virtual_row(rank_of(p), row_index));
+            }
+            cur = p;
+        }
+    }
+    match overflow {
+        Some(mut v) => {
+            v.reverse();
+            TreeOrder {
+                inline: [OrderStep(0, 0); INLINE_STEPS],
+                len: v.len(),
+                extra: Some(v.into_boxed_slice()),
+            }
+        }
+        None => {
+            rev[..n].reverse();
+            TreeOrder { inline: rev, len: n, extra: None }
+        }
+    }
+}
+
 impl RuntimeCore {
+    /// Returns `slot`'s DFS pre-order rank in `self.tree` (present nodes before exiting nodes),
+    /// falling back to `slot` only when `SlotTopo` is unsynced.
+    #[inline]
+    #[doc(hidden)] pub fn tree_order_rank(&self, slot: usize) -> usize {
+        let synced = self.tree.topo_is_synced();
+        if !synced {
+            return slot;
+        }
+        let cap = self.tree.slot_cap();
+        let key = (
+            self.tree.nodes_gen(),
+            cap,
+            self.tree.storage_ptr(),
+            self.tree.exiting_count(),
+            synced,
+        );
+        PREORDER_RANK_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.key != key || cache.ranks.len() != cap {
+                cache.key = key;
+                cache.ranks.clear();
+                cache.ranks.resize(cap, u32::MAX);
+                for (rank, s) in self.tree.walk_present().chain(self.tree.exiting_slots()).enumerate() {
+                    if s < cap {
+                        cache.ranks[s] = rank as u32;
+                    }
+                }
+            }
+            cache
+                .ranks
+                .get(slot)
+                .copied()
+                .filter(|&r| r != u32::MAX)
+                .map_or(slot, |r| r as usize)
+        })
+    }
+
     /// Outermost-first virtual-row steps enclosing `node` (excluding `node` itself).
     #[doc(hidden)] pub fn list_ancestor_steps(&self, node: usize) -> Vec<OrderStep> {
         let mut steps = Vec::new();
-        if node >= self.tree.nodes.len() {
+        if !self.tree.is_alive(node) {
             return steps;
         }
         let mut cur = node;
@@ -300,7 +429,7 @@ impl RuntimeCore {
                     .as_deref()
                     .and_then(|k| v.index_of(k))
                     .unwrap_or(0);
-                steps.push(OrderStep::virtual_row(p, row_index));
+                steps.push(OrderStep::virtual_row(self.tree_order_rank(p), row_index));
             }
             cur = p;
         }
@@ -315,54 +444,16 @@ impl RuntimeCore {
         leaf_a: OrderStep,
         leaf_b: Option<OrderStep>,
     ) -> TreeOrder {
-        let mut rev = [OrderStep(0, 0); INLINE_STEPS];
-        let mut n = 0usize;
-        let mut overflow: Option<Vec<OrderStep>> = None;
-        let mut push = |step: OrderStep| {
-            if let Some(v) = &mut overflow {
-                v.push(step);
-            } else if n < INLINE_STEPS {
-                rev[n] = step;
-                n += 1;
-            } else {
-                let mut v = Vec::with_capacity(INLINE_STEPS + 4);
-                v.extend_from_slice(&rev);
-                v.push(step);
-                overflow = Some(v);
-            }
-        };
-        if let Some(b) = leaf_b {
-            push(b);
-        }
-        push(leaf_a);
-        if start_node < nodes.len() {
-            let mut cur = start_node;
-            while let Some(p) = nodes[cur].parent() {
-                if let Some(v) = self.commit.virtuals.get(nodes[p].path.as_str()) {
-                    let row_index = nodes[cur]
-                        .key
-                        .as_deref()
-                        .and_then(|k| v.index_of(k))
-                        .unwrap_or(0);
-                    push(OrderStep::virtual_row(p, row_index));
-                }
-                cur = p;
-            }
-        }
-        match overflow {
-            Some(mut v) => {
-                v.reverse();
-                TreeOrder {
-                    inline: [OrderStep(0, 0); INLINE_STEPS],
-                    len: v.len(),
-                    extra: Some(v.into_boxed_slice()),
-                }
-            }
-            None => {
-                rev[..n].reverse();
-                TreeOrder { inline: rev, len: n, extra: None }
-            }
-        }
+        build_tree_order_with(&self.commit.virtuals, nodes.len(), |i| &nodes[i], |i| i, start_node, leaf_a, leaf_b)
+    }
+
+    #[doc(hidden)] pub fn build_tree_order_in_tree(
+        &self,
+        start_node: usize,
+        leaf_a: OrderStep,
+        leaf_b: Option<OrderStep>,
+    ) -> TreeOrder {
+        build_tree_order_with(&self.commit.virtuals, self.tree.slot_cap(), |s| self.tree.node(s), |s| self.tree_order_rank(s), start_node, leaf_a, leaf_b)
     }
 
     /// Canonical outermost-first lexicographic pre-order key for any mounted or offscreen
@@ -370,7 +461,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn tree_order(&self, end: EndRef) -> TreeOrder {
         match end {
             EndRef::Mounted(i) => {
-                self.build_tree_order_in(&self.tree.nodes, i, OrderStep::node(i), None)
+                let ri = self.tree_order_rank(i);
+                build_tree_order_with(&self.commit.virtuals, self.tree.slot_cap(), |s| self.tree.node(s), |s| self.tree_order_rank(s), i, OrderStep::node(ri), None)
             }
             EndRef::Offscreen(vi, ti) => {
                 let t = self.offscreen_text(vi, ti);
@@ -378,10 +470,13 @@ impl RuntimeCore {
                 let row_index = self.commit.virtuals.get(&t.list_path)
                     .and_then(|v| v.index_of(&t.row_key))
                     .unwrap_or(t.row_index);
-                self.build_tree_order_in(
-                    &self.tree.nodes,
+                build_tree_order_with(
+                    &self.commit.virtuals,
+                    self.tree.slot_cap(),
+                    |s| self.tree.node(s),
+                    |s| self.tree_order_rank(s),
                     list_node,
-                    OrderStep::virtual_row(list_node, row_index),
+                    OrderStep::virtual_row(self.tree_order_rank(list_node), row_index),
                     Some(OrderStep::offscreen_leaf(t.order_in_row)),
                 )
             }
@@ -392,7 +487,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn ord_in_list(&self, ord: &TreeOrder, list_node: usize) -> bool {
         let anc = self.list_ancestor_steps(list_node);
         let s = ord.as_slice();
-        s.len() > anc.len() && s[..anc.len()] == anc[..] && s[anc.len()].0 == list_node * 2 + 1
+        s.len() > anc.len() && s[..anc.len()] == anc[..] && s[anc.len()].0 == self.tree_order_rank(list_node) * 2 + 1
     }
 
     /// Inclusive logical row range `(r0, r1)` of the virtual list `v` mounted at `list_node`
@@ -409,13 +504,14 @@ impl RuntimeCore {
             return None;
         }
         let anc = self.list_ancestor_steps(list_node);
-        let min_ord = TreeOrder::row_min(&anc, list_node, 0);
-        let max_ord = TreeOrder::row_max(&anc, list_node, len - 1);
+        let list_rank = self.tree_order_rank(list_node);
+        let min_ord = TreeOrder::row_min(&anc, list_rank, 0);
+        let max_ord = TreeOrder::row_max(&anc, list_rank, len - 1);
         if last_ord < &min_ord || first_ord > &max_ord {
             return None;
         }
         let d = anc.len();
-        let slot = list_node * 2 + 1;
+        let slot = list_rank * 2 + 1;
         let in_list = |ord: &TreeOrder| {
             let s = ord.as_slice();
             s.len() > d && s[..d] == anc[..] && s[d].0 == slot

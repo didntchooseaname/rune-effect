@@ -6,11 +6,13 @@ use crate::scratch::{
     FlexLineRange, PointAxisExt, RectAxisExt, RectAxisSumExt, SizeAxisExt, SizingKeywordResolution,
     SolverScratch, dir_main_axis, overflow_auto_min, resolve_sizing_keyword, sum_axis_gaps,
 };
-use crate::solver::aspect::resolve_flex_child_sizing;
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
-use crate::types::{AlignItemsKeyword, AlignSelf, BoxSizing, LayoutOutput, SizingMode};
+use crate::types::{
+    AlignItemsKeyword, AlignSelf, Display, FlexWrap, LayoutOutput, SizingMode,
+};
 
+use super::auto_height::subtree_height_monotonic;
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -90,7 +92,7 @@ pub(super) fn step_flex_base_size(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     let dir = c.dir;
     let main_axis = dir_main_axis(dir);
     let child_parent = Size::from_cross(dir, c.node_inner_size.cross_axis(dir));
@@ -107,24 +109,19 @@ pub(super) fn step_flex_base_size(
             return None;
         }
         let idx = *i as usize;
-        let (node, size, size_style, min_size, max_size, aspect, align_self, margin, m_auto, pad, border, overflow) = {
+        let (node, size, size_style, fb_style, min_size, max_size, aspect, align_self, margin, m_auto, pad, border, overflow, content_box) = {
             let it = &solver.store.scratch.flex_items[idx];
-            (it.node, it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin, it.margin_is_auto, it.padding, it.border, it.overflow)
+            (it.node, it.size.to_option(), it.size_style, it.flex_basis_style, it.min_size.to_option(), it.max_size.to_option(), it.aspect_ratio.to_option(), it.align_self, it.margin, it.margin_is_auto(), it.padding, it.border, it.overflow, it.is_content_box())
         };
         let slot = SlotId::from_node(node);
         let (t_min, t_max, cross_avail, ckd, cross_def) = child_cross_avail_and_known_dims(
-            &c, s.available_space, size, size_style, min_size, max_size, aspect, align_self, margin, m_auto,
+            c, s.available_space, size, size_style, min_size, max_size, aspect, align_self, margin, m_auto,
         );
         let pb_main = (pad + border).main_axis_sum(dir);
 
         if *wait == BaseWait::None {
-            let (fb_style, fb_res) = {
-                let ps = &solver.store.styles[s.node.0 as usize];
-                let cs = &solver.store.styles[slot.0 as usize];
-                let sizing = resolve_flex_child_sizing(ps, s.ctx, cs, s.in_whole_rows_col);
-                let adj = if cs.box_sizing() == BoxSizing::ContentBox { pb_main } else { 0.0 };
-                (sizing.flex_basis, sizing.flex_basis.maybe_resolve(pct_main).maybe_add(adj))
-            };
+            let adj = if content_box { pb_main } else { 0.0 };
+            let fb_res = fb_style.maybe_resolve(pct_main).maybe_add(adj);
             *flex_basis_is_definite = false;
             *measured_avail = None;
             let resolved_now: Option<f32> = 'fb: {
@@ -174,7 +171,7 @@ pub(super) fn step_flex_base_size(
                     *raw_flex_basis = out.size.get_abs(main_axis);
                 } else {
                     *wait = BaseWait::Basis;
-                    return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                    return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                 }
             }
         } else if *wait == BaseWait::Basis {
@@ -198,7 +195,18 @@ pub(super) fn step_flex_base_size(
                     && (size.main_axis(dir).is_some_and(|sz| sz <= flex_basis)
                         || (*measured_avail == Some(AvailableSpace::MaxContent)
                             && aspect.is_none()
-                            && solver.store.meta[slot.0 as usize].child_len() == 0)) =>
+                            && flex_basis.is_finite()
+                            && t_max.main_axis(dir).is_none_or(|mx| mx >= flex_basis)
+                            && (solver.store.meta[slot.0 as usize].child_len() == 0
+                                || (c.is_column
+                                    && !s.in_whole_rows_col
+                                    && {
+                                        let cs = &solver.store.styles[slot.0 as usize];
+                                        cs.display() == Display::Flex
+                                            && cs.flex_wrap() == FlexWrap::NoWrap
+                                            && cs.aspect_ratio().is_none()
+                                    }
+                                    && subtree_height_monotonic(solver.store, slot))))) =>
                 {
                     f32::NAN
                 }
@@ -209,7 +217,7 @@ pub(super) fn step_flex_base_size(
                         out.size.get_abs(main_axis).maybe_min(size.main_axis(dir)).maybe_min(t_max.main_axis(dir)).max(pb_main)
                     } else {
                         *wait = BaseWait::MinContent;
-                        return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                        return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                     }
                 }
             }
@@ -222,7 +230,7 @@ pub(super) fn step_flex_base_size(
         };
         let hyp_inner = flex_basis.maybe_clamp(Some(hyp_min), t_max.main_axis(dir));
         let it = &mut solver.store.scratch.flex_items[idx];
-        it.flex_basis_is_definite = *flex_basis_is_definite;
+        it.set_flex_basis_is_definite(*flex_basis_is_definite);
         it.flex_basis = flex_basis;
         it.inner_flex_basis = flex_basis - pb_main;
         it.resolved_minimum_main_size = resolved_min;
@@ -341,11 +349,11 @@ fn longest_line_basis(sc: &SolverScratch, lb: usize, le: usize, dir: crate::type
                 .map(|c| {
                     let pb = (c.padding + c.border).main_axis_sum(dir);
                     let mm = c.margin.main_axis_sum(dir);
-                    if c.flex_basis_is_definite {
-                        (c.flex_basis.maybe_max(c.min_size.main_axis(dir)) + mm).max(pb)
+                    if c.flex_basis_is_definite() {
+                        (c.flex_basis.maybe_max(c.min_size.main_axis(dir).to_option()) + mm).max(pb)
                     } else {
                         c.flex_basis
-                            .maybe_clamp(c.min_size.main_axis(dir), c.max_size.main_axis(dir))
+                            .maybe_clamp(c.min_size.main_axis(dir).to_option(), c.max_size.main_axis(dir).to_option())
                             .max(pb)
                             + mm
                     }
@@ -451,29 +459,28 @@ pub(super) fn step_container_main_size(
     s: &mut FlexResumeState,
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
-    let c = s.constants;
+    let c = &s.constants;
     let dir = c.dir;
     let main_axis = dir_main_axis(dir);
     let line_end = s.line_end;
-    loop {
+    let raw = loop {
         let FlexStep::ContainerMain { li, i, main_size, waiting, pending_cross_known } = &mut s.step else {
             unreachable!()
         };
         if *li >= line_end {
-            let raw = *main_size + c.content_box_inset.main_axis_sum(dir);
-            commit_outer_main(&mut s.constants, raw);
-            return None;
+            break *main_size + c.content_box_inset.main_axis_sum(dir);
         }
         let line = solver.store.scratch.flex_lines[*li as usize];
         if *i < line.end {
             let idx = *i as usize;
             let (node, style_min, style_pref, style_max, fb, fb_def, ifb, fg, fs, rmin, mm, pb, is_scroll, isz, isz_style, imin, imax, ar, aself, mc, m_auto) = {
                 let it = &solver.store.scratch.flex_items[idx];
-                (it.node, it.min_size.main_axis(dir), it.size.main_axis(dir), it.max_size.main_axis(dir),
-                 it.flex_basis, it.flex_basis_is_definite, it.inner_flex_basis, it.flex_grow, it.flex_shrink, it.resolved_minimum_main_size,
+                let (isz, imin, imax) = (it.size.to_option(), it.min_size.to_option(), it.max_size.to_option());
+                (it.node, imin.main_axis(dir), isz.main_axis(dir), imax.main_axis(dir),
+                 it.flex_basis, it.flex_basis_is_definite(), it.inner_flex_basis, it.flex_grow, it.flex_shrink, it.resolved_minimum_main_size,
                  it.margin.main_axis_sum(dir), (it.padding + it.border).main_axis_sum(dir), it.is_scroll_container(),
-                 it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin.cross_axis_sum(dir),
-                 it.margin_is_auto)
+                 isz, it.size_style, imin, imax, it.aspect_ratio.to_option(), it.align_self, it.margin.cross_axis_sum(dir),
+                 it.margin_is_auto())
             };
             let contrib = if *waiting {
                 *waiting = false;
@@ -505,7 +512,7 @@ pub(super) fn step_container_main_size(
                     }
                     _ if is_scroll => {
                         (if fb_def {
-                            fb
+                            fb.maybe_max(style_min)
                         } else {
                             fb.maybe_clamp(style_min, style_max).max(pb)
                         }) + mm
@@ -527,7 +534,7 @@ pub(super) fn step_container_main_size(
                         ckd.set_cross_axis(dir, ckd.cross_axis(dir).maybe_clamp(tmin.cross_axis(dir), tmax.cross_axis(dir)));
                         if ckd.cross_axis(dir).is_none()
                             && let Some(stretched) = stretched_cross_size(
-                                &c,
+                                c,
                                 aself,
                                 isz_style.cross_axis(dir),
                                 m_auto,
@@ -548,7 +555,7 @@ pub(super) fn step_container_main_size(
                         } else {
                             *waiting = true;
                             *pending_cross_known = ckd.cross_axis(dir);
-                            return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+                            return Some(StepOutcome::PushUncachedChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                         }
                     }
                 }
@@ -579,5 +586,7 @@ pub(super) fn step_container_main_size(
                 *i = solver.store.scratch.flex_lines[*li as usize].start;
             }
         }
-    }
+    };
+    commit_outer_main(&mut s.constants, raw);
+    None
 }

@@ -18,6 +18,7 @@ use crate::frame::host_step::{Gate, RenderPrep, StepInfo};
 use crate::platform::cpu_frames::{Frames, Put, Retired};
 use crate::render::cpu_boot::CpuPainter;
 use crate::time::Instant;
+use crate::window::DriverBridge;
 use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuLogGate, NeedsGpuPaint};
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuWinInit, PreparedFrame, backoff_to_refresh,
@@ -93,6 +94,7 @@ impl RetiredCpu {
     #[doc(hidden)] pub built: bool,
     #[doc(hidden)] pub visible: bool,
     #[doc(hidden)] pub own_frame: bool,
+    #[doc(hidden)] pub forced_native_frame: bool,
 }
 
 #[doc(hidden)] pub type HandoverRejected = (
@@ -145,7 +147,7 @@ impl Host {
         open: CpuOpen,
         job: GpuJob,
     ) -> Result<(), HandoverRejected> {
-        let CpuOpen { built, visible, own_frame } = open;
+        let CpuOpen { built, visible, own_frame, forced_native_frame } = open;
         let phys = window.inner_size();
         let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
         // A client-side frame's window keeps its pixels' alpha for the frame's corner arcs; a
@@ -193,6 +195,7 @@ impl Host {
             wayland_transient,
             float_on_open: crate::window::chrome::float_on_open::State::new(self.float_on_open),
             own_frame,
+            forced_native_frame,
             // AT-SPI's adapter waits for the first frame, where the loop makes it
             // (`Host::a11y_after_frame`), so its D-Bus thread and session bus stay off launch.
             a11y_start: if crate::a11y::env_a11y_disabled() {
@@ -330,11 +333,21 @@ impl CpuFrameBackend for LinuxCpuFrame {
             }
             Err(Some((why, cause_idx))) => {
                 let escalation = mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation;
+                let gpu_unavailable = gpu_failed || matches!(escalation, NeedsGpuEscalation::GpuUnavailable);
+                let waits_for_gpu = matches!(
+                    escalation,
+                    NeedsGpuEscalation::ProbeHardwareOnly | NeedsGpuEscalation::EscalateAllowSoftware
+                );
                 if needs_gpu_log.take(escalation) {
-                    log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, !gpu_failed);
+                    log_needs_gpu(host.app.rt(), why, cause_idx, !first_frame_ready, waits_for_gpu);
                 }
-                if gpu_failed && !first_frame_ready {
-                    host.give_up_surface("the window needs a GPU to draw, and none could be made".into());
+                if gpu_unavailable && !first_frame_ready {
+                    let msg = if gpu_failed {
+                        "the window needs a GPU to draw, and none could be made"
+                    } else {
+                        "the window needs a GPU to draw, and GPU handover is disabled"
+                    };
+                    host.give_up_surface(msg.into());
                     return RenderPrep::Abort;
                 }
                 match escalation {
@@ -344,7 +357,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                     }
                     NeedsGpuEscalation::EscalateAllowSoftware => host.start_gpu_for_needs_gpu(),
                 }
-                if !gpu_failed {
+                if !gpu_unavailable && waits_for_gpu {
                     host.idle = false;
                     if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
                 }

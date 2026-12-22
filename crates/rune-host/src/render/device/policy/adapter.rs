@@ -1,6 +1,8 @@
 //! Native adapter selection and lazy GL fallback on Linux.
 
-use crate::render::{Gpu, SurfaceSetupError};
+use crate::render::Gpu;
+#[cfg(target_os = "linux")]
+use crate::render::SurfaceSetupError;
 #[cfg(target_os = "linux")]
 use crate::render::surface_setup::InstanceFallback;
 
@@ -104,9 +106,11 @@ impl Gpu {
                 app_choice,
             );
             let primary_no_hw = matches!(primary_raw, Err(crate::gpu::pick::PickError::NoHardwareAdapter(_)));
+            let primary_probe_failed = matches!(primary_raw, Err(crate::gpu::pick::PickError::ProbeFailed(_)));
             let primary = primary_raw.map_err(crate::gpu::pick::PickError::into_message);
             let allow_gl = surface.is_none() && Self::allow_linux_gl_for_pick(instance, presented);
             let mut gl_inst = None;
+            let mut gl_probe_failed = false;
             let choice = crate::gpu::fallback::pick_with_lazy_gl(
                 primary,
                 allow_gl,
@@ -124,7 +128,10 @@ impl Gpu {
                         false,
                         Some(None),
                     )
-                    .map_err(crate::gpu::pick::PickError::into_message)?;
+                    .map_err(|err| {
+                        gl_probe_failed = matches!(err, crate::gpu::pick::PickError::ProbeFailed(_));
+                        err.into_message()
+                    })?;
                     gl_inst = Some(gl);
                     Ok(picked)
                 },
@@ -132,6 +139,8 @@ impl Gpu {
             .map_err(|msg| {
                 if primary_no_hw {
                     crate::gpu::pick::PickError::NoHardwareAdapter(msg)
+                } else if primary_probe_failed || gl_probe_failed {
+                    crate::gpu::pick::PickError::ProbeFailed(msg)
                 } else {
                     crate::gpu::pick::PickError::Unavailable(msg)
                 }
@@ -245,25 +254,27 @@ impl Gpu {
         policy_override: Option<crate::gpu::fallback::Policy>,
         translucent: bool,
         allow_software_gl: bool,
+        hardware_only: bool,
         make_surface: &mut impl FnMut(&rune_gpu::Instance) -> Result<S, String>,
         surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
-    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), crate::render::surface_setup::SurfaceSetupFailure> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (tried_linux_gl, allow_software_gl, make_surface);
             let surf = surface.as_ref().and_then(&surface_ref);
-            Self::pick_first_adapter(instance, surf, policy_override, translucent)
+            Self::pick_first_adapter_with_requirement(instance, surf, policy_override, translucent, hardware_only)
         }
         #[cfg(target_os = "linux")]
         {
             use crate::gpu::fallback::{self, Failure, LazyGlChoice, Policy};
             let surf = surface.as_ref().and_then(&surface_ref);
             let allow_gl = !*tried_linux_gl
+                && !hardware_only
                 && crate::gpu::backend::linux_lazy_gl_enabled()
                 && is_cached_vulkan_instance(instance)
                 && !Self::is_direct_driver_instance(instance);
             if !allow_gl {
-                return Self::pick_first_adapter(instance, surf, policy_override, translucent);
+                return Self::pick_first_adapter_with_requirement(instance, surf, policy_override, translucent, hardware_only);
             }
             let has_surface = surf.is_some();
             let primary = Self::pick_first_adapter_quiet(instance, surf, policy_override, translucent);
@@ -339,7 +350,7 @@ impl Gpu {
                 },
             );
             if let Some(err) = restore_err {
-                return Err(err);
+                return Err(err.into());
             }
             match choice {
                 Ok(LazyGlChoice::Primary(picked)) => Ok(picked),
@@ -353,7 +364,7 @@ impl Gpu {
                 }
                 Err(err) => {
                     crate::gpu::pick::report_failure(&err.message);
-                    Err(err)
+                    Err(err.into())
                 }
             }
         }

@@ -53,7 +53,7 @@ impl NodeFlags {
 
     #[doc(hidden)] pub const IN_FLOW: u32 = 1 << 25;
     #[doc(hidden)] pub const COLLAPSING: u32 = 1 << 26;
-    #[doc(hidden)] pub const MOVED_STUB: u32 = 1 << 27;
+    // Bit 27 unused.
     /// Flattened by the last commit rather than reused from a memo/virtual-list cache.
     #[doc(hidden)] pub const REBUILT: u32 = 1 << 28;
     /// Subset of `REBUILT` whose paint epoch changed after `preserve_unchanged_epochs`.
@@ -65,27 +65,6 @@ impl NodeFlags {
 
     const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
     #[doc(hidden)] pub const EPOCH_IGNORE: u32 = Self::COMMIT_MARKS | Self::VIRTUAL_MOUNT;
-
-    const MOVED_STUB_KEEP: u32 = Self::INSTANT_CHANGES
-        | Self::ANIMATED_CHANGES
-        | Self::INSTANT_ENTRANCES
-        | Self::DIRECTED
-        | Self::PIN_PHYSICAL
-        | Self::SCALE_TRACK
-        | Self::GROUP_FADE
-        | Self::HIDDEN
-        | Self::FLOW_RTL
-        | Self::DEFERRED_OFFSCREEN
-        | Self::IN_WHOLE_ROWS
-        | Self::SELECTION_OFF
-        | Self::IN_FLOW
-        | Self::FREEZE_WHILE_SELECTED
-        | Self::IN_SECURE;
-
-    #[inline(always)]
-    #[doc(hidden)] pub const fn moved_stub(old: Self) -> Self {
-        Self((old.0 & Self::MOVED_STUB_KEEP) | Self::MOVED_STUB)
-    }
 
     #[inline(always)]
     #[doc(hidden)] pub const fn has(self, bit: u32) -> bool {
@@ -195,8 +174,13 @@ impl NodeLayoutFlags {
     #[doc(hidden)] pub const TRANSITION_OPACITY: u8 = 3;
     #[doc(hidden)] pub const INSTANT_FRAME_MOTION: u8 = 1 << 4;
     #[doc(hidden)] pub const INSTANT_OPACITY_MOTION: u8 = 1 << 5;
+    /// Off-screen text node whose `TextLayout` was released at idle rest while keeping its
+    /// committed `BoxLayout` geometry intact; cleared whenever `set_text_layout` or
+    /// `set_deferred_offscreen(true)` runs.
+    #[doc(hidden)] pub const LAYOUT_RELEASED: u8 = 1 << 6;
     const INLINE_MOTION_MASK: u8 = Self::INSTANT_FRAME_MOTION | Self::INSTANT_OPACITY_MOTION;
     const INLINE_COLD_MASK: u8 = Self::TRANSITION_MASK | Self::INLINE_MOTION_MASK;
+    const EPOCH_IGNORE: u8 = Self::LAYOUT_RELEASED;
 
     #[inline(always)]
     #[doc(hidden)] pub fn from_style(style: &rune_layout::CompactStyle) -> Self {
@@ -319,6 +303,25 @@ impl NodeLayoutFlags {
     #[inline(always)]
     #[doc(hidden)] pub const fn inline_opacity_motion(self) -> Option<Anim> {
         if self.has_inline_opacity_motion() { Some(Anim::INSTANT) } else { None }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn same_for_epoch(self, other: Self) -> bool {
+        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn layout_released(self) -> bool {
+        (self.0 & Self::LAYOUT_RELEASED) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_layout_released(&mut self, on: bool) {
+        if on {
+            self.0 |= Self::LAYOUT_RELEASED;
+        } else {
+            self.0 &= !Self::LAYOUT_RELEASED;
+        }
     }
 
     /// Whether `self` carries no inline transition and its inline instant motion bits exactly

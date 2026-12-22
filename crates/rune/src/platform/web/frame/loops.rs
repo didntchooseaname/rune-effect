@@ -98,11 +98,7 @@ impl Running {
     /// `App::unfocused_fps`). When deferred, leaves `raf_wake` `Idle` so `about_to_wait` arms
     /// `ControlFlow::WaitUntil` until the cap deadline.
     pub(in crate::platform::web) fn request_redraw_capped(&mut self, window: &Window, now: Instant) {
-        use web_math::raf_wake::{WebRafEffect, request_web_redraw_capped};
-        if request_web_redraw_capped(&mut self.raf_wake, &mut self.frame_cap, now)
-            .into_iter()
-            .any(|e| e == WebRafEffect::RequestRedraw)
-        {
+        if self.note_redraw_requested_capped(now) {
             window.request_redraw();
         }
     }
@@ -213,25 +209,25 @@ impl Running {
         trimmed
     }
 
-    /// Earliest pending runtime/in-canvas wake deadline while covered (hidden, occluded, or
-    /// suspended), excluding retained `InlinePresenter` presentation ticks which do not advance
+    /// Earliest pending runtime/in-canvas poll timer deadline while covered (hidden, occluded, or
+    /// suspended), excluding retained `InlinePresenter` and motion/loop ticks that do not advance
     /// without drawing.
     pub(in crate::platform::web) fn covered_wake_deadline(&self) -> Option<f64> {
         let rt = self.app.rt();
         let wall_start = rt.wall_start?;
         let child = self.in_canvas.manager.earliest_covered_deadline_s(wall_start);
-        [rt.wake_deadline(), child]
+        [rt.poll_wake_deadline(), child]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp)
     }
 
-    /// Whether the primary runtime's own timer deadline is currently due on a covered canvas.
+    /// Whether the primary runtime's own poll timer deadline is currently due on a covered canvas.
     pub(in crate::platform::web) fn covered_primary_timer_due(&self, now: Instant) -> bool {
         let rt = self.app.rt();
         let Some(wall_start) = rt.wall_start else { return false };
         let elapsed = now.saturating_duration_since(wall_start).as_secs_f64();
-        rt.wake_deadline().is_some_and(|deadline| {
+        rt.poll_wake_deadline().is_some_and(|deadline| {
             web_math::web_hidden_timer_target(deadline, rt.polled_at()) <= elapsed + 1e-4
         })
     }
@@ -278,6 +274,8 @@ impl Running {
             self.suspended,
         );
         if occluded {
+            // Clear motion/caret wakes directly; keep live_visible() for apply_visibility's latch.
+            let paused_motion = web_math::in_canvas::machine::pause_motion_wake(self.app.rt_mut());
             let mut dirty_from_rest = false;
             for effect in outcome.rest_effects {
                 if effect == RestEffect::GiveBackAll {
@@ -292,7 +290,8 @@ impl Running {
                 self.last_presented = None;
                 dirty_from_rest = true;
             }
-            if self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0))
+            if paused_motion
+                || self.draw.cpu_mut().is_some_and(|cpu| cpu.size() == (0, 0))
                 || self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured)
             {
                 self.frame_touch.mark_full();
@@ -307,9 +306,12 @@ impl Running {
             (false, should_end)
         } else {
             let unsuspended = !hidden && self.resume_if_laid_out(window);
+            let resume_motion = !hidden && !self.suspended
+                && (web_math::in_canvas::machine::needs_motion_reveal_redraw(self.app.rt())
+                    || self.in_canvas.manager.any_needs_motion_reveal());
             let was_gpu_unconfigured = self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured);
             let gpu_reveal = web_math::gpu_reveal_needs_redraw_for(
-                outcome.reveal_redraw || unsuspended, was_gpu_unconfigured, self.presented, hidden, self.suspended,
+                outcome.reveal_redraw || unsuspended || resume_motion, was_gpu_unconfigured, self.presented, hidden, self.suspended,
             );
             let reveal_redraw = self.draw.cpu_mut().map_or(gpu_reveal, |cpu| {
                 web_math::cpu_canvas::cpu_reveal_needs_redraw(
@@ -455,8 +457,6 @@ impl Running {
         if all {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Rested;
             self.last_presented = None;
-            self.clear_retained_present_pending();
-            self.shutdown_retained_present();
             let had_images = !self.app.rt().images.pages.is_empty();
             self.app.rt_mut().drop_images();
             if had_images {

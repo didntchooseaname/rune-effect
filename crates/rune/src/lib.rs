@@ -41,9 +41,6 @@ mod frame;
 mod haptics;
 #[cfg(feature = "full-runtime")]
 mod input;
-#[cfg(test)]
-#[cfg(feature = "full-runtime")]
-mod labels_tests;
 #[cfg(feature = "full-runtime")]
 mod look_up;
 #[cfg(feature = "full-runtime")]
@@ -684,6 +681,9 @@ pub use platform::android;
 #[doc(hidden)]
 pub use platform::android as __android;
 #[cfg(feature = "full-runtime")]
+#[doc(hidden)]
+pub use platform::web_history as __web_history;
+#[cfg(feature = "full-runtime")]
 #[cfg(target_os = "windows")]
 pub use platform::app_icon::set_app_icon_resource;
 #[cfg(feature = "full-runtime")]
@@ -767,18 +767,7 @@ pub use popup_menu::{
 #[cfg(feature = "full-runtime")]
 pub use power::{PowerEvent, system_idle_time};
 #[cfg(feature = "full-runtime")]
-#[cfg(not(target_arch = "wasm32"))]
-pub use present::ThreadedPresenter;
-#[cfg(feature = "full-runtime")]
-pub use present::{
-    CommittedScene, CompositingMode, DeviceGeneration, FallbackReason, FrameId, HitOutcome,
-    HitQuery, HitRegion, HitRejectReason, HitResult, HitTimestampTrust, InlinePresenter,
-    LayerContentKey, LayerSample, PatchBatch, PopulatedRange, PresentCadenceStats, PresentEffect,
-    PresentEvent, PresentRect, PresentState, PresentedFrame, PresenterConfig, PropertyUpdate,
-    ResourceFence, RetainedLayerContent, RetainedLayerDesc, RetainedLayerId, RetainedLayerSpec,
-    RetainedTargetBinding, SceneGeneration, ScenePatch, SceneSnapshot, ScrollCommitCorrection,
-    StructuralOp, SurfaceGeneration, TargetGeneration, TargetId,
-};
+pub use present::FrameId;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
 pub use print::{

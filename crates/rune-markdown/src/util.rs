@@ -21,10 +21,68 @@ pub(crate) const fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
 }
 
+/// Repeated `0x01` byte lane multiplier for 8-byte SWAR scans.
+pub(crate) const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+/// Repeated `0x80` high-bit lane mask for 8-byte SWAR scans.
+pub(crate) const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+/// Repeated `0x7F` low-7-bit lane mask for 8-byte SWAR scans.
+pub(crate) const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+/// Repeated ASCII space (`0x20`) word for 8-byte SWAR scans.
+pub(crate) const SWAR_SPACE: u64 = 0x2020_2020_2020_2020;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (no cross-lane carry).
+#[inline]
+pub(crate) const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Returns the offset of the first `needle` byte in `bytes`, using 8-byte carry-free SWAR chunks.
+#[inline]
+pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = eq_byte(u64::from_le_bytes(*chunk), needle);
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    let base = chunks.len() * 8;
+    tail.iter().position(|&b| b == needle).map(|lane| base + lane)
+}
+
+/// Returns the offset of the first `a` or `b` byte in `bytes`, using 8-byte carry-free SWAR chunks.
+#[inline]
+pub(crate) fn find_byte2(bytes: &[u8], a: u8, b: u8) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = eq_byte(w, a) | eq_byte(w, b);
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    let base = chunks.len() * 8;
+    tail.iter().position(|&byte| byte == a || byte == b).map(|lane| base + lane)
+}
+
+/// Returns the offset of the first `\n` or `\r` byte in `bytes`, or `bytes.len()` when absent.
+#[inline]
+pub(crate) fn find_line_ending(bytes: &[u8]) -> usize {
+    find_byte2(bytes, b'\n', b'\r').unwrap_or(bytes.len())
+}
+
 /// Returns `true` if `s` consists solely of spaces and tabs.
 #[inline]
 pub(crate) fn is_blank_slice(s: &[u8]) -> bool {
-    s.iter().all(|&b| is_space_or_tab(b))
+    let (chunks, tail) = s.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        if w != SWAR_SPACE && (eq_byte(w, b' ') | eq_byte(w, b'\t')) != SWAR_HI {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| is_space_or_tab(b))
 }
 
 /// Returns the next 4-column tab stop strictly after `col`.
@@ -139,18 +197,24 @@ pub(crate) const fn is_cjk_char(c: char) -> bool {
     )
 }
 
-/// Normalizes a CommonMark §4.7 link label: trims ASCII whitespace, collapses internal
-/// whitespace runs to a single `' '`, checks the 999-character bound and non-emptiness,
-/// and applies Unicode case folding.
-pub(crate) fn normalize_label(raw: &str) -> Option<String> {
+/// Normalizes a CommonMark §4.7 link label into `out`, reusing its capacity.
+/// Returns `false` (leaving `out` empty) when empty, blank, or over [`MAX_LABEL_CHARS`] chars.
+pub(crate) fn normalize_label_into(raw: &str, out: &mut String) -> bool {
+    out.clear();
+    if raw.len() > MAX_LABEL_CHARS * 4 {
+        return false;
+    }
+    if out.capacity() < raw.len() {
+        out.reserve(raw.len());
+    }
     let mut char_count = 0usize;
-    let mut out = String::new();
     let mut pending_space = false;
     let mut started = false;
     for ch in raw.chars() {
         char_count += 1;
         if char_count > MAX_LABEL_CHARS {
-            return None;
+            out.clear();
+            return false;
         }
         if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C') {
             if started {
@@ -166,22 +230,51 @@ pub(crate) fn normalize_label(raw: &str) -> Option<String> {
         if ch.is_ascii() {
             out.push(ch.to_ascii_lowercase());
         } else {
-            push_case_folded(ch, &mut out);
+            push_case_folded(ch, out);
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    !out.is_empty()
+}
+
+/// Normalizes a CommonMark §4.7 link label: trims ASCII whitespace, collapses internal
+/// whitespace runs to a single `' '`, checks the 999-character bound and non-emptiness,
+/// and applies Unicode case folding.
+pub(crate) fn normalize_label(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    normalize_label_into(raw, &mut out).then_some(out)
+}
+
+/// Returns the offset of the first `\`, `&`, or `0` byte in `bytes`, or `bytes.len()` when absent.
+#[inline]
+pub(crate) fn find_unescape_trigger(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = eq_byte(w, b'\\') | eq_byte(w, b'&') | eq_byte(w, 0);
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'\\' || b == b'&' || b == 0 {
+            return base + idx;
+        }
+    }
+    bytes.len()
 }
 
 /// Resolves CommonMark backslash escapes, HTML character references, and `U+0000`
 /// replacement characters, returning `Cow::Borrowed` when no transformation is needed.
 pub(crate) fn unescape_and_decode(src: &str) -> Cow<'_, str> {
     let bytes = src.as_bytes();
-    if !bytes.iter().any(|&b| b == b'\\' || b == b'&' || b == 0) {
+    let first = find_unescape_trigger(bytes);
+    if first == bytes.len() {
         return Cow::Borrowed(src);
     }
     let mut out = String::with_capacity(src.len());
     let mut copy_from = 0usize;
-    let mut i = 0usize;
+    let mut i = first;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => {
@@ -208,6 +301,7 @@ pub(crate) fn unescape_and_decode(src: &str) -> Cow<'_, str> {
             }
             _ => i += 1,
         }
+        i += find_unescape_trigger(&bytes[i..]);
     }
     if copy_from == 0 {
         return Cow::Borrowed(src);

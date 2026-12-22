@@ -2,25 +2,34 @@
 //! and registered at most once — either per-`TextSystem` (`new`) or across all multi-window
 //! `TextSystem`s sharing the default font collection (`new_shared`).
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
+use std::collections::HashMap;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
+use std::sync::{Mutex, OnceLock};
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection as Collection};
-use rune_core::fx::FxHashMap;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 static NEXT_SHARED_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 fn empty_family_ids() -> Arc<[FamilyId]> {
     static EMPTY: OnceLock<Arc<[FamilyId]>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::<[FamilyId]>::from([])))
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 fn cached_ids_heap_bytes(ids: &[FamilyId]) -> usize {
     if ids.is_empty() {
         0
@@ -29,6 +38,7 @@ fn cached_ids_heap_bytes(ids: &[FamilyId]) -> usize {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 fn extend_cached_ids(cached: &mut Arc<[FamilyId]>, added: &[FamilyId]) {
     if added.is_empty() || added.iter().all(|id| cached.binary_search(id).is_ok()) {
         return;
@@ -41,13 +51,15 @@ fn extend_cached_ids(cached: &mut Arc<[FamilyId]>, added: &[FamilyId]) {
     *cached = Arc::from(ids);
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 struct SharedLoadedTable {
-    files: FxHashMap<PathBuf, Vec<FamilyId>>,
+    files: HashMap<PathBuf, Vec<FamilyId>>,
     /// Sorted, deduplicated union of `files.values()`, refreshed on every insert adding a new ID.
     cached_ids: Arc<[FamilyId]>,
     gauge: procwatch::Lease,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 impl SharedLoadedTable {
     fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
@@ -58,14 +70,17 @@ impl SharedLoadedTable {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 #[derive(Clone)]
 struct PrivateLoadedFiles {
-    files: FxHashMap<PathBuf, Vec<FamilyId>>,
+    files: HashMap<PathBuf, Vec<FamilyId>>,
     /// Sorted, deduplicated union of `files.values()`, refreshed on every insert adding a new ID.
     cached_ids: Arc<[FamilyId]>,
+    registered_count: usize,
 }
 
-fn loaded_map_heap_bytes(map: &FxHashMap<PathBuf, Vec<FamilyId>>) -> usize {
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
+fn loaded_map_heap_bytes(map: &HashMap<PathBuf, Vec<FamilyId>>) -> usize {
     let buckets = map.capacity() * (std::mem::size_of::<(PathBuf, Vec<FamilyId>)>() + 1);
     let inner: usize = map
         .iter()
@@ -74,42 +89,49 @@ fn loaded_map_heap_bytes(map: &FxHashMap<PathBuf, Vec<FamilyId>>) -> usize {
     buckets + inner
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 struct SharedLoadedFiles {
     /// Unique non-zero identity so per-caller snapshot caches never alias across distinct tables.
     id: u64,
     /// Lock-free monotonic mirror of `files.len()` (append-only; never shrinks), stored with
     /// `Release` strictly after `cached_ids` is refreshed under `table`.
     count: AtomicUsize,
+    registered_count: AtomicUsize,
     table: Mutex<SharedLoadedTable>,
 }
 
 /// The families each system font file added to the collection, so a file is loaded once.
 ///
 /// Append-only: entries are inserted on vacant paths and never removed or cleared.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 #[derive(Clone)]
 pub struct LoadedFiles {
     inner: LoadedFilesInner,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 #[derive(Clone)]
 enum LoadedFilesInner {
     Private(PrivateLoadedFiles),
     Shared(Arc<SharedLoadedFiles>),
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 impl Default for LoadedFiles {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 impl LoadedFiles {
     /// An isolated per-`TextSystem` file map (for custom fonts, `TextSystem::empty()`, and tests).
     pub fn new() -> Self {
         Self {
             inner: LoadedFilesInner::Private(PrivateLoadedFiles {
-                files: FxHashMap::default(),
+                files: HashMap::new(),
                 cached_ids: empty_family_ids(),
+                registered_count: 0,
             }),
         }
     }
@@ -121,8 +143,9 @@ impl LoadedFiles {
             inner: LoadedFilesInner::Shared(Arc::new(SharedLoadedFiles {
                 id: NEXT_SHARED_ID.fetch_add(1, Ordering::Relaxed),
                 count: AtomicUsize::new(0),
+                registered_count: AtomicUsize::new(0),
                 table: Mutex::new(SharedLoadedTable {
-                    files: FxHashMap::default(),
+                    files: HashMap::new(),
                     cached_ids: empty_family_ids(),
                     gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
                 }),
@@ -160,6 +183,15 @@ impl LoadedFiles {
         match &self.inner {
             LoadedFilesInner::Private(priv_files) => priv_files.files.len(),
             LoadedFilesInner::Shared(shared) => shared.count.load(Ordering::Acquire),
+        }
+    }
+
+    /// Number of distinct system font paths that registered at least one face (excluding
+    /// missing or invalid files whose registration yielded no families).
+    pub fn registered_len(&self) -> usize {
+        match &self.inner {
+            LoadedFilesInner::Private(priv_files) => priv_files.registered_count,
+            LoadedFilesInner::Shared(shared) => shared.registered_count.load(Ordering::Acquire),
         }
     }
 
@@ -250,14 +282,19 @@ impl LoadedFiles {
             LoadedFilesInner::Private(priv_files) => {
                 let mut changed = false;
                 for path in paths {
-                    let ids = priv_files.files.entry(path).or_insert_with_key(|path| {
-                        changed = true;
-                        let Some(blob) = blobs::load_blob(path) else {
-                            return Vec::new();
-                        };
-                        register_blob(collection, aliases, blob)
-                    });
-                    push_unique_families(&mut families, ids);
+                    match priv_files.files.entry(path) {
+                        Entry::Occupied(entry) => push_unique_families(&mut families, entry.get()),
+                        Entry::Vacant(entry) => {
+                            changed = true;
+                            let ids = blobs::load_blob(entry.key())
+                                .map_or_else(Vec::new, |blob| register_blob(collection, aliases, blob));
+                            if !ids.is_empty() {
+                                priv_files.registered_count += 1;
+                            }
+                            push_unique_families(&mut families, &ids);
+                            entry.insert(ids);
+                        }
+                    }
                 }
                 if changed {
                     extend_cached_ids(&mut priv_files.cached_ids, &families);
@@ -285,6 +322,9 @@ impl LoadedFiles {
                                 register_blob(collection, aliases, blob)
                             });
                             push_unique_families(&mut families, &ids);
+                            if !ids.is_empty() {
+                                shared.registered_count.fetch_add(1, Ordering::Release);
+                            }
                             extend_cached_ids(&mut table.cached_ids, &ids);
                             entry.insert(ids);
                             shared.count.store(table.files.len(), Ordering::Release);
@@ -313,11 +353,18 @@ impl LoadedFiles {
             LoadedFilesInner::Private(priv_files) => {
                 let mut changed = false;
                 for (path, blob) in entries {
-                    let ids = priv_files.files.entry(path).or_insert_with(|| {
-                        changed = true;
-                        register_blob(collection, aliases, blob)
-                    });
-                    push_unique_families(&mut families, ids);
+                    match priv_files.files.entry(path) {
+                        Entry::Occupied(entry) => push_unique_families(&mut families, entry.get()),
+                        Entry::Vacant(entry) => {
+                            changed = true;
+                            let ids = register_blob(collection, aliases, blob);
+                            if !ids.is_empty() {
+                                priv_files.registered_count += 1;
+                            }
+                            push_unique_families(&mut families, &ids);
+                            entry.insert(ids);
+                        }
+                    }
                 }
                 if changed {
                     extend_cached_ids(&mut priv_files.cached_ids, &families);
@@ -333,6 +380,9 @@ impl LoadedFiles {
                         }
                         Entry::Vacant(entry) => {
                             let ids = register_blob(collection, aliases, blob);
+                            if !ids.is_empty() {
+                                shared.registered_count.fetch_add(1, Ordering::Release);
+                            }
                             push_unique_families(&mut families, &ids);
                             entry.insert(ids);
                         }
@@ -350,6 +400,7 @@ impl LoadedFiles {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 fn push_unique_families(families: &mut Vec<FamilyId>, ids: &[FamilyId]) {
     for id in ids {
         if !families.contains(id) {
@@ -357,3 +408,110 @@ fn push_unique_families(families: &mut Vec<FamilyId>, ids: &[FamilyId]) {
         }
     }
 }
+
+/// No-op browser `wasm32` counterpart of `LoadedFiles`.
+///
+/// Browser `wasm32-unknown-unknown` builds without `test` or `test-hooks` have no host filesystem
+/// or OS system-font catalog, so [`Self::load_files`] and [`Self::load_preloaded`] are intentional
+/// no-ops returning `Vec::new()` without modifying the collection. App-registered, bundled,
+/// on-demand, and browser `platform_face` fonts register directly via
+/// `FontCollection::register_fonts`, leaving `present_font_families` and web fallback unchanged.
+/// Native, WASI, `test`, and `feature = "test-hooks"` builds keep the full in-memory tracker.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+#[derive(Clone, Debug, Default)]
+pub struct LoadedFiles {
+    _private: (),
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+impl LoadedFiles {
+    /// An empty isolated tracker (no-op on browser `wasm32`).
+    #[inline]
+    pub fn new() -> Self {
+        Self { _private: () }
+    }
+
+    /// An empty shared tracker (no-op on browser `wasm32`).
+    #[inline]
+    pub fn new_shared() -> Self {
+        Self { _private: () }
+    }
+
+    /// Always `0` on browser `wasm32`.
+    #[inline]
+    pub fn private_heap_bytes(&self) -> usize {
+        0
+    }
+
+    /// Always `0` on browser `wasm32`.
+    #[inline]
+    pub fn shared_heap_bytes(&self) -> usize {
+        0
+    }
+
+    /// Always `0` on browser `wasm32`.
+    #[inline]
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    /// Always `0` on browser `wasm32`.
+    #[inline]
+    pub fn registered_len(&self) -> usize {
+        0
+    }
+
+    /// Always `true` on browser `wasm32`.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        true
+    }
+
+    /// Always returns an empty shared slice on browser `wasm32`.
+    #[inline]
+    pub fn family_ids_arc(&self) -> Arc<[FamilyId]> {
+        Arc::<[FamilyId]>::from([])
+    }
+
+    /// Always returns an empty slice on browser `wasm32` without touching `_cache`.
+    #[inline]
+    pub fn family_ids_cached<'a>(
+        &'a self,
+        _cache: &'a mut (u64, usize, Option<Arc<[FamilyId]>>),
+    ) -> &'a [FamilyId] {
+        &[]
+    }
+
+    /// Always returns an empty `Vec` on browser `wasm32`.
+    #[inline]
+    pub fn family_ids(&self) -> Vec<FamilyId> {
+        Vec::new()
+    }
+
+    /// Intentional no-op on browser `wasm32`: drops `_paths` and returns `Vec::new()`.
+    #[inline]
+    pub fn load_files(
+        &mut self,
+        _collection: &mut Collection,
+        _aliases: &mut FamilyAliases,
+        _paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Vec<FamilyId> {
+        Vec::new()
+    }
+
+    /// Intentional no-op on browser `wasm32` without `test` or `test-hooks`: drops `_entries` and
+    /// returns `Vec::new()` without registering faces.
+    #[inline]
+    pub fn load_preloaded(
+        &mut self,
+        _collection: &mut Collection,
+        _aliases: &mut FamilyAliases,
+        _entries: impl IntoIterator<Item = (PathBuf, FontBlob)>,
+    ) -> Vec<FamilyId> {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+#[path = "loaded_files_fast_tests.rs"]
+mod loaded_files_fast_tests;

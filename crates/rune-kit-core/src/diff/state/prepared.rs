@@ -8,12 +8,13 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::layout::{BuiltLayout, build_layout, gaps_with_len};
+use super::layout::{BuiltLayout, build_layout};
 use super::{
-    DiffMode, DiffState, EXPAND_STEP, Expand, FileUi, Gap, Row, SharedFileDiffs, digits, empty_shared_files,
-    hunks_ordered, side_lines,
+    DiffMode, DiffState, EXPAND_STEP, Expand, FileUi, Gap, GapsCsr, Row, SharedFileDiffs, SideLinesCsr, digits,
+    empty_shared_files, hunks_ordered,
 };
 use crate::diff::{FileDiff, LineKind, LineRef, Side};
+use crate::search::eq_byte;
 use crate::syntax::Paint;
 
 /// Pre-computed or asynchronously settled syntax highlight runs for one diff line.
@@ -135,15 +136,29 @@ pub(super) struct AttachedText(Arc<str>, Vec<u32>);
 
 impl AttachedText {
     pub(super) fn new(text: Arc<str>) -> Self {
-        if text.is_empty() {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
             return Self(text, Vec::new());
         }
-        let bytes = text.as_bytes();
+        if bytes.len() == 1 {
+            return Self(text, vec![0]);
+        }
         let mut starts = Vec::with_capacity(bytes.len() / 40 + 1);
         starts.push(0);
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\n' && i + 1 < bytes.len() {
-                starts.push((i + 1) as u32);
+        // Exclude the final byte so a trailing `\n` never starts an empty extra line.
+        let (chunks, tail) = bytes[..bytes.len() - 1].as_chunks::<8>();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let mut mask = eq_byte(u64::from_le_bytes(*chunk), b'\n');
+            let base = chunk_idx * 8;
+            while mask != 0 {
+                starts.push((base + (mask.trailing_zeros() >> 3) as usize + 1) as u32);
+                mask &= mask - 1;
+            }
+        }
+        let base = chunks.len() * 8;
+        for (offset, &b) in tail.iter().enumerate() {
+            if b == b'\n' {
+                starts.push((base + offset + 1) as u32);
             }
         }
         Self(text, starts)
@@ -160,17 +175,17 @@ impl AttachedText {
 pub(super) struct FileMetrics {
     pub(super) sole_sides: Vec<Option<Side>>,
     pub(super) ui: Vec<FileUi>,
-    pub(super) side_lines: Vec<Vec<[Vec<u32>; 2]>>,
+    pub(super) side_lines: SideLinesCsr,
     pub(super) hunks_ordered: Vec<[bool; 2]>,
-    pub(super) gaps: Vec<Vec<Gap>>,
+    pub(super) gaps: GapsCsr,
     pub(super) monotonic: Vec<bool>,
     pub(super) digits: Vec<u32>,
 }
 
 impl FileMetrics {
     pub(super) fn compute(files: &[FileDiff]) -> Self {
-        let sl: Vec<_> = files.iter().map(side_lines).collect();
-        let gaps: Vec<_> = files.iter().map(|f| gaps_with_len(f, None)).collect();
+        let sl = SideLinesCsr::from_files(files);
+        let gaps = GapsCsr::from_files(files);
         Self {
             sole_sides: files.iter().map(FileDiff::sole_side).collect(),
             ui: files
@@ -180,8 +195,8 @@ impl FileMetrics {
                     folds: vec![GapFold::Folded { top: 0, bottom: 0 }; f.hunks.len() + 1],
                 })
                 .collect(),
-            hunks_ordered: files.iter().zip(&sl).map(|(f, s)| hunks_ordered(f, s)).collect(),
-            monotonic: files.iter().enumerate().map(|(i, f)| is_file_monotonic(f, &sl[i], &gaps[i])).collect(),
+            hunks_ordered: files.iter().enumerate().map(|(i, f)| hunks_ordered(f, &sl, i)).collect(),
+            monotonic: files.iter().enumerate().map(|(i, f)| is_file_monotonic(f, &sl, i, &gaps[i])).collect(),
             digits: files.iter().map(|f| digits(f, None)).collect(),
             side_lines: sl,
             gaps,
@@ -189,7 +204,7 @@ impl FileMetrics {
     }
 }
 
-pub(super) fn is_file_monotonic(file: &FileDiff, sl: &[[Vec<u32>; 2]], file_gaps: &[Gap]) -> bool {
+pub(super) fn is_file_monotonic(file: &FileDiff, sl: &SideLinesCsr, file_idx: usize, file_gaps: &[Gap]) -> bool {
     if file_gaps.len() != file.hunks.len() + 1 {
         return false;
     }
@@ -209,7 +224,7 @@ pub(super) fn is_file_monotonic(file: &FileDiff, sl: &[[Vec<u32>; 2]], file_gaps
         }
         let (Some(oe), Some(ne)) = (of.checked_add(h.old_count), nf.checked_add(h.new_count)) else { return false };
         for (side, first, count) in [(Side::Old, of, h.old_count), (Side::New, nf, h.new_count)] {
-            let lines = &sl[hi][side as usize];
+            let lines = sl.hunk(file_idx, hi, side as usize);
             if lines.len() != count as usize
                 || !lines.iter().enumerate().all(|(k, &li)| h.lines[li as usize].number(side) == Some(first + k as u32))
             {
@@ -293,8 +308,9 @@ impl PreparedDiff {
             let (att, m, fd) = (AttachedText::new(text.into()), &mut self.metrics, &self.files[f]);
             let len = Some(att.1.len() as u32);
             self.attached_texts.insert(f, att);
-            (m.gaps[f], m.digits[f]) = (gaps_with_len(fd, len), digits(fd, len));
-            m.monotonic[f] = is_file_monotonic(fd, &m.side_lines[f], &m.gaps[f]);
+            m.gaps.replace_file(f, fd, len);
+            m.digits[f] = digits(fd, len);
+            m.monotonic[f] = is_file_monotonic(fd, &m.side_lines, f, &m.gaps[f]);
             n += 1;
         }
         if n > 0 {
@@ -394,7 +410,7 @@ impl DiffState {
         let n64 = u64::from(line);
         let h = f.hunks.partition_point(|hk| hk.end_u64(side) <= n64);
         if let Some(hunk) = f.hunks.get(h).filter(|hk| hk.first_u64(side) <= n64) {
-            let j = *self.side_lines[file][h][side as usize].get((line - hunk.first(side)) as usize)? as usize;
+            let j = *self.side_lines.hunk(file, h, side as usize).get((line - hunk.first(side)) as usize)? as usize;
             let want_i = match (self.mode, hunk.lines[j].kind, hunk.lines[j].pair) {
                 (DiffMode::Split, LineKind::Added, Some(d)) if d < hunk.lines.len() => d as u32,
                 _ => j as u32,
@@ -488,7 +504,7 @@ impl DiffState {
         self.attach_file_texts(std::iter::once((file, text))) > 0
     }
     pub fn attach_file_texts(&mut self, texts: impl IntoIterator<Item = (usize, impl Into<Arc<str>>)>) -> usize {
-        let (mut n, max) = (0, self.files.len());
+        let (mut n, mut last, max) = (0, 0, self.files.len());
         for (f, text) in texts.into_iter().filter(|(f, _)| *f < max) {
             let att = AttachedText::new(text.into());
             let len = att.1.len() as u32;
@@ -501,16 +517,19 @@ impl DiffState {
             }
             self.step_file_gaps(f, GapEvent::TextArrived);
             n += 1;
+            last = f;
         }
-        if n > 0 {
-            self.rebuild();
+        match n {
+            0 => {}
+            1 => self.rebuild_file(last),
+            _ => self.rebuild(),
         }
         n
     }
 
     pub fn fail_file_text(&mut self, file: usize) {
         if file < self.files.len() && self.step_file_gaps(file, GapEvent::TextFailed) {
-            self.rebuild();
+            self.rebuild_file(file);
         }
     }
 
@@ -518,7 +537,7 @@ impl DiffState {
         let removed = self.attached_texts.remove(&file)?;
         if file < self.files.len() {
             self.reset_detached_file(file);
-            self.rebuild();
+            self.rebuild_file(file);
         }
         Some(removed.0)
     }
@@ -553,9 +572,9 @@ impl DiffState {
     }
 
     fn refresh_file_metrics(&mut self, file: usize, ext_len: Option<u32>) {
-        self.gaps[file] = gaps_with_len(&self.files[file], ext_len);
+        self.gaps.replace_file(file, &self.files[file], ext_len);
         self.digits[file] = digits(&self.files[file], ext_len);
-        self.monotonic[file] = is_file_monotonic(&self.files[file], &self.side_lines[file], &self.gaps[file]);
+        self.monotonic[file] = is_file_monotonic(&self.files[file], &self.side_lines, file, &self.gaps[file]);
         *self.file_widths.borrow_mut() = None;
     }
 

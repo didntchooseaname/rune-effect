@@ -96,10 +96,9 @@ impl MotionState {
         f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom)
     }
 
-    /// Presented content extent of node `c` if it is a growth stack (points).
+    /// Presented content extent of node `n` if it is a growth stack (points).
     #[inline]
-    #[doc(hidden)] pub fn stack_extent(&self, nodes: &[Node], c: usize) -> Option<f64> {
-        let n = &nodes[c];
+    #[doc(hidden)] pub fn stack_extent_node(&self, n: &Node) -> Option<f64> {
         n.growth.as_ref()?;
         let stack = self.stacks.get(&n.id)?;
         Some(Self::stack_presented_h(stack, &stack.order, &self.grows))
@@ -136,11 +135,14 @@ impl RuntimeCore {
             self.motion
                 .stacks
                 .keys()
-                .filter_map(|&cid| self.tree.node_index.get(&cid).copied().map(|ci| (ci, cid))),
+                .filter_map(|&cid| self.tree.slot_of_id(cid).map(|ci| (ci, cid))),
         );
         if stack_order.len() > 1 {
             rune_core::sort::small_sort_unstable_by(&mut stack_order, |a, b| b.0 < a.0);
         }
+        const IN_RUNS_INDEX_THRESHOLD: usize = 8;
+        let mut in_runs = rune_core::SmallBuf::<growth_runs::RunRow, 16>::new();
+        let mut in_runs_map: Option<std::collections::HashMap<NodeId, usize>> = None;
         for &(ci, cid) in &stack_order {
             let Some(spec) = self.tree.node(ci).growth.as_deref().copied() else {
                 continue;
@@ -154,10 +156,21 @@ impl RuntimeCore {
             // new, but the clock must stay awake through the hold: its own step starts once the
             // hold expires.
             let mut st_moving = !stack.closing.is_empty();
-            let (in_runs, run_grown) = if stack.runs.is_empty() {
-                (Vec::new(), 0.0)
+            in_runs.clear();
+            let run_grown = if stack.runs.is_empty() {
+                0.0
             } else {
-                MotionState::step_growth_runs(&mut stack, &mut self.motion.grows, steps, spec)
+                MotionState::step_growth_runs_into(&mut stack, &mut self.motion.grows, steps, spec, &mut in_runs)
+            };
+            let in_runs_index = if in_runs.len() > IN_RUNS_INDEX_THRESHOLD {
+                let map = in_runs_map.get_or_insert_with(std::collections::HashMap::new);
+                map.clear();
+                map.reserve(in_runs.len());
+                for (i, r) in in_runs.iter().enumerate() { map.entry(r.id).or_insert(i); }
+                Some(&*map)
+            } else {
+                if let Some(map) = in_runs_map.as_mut() { map.clear(); }
+                None
             };
             stack.grown += run_grown;
             let can_skip_prefix = in_runs.is_empty()
@@ -230,7 +243,13 @@ impl RuntimeCore {
                 };
                 let h0 = g.h;
                 let (mt0, mb0) = stack.row_margin(id, h0);
-                let run_row = if in_runs.is_empty() { None } else { in_runs.iter().find(|r| r.id == *id).copied() };
+                let run_row = if in_runs.is_empty() {
+                    None
+                } else if let Some(map) = in_runs_index {
+                    map.get(id).and_then(|&i| in_runs.get(i)).copied()
+                } else {
+                    in_runs.iter().find(|r| r.id == *id).copied()
+                };
                 let in_run = run_row.is_some();
                 let started_zero = run_row.map_or(at_zero(id, h0), |r| r.started_zero);
                 let run_held = run_row.is_some_and(|r| r.held);
@@ -320,11 +339,7 @@ impl RuntimeCore {
                 if g.mask > 0.0
                     && !started_zero
                     && self.tree.built
-                    && self
-                        .tree
-                        .node_index
-                        .get(id)
-                        .is_some_and(|&i| !self.paint.was_seen(i, true))
+                    && self.tree.slot_of_id(*id).is_some_and(|i| !self.paint.was_seen(i, true))
                 {
                     g.mask = 0.0;
                 }
@@ -344,7 +359,7 @@ impl RuntimeCore {
                     if g.shut() {
                         landed_shut.push(*id);
                     }
-                    if let Some(&ri) = self.tree.node_index.get(id)
+                    if let Some(ri) = self.tree.slot_of_id(*id)
                         && self.tree.node(ri).handlers.on_growth_settled.is_some()
                     {
                         self.frame
@@ -457,7 +472,7 @@ impl RuntimeCore {
                             nested_deficits.remove(id);
                         }
                         Stack::fold_retired_pinned_after(pinned_after, pinned_lead, *id, last_kept);
-                        if matches!(self.scene.phase(*id), Some(PresencePhase::Exiting { .. }))
+                        if matches!(scene_access::phase(&self.scene, *id), Some(PresencePhase::Exiting { .. }))
                             && !shut_exits.contains(id)
                         {
                             shut_exits.push(*id);
@@ -485,11 +500,11 @@ impl RuntimeCore {
                         stack.nested_deficits.get(id).copied().unwrap_or(0.0)
                     };
                     let (cur_d, nested_moving, nested_growing) = if has_other_stacks
-                        && let Some(&ri) = self.tree.node_index.get(id)
+                        && let Some(ri) = self.tree.slot_of_id(*id)
                     {
-                        crate::runtime::commit::apply::compute_nested_growth_deficit(
-                            &self.tree.nodes,
-                            self.commit.memo.present_len,
+                        crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+                            &self.tree,
+                            self.tree.present_count(),
                             self.tree.geom(&self.commit.layout),
                             &self.commit.virtuals,
                             &self.motion,
@@ -521,9 +536,8 @@ impl RuntimeCore {
             if stack.handoff.place(
                 &mut self.motion.grows,
                 &mut self.scene,
-                &self.tree.nodes,
+                &self.tree,
                 self.tree.geom(&self.commit.layout),
-                &self.tree.node_index,
                 &mut self.scroll.scrolls,
             ) {
                 placed = true;

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use super::layered::LNode;
+use super::layered::{Csr, LGraph};
 use super::steady::Memo;
 
 const NO_CLUSTER: u32 = u32::MAX;
@@ -60,6 +60,7 @@ struct OrderScratch {
     work: Vec<(usize, f32)>,
     item_group: Vec<u32>,
     groups: Vec<Group>,
+    flat: Vec<u64>,
     cluster_slot: Vec<u32>,
     slots: Vec<u32>,
     held: Vec<HeldGroup>,
@@ -71,19 +72,66 @@ struct OrderScratch {
     rank: Vec<f32>,
 }
 
-/// Orders `nodes` within their `ranks` layers, keeping subgraphs contiguous and minimising edge
-/// crossings, then holds previously placed nodes to their prior order when streaming (`held`).
+/// All layers packed contiguously into one `nodes` buffer sliced by `offs` (`ranks + 1`, or empty
+/// when `ranks == 0`). Because each node's rank is fixed throughout ordering, every rank slice
+/// keeps its length across sweeps.
+pub(super) struct FlatLayers {
+    pub(super) nodes: Vec<usize>,
+    pub(super) offs: Vec<usize>,
+}
+
+impl FlatLayers {
+    pub(super) fn len(&self) -> usize {
+        self.offs.len().saturating_sub(1)
+    }
+
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &[usize]> {
+        self.offs.windows(2).map(|w| &self.nodes[w[0]..w[1]])
+    }
+}
+
+impl std::ops::Index<usize> for FlatLayers {
+    type Output = [usize];
+
+    #[inline]
+    fn index(&self, rank: usize) -> &Self::Output {
+        &self.nodes[self.offs[rank]..self.offs[rank + 1]]
+    }
+}
+
+impl std::ops::IndexMut<usize> for FlatLayers {
+    #[inline]
+    fn index_mut(&mut self, rank: usize) -> &mut Self::Output {
+        &mut self.nodes[self.offs[rank]..self.offs[rank + 1]]
+    }
+}
+
+/// Orders `graph.nodes` within their `ranks` layers, keeping subgraphs contiguous and minimising
+/// edge crossings, then holds previously placed nodes to their prior order when streaming (`held`).
 pub(super) fn order_layers(
-    nodes: &[LNode],
+    graph: LGraph<'_>,
     n: usize,
     ranks: usize,
     node_chains: &[&[usize]],
     parents: &[Option<usize>],
     turned: bool,
     held: Option<&Memo>,
-) -> Vec<Vec<usize>> {
-    let mut layers: Vec<Vec<usize>> = vec![Vec::new(); ranks];
-    let mut seen = vec![false; nodes.len()];
+) -> FlatLayers {
+    if ranks == 0 {
+        return FlatLayers {
+            nodes: Vec::new(),
+            offs: Vec::new(),
+        };
+    }
+    let mut offs = vec![0usize; ranks + 1];
+    for node in graph.nodes {
+        offs[node.rank + 1] += 1;
+    }
+    for r in 1..=ranks {
+        offs[r] += offs[r - 1];
+    }
+    let mut buf = vec![0usize; graph.nodes.len()];
+    let mut seen = vec![false; graph.nodes.len()];
     let mut stack = Vec::new();
     for root in 0..n {
         if seen[root] {
@@ -94,69 +142,86 @@ pub(super) fn order_layers(
             if std::mem::replace(&mut seen[v], true) {
                 continue;
             }
-            layers[nodes[v].rank].push(v);
-            stack.extend(nodes[v].succs.iter().rev().copied());
+            let slot = &mut offs[graph.nodes[v].rank];
+            buf[*slot] = v;
+            *slot += 1;
+            stack.extend(graph.succs[v].iter().rev().copied());
         }
     }
-    for (v, s) in seen.iter().enumerate() {
+    for (v, &s) in seen.iter().enumerate() {
         if !s {
-            layers[nodes[v].rank].push(v);
+            let slot = &mut offs[graph.nodes[v].rank];
+            buf[*slot] = v;
+            *slot += 1;
         }
     }
-    let max_layer = layers.iter().map(Vec::len).max().unwrap_or(0);
+    offs.copy_within(0..ranks, 1);
+    offs[0] = 0;
+    let max_layer = offs.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+    let mut layers = FlatLayers { nodes: buf, offs };
     let mut scratch = OrderScratch::new(max_layer, parents.len());
-    for layer in &mut layers {
-        scratch.grouped_by_index(layer, node_chains, false);
+    for r in 0..ranks {
+        scratch.grouped_by_index(&mut layers[r], node_chains, false);
     }
     align_clusters(&mut layers, node_chains, parents, &mut scratch);
-    let mut best = layers.clone();
     // One set of scratch buffers for every crossing count and sweep below.
-    let mut pos = vec![0usize; nodes.len()];
+    let mut pos = vec![0usize; graph.nodes.len()];
     let (mut edges, mut bit) = (Vec::new(), Vec::new());
-    let mut best_x = crossings_with(&layers, nodes, &mut pos, &mut edges, &mut bit);
-    for it in 0..16 {
-        if best_x == 0 {
-            break;
-        }
-        let down = it % 2 == 0;
-        fill_positions(&layers, &mut pos);
-        for step in 0..ranks.saturating_sub(1) {
-            let r = if down { step + 1 } else { ranks - 2 - step };
-            if layers[r].len() <= 1 {
-                continue;
+    let mut best_x = crossings_with(&layers, graph.succs, &mut pos, &mut edges, &mut bit);
+    if best_x > 0 {
+        let mut best = layers.nodes.clone();
+        let mut prev_cycle = layers.nodes.clone();
+        // `crossings_with` above and at the end of every sweep refills `pos` for the current
+        // `layers`. Each down/up sweep depends only on `layers.nodes`, so returning to
+        // `prev_cycle` after a full `(down, up)` pair repeats only states already scored.
+        for it in 0u8..16 {
+            let down = it & 1 == 0;
+            for step in 0..ranks.saturating_sub(1) {
+                let r = if down { step + 1 } else { ranks - 2 - step };
+                let layer = &mut layers[r];
+                if layer.len() <= 1 {
+                    continue;
+                }
+                scratch.items.clear();
+                scratch.items.extend(layer.iter().enumerate().map(|(i, &v)| {
+                    let nb = if down { &graph.preds[v] } else { &graph.succs[v] };
+                    let key = if nb.is_empty() {
+                        i as f32
+                    } else {
+                        nb.iter().map(|&u| pos[u] as f32).sum::<f32>() / nb.len() as f32
+                    };
+                    (v, key)
+                }));
+                scratch.sort_layer(layer, node_chains, false);
+                for (i, &v) in layer.iter().enumerate() {
+                    pos[v] = i;
+                }
             }
-            scratch.items.clear();
-            scratch.items.extend(layers[r].iter().enumerate().map(|(i, &v)| {
-                let nb = if down { &nodes[v].preds } else { &nodes[v].succs };
-                let key = if nb.is_empty() {
-                    i as f32
-                } else {
-                    nb.iter().map(|&u| pos[u] as f32).sum::<f32>() / nb.len() as f32
-                };
-                (v, key)
-            }));
-            scratch.sort_layer(&mut layers[r], node_chains, false);
-            for (i, &v) in layers[r].iter().enumerate() {
-                pos[v] = i;
+            align_clusters(&mut layers, node_chains, parents, &mut scratch);
+            let x = crossings_with(&layers, graph.succs, &mut pos, &mut edges, &mut bit);
+            if x < best_x {
+                best_x = x;
+                best.copy_from_slice(&layers.nodes);
+                if best_x == 0 {
+                    break;
+                }
+            }
+            if !down {
+                if layers.nodes == prev_cycle {
+                    break;
+                }
+                prev_cycle.copy_from_slice(&layers.nodes);
             }
         }
-        align_clusters(&mut layers, node_chains, parents, &mut scratch);
-        let x = crossings_with(&layers, nodes, &mut pos, &mut edges, &mut bit);
-        if x < best_x {
-            best_x = x;
-            for (dst, src) in best.iter_mut().zip(&layers) {
-                dst.clone_from(src);
-            }
-        }
+        layers.nodes = best;
     }
-    let mut layers = best;
     // Turning rightward ranks down (or leftward ranks up) is a rotation,
     // not a transpose. A lane below the chain must end up on its left,
     // otherwise its label has to travel through the chain. Apply this
     // before restoring the positions held by a previous streaming build.
     if turned {
-        for layer in &mut layers {
-            layer.reverse();
+        for r in 0..ranks {
+            layers[r].reverse();
         }
     }
     if let Some(m) = held {
@@ -169,7 +234,7 @@ pub(super) fn order_layers(
 /// While a diagram streams in, the nodes laid out last time keep their order along each rank;
 /// the rest keep the places the sweeps gave them.
 fn hold_order(
-    layers: &mut [Vec<usize>],
+    layers: &mut FlatLayers,
     m: &Memo,
     n: usize,
     chains: &[&[usize]],
@@ -178,7 +243,8 @@ fn hold_order(
     let along = |v: usize| m.along.get(v).copied().flatten().filter(|_| v < n);
     let mut slots = Vec::new();
     let mut kept = Vec::new();
-    for layer in layers {
+    for r in 0..layers.len() {
+        let layer = &mut layers[r];
         slots.clear();
         slots.extend((0..layer.len()).filter(|&i| along(layer[i]).is_some()));
         kept.clear();
@@ -197,9 +263,9 @@ fn hold_order(
     }
 }
 
-fn fill_positions(layers: &[Vec<usize>], pos: &mut [usize]) {
+fn fill_positions(layers: &FlatLayers, pos: &mut [usize]) {
     pos.fill(0);
-    for layer in layers {
+    for layer in layers.iter() {
         for (i, &v) in layer.iter().enumerate() {
             pos[v] = i;
         }
@@ -207,7 +273,7 @@ fn fill_positions(layers: &[Vec<usize>], pos: &mut [usize]) {
 }
 
 /// Each node's index within its layer.
-pub(super) fn positions(layers: &[Vec<usize>], len: usize) -> Vec<usize> {
+pub(super) fn positions(layers: &FlatLayers, len: usize) -> Vec<usize> {
     let mut pos = vec![0; len];
     fill_positions(layers, &mut pos);
     pos
@@ -223,7 +289,8 @@ impl OrderScratch {
             items: Vec::with_capacity(cap),
             work: Vec::with_capacity(cluster_cap),
             item_group: Vec::with_capacity(cluster_cap),
-            groups: Vec::with_capacity(cap),
+            groups: Vec::with_capacity(cluster_cap),
+            flat: Vec::new(),
             cluster_slot: vec![NO_CLUSTER; clusters],
             slots: Vec::new(),
             held: Vec::new(),
@@ -256,19 +323,27 @@ impl OrderScratch {
             return;
         }
         if self.cluster_slot.is_empty() {
-            self.groups.clear();
-            self.groups.extend(self.items[..len].iter().enumerate().map(|(i, &(_, key))| Group {
-                key,
-                ord: i as u32,
-                cluster: NO_CLUSTER,
-                start: i as u32,
-                len: 1,
-            }));
-            crate::sort::small_sort_unstable_by(&mut self.groups, |a, b| {
-                a.key.total_cmp(&b.key).then_with(|| a.ord.cmp(&b.ord)).is_lt()
-            });
-            for (dst, g) in layer.iter_mut().zip(&self.groups) {
-                *dst = self.items[g.start as usize].0;
+            debug_assert!(len <= u32::MAX as usize);
+            let items = &self.items[..len];
+            if items.is_sorted_by_key(|&(_, key)| crate::sort::f32_sort_key(key)) {
+                for (dst, &(v, _)) in layer.iter_mut().zip(items) {
+                    *dst = v;
+                }
+                return;
+            }
+            let mut inline = [0u64; 32];
+            let keys = if len <= inline.len() {
+                &mut inline[..len]
+            } else {
+                self.flat.resize(len, 0);
+                &mut self.flat[..len]
+            };
+            for (i, (slot, &(_, key))) in keys.iter_mut().zip(items).enumerate() {
+                *slot = (u64::from(crate::sort::f32_sort_key(key)) << 32) | (i as u64);
+            }
+            crate::sort::sort_u64(keys);
+            for (dst, &packed) in layer.iter_mut().zip(keys.iter()) {
+                *dst = items[(packed & 0xFFFF_FFFF) as usize].0;
             }
             return;
         }
@@ -404,7 +479,7 @@ impl OrderScratch {
 /// Sweeps order each layer alone, so two subgraphs could swap from one layer to the next and
 /// their boxes, each spanning all its layers, would overlap whatever positions follow.
 fn align_clusters(
-    layers: &mut [Vec<usize>],
+    layers: &mut FlatLayers,
     chains: &[&[usize]],
     parents: &[Option<usize>],
     scratch: &mut OrderScratch,
@@ -468,53 +543,64 @@ fn align_clusters(
     scratch.rank.extend((0..k).map(|c| {
         behind[c] as f32 + 0.5 * mean[c].0 / mean[c].1.max(1) as f32
     }));
-    for layer in layers.iter_mut() {
-        scratch.grouped_by_index(layer, chains, true);
+    for r in 0..layers.len() {
+        scratch.grouped_by_index(&mut layers[r], chains, true);
     }
 }
 
 #[cfg(test)]
-pub(super) fn crossings(layers: &[Vec<usize>], nodes: &[LNode]) -> usize {
-    let mut pos = vec![0usize; nodes.len()];
-    crossings_with(layers, nodes, &mut pos, &mut Vec::new(), &mut Vec::new())
+pub(super) fn crossings(layers: &FlatLayers, succs: &Csr<usize>) -> usize {
+    let mut pos = vec![0usize; succs.len()];
+    crossings_with(layers, succs, &mut pos, &mut Vec::new(), &mut Vec::new())
 }
 
-/// [`crossings`] into caller scratch: `pos` (one slot per node, refilled with each node's
-/// place in `layers`), `edges` and `bit`, so the sweeps' repeated counts reuse three buffers
+/// [`crossings`] into caller scratch: `pos` (one slot per node, unconditionally refilled with
+/// each node's place in `layers` before scanning, relied on by [`order_layers`]), `edges` (packed
+/// as `(pos[u] << 32) | pos[v]`), and `bit`, so the sweeps' repeated counts reuse three buffers
 /// instead of allocating them on every call.
 fn crossings_with(
-    layers: &[Vec<usize>],
-    nodes: &[LNode],
+    layers: &FlatLayers,
+    succs: &Csr<usize>,
     pos: &mut [usize],
-    edges: &mut Vec<(usize, usize)>,
+    edges: &mut Vec<u64>,
     bit: &mut Vec<usize>,
 ) -> usize {
+    debug_assert!(pos.len() <= u32::MAX as usize);
     fill_positions(layers, pos);
     let mut total = 0;
-    for layer in layers {
+    for layer in layers.iter() {
         edges.clear();
         for &v in layer {
-            for &w in &nodes[v].succs {
-                edges.push((pos[v], pos[w]));
+            let pv = (pos[v] as u64) << 32;
+            for &w in &succs[v] {
+                edges.push(pv | (pos[w] as u64));
             }
         }
         if edges.len() <= 32 {
-            for (i, a) in edges.iter().enumerate() {
-                for b in &edges[i + 1..] {
-                    if (a.0 < b.0 && a.1 > b.1) || (a.0 > b.0 && a.1 < b.1) {
+            for (i, &a) in edges.iter().enumerate() {
+                let (au, av) = (a >> 32, a & 0xFFFF_FFFF);
+                for &b in &edges[i + 1..] {
+                    let (bu, bv) = (b >> 32, b & 0xFFFF_FFFF);
+                    if (au < bu && av > bv) || (au > bu && av < bv) {
                         total += 1;
                     }
                 }
             }
             continue;
         }
-        // Barth-Junger-Mutzel inversion count over (u, v) sorted ascending: edges with the same u
-        // appear in non-decreasing v order, so they never count as crossing each other.
-        crate::sort::small_sort_unstable_by(edges, |a, b| a < b);
-        let m = edges.iter().map(|e| e.1).max().unwrap_or(0) + 1;
+        // Barth-Junger-Mutzel inversion count over packed `(u, v)` sorted ascending: edges with
+        // the same `u` appear in non-decreasing `v` order, so they never count as crossing.
+        crate::sort::sort_u64(edges);
+        let m = edges
+            .iter()
+            .map(|&e| (e & 0xFFFF_FFFF) as usize)
+            .max()
+            .unwrap_or(0)
+            + 1;
         bit.clear();
         bit.resize(m + 1, 0);
-        for (seen, &(_, y)) in edges.iter().enumerate() {
+        for (seen, &e) in edges.iter().enumerate() {
+            let y = (e & 0xFFFF_FFFF) as usize;
             let mut le = 0usize;
             let mut idx = y + 1;
             while idx > 0 {

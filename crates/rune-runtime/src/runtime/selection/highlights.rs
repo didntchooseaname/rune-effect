@@ -3,21 +3,21 @@ use super::*;
 
 impl RuntimeCore {
     #[inline]
-    fn highlight_node_secure(&self, nodes: &[Node], i: usize) -> bool {
-        if std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
-            self.tree.node_is_secure(i)
-        } else {
-            types::TreeState::node_is_secure_in(nodes, i)
-        }
+    fn highlight_node_secure(&self, nodes: Option<&[Node]>, i: usize) -> bool {
+        nodes.map_or_else(|| self.tree.node_is_secure(i), |ns| types::TreeState::node_is_secure_in(ns, i))
     }
 
     /// Node `i`'s highlight line boxes in window points (x0, y0, x1, y1) for border box `rect`.
     #[doc(hidden)] pub fn highlight_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
-        self.highlight_boxes_in(&self.tree.nodes, i, rect, self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
+        self.highlight_boxes_where_node(self.tree.node(i), self.tree.node_is_secure(i), rect, self.paint.drawn_scale.get(i).copied().unwrap_or(1.0), |_, _| true)
+    }
+
+    #[doc(hidden)] pub fn highlight_boxes_in_tree(&self, i: usize, rect: [f32; 4], z: f32) -> Vec<(usize, [f32; 4])> {
+        self.highlight_boxes_where_node(self.tree.node(i), self.tree.node_is_secure(i), rect, z, |_, _| true)
     }
 
     #[doc(hidden)] pub fn highlight_boxes_in(&self, nodes: &[Node], i: usize, rect: [f32; 4], z: f32) -> Vec<(usize, [f32; 4])> {
-        self.highlight_boxes_where(nodes, i, rect, z, |_, _| true)
+        self.highlight_boxes_where(self.normalize_slice_nodes(nodes), i, rect, z, |_, _| true)
     }
 
     /// Window-point rect `[x0, y0, x1, y1]` for a collapsed caret [`TextHighlight`] `h` inside
@@ -90,15 +90,26 @@ impl RuntimeCore {
     /// Like [`Self::highlight_boxes_in`], laying out only highlights `wanted` selects.
     fn highlight_boxes_where(
         &self,
-        nodes: &[Node],
+        nodes: Option<&[Node]>,
         i: usize,
+        rect: [f32; 4],
+        z: f32,
+        wanted: impl FnMut(usize, &crate::text::TextHighlight) -> bool,
+    ) -> Vec<(usize, [f32; 4])> {
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
+        self.highlight_boxes_where_node(n, self.highlight_node_secure(nodes, i), rect, z, wanted)
+    }
+
+    fn highlight_boxes_where_node(
+        &self,
+        n: &Node,
+        secure: bool,
         rect: [f32; 4],
         z: f32,
         mut wanted: impl FnMut(usize, &crate::text::TextHighlight) -> bool,
     ) -> Vec<(usize, [f32; 4])> {
-        let n = &nodes[i];
         let Some(spec) = n.text_spec() else { return Vec::new() };
-        if spec.cold.highlights.is_empty() || self.highlight_node_secure(nodes, i) { return Vec::new(); }
+        if spec.cold.highlights.is_empty() || secure { return Vec::new(); }
         let mut ranges = Vec::new();
         let mut carets = Vec::new();
         for (k, h) in spec.cold.highlights.iter().enumerate() {
@@ -127,12 +138,20 @@ impl RuntimeCore {
     /// Unscrolled inline font-metric target rect `[x0, y0, x1, y1]` (in window points) and first
     /// node index for the highlight keyed `key` (or scoped `path/key`), matching Blink's
     /// `Range::getBoundingClientRect()`.
+    #[doc(hidden)] pub fn highlight_inline_target_in_tree(&self, scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
+        self.highlight_inline_target_opt(None, scope, key)
+    }
+
     #[doc(hidden)] pub fn highlight_inline_target_in(&self, nodes: &[Node], scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
-        let index = self.key_index_for(nodes);
+        self.highlight_inline_target_opt(self.normalize_slice_nodes(nodes), scope, key)
+    }
+
+    fn highlight_inline_target_opt(&self, nodes: Option<&[Node]>, scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
+        let index = nodes.map_or_else(|| self.key_index_tree(), |ns| self.key_index_for(ns));
         let mut first_node = None;
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
-            let n = &nodes[i];
+            let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
             let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) else { return };
             if !super::in_scope(&n.path, scope) {
                 return;
@@ -149,12 +168,13 @@ impl RuntimeCore {
                     ranges.push((h.start, h.end));
                 }
             }
-            for (_, r) in self.span_inline_boxes(n, self.geom().target(nodes, i), 1.0, ranges) {
+            let target = || nodes.map_or_else(|| self.node_target(i), |ns| self.geom().target(ns, i));
+            for (_, r) in self.span_inline_boxes(n, target(), 1.0, ranges) {
                 first_node.get_or_insert(i);
                 union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
             }
             for h in carets {
-                if let Some(r) = self.highlight_caret_box(n, spec, self.geom().target(nodes, i), 1.0, h) {
+                if let Some(r) = self.highlight_caret_box(n, spec, target(), 1.0, h) {
                     first_node.get_or_insert(i);
                     union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
                 }
@@ -162,28 +182,46 @@ impl RuntimeCore {
         };
         match index {
             Some(index) => index.marked(key).into_iter().for_each(&mut visit),
-            None => (0..nodes.len()).for_each(&mut visit),
+            None => match nodes {
+                None => self.tree.walk_nodes().for_each(|(i, _)| visit(i)),
+                Some(ns) => (0..ns.len()).for_each(&mut visit),
+            },
         }
         Some((first_node?, union?))
+    }
+
+    /// [`Self::highlight_target_in`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn highlight_target_in_tree(&self, scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
+        self.highlight_target_with_tree(self.key_index_tree(), scope, key)
     }
 
     /// Unscrolled target rect `[x0, y0, x1, y1]` (in window points) and first node index for
     /// the highlight keyed `key` (or scoped `path/key`).
     #[doc(hidden)] pub fn highlight_target_in(&self, nodes: &[Node], scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
-        self.highlight_target_with(nodes, self.key_index_for(nodes), scope, key)
+        self.highlight_target_with_opt(self.normalize_slice_nodes(nodes), self.key_index_for(nodes), scope, key)
+    }
+
+    /// [`Self::highlight_target_with`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn highlight_target_with_tree(&self, index: Option<&super::key_index::KeyIndex>, scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
+        self.highlight_target_with_opt(None, index, scope, key)
     }
 
     /// [`Self::highlight_target_in`], looking only at the nodes `index` lists for `key`.
     #[doc(hidden)] pub fn highlight_target_with(&self, nodes: &[Node], index: Option<&super::key_index::KeyIndex>, scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
+        self.highlight_target_with_opt(self.normalize_slice_nodes(nodes), index, scope, key)
+    }
+
+    fn highlight_target_with_opt(&self, nodes: Option<&[Node]>, index: Option<&super::key_index::KeyIndex>, scope: Option<&str>, key: &str) -> Option<(usize, [f32; 4])> {
         let mut first_node = None;
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
-            let n = &nodes[i];
+            let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
             if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) { return; }
             if !super::in_scope(&n.path, scope) {
                 return;
             }
-            for (_, r) in self.highlight_boxes_where(nodes, i, self.geom().target(nodes, i), 1.0, |_, h| {
+            let target = nodes.map_or_else(|| self.node_target(i), |ns| self.geom().target(ns, i));
+            for (_, r) in self.highlight_boxes_where(nodes, i, target, 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
             }) {
                 first_node.get_or_insert(i);
@@ -192,7 +230,10 @@ impl RuntimeCore {
         };
         match index {
             Some(index) => index.marked(key).into_iter().for_each(&mut visit),
-            None => (0..nodes.len()).for_each(&mut visit),
+            None => match nodes {
+                None => self.tree.walk_nodes().for_each(|(i, _)| visit(i)),
+                Some(ns) => (0..ns.len()).for_each(&mut visit),
+            },
         }
         Some((first_node?, union?))
     }
@@ -201,25 +242,24 @@ impl RuntimeCore {
     /// the highlight keyed `key` anywhere inside `root`'s subtree (`root` itself or any live,
     /// non-exiting, mounted descendant).
     #[doc(hidden)] pub fn highlight_target_in_subtree(&self, root: usize, key: &str) -> Option<(usize, [f32; 4])> {
-        let nodes = &self.tree.nodes;
-        let root_path = nodes.get(root)?.path.as_str();
+        let root_path = self.tree.get_node(root)?.path.as_str();
         let in_subtree = |path: &str| {
             path == root_path || (path.starts_with(root_path) && path.as_bytes().get(root_path.len()) == Some(&b'/'))
         };
         let mut first_node = None;
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
-            let n = &nodes[i];
-            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) { return; }
+            let n = self.tree.node(i);
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty()) || self.tree.node_is_secure(i) { return; }
             if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
-            for (_, r) in self.highlight_boxes_where(nodes, i, self.geom().target(nodes, i), 1.0, |_, h| {
+            for (_, r) in self.highlight_boxes_where_node(n, false, self.node_target(i), 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
             }) {
                 first_node.get_or_insert(i);
                 union = Some(union.map_or(r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]));
             }
         };
-        match self.key_index_for(nodes) {
+        match self.key_index_tree() {
             Some(index) => index.marked(key).into_iter().for_each(&mut visit),
             None => {
                 for i in self.tree.walk_preorder(root) {
@@ -262,7 +302,7 @@ impl RuntimeCore {
         if let Some(i) = self.live_named(scope, key) {
             return Some((i, self.node_target(i), true));
         }
-        if let Some((i, rect)) = self.highlight_target_in(&self.tree.nodes, scope, key)
+        if let Some((i, rect)) = self.highlight_target_in_tree(scope, key)
             && !self.subtree_exiting(i)
             && !self.subtree_unmounted(i)
         {
@@ -304,7 +344,7 @@ impl RuntimeCore {
                         (self.drawn_box(i), self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
                     });
                     if let Some((_, r)) = self
-                        .highlight_boxes_where(&self.tree.nodes, i, rect, z, |j, _| j == k)
+                        .highlight_boxes_where_node(n, false, rect, z, |j, _| j == k)
                         .into_iter()
                         .next()
                     {
@@ -322,16 +362,15 @@ impl RuntimeCore {
 
     /// Reports each text highlight as its own `"mark"` element after its text.
     #[doc(hidden)] pub fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
-        if !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
+        if !self.tree.walk_nodes().any(|(_, n)| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
         let text_elements: rune_core::fx::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
-        for i in 0..self.tree.nodes.len() {
+        for (i, n) in self.tree.walk_nodes() {
             if self.tree.node_is_secure(i) { continue; }
-            let n = self.tree.node(i);
             let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
             let Some(&at) = text_elements.get(n.path.as_str()) else { continue };
             let text = elements[at].clone();
             let boxes = self.highlight_boxes(i, self.drawn_box(i));
-            let targets = self.highlight_boxes_in(&self.tree.nodes, i, self.node_target(i), 1.0);
+            let targets = self.highlight_boxes_where_node(n, false, self.node_target(i), 1.0, |_, _| true);
             let unions = |bs: &[(usize, [f32; 4])]| {
                 let mut out = vec![None; spec.cold.highlights.len()];
                 for &(k, r) in bs {
