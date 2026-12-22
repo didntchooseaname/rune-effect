@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+use rquickjs::{Ctx, qjs};
+
 /// QuickJS's first threshold, and the least one the idle policy hands back.
 const FLOOR: usize = 256 * 1024;
 
@@ -52,7 +54,15 @@ pub(crate) fn released(live: usize) -> usize {
     live.saturating_add(live / 2).max(FLOOR)
 }
 
-/// The idle policy. `live` is what the last idle collection kept.
+/// What the last collection kept, now that an entry held from `live` ends: QuickJS moves the
+/// threshold only when it collects, to half again what it kept.
+fn kept(limits: &Limits, live: usize, threshold: usize) -> usize {
+    if threshold == limits.held(live) { live } else { threshold / 3 * 2 }
+}
+
+/// The idle policy. `live` is what the last collection kept, an idle one or one QuickJS forced:
+/// holding from an older, smaller heap would put the threshold under the live one, and every
+/// entry would collect.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum State {
     /// Nothing owed: QuickJS's threshold stands.
@@ -69,8 +79,8 @@ pub(crate) enum State {
 pub(crate) enum Event {
     /// An outermost entry starts.
     Enter,
-    /// It ended at `now`.
-    Leave { now: f64 },
+    /// It ended at `now`, QuickJS's threshold being `threshold` bytes.
+    Leave { now: f64, threshold: usize },
     /// The host polled at `now`.
     Tick { now: f64 },
     Collected { live: usize },
@@ -91,8 +101,8 @@ pub(crate) fn step(state: &mut State, limits: &Limits, event: Event) -> Option<E
             *state = State::Running { live };
             Some(Effect::Threshold(limits.held(live)))
         }
-        (State::Running { live }, Event::Leave { now }) => {
-            *state = State::Owed { live, due: now + limits.idle_ms };
+        (State::Running { live }, Event::Leave { now, threshold }) => {
+            *state = State::Owed { live: kept(limits, live, threshold), due: now + limits.idle_ms };
             None
         }
         (State::Owed { due, .. }, Event::Tick { now }) if now >= due => {
@@ -105,6 +115,12 @@ pub(crate) fn step(state: &mut State, limits: &Limits, event: Event) -> Option<E
         }
         _ => None,
     }
+}
+
+/// The heap size past which QuickJS collects.
+pub(crate) fn threshold(ctx: &Ctx<'_>) -> usize {
+    // SAFETY: `ctx` is a live context, borrowed under its runtime's lock; both calls only read.
+    unsafe { qjs::JS_GetGCThreshold(qjs::JS_GetRuntime(ctx.as_raw().as_ptr())) as usize }
 }
 
 /// When the owed collection falls due.

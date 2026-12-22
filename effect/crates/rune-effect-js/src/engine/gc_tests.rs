@@ -13,17 +13,27 @@ fn limits() -> Limits {
 fn entries_hold_collection_until_the_engine_is_idle() {
     let (l, mut s) = (limits(), State::Settled { live: 0 });
     assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(64 * MIB)));
-    assert_eq!(step(&mut s, &l, Event::Leave { now: 100.0 }), None);
+    assert_eq!(step(&mut s, &l, Event::Leave { now: 100.0, threshold: 64 * MIB }), None);
     assert_eq!(due(&s), Some(600.0));
     assert_eq!(step(&mut s, &l, Event::Tick { now: 599.0 }), None, "not idle long enough");
     assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(64 * MIB)), "another entry holds it again");
-    assert_eq!(step(&mut s, &l, Event::Leave { now: 700.0 }), None);
+    assert_eq!(step(&mut s, &l, Event::Leave { now: 700.0, threshold: 64 * MIB }), None);
     assert_eq!(due(&s), Some(1200.0), "each entry pushes the collection back");
     assert_eq!(step(&mut s, &l, Event::Tick { now: 1200.0 }), Some(Effect::Collect));
     assert_eq!(due(&s), None);
     assert_eq!(step(&mut s, &l, Event::Collected { live: 10 * MIB }), Some(Effect::Threshold(15 * MIB)), "QuickJS's own rule again");
     assert_eq!(s, State::Settled { live: 10 * MIB });
     assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(74 * MIB)), "headroom past what it kept");
+}
+
+#[test]
+fn a_forced_collection_moves_what_the_next_entry_holds_from() {
+    let (l, mut s) = (limits(), State::Settled { live: 10 * MIB });
+    assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(74 * MIB)));
+    assert_eq!(step(&mut s, &l, Event::Leave { now: 0.0, threshold: 120 * MIB }), None, "QuickJS kept 80 MiB");
+    assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(144 * MIB)), "not 74, under what is live");
+    assert_eq!(step(&mut s, &l, Event::Leave { now: 1.0, threshold: 144 * MIB }), None);
+    assert_eq!(s, State::Owed { live: 80 * MIB, due: 501.0 }, "no collection, nothing learnt");
 }
 
 #[test]
@@ -50,7 +60,7 @@ fn events_out_of_turn_change_nothing() {
     for (state, event) in [
         (State::Settled { live: 0 }, Event::Tick { now: 1e9 }),
         (State::Settled { live: 0 }, Event::Collected { live: 1 }),
-        (State::Settled { live: 0 }, Event::Leave { now: 1.0 }),
+        (State::Settled { live: 0 }, Event::Leave { now: 1.0, threshold: 1 }),
         (State::Running { live: 0 }, Event::Tick { now: 1e9 }),
         (State::Owed { live: 0, due: 10.0 }, Event::Collected { live: 1 }),
         (State::Collecting, Event::Tick { now: 1e9 }),
@@ -103,4 +113,20 @@ fn a_burst_past_the_ceiling_collects_on_the_way() {
     cycles(&capped, 60_000);
     let (held_grew, capped_grew) = (used(&held).saturating_sub(held_before), used(&capped).saturating_sub(capped_before));
     assert!(capped_grew * 2 < held_grew, "the ceiling collected: {capped_grew} against {held_grew}");
+}
+
+/// Whether a small entry collects: the cycle it finds waiting is gone after it.
+fn collects(e: &Engine) -> bool {
+    let run = |script: &str| e.enter(|ctx| ctx.eval::<bool, _>(script)).expect("runs");
+    run("{ const a = {}; const b = { a }; a.b = b; globalThis.waiting = new WeakRef(a) } true");
+    run("globalThis.more = Array.from({ length: 100 }, (_, i) => ({ i })); waiting.deref() === undefined")
+}
+
+#[test]
+fn a_heap_that_outgrew_its_headroom_does_not_collect_at_every_entry() {
+    let e = engine(GcPolicy::Idle { idle: Duration::from_millis(100), headroom: 4 * MIB, ceiling: 192 * MIB });
+    e.enter(|ctx| ctx.eval::<(), _>("globalThis.kept = Array.from({ length: 100000 }, (_, i) => ({ i }))")).expect("runs");
+    assert!(used(&e) > 5 * MIB, "past the headroom of an empty heap: {}", used(&e));
+    let collected = (0..10).filter(|_| collects(&e)).count();
+    assert!(collected <= 1, "{collected} entries of 10 collected");
 }
