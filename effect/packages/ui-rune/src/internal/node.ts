@@ -1,21 +1,40 @@
 import type * as Renderer from "effect/ui/Renderer"
 
+/**
+ * An element or a text the host made. It holds what was given to it; the rest are defaults on the
+ * prototype, as most nodes never have most of these and each field costs its place in QuickJS.
+ */
 export class RuneNode {
-  readonly id: number
-  readonly tag: string | undefined
-  readonly kind: "element" | "text"
-  parent: RuneNode | undefined = undefined
-  prev: RuneNode | undefined = undefined
-  next: RuneNode | undefined = undefined
-  first: RuneNode | undefined = undefined
-  last: RuneNode | undefined = undefined
-  events: Renderer.Events | undefined = undefined
+  declare parent: RuneNode | undefined
+  declare prev: RuneNode | undefined
+  declare next: RuneNode | undefined
+  declare first: RuneNode | undefined
+  declare last: RuneNode | undefined
+  declare events: Renderer.Events | undefined
+  /** The two words of the handler mask Rune last heard (`Transport.events`). */
+  declare low: number
+  declare high: number
   /** The props a form reads (`formProps`), kept for `Rune.Host.formData`. */
-  fields: Record<string, unknown> | undefined = undefined
-  hidden = false
-  constructor(id: number, tag: string | undefined, kind: "element" | "text" = "element") {
+  declare fields: Record<string, unknown> | undefined
+  declare hidden: boolean
+  readonly id: number
+  /** The element's tag, or `undefined` for a text. */
+  readonly tag: string | undefined
+  constructor(id: number, tag: string | undefined) {
     this.id = id
     this.tag = tag
-    this.kind = kind
   }
 }
+
+Object.assign(RuneNode.prototype, {
+  parent: undefined,
+  prev: undefined,
+  next: undefined,
+  first: undefined,
+  last: undefined,
+  events: undefined,
+  low: 0,
+  high: 0,
+  fields: undefined,
+  hidden: false
+})

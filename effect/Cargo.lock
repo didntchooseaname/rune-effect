@@ -1335,6 +1335,7 @@ dependencies = [
  "rune-i18n",
  "rune-kit",
  "rune-notify",
+ "rustc-hash",
  "wasm-bindgen",
 ]
 

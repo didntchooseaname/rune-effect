@@ -37,6 +37,37 @@ const dispatchTo = (n: RuneNode, event: string, payload: unknown): number => {
 
 const session = (transport: Transport): Session => sessionOf(transport, dispatchTo)
 
+/** Forgets the nodes events reach at `n` and under it. */
+const forget = (n: RuneNode, nodes: Session["nodes"]): void => {
+  if (n.events !== undefined) nodes.delete(n.id)
+  for (let c = n.first; c !== undefined; c = c.next) forget(c, nodes)
+}
+
+// What `setProp` does with a prop, found in one lookup: its id in the low bits, and flags over them.
+const ID = 0xffff
+const FIRST_FLAG = 1 << 16
+const LIVE = FIRST_FLAG
+const FORM = 1 << 17
+const LOCAL = 1 << 18
+const HIDDEN = 1 << 19
+
+const propWire: Record<string, number | undefined> = Object.create(null)
+for (const name of new Set([...Object.keys(propIds), ...localProps])) {
+  const id = (propIds as Record<string, number>)[name] ?? 0
+  propWire[name] = id |
+    (liveProps.has(id) ? LIVE : 0) |
+    (formProps.has(name) ? FORM : 0) |
+    (localProps.has(name) ? LOCAL : 0) |
+    (name === "hidden" ? HIDDEN : 0)
+}
+
+/**
+ * What an event adds to its element's handler mask. Powers of two to add rather than bits to set, as
+ * ids pass 31 and numbers stay exact to 2^53; ids from 53 go in a second word, marked by the sign.
+ */
+const eventBits: Record<string, number | undefined> = Object.create(null)
+for (const [name, id] of Object.entries(eventIds)) eventBits[name] = id < 53 ? 2 ** id : -(2 ** (id - 53))
+
 /** A host drawing into `root`: the main window's root, or a `window` node of its own. */
 export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
   readonly host: Renderer.Host<RuneNode>
@@ -45,13 +76,9 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
   const { newId, nodes } = session(transport)
   const root = top ?? nodes.get(ROOT) ?? new RuneNode(ROOT, "view")
   nodes.set(root.id, root)
-  const removed = new Set<RuneNode>()
-
-  const add = (n: RuneNode) => {
-    nodes.set(n.id, n)
-    removed.add(n)
-    return n
-  }
+  // What the next commit forgets if it is off the tree by then: nodes taken out, and new ones that
+  // got handlers before their place.
+  let loose: Array<RuneNode> = []
 
   const unlink = (n: RuneNode) => {
     const parent = n.parent
@@ -63,22 +90,25 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
     n.parent = n.prev = n.next = undefined
   }
 
-  const forget = (n: RuneNode) => {
-    nodes.delete(n.id)
-    for (let c = n.first; c !== undefined; c = c.next) forget(c)
-  }
-
   const setProp = (n: RuneNode, name: string, value: unknown) => {
-    if (name === "hidden") n.hidden = value === true
-    if (formProps.has(name)) {
-      if (value === undefined) delete n.fields?.[name]
-      else (n.fields ??= {})[name] = value
+    const wire = propWire[name]
+    if (wire === undefined) {
+      transport.propNamed(n.id, name, value)
+      return
     }
-    if (localProps.has(name)) return
-    const id = (propIds as Record<string, number>)[name]
-    if (id === undefined) transport.propNamed(n.id, name, value)
-    else if (liveProps.has(id)) transport.live(n.id, id, value)
-    else transport.prop(n.id, id, value)
+    if (wire >= FIRST_FLAG) {
+      if (wire & HIDDEN) n.hidden = value === true
+      if (wire & FORM) {
+        if (value !== undefined) (n.fields ??= {})[name] = value
+        else if (n.fields !== undefined) delete n.fields[name]
+      }
+      if (wire & LOCAL) return
+      if (wire & LIVE) {
+        transport.live(n.id, wire & ID, value)
+        return
+      }
+    }
+    transport.prop(n.id, wire & ID, value)
   }
 
   const host: Renderer.Host<RuneNode> = {
@@ -89,12 +119,12 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
     createElement(tag) {
       const id = (tagIds as Record<string, number>)[tag]
       if (id === undefined) throw new Error(`<${tag}> is not a Rune element`)
-      const n = add(new RuneNode(newId(), tag))
+      const n = new RuneNode(newId(), tag)
       transport.create(n.id, id)
       return n
     },
     createText(text) {
-      const n = add(new RuneNode(newId(), undefined, "text"))
+      const n = new RuneNode(newId(), undefined)
       transport.createText(n.id, text)
       return n
     },
@@ -115,12 +145,11 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
       else prev.next = n
       if (ref === undefined) parent.last = n
       else ref.prev = n
-      removed.delete(n)
       transport.insert(parent.id, n.id, ref === undefined ? -1 : ref.id)
     },
     remove(n) {
       unlink(n)
-      removed.add(n)
+      loose.push(n)
       transport.remove(n.id)
     },
     parentOf: (n) => n.parent,
@@ -133,23 +162,35 @@ export const makeHost = (transport: Transport, top?: RuneNode | undefined): {
     },
     nextOf: (n) => n.next,
     setEvents(n, handlers, dispatch, options) {
+      if (n.events === undefined) {
+        nodes.set(n.id, n)
+        if (n.parent === undefined) loose.push(n)
+      }
       n.events = { handlers, dispatch, options }
-      // Sums of powers of two rather than bits: event ids pass 31, and numbers stay exact to 2^53,
-      // so ids from 53 go in a second word.
-      let mask = 0
+      let low = 0
       let high = 0
       for (const name in handlers) {
-        const id = (eventIds as Record<string, number>)[name]
-        if (id === undefined) continue
-        if (id < 53) mask += 2 ** id
-        else high += 2 ** (id - 53)
+        const bit = eventBits[name]
+        if (bit === undefined) continue
+        if (bit > 0) low += bit
+        else high -= bit
       }
-      if (high === 0) transport.events(n.id, mask)
-      else transport.events(n.id, mask, high)
+      // A view makes its handlers anew each time it is built; the events they answer rarely change.
+      if (low === n.low && high === n.high) return
+      n.low = low
+      n.high = high
+      if (high === 0) transport.events(n.id, low)
+      else transport.events(n.id, low, high)
     },
     commit() {
-      for (const n of removed) if (n.parent === undefined) forget(n)
-      removed.clear()
+      if (loose.length > 0) {
+        for (const n of loose) {
+          let top = n
+          while (top.parent !== undefined) top = top.parent
+          if (top !== root) forget(top, nodes)
+        }
+        loose = []
+      }
       transport.commit()
     },
     head(head: { readonly title?: string | undefined } | undefined) {
@@ -325,17 +366,13 @@ export const mountWindowEffect = <
     transport.commit()
     const { context, root } = makeContext(transport, { key, node })
     const { transport: _, window: __, ...mountOptions } = options
-    const forget = (n: RuneNode) => {
-      nodes.delete(n.id)
-      for (let c = n.first; c !== undefined; c = c.next) forget(c)
-    }
     return Effect.provideContext(
       Effect.tap(
         Renderer.mount(component as any, props as any, root, mountOptions as any),
         () =>
           Effect.addFinalizer(() =>
             Effect.sync(() => {
-              forget(node)
+              forget(node, nodes)
               transport.remove(node.id)
               transport.commit()
             })
