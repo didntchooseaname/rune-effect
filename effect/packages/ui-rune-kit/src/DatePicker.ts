@@ -21,6 +21,7 @@ import {
 } from "./internal/calendar.ts"
 import { PopupAlign, PopupSide } from "./internal/listbox.ts"
 import { idOf, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const DatePickerProps = Schema.Struct({
   value: Schema.NullOr(CalendarDate),
@@ -173,7 +174,7 @@ export const DatePicker = Rune.component({
         anchorGap: props.sideOffset ?? 4,
         anchorFit: true
       }).on("dismiss", (d) => DatePickerMessage.Dismissed({ reason: d.reason })))
-    const popup = p.part(layout, (b) => b.style({ id: popupId, role: "dialog", enter: "fade slide-down:4", exit: "fade" }))
+    const popup = p.part(layout, (b) => b.style({ id: popupId, role: "dialog", ...Motion.drops }))
     const inputPart = reading(p.part(["input"], (b, own: string) => b.style({ id: own })), (b) => (inputId = ownId(b) ?? inputId))
     // Focus and blur in the popup, and the focus it takes as it opens.
     const tracked = p.part(layout, (b, focus: boolean) => {

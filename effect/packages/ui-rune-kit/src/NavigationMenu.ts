@@ -6,6 +6,7 @@ import type * as View from "effect/ui/View"
 import { directionRead, logicalKey, rightToLeft } from "./internal/direction.ts"
 import { wait } from "./internal/menu.ts"
 import { layout, ownId, reading } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const NavigationMenuProps = Schema.Struct({
   value: Schema.NullOr(Schema.String),
@@ -178,7 +179,7 @@ export const NavigationMenu = Rune.component({
           .on("keydown", (k) => escape(k.key), { preventDefault: true })
           .on("hover", (h) => NavigationMenuMessage.HoveredPopup({ inside: h.inside }))),
       popup: reading(
-        p.part(layout, (b, id: string) => b.style({ id, enter: "fade slide-down:4", exit: "fade" })),
+        p.part(layout, (b, id: string) => b.style({ id, ...Motion.drops })),
         (b) => ownId(b) ?? popupId
       ),
       viewport: p.part(layout, (b) => b),

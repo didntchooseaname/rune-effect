@@ -130,6 +130,8 @@ Anchored elements take `anchor` (an element id or a window rect), `side`, `ancho
 
 `@effect/ui-rune-kit` follows the API of `effect/ui/kit` for the components it shares: the same component names with the message and event shapes the host can support, Rune-specific props such as `id` and form constraints, and parts where the host differs. Behavior comes from Rune itself (focus groups with type-to-select, modal focus traps, anchored popups that flip to fit, slider keyboard and assistive actions).
 
+Components share the springs of `Motion`: what moves may pass its place by a little, colour and opacity never do, and what leaves is faster than what comes. An app's own views can use them too (`Motion.slides`, `Motion.feedback`), and an `enter`, `exit` or `spring` of your own on a part wins. Rune's motion gate runs over the gallery in `cargo test`: a jump, a flash or a one-pixel shake fails it.
+
 ```ts
 Switch(h, {
   props: { checked: model.notify },

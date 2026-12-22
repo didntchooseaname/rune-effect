@@ -2,6 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import { heading, layout, ownId, reading, toggled } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const AccordionOrientation = Schema.Literals(["vertical", "horizontal"])
 export type AccordionOrientation = typeof AccordionOrientation.Type
@@ -114,7 +115,7 @@ export const AccordionItem = Rune.component({
     let triggerId = p.id("trigger")
     const panel = reading(
       p.part(layout, (b, id: string) =>
-        b.style({ id, role: "region", labelledBy: triggerId, hidden: !open, enter: "fade slide-down:4", exit: "fade" })),
+        b.style({ id, role: "region", labelledBy: triggerId, hidden: !open, ...Motion.drops })),
       (b) => ownId(b) ?? `${triggerId}-panel`
     )
     const keepMounted = p.props.keepMounted ?? accordion.keepMounted

@@ -6,6 +6,7 @@ import type * as View from "effect/ui/View"
 import { directionRead, rightToLeft } from "./internal/direction.ts"
 import { wait } from "./internal/menu.ts"
 import { heading, layout, mounted, ownId, reading, text } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const PopoverSide = Schema.Literals(["top", "bottom", "left", "right", "inline-start", "inline-end"])
 export type PopoverSide = typeof PopoverSide.Type
@@ -256,7 +257,7 @@ export const Popover = Rune.component({
       positioner: positionerPart,
       popup: reading(
         p.part(layout, (b, id: string) =>
-          b.style({ id, role: "dialog", labelledBy: titleId, describedBy: descriptionId, enter: "fade slide-down:4", exit: "fade" })),
+          b.style({ id, role: "dialog", labelledBy: titleId, describedBy: descriptionId, ...Motion.drops })),
         (b) => ownId(b) ?? popupId
       ),
       title: p.part(heading, (b) => b.style({ id: titleId, role: "heading", level: 2 })),

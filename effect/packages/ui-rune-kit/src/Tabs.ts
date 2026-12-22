@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { idOf, keyed, layout } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const TabsOrientation = Schema.Literals(["horizontal", "vertical"])
 export type TabsOrientation = typeof TabsOrientation.Type
@@ -91,7 +92,7 @@ export const makeTabs = <V extends string>(options: { readonly value: Schema.Cod
         return tab
       }
       const panelPart = p.part(layout, (b, value: V, hidden: boolean) =>
-        b.style({ id: panelId(value), role: "tabpanel", labelledBy: tabId(value), hidden, enter: "fade" }))
+        b.style({ id: panelId(value), role: "tabpanel", labelledBy: tabId(value), hidden, ...Motion.alone, ...Motion.answers }))
       return {
         value: p.props.value,
         orientation,
@@ -111,6 +112,12 @@ export const makeTabs = <V extends string>(options: { readonly value: Schema.Cod
           })
           return off ? el : el.on("press", Message.PressedTab({ value })).on("focus", Message.FocusedTab({ value }))
         })),
+        /**
+         * The mark of the active tab. Draw it first in that tab alone, behind its label
+         * (`tabs.value === value && tabs.indicator(h.view.style({ fill: "press" }))`): it slides
+         * there from the tab that was active.
+         */
+        indicator: p.part(layout, (b) => b.style({ pin: { left: 0, top: 0, right: 0, bottom: 0 }, ...Motion.slides(idOf(p)("indicator")) })),
         panel: <B extends View.PartTarget<"view" | "row" | "col" | "scroll">>(
           o: { readonly element: B; readonly value: V; readonly keepMounted?: boolean | undefined }
         ): ReturnType<B["attr"]> | undefined => {

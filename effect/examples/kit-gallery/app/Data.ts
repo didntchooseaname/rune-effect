@@ -5,7 +5,7 @@ import { ScrollArea } from "@effect/ui-rune-kit/ScrollArea"
 import { ToastProvider } from "@effect/ui-rune-kit/Toast"
 import { Lists } from "./Lists.ts"
 import { Media } from "./Media.ts"
-import { button, card } from "./ui.ts"
+import { button, card, icon } from "./ui.ts"
 
 const NotifierMessage = UiSchema.TaggedEnum({ PressedSaveDraft: {}, PressedSync: {} })
 
@@ -84,7 +84,7 @@ export const Data = Rune.component({ name: "Data", model: Schema.Struct({}), mes
                 h.row.style({ gap: 8, align: "center" }).children(
                   provider.title({ element: h.text.style({ grow: 1, weight: "semibold" }), toast }).children(toast.title ?? ""),
                   provider.close({ element: h.row.style({ id: `toast-${toast.id}-close`, px: 6, radius: 4, hover: "hover", label: "Dismiss" }), toast })
-                    .children(h.text.style({ color: "text-secondary" }).children("x"))
+                    .children(icon(h, "close"))
                 ),
                 toast.description !== undefined &&
                   provider.description({ element: h.text.style({ color: "text-secondary" }), toast }).children(toast.description)

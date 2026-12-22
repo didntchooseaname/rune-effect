@@ -6,6 +6,7 @@ import { type TextFilter, textFilter } from "./internal/filter.ts"
 import { FilterMode, filterItems, groupsOf, moveHighlight, PopupAlign, PopupSide, slug } from "./internal/listbox.ts"
 import { constraintStyle, formField, heading, type HeadingTag, keyed, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
 import * as Validity from "./Validity.ts"
+import * as Motion from "./Motion.ts"
 
 export const AutocompleteFilterMode = FilterMode
 export type AutocompleteFilterMode = FilterMode
@@ -248,8 +249,7 @@ export const Autocomplete = Rune.component({
           anchorAlign: props.align ?? "start",
           anchorGap: props.sideOffset ?? 4,
           anchorFit: true,
-          enter: "fade slide-down:4",
-          exit: "fade"
+          ...Motion.drops
         }).on("dismiss", (d) => AutocompleteMessage.Dismissed({ reason: d.reason }))),
       popup: p.part(layout, (b) => b),
       arrow: none,

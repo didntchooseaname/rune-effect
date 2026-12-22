@@ -2,7 +2,7 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { Accordion, AccordionItem, Checkbox, CheckboxGroup, ToggleGroup, Toolbar } from "@effect/ui-rune-kit"
-import { card } from "./ui.ts"
+import { card, chevron, icon } from "./ui.ts"
 
 const GroupsMessage = UiSchema.TaggedEnum({
   ToggledFaqAccordion: { value: Schema.Array(Schema.String) },
@@ -19,8 +19,8 @@ const questions = [
 const toppings = ["cheese", "olives", "basil"]
 
 const box = <Msg>(h: Rune.H<Msg>, on: boolean, mixed = false) =>
-  h.view.style({ w: 16, h: 16, radius: 4, border: on || mixed ? "accent" : "separator", borderWidth: 1.5, center: true, fill: on ? "accent" : "transparent" })
-    .children(mixed ? h.view.style({ w: 8, h: 2, fill: "accent" }) : on ? h.view.style({ w: 6, h: 6, radius: 1, fill: "white" }) : null)
+  h.view.style({ w: 16, h: 16, radius: 4, border: on || mixed ? "accent" : "text-secondary", borderWidth: 1.5, center: true, fill: on ? "accent" : "transparent" })
+    .children(mixed ? h.view.style({ w: 8, h: 2, fill: "accent" }) : on ? icon(h, "check", "white") : null)
 
 const segment = <Msg>(h: Rune.H<Msg>, id: string, on: boolean) =>
   h.row.style({ id, px: 10, py: 5, radius: 6, hover: "hover", ...(on ? { fill: "press" } : {}) })
@@ -57,12 +57,12 @@ export const Groups = Rune.component({
                   view: (item) =>
                     item.root(h.col).children(
                       item.header(h.row).children(
-                        item.trigger(h.row.style({ id: `faq-${q.value}`, grow: 1, py: 6, gap: 8, align: "center", radius: 6, hover: "hover" })).children(
+                        item.trigger(h.row.style({ id: `faq-${q.value}`, grow: 1, px: 8, py: 8, gap: 8, align: "center", radius: 8, hover: "hover" })).children(
                           h.text.style({ grow: 1, weight: "medium" }).children(q.question),
-                          h.text.style({ color: "text-secondary" }).children(item.open ? "-" : "+")
+                          chevron(h, item.open)
                         )
                       ),
-                      item.panel(h.col.style({ pb: 8 }))?.children(h.text.style({ id: `faq-${q.value}-answer`, color: "text-secondary" }).children(q.answer))
+                      item.panel(h.col.style({ px: 8, pb: 8 }))?.children(h.text.style({ id: `faq-${q.value}-answer`, color: "text-secondary" }).children(q.answer))
                     )
                 })
               )

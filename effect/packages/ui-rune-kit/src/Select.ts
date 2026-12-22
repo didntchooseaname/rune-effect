@@ -17,6 +17,7 @@ import {
 } from "./internal/parts.ts"
 import { type ListItem, moveHighlight, PopupAlign, PopupSide, slug, valuesOf } from "./internal/listbox.ts"
 import * as Validity from "./Validity.ts"
+import * as Motion from "./Motion.ts"
 
 const itemSchema = <S extends Schema.Codec<string, string>>(value: S) =>
   Schema.Struct({ value, label: Schema.String, disabled: Schema.optional(Schema.Boolean), group: Schema.optional(Schema.String) })
@@ -203,8 +204,7 @@ export const makeSelect = <V extends string>(options: { readonly value: Schema.C
             anchorAlign: props.align ?? "start",
             anchorGap: props.sideOffset ?? 4,
             anchorFit: true,
-            enter: "fade slide-down:4",
-            exit: "fade"
+            ...Motion.drops
           }).on("dismiss", (d) => Message.Dismissed({ reason: d.reason }))),
         popup: p.part(layout, (b) => b),
         list: p.part(layout, (b) =>

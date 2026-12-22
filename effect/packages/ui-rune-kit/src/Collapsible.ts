@@ -2,6 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import { idOf, layout, mounted } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const CollapsibleProps = Schema.Struct({
   open: Schema.Boolean,
@@ -47,7 +48,7 @@ export const Collapsible = Rune.component({
         b.style({ role: "button", expanded: p.props.open, controls: panelId, disabled, focusable: !disabled })
           .on("press", CollapsibleMessage.PressedTrigger())),
       panel: mounted(
-        p.part(layout, (b, hidden: boolean) => b.style({ id: panelId, hidden, enter: "fade slide-down:4", exit: "fade" })),
+        p.part(layout, (b, hidden: boolean) => b.style({ id: panelId, hidden, ...Motion.drops })),
         p.props.open,
         p.props.keepMounted === true
       )

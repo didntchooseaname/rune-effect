@@ -18,6 +18,7 @@ import {
   toggled
 } from "./internal/parts.ts"
 import * as Validity from "./Validity.ts"
+import * as Motion from "./Motion.ts"
 
 export const ComboboxFilterMode = FilterMode
 export type ComboboxFilterMode = FilterMode
@@ -319,8 +320,7 @@ export const Combobox = Rune.component({
           anchorAlign: props.align ?? "start",
           anchorGap: props.sideOffset ?? 4,
           anchorFit: true,
-          enter: "fade slide-down:4",
-          exit: "fade"
+          ...Motion.drops
         }).on("dismiss", (d) => ComboboxMessage.Dismissed({ reason: d.reason }))),
       popup: p.part(layout, (b) => b),
       arrow: none,

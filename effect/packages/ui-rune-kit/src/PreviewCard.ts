@@ -5,6 +5,7 @@ import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { wait } from "./internal/menu.ts"
 import { layout, mounted, ownId, reading } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const PreviewCardSide = Schema.Literals(["top", "bottom", "left", "right"])
 export type PreviewCardSide = typeof PreviewCardSide.Type
@@ -140,7 +141,7 @@ export const PreviewCard = Rune.component({
           .on("dismiss", (d) => PreviewCardMessage.Dismissed({ reason: d.reason }))
           .on("hover", (h) => (h.inside ? PreviewCardMessage.EnteredPopup() : PreviewCardMessage.LeftPopup()))),
       popup: reading(
-        p.part(layout, (b, id: string) => b.style({ id, enter: "fade scale:0.97", exit: "fade" })),
+        p.part(layout, (b, id: string) => b.style({ id, ...Motion.appears })),
         (b) => ownId(b) ?? popupId
       ),
       arrow: p.part(layout, (b) => b),

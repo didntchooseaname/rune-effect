@@ -2,7 +2,7 @@ import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { Autocomplete, Combobox, Select } from "@effect/ui-rune-kit"
-import { button, card } from "./ui.ts"
+import { button, card, choice as option, icon, popup as floating } from "./ui.ts"
 
 const themes = [
   { value: "system", label: "Match the system" },
@@ -48,9 +48,8 @@ const PickersMessage = UiSchema.TaggedEnum({
   UpdatedCityAutocomplete: { value: Schema.String }
 })
 
-const field = { h: 30, px: 8, radius: 6, border: "separator", fill: "bg", w: 220 } as const
-const popup = { pad: 4, gap: 2, radius: 8, fill: "card", border: "card-border", minW: 220, maxH: 220 } as const
-const option = <Msg>(h: Rune.H<Msg>, on: boolean) => h.row.style({ px: 8, py: 5, radius: 5, hover: "hover", gap: 6, align: "center", ...(on ? { fill: "press" } : {}) })
+const field = { px: 8, py: 6, radius: 8, border: "separator", fill: "bg", w: 220 } as const
+const popup: Rune.Style = { ...floating, minW: 220, maxH: 220 }
 
 export const Pickers = Rune.component({
   name: "Pickers",
@@ -93,14 +92,14 @@ export const Pickers = Rune.component({
               select.label(h.text.style({ w: 90 })).children("Appearance"),
               select.trigger(button(h, "theme").style({ w: 180, justify: "between" })).children(
                 select.value(h.text).children(select.valueText),
-                select.icon(h.text.style({ color: "text-secondary" })).children("v")
+                select.icon(h.view).children(icon(h, "down"))
               ),
               select.open &&
                 select.positioner(h.col.style(popup)).children(
                   select.list(h.col.style({ gap: 2 })).children(
                     ...themes.map((t) =>
                       select.item({ element: option(h, select.highlighted === t.value).style({ opacity: t.disabled === true ? 0.4 : 1 }), value: t.value }).children(
-                        h.text.style({ w: 12, color: "accent" }).children(select.itemIndicator({ element: h.span, value: t.value })?.children("*") ?? ""),
+                        h.view.style({ w: 12, h: 12 }).children(select.itemIndicator({ element: h.view, value: t.value })?.children(icon(h, "check", "accent"))),
                         select.itemText(h.text).children(t.label)
                       )
                     )
@@ -125,7 +124,7 @@ export const Pickers = Rune.component({
               combo.label(h.text).children("Favorite language"),
               combo.inputGroup(h.row.style({ gap: 4, align: "center" })).children(
                 combo.input(h.input.style(field)),
-                combo.trigger(button(h, "language-trigger")).children(h.text("v")),
+                combo.trigger(button(h, "language-trigger")).children(icon(h, "down")),
                 combo.clear({ element: button(h, "language-clear") })?.children(h.text("Clear"))
               ),
               combo.open &&

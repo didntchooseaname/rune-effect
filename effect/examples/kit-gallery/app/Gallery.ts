@@ -1,7 +1,7 @@
 import { Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
-import { Button, Checkbox, Collapsible, Dialog, Meter, Popover, Progress, RadioGroup, Separator, Slider, Switch, Tabs, Tooltip } from "@effect/ui-rune-kit"
+import { Button, Checkbox, Collapsible, Dialog, Meter, Motion, Popover, Progress, RadioGroup, Separator, Slider, Switch, Tabs, Tooltip } from "@effect/ui-rune-kit"
 import { Content } from "./Content.ts"
 import { Data } from "./Data.ts"
 import { Dates } from "./Dates.ts"
@@ -12,7 +12,7 @@ import { Menus } from "./Menus.ts"
 import { Overlays } from "./Overlays.ts"
 import { Pickers } from "./Pickers.ts"
 import { Surface } from "./Surface.ts"
-import { card } from "./ui.ts"
+import { button, card, chevron, icon, popup, primary } from "./ui.ts"
 
 const GalleryMessage = UiSchema.TaggedEnum({
   ToggledNotifySwitch: { checked: Schema.Boolean },
@@ -80,12 +80,15 @@ export const Gallery = Rune.component({
           onEmit: { Selected: ({ value }) => GalleryMessage.SelectedPageTabs({ value }) },
           view: (pageTabs) =>
             pageTabs.root(h.col.style({ gap: 14 })).children(
-              pageTabs.list(h.row.style({ gap: 4, pad: 3, radius: 8, fill: "card", border: "card-border", wrap: true })).children(
+              pageTabs.list(h.row.style({ gap: 2, pad: 4, radius: 12, fill: "card", border: "card-border", wrap: true })).children(
                 ...pages.map((value) =>
                   pageTabs.tab({
-                    element: h.row.style({ px: 12, py: 6, radius: 6, hover: "hover", ...(pageTabs.value === value ? { fill: "press" } : {}) }),
+                    element: h.row.style({ px: 12, py: 6, radius: 8, ...(pageTabs.value === value ? {} : Motion.feedback) }),
                     value
-                  }).children(h.text.style({ weight: "medium" }).children(value[0]!.toUpperCase() + value.slice(1)))
+                  }).children(
+                    pageTabs.value === value && pageTabs.indicator(h.view.style({ radius: 8, fill: "accent" })),
+                    h.text.style({ weight: "medium", ...(pageTabs.value === value ? { color: "white" } : {}) }).children(value[0]!.toUpperCase() + value.slice(1))
+                  )
                 )
               ),
               pageTabs.panel({ element: h.col.style({ gap: 14 }), value: model.page })?.children(
@@ -107,8 +110,8 @@ export const Gallery = Rune.component({
                       onEmit: { Toggled: ({ checked }) => GalleryMessage.ToggledAgreeCheckbox({ checked }) },
                       view: (checkbox) =>
                         h.row.style({ align: "center", gap: 10 }).children(
-                          checkbox.root(h.row.style({ label: "Share usage data", w: 18, h: 18, radius: 4, border: "separator", borderWidth: 1.5, center: true, fill: checkbox.checked ? "accent" : "transparent" }))
-                            .children(checkbox.checked && checkbox.indicator(h.view.style({ w: 8, h: 8, radius: 2, fill: "white" }))),
+                          checkbox.root(h.row.style({ label: "Share usage data", w: 18, h: 18, radius: 4, border: "text-secondary", borderWidth: 1.5, center: true, fill: checkbox.checked ? "accent" : "transparent" }))
+                            .children(checkbox.checked && checkbox.indicator(h.view).children(icon(h, "check", "white"))),
                           label(h, "Share usage data")
                         )
                     }),
@@ -120,7 +123,7 @@ export const Gallery = Rune.component({
                         radioGroup.root(h.row.style({ gap: 14, orientation: "horizontal" })).children(
                           ...sizes.map(({ value }) =>
                             radioGroup.radio({ element: h.row.style({ id: `size-${value}`, label: value, align: "center", gap: 6 }), value }).children(
-                              h.view.style({ w: 16, h: 16, radius: 8, border: radioGroup.value === value ? "accent" : "separator", borderWidth: 1.5, center: true }).children(
+                              h.view.style({ w: 16, h: 16, radius: 8, border: radioGroup.value === value ? "accent" : "text-secondary", borderWidth: 1.5, center: true }).children(
                                 radioGroup.indicator({ element: h.view.style({ w: 8, h: 8, radius: 4, fill: "accent" }), value })
                               ),
                               h.text(value)
@@ -199,7 +202,7 @@ export const Gallery = Rune.component({
                       onEmit: { Toggled: ({ open }) => GalleryMessage.ToggledMoreCollapsible({ open }) },
                       view: (collapsible) =>
                         collapsible.root(h.col.style({ gap: 6 })).children(
-                          collapsible.trigger(h.row.style({ id: "more-trigger", gap: 6 })).children(h.text(collapsible.open ? "Hide details" : "Show details")),
+                          collapsible.trigger(h.row.style({ id: "more-trigger", gap: 6, px: 6, py: 4, radius: 6, align: "center", ...Motion.feedback })).children(chevron(h, collapsible.open), h.text("Details")),
                           collapsible.panel(h.col)?.children(h.text.style({ id: "more-text", color: "text-secondary" }).children("Rendered by Rune, driven by Effect."))
                         )
                     })
@@ -224,7 +227,7 @@ export const Gallery = Rune.component({
                   },
                   view: (tooltip) =>
                     h.row.children(
-                      tooltip.trigger(popover.trigger({ element: h.row.style({ id: "info-trigger", px: 12, py: 6, radius: 6, fill: "card", border: "card-border", hover: "hover" }) })).children(h.text("Info")),
+                      tooltip.trigger(popover.trigger({ element: button(h, "info-trigger") })).children(h.text("Info")),
                       tooltip.positioner(h.view).children(
                         tooltip.popup(h.view.style({ px: 8, py: 4, radius: 6, fill: "text" })).children(h.text.style({ color: "bg", size: 11 }).children("What is this?"))
                       )
@@ -232,7 +235,7 @@ export const Gallery = Rune.component({
                 }),
                 popover.portal(h.view)?.children(
                   popover.positioner(h.view).children(
-                    popover.popup(h.col.style({ pad: 12, gap: 6, radius: 8, fill: "card", border: "card-border", maxW: 240 })).children(
+                    popover.popup(h.col.style({ ...popup, pad: 12, gap: 6, maxW: 240 })).children(
                       popover.description(h.text.style({ id: "info-text" })).children("Settings save to this device."),
                       popover.close(h.row.style({ id: "info-close" })).children(h.text.style({ color: "accent" }).children("Got it"))
                     )
@@ -248,16 +251,16 @@ export const Gallery = Rune.component({
             },
             view: (dialog) =>
               h.row.children(
-                dialog.trigger(h.row.style({ id: "save", px: 12, py: 6, radius: 6, fill: "accent" })).children(h.text.style({ color: "white", weight: "medium" }).children(`Save${model.saved > 0 ? ` (${model.saved})` : ""}`)),
+                dialog.trigger(primary(h, "save")).children(h.text.style({ color: "white", weight: "medium" }).children(`Save${model.saved > 0 ? ` (${model.saved})` : ""}`)),
                 dialog.portal(h.view)?.children(
                   dialog.backdrop(h.view.style({ id: "backdrop", fill: "#00000066" })).children(
                     dialog.viewport(h.col).children(
-                      dialog.popup(h.col.style({ pad: 18, gap: 12, radius: 12, fill: "card", border: "card-border", w: 300 })).children(
+                      dialog.popup(h.col.style({ pad: 18, gap: 12, radius: 14, fill: "card", border: "card-border", w: 300 })).children(
                         dialog.title(h.text.style({ size: 15, weight: "semibold" })).children("Save settings?"),
                         dialog.description(h.text.style({ color: "text-secondary" })).children("They apply to every window."),
                         h.row.style({ gap: 8, justify: "end" }).children(
-                          dialog.close(h.row.style({ id: "cancel", px: 12, py: 6, radius: 6, hover: "hover" })).children(h.text("Cancel")),
-                          Button(h, { element: h.row.style({ id: "confirm-save", px: 12, py: 6, radius: 6, fill: "accent" }), onPress: GalleryMessage.PressedConfirmSave() }).children(h.text.style({ color: "white" }).children("Save"))
+                          dialog.close(h.row.style({ id: "cancel", px: 12, py: 6, radius: 8, ...Motion.feedback })).children(h.text("Cancel")),
+                          Button(h, { element: primary(h, "confirm-save"), onPress: GalleryMessage.PressedConfirmSave() }).children(h.text.style({ color: "white" }).children("Save"))
                         )
                       )
                     )

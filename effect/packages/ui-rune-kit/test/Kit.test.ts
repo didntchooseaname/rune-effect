@@ -101,7 +101,10 @@ const Settings = Rune.component({
         view: (settingsTabs) =>
           settingsTabs.root(h.col).children(
             settingsTabs.list(h.row.style({ id: "tabs-list" })).children(
-              tabs.map(({ value }) => settingsTabs.tab({ element: h.row, value }).children(h.text(value)))
+              tabs.map(({ value }) => settingsTabs.tab({ element: h.row, value }).children(
+                settingsTabs.value === value && settingsTabs.indicator(h.view.style({ id: `mark-${value}`, fill: "accent" })),
+                h.text(value)
+              ))
             ),
             tabs.map(({ value }) =>
               settingsTabs.panel({ element: h.col, value })?.children(h.text.style({ id: "panel-text" }).children(`panel ${value}`))
@@ -202,6 +205,16 @@ describe("ui-rune-kit", () => {
       expect(t.text("panel-text")).toBe("panel b")
       yield* t.press("tabs-tab-a")
       expect(t.text("reports")).toBe("left 0")
+    }).pipe(Effect.scoped))
+
+  it.effect("moves the mark of the active tab under one name, so that it slides", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Settings, {})
+      const name = t.prop("mark-a", "matched")
+      expect(name).toBe("tabs-indicator")
+      yield* t.press("tabs-tab-b")
+      expect(t.find("mark-a")).toBeUndefined()
+      expect([t.prop("mark-b", "matched"), t.prop("mark-b", "matchedInPlace")]).toEqual([name, true])
     }).pipe(Effect.scoped))
 
   it.effect("picks the next enabled radio with the arrow keys, wrapping at the ends", () =>
