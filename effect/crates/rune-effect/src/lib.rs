@@ -633,10 +633,14 @@ impl EffectUi {
         }
         self.run_calls(tx);
         if let Some(wait) = self.js.next_wake() {
-            tx.wake_after(wait);
+            tx.wake_after_key(ENGINE_WAKE, wait);
         }
     }
 }
+
+/// The engine's one wake. Each poll moves it: without a key, every frame of an animation would leave
+/// its own behind, and an app at rest would be polled for each of them.
+const ENGINE_WAKE: rune::WakeKey = rune::WakeKey::new(u64::from_be_bytes(*b"rune-eff"));
 
 pub(crate) fn error_card(message: &str, env: &Env) -> El {
     let red = rune::color::hex("#e5484d").unwrap_or(rune::Color::BLACK);

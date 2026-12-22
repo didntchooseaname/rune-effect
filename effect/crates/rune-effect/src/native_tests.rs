@@ -245,5 +245,7 @@ fn the_engine_collects_once_the_app_has_been_idle() {
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
     }
+    assert!(rt.state.engine().gc_deadline().is_some(), "it waits while one frame is drawn after another");
+    rt.frame(0.2);
     assert_eq!(rt.state.engine().gc_deadline(), None, "Rune woke the app to collect once it was idle");
 }

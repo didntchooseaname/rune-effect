@@ -33,7 +33,30 @@ fn a_forced_collection_moves_what_the_next_entry_holds_from() {
     assert_eq!(step(&mut s, &l, Event::Leave { now: 0.0, threshold: 120 * MIB }), None, "QuickJS kept 80 MiB");
     assert_eq!(step(&mut s, &l, Event::Enter), Some(Effect::Threshold(144 * MIB)), "not 74, under what is live");
     assert_eq!(step(&mut s, &l, Event::Leave { now: 1.0, threshold: 144 * MIB }), None);
-    assert_eq!(s, State::Owed { live: 80 * MIB, due: 501.0 }, "no collection, nothing learnt");
+    assert!(matches!(s, State::Owed { live, due: 501.0, .. } if live == 80 * MIB), "no collection, nothing learnt: {s:?}");
+}
+
+/// When the collection owed from an entry that ended at 0 runs, the host polling every `every` ms
+/// until `until` and then only at the deadline, a hair early as a clock that rounds is.
+fn collected_at(every: f64, until: f64) -> f64 {
+    let (l, mut s) = (limits(), State::Running { live: 0 });
+    step(&mut s, &l, Event::Leave { now: 0.0, threshold: 64 * MIB });
+    let mut now = 0.0;
+    loop {
+        now = if now + every <= until { now + every } else { due(&s).expect("owed") - 0.01 };
+        if step(&mut s, &l, Event::Tick { now }).is_some() {
+            return now.round();
+        }
+    }
+}
+
+#[test]
+fn a_collection_waits_for_what_moves() {
+    assert_eq!(collected_at(1e9, 0.0), 500.0, "nothing drawn: at once when due");
+    assert_eq!(collected_at(100.0, 2000.0), 500.0, "a clock that ticks slowly is not a motion");
+    assert_eq!(collected_at(10.0, 300.0), 500.0, "a motion that ended before changes nothing");
+    assert_eq!(collected_at(10.0, 900.0), 1000.0, "just after the last frame of a motion");
+    assert_eq!(collected_at(10.0, 1e9), 10_500.0, "a spinner that never ends doesn't hold it for ever");
 }
 
 #[test]
@@ -62,7 +85,7 @@ fn events_out_of_turn_change_nothing() {
         (State::Settled { live: 0 }, Event::Collected { live: 1 }),
         (State::Settled { live: 0 }, Event::Leave { now: 1.0, threshold: 1 }),
         (State::Running { live: 0 }, Event::Tick { now: 1e9 }),
-        (State::Owed { live: 0, due: 10.0 }, Event::Collected { live: 1 }),
+        (State::Owed { live: 0, due: 10.0, seen: 0.0, latest: 10.0 }, Event::Collected { live: 1 }),
         (State::Collecting, Event::Tick { now: 1e9 }),
     ] {
         let mut s = state;

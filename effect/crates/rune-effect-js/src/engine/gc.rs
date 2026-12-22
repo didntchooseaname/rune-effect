@@ -1,7 +1,9 @@
 //! When QuickJS collects cycles. QuickJS-ng collects each time the heap grows by half since the
 //! last collection, so a burst of entries (a list built row by row) pays for collections in its
 //! middle. The idle policy raises that threshold while entries run and collects once the engine
-//! has been idle for a while, on the host's clock: the host wakes at `Engine::gc_deadline`.
+//! has been idle for a while, on the host's clock: the host wakes at `Engine::gc_deadline`. A
+//! collection takes a frame or more of a big heap, so one that falls due while the host draws one
+//! frame after another waits for the animation or the scroll to end.
 
 use std::time::Duration;
 
@@ -10,6 +12,16 @@ use rquickjs::{Ctx, qjs};
 /// QuickJS's first threshold, and the least one the idle policy hands back.
 const FLOOR: usize = 256 * 1024;
 
+/// Polls closer than this, in milliseconds, are frames of something that moves.
+const MOVING_MS: f64 = 50.0;
+/// Without a poll for this long, it has stopped. Well past `MOVING_MS`: the host wakes then, and
+/// that poll must not pass for one more frame.
+const STOPPED_MS: f64 = 100.0;
+/// How early the host may wake for the collection: its timers round.
+const EARLY_MS: f64 = 0.5;
+/// The longest an idle collection waits for what moves, a spinner that never ends included.
+const PATIENCE_MS: f64 = 10_000.0;
+
 /// When the engine collects garbage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcPolicy {
@@ -17,7 +29,7 @@ pub enum GcPolicy {
     Auto,
     /// No collection while entries run back to back unless the heap grows `headroom` bytes past
     /// what the last collection kept (at least by half) or reaches `ceiling`; one once no entry
-    /// has run for `idle`.
+    /// has run for `idle` and the host draws no animation or scroll, or ten seconds later at most.
     Idle { idle: Duration, headroom: usize, ceiling: usize },
 }
 
@@ -69,8 +81,9 @@ pub(crate) enum State {
     Settled { live: usize },
     /// An entry runs under the held threshold.
     Running { live: usize },
-    /// Entries ran; collect at `due` (engine milliseconds) unless another runs first.
-    Owed { live: usize, due: f64 },
+    /// Entries ran; collect at `due` (engine milliseconds) unless another runs first. A poll that
+    /// closely follows the last one, at `seen`, puts it off, but not past `latest`.
+    Owed { live: usize, due: f64, seen: f64, latest: f64 },
     /// The idle collection runs; what it kept comes back as `Collected`.
     Collecting,
 }
@@ -102,10 +115,19 @@ pub(crate) fn step(state: &mut State, limits: &Limits, event: Event) -> Option<E
             Some(Effect::Threshold(limits.held(live)))
         }
         (State::Running { live }, Event::Leave { now, threshold }) => {
-            *state = State::Owed { live: kept(limits, live, threshold), due: now + limits.idle_ms };
+            let due = now + limits.idle_ms;
+            *state = State::Owed { live: kept(limits, live, threshold), due, seen: now, latest: due + PATIENCE_MS };
             None
         }
-        (State::Owed { due, .. }, Event::Tick { now }) if now >= due => {
+        (State::Owed { live, due, seen, latest }, Event::Tick { now }) if now - seen < MOVING_MS && now + EARLY_MS < latest => {
+            *state = State::Owed { live, due: due.max(now + STOPPED_MS).min(latest), seen: now, latest };
+            None
+        }
+        (State::Owed { live, due, latest, .. }, Event::Tick { now }) if now + EARLY_MS < due => {
+            *state = State::Owed { live, due, seen: now, latest };
+            None
+        }
+        (State::Owed { .. }, Event::Tick { .. }) => {
             *state = State::Collecting;
             Some(Effect::Collect)
         }
