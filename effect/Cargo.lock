@@ -1234,6 +1234,7 @@ dependencies = [
  "rune-core",
  "rune-dbus",
  "rune-objc",
+ "rune-text-types",
  "rune-win32",
 ]
 
@@ -1659,11 +1660,8 @@ dependencies = [
 name = "rune-present"
 version = "0.0.1"
 dependencies = [
- "bytemuck",
- "procwatch",
  "rune-core",
  "rune-motion",
- "rune-paint",
 ]
 
 [[package]]
