@@ -10,6 +10,7 @@ import {
   type ContentVoidTag,
   contentVoidTags
 } from "./internal/content.ts"
+import { lean, quicken, withChildren, withElements, withProps } from "./internal/builder.ts"
 import type { RuneNode } from "./internal/node.ts"
 import type { CallName } from "./internal/protocol.ts"
 
@@ -2108,21 +2109,6 @@ export type NoTextInput<Msg, R = never> =
   | undefined
   | ReadonlyArray<NoTextContent<Msg, R> | false | null | undefined>
 
-const mergeProps = <B extends View.ElementBuilder<any, any, any, any>>(
-  builder: B,
-  options: Readonly<Record<string, unknown>>
-): B => {
-  let next: Record<string, unknown> | undefined
-  for (const key in options) {
-    if (!Object.hasOwn(options, key)) continue
-    const value = options[key]
-    next ??= { ...builder.elementProps }
-    if (value === undefined) delete next[key]
-    else next[key] = value
-  }
-  return next === undefined ? builder : View.withFields(builder, { elementProps: next })
-}
-
 export class VoidElement<
   out Msg,
   out R = never,
@@ -2133,8 +2119,8 @@ export class VoidElement<
 > extends View.ElementBuilder<Msg, R, E, Node, Tag> {
   declare readonly "~With"?: VoidElement<Msg, R | this["~Add"], E, Node, Tag, Options>
 
-    style(options: Options): this {
-    return mergeProps(this, options as Readonly<Record<string, unknown>>)
+  style(options: Options): this {
+    return withProps(this, options as Readonly<Record<string, unknown>>)
   }
 
   focused(focused: boolean): this {
@@ -2168,12 +2154,12 @@ export class LayoutElement<
 > extends VoidElement<Msg, R, E, Node, Tag, Options> {
   declare readonly "~With"?: LayoutElement<Msg, R | this["~Add"], E, Node, Tag, Options>
 
-    children<This, const C extends ReadonlyArray<NoTextInput<Msg, unknown>>>(
+  children<This, const C extends ReadonlyArray<NoTextInput<Msg, unknown>>>(
     this: This,
     ...inputs: C
   ): View.WithRequirements<This, View.Requirements<C[number]>>
   children(...inputs: ReadonlyArray<View.Input<Msg, unknown>>): unknown {
-    return View.withNoTextContent(this, inputs, vocabulary)
+    return withElements(this, inputs, vocabulary)
   }
 }
 
@@ -2192,7 +2178,7 @@ export class TextElement<
     ...inputs: C
   ): View.WithRequirements<This, View.Requirements<C[number]>>
   children(...inputs: ReadonlyArray<View.Input<Msg, unknown>>): unknown {
-    return View.withContent(this, inputs)
+    return withChildren(this, inputs)
   }
 }
 
@@ -2229,11 +2215,11 @@ export const name = "rune"
 
 const makeTags = (): Readonly<Record<string, VoidElement<any, any, any, any, any, any>>> => {
   const out: Record<string, VoidElement<any, any, any, any, any, any>> = {}
-  for (const tag of layoutTags) out[tag] = View.shorthand(new LayoutElement(tag))
-  for (const tag of textParents) out[tag] = View.shorthand(new TextElement(tag))
-  for (const tag of voidTags) out[tag] = new VoidElement(tag)
-  for (const tag of contentLayoutTags) out[tag] = View.shorthand(new LayoutElement(tag))
-  for (const tag of contentVoidTags) out[tag] = new VoidElement(tag)
+  // `LayoutElement` and `TextElement` inherit what it adds.
+  quicken(VoidElement)
+  for (const tag of [...layoutTags, ...contentLayoutTags]) out[tag] = View.shorthand(lean(new LayoutElement(tag)))
+  for (const tag of textParents) out[tag] = View.shorthand(lean(new TextElement(tag)))
+  for (const tag of [...voidTags, ...contentVoidTags]) out[tag] = lean(new VoidElement(tag))
   return out
 }
 
