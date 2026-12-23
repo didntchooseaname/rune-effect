@@ -108,13 +108,11 @@ fn a_process_whose_engine_went_before_it_started_stops() {
     let spec = parse_spec(&Data::map([("command", Data::str("sleep")), ("args", Data::List(vec![Data::str("30")]))])).unwrap();
     let e = rune_effect_js::Engine::new(Default::default()).unwrap();
     let handle = e.async_handle();
-    let exit = e.enter(|ctx| handle.promise(ctx).map(|(_, exit)| exit)).unwrap();
-    start(&spec, Pipes { stdin: None, outputs: [("stdout", None), ("stderr", None)] }, exit, &running).unwrap();
+    let [started, exit] = [(); 2].map(|()| e.enter(|ctx| handle.promise(ctx).map(|(_, done)| done)).unwrap());
     let start = std::time::Instant::now();
-    while !locked(&running).running.is_empty() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(5), "it outlived its engine");
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    run(&spec, Pipes { stdin: None, outputs: [("stdout", None), ("stderr", None)] }, started, exit, &running);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "it outlived its engine");
+    assert!(locked(&running).running.is_empty());
 }
 
 #[cfg(unix)]

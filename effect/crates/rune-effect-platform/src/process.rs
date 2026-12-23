@@ -1,8 +1,8 @@
 use std::io;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rune_effect_js::rquickjs::{self, Ctx, Exception, Function, Object};
 use rune_effect_js::{AsyncHandle, Completer, Data, host_fn};
@@ -91,7 +91,7 @@ fn command(spec: &Spec) -> Command {
         use std::os::unix::process::CommandExt;
         let parent = std::process::id();
         // A Rune app ends with `_exit`, past every destructor: the kernel stops the child then.
-        // It fires when the spawning thread ends, and `STARTER` never does.
+        // It fires when the spawning thread ends: that thread waits for the process.
         // SAFETY: prctl(2) and getppid(2) are async-signal-safe.
         unsafe {
             cmd.pre_exec(move || {
@@ -180,20 +180,18 @@ pub(crate) fn exit_data(status: ExitStatus) -> Data {
 }
 
 #[cfg(unix)]
-fn watch(mut child: Child, exit: Completer, running: Running) -> Result<(), String> {
-    spawn_thread("wait", move || {
-        let pid = child.id();
-        // Waits without reaping, so the pid can't be reused before it leaves `running`.
-        // SAFETY: waitid(2) writes into a zeroed siginfo_t that outlives the call.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        while unsafe { libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOWAIT) } != 0 {
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                break;
-            }
+fn wait(mut child: Child, exit: Completer, running: &Running) {
+    let pid = child.id();
+    // Waits without reaping, so the pid can't be reused before it leaves `running`.
+    // SAFETY: waitid(2) writes into a zeroed siginfo_t that outlives the call.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    while unsafe { libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOWAIT) } != 0 {
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
         }
-        forget(&running, pid);
-        exit.settle(child.wait().map(exit_data).map_err(|e| io_error(&e)));
-    })
+    }
+    forget(running, pid);
+    exit.settle(child.wait().map(exit_data).map_err(|e| io_error(&e)));
 }
 
 fn forget(running: &Running, pid: u32) {
@@ -229,26 +227,28 @@ mod children {
         static CHILDREN: OnceLock<Mutex<HashMap<u32, Shared>>> = OnceLock::new();
         CHILDREN.get_or_init(Default::default)
     }
+
+    pub(super) fn add(child: Child) -> Shared {
+        let (pid, shared) = (child.id(), Arc::new(Mutex::new(child)));
+        all().lock().unwrap().insert(pid, shared.clone());
+        shared
+    }
 }
 
 #[cfg(not(unix))]
-fn watch(child: Child, exit: Completer, running: Running) -> Result<(), String> {
-    let pid = child.id();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(child));
-    children::all().lock().unwrap().insert(pid, shared.clone());
-    spawn_thread("wait", move || {
-        let outcome = loop {
-            match shared.lock().unwrap().try_wait() {
-                Ok(Some(status)) => break Ok(exit_data(status)),
-                Ok(None) => {}
-                Err(e) => break Err(io_error(&e)),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
-        forget(&running, pid);
-        children::all().lock().unwrap().remove(&pid);
-        exit.settle(outcome);
-    })
+fn wait(child: children::Shared, exit: Completer, running: &Running) {
+    let pid = child.lock().unwrap().id();
+    let outcome = loop {
+        match child.lock().unwrap().try_wait() {
+            Ok(Some(status)) => break Ok(exit_data(status)),
+            Ok(None) => {}
+            Err(e) => break Err(io_error(&e)),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    forget(running, pid);
+    children::all().lock().unwrap().remove(&pid);
+    exit.settle(outcome);
 }
 
 #[cfg(not(unix))]
@@ -292,32 +292,37 @@ impl Drop for Owned {
     }
 }
 
-type Job = Box<dyn FnOnce() + Send>;
-
-/// The thread that starts every engine's processes, as long as the app runs. `fork` copies the page
-/// tables of the whole app, waits for the child to `exec`, and then each process needs its own
-/// threads: milliseconds the engine's thread, which draws, doesn't have.
-static STARTER: LazyLock<Result<Sender<Job>, String>> = LazyLock::new(|| {
-    let (tx, rx) = channel::<Job>();
-    spawn_thread("start", move || {
-        for job in rx {
-            // The kernel would stop every child with this thread.
-            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
-        }
-    })?;
-    Ok(tx)
-});
-
 /// The ends of a process's pipes that its engine already holds.
 struct Pipes {
     stdin: Option<Receiver<WriteCmd>>,
     outputs: [(&'static str, Option<Arc<Mailbox>>); 2],
 }
 
-/// Starts a process, on `STARTER`, and gives its pid.
-fn start(spec: &Spec, pipes: Pipes, exit: Completer, running: &Running) -> Result<u32, String> {
+/// Starts a process and gives its pid to `started`, then waits for its end. `fork` copies the page
+/// tables of the whole app and waits for the child to `exec`, and each process needs its own
+/// threads: milliseconds the engine's thread, which draws, doesn't have. So this runs on a thread
+/// of the process's own; one for all of them would make each wait for the slowest to start.
+fn run(spec: &Spec, pipes: Pipes, started: Completer, exit: Completer, running: &Running) {
+    match start(spec, pipes) {
+        Ok(child) => {
+            let pid = child.id();
+            #[cfg(not(unix))]
+            let child = children::add(child);
+            let mut all = locked(running);
+            all.running.push((pid, spec.group));
+            if all.gone {
+                let _ = kill(pid, "SIGTERM", spec.group);
+            }
+            drop(all);
+            started.resolve(Data::Num(f64::from(pid)));
+            wait(child, exit, running);
+        }
+        Err(e) => started.reject(e),
+    }
+}
+
+fn start(spec: &Spec, pipes: Pipes) -> Result<Child, String> {
     let mut child = command(spec).spawn().map_err(|e| io_error(&e))?;
-    let pid = child.id();
     if let (Some(stdin), Some(commands)) = (child.stdin.take(), pipes.stdin) {
         spawn_thread("stdin", move || write_loop(&commands, stdin, drop))?;
     }
@@ -330,14 +335,7 @@ fn start(spec: &Spec, pipes: Pipes, exit: Completer, running: &Running) -> Resul
             read_into(name, source, mailbox)?;
         }
     }
-    let mut started = locked(running);
-    started.running.push((pid, spec.group));
-    if started.gone {
-        let _ = kill(pid, "SIGTERM", spec.group);
-    }
-    drop(started);
-    watch(child, exit, running.clone())?;
-    Ok(pid)
+    Ok(child)
 }
 
 pub(crate) fn install<'js>(
@@ -356,7 +354,6 @@ pub(crate) fn install<'js>(
             host_fn(move |ctx, args| {
                 let spec = parse_spec(args.0.first().map(Data::from_js).as_ref().unwrap_or(&Data::Nil))
                     .map_err(|e| Exception::throw_type(&ctx, &e))?;
-                let starter = STARTER.as_ref().map_err(|e| Exception::throw_message(&ctx, e))?;
                 let out = Object::new(ctx.clone())?;
                 let mut pipes = Pipes { stdin: None, outputs: [("stdout", None), ("stderr", None)] };
                 if spec.stdio[0] == Io::Pipe {
@@ -371,8 +368,8 @@ pub(crate) fn install<'js>(
                 let (pid, started) = h.promise(&ctx)?;
                 let (promise, exit) = h.promise(&ctx)?;
                 let running = owned.0.clone();
-                let job = move || started.settle(start(&spec, pipes, exit, &running).map(|pid| Data::Num(f64::from(pid))));
-                starter.send(Box::new(job)).map_err(|_| Exception::throw_message(&ctx, "the thread that starts processes is gone"))?;
+                // Refused a thread, the promises go with the closure, which rejects them.
+                spawn_thread("process", move || run(&spec, pipes, started, exit, &running)).ok();
                 out.set("pid", pid)?;
                 out.set("exit", promise)?;
                 Ok(out.into_value())
