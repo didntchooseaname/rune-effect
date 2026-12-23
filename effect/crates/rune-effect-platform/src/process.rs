@@ -1,13 +1,14 @@
 use std::io;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use rune_effect_js::rquickjs::{self, Ctx, Exception, Function, Object};
 use rune_effect_js::{AsyncHandle, Completer, Data, host_fn};
 
 use crate::mailbox::Mailbox;
-use crate::streams::{Entry, Streams, read_into, write_from};
+use crate::streams::{Entry, Streams, WriteCmd, read_into, write_loop};
 use crate::{Args, bad_argument, io_error, pairs, spawn_thread, strings, sync_fn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +91,7 @@ fn command(spec: &Spec) -> Command {
         use std::os::unix::process::CommandExt;
         let parent = std::process::id();
         // A Rune app ends with `_exit`, past every destructor: the kernel stops the child then.
-        // It fires when the spawning thread ends, which is the engine's.
+        // It fires when the spawning thread ends, and `STARTER` never does.
         // SAFETY: prctl(2) and getppid(2) are async-signal-safe.
         unsafe {
             cmd.pre_exec(move || {
@@ -196,7 +197,7 @@ fn watch(mut child: Child, exit: Completer, running: Running) -> Result<(), Stri
 }
 
 fn forget(running: &Running, pid: u32) {
-    running.lock().unwrap_or_else(PoisonError::into_inner).retain(|&(p, _)| p != pid);
+    locked(running).running.retain(|&(p, _)| p != pid);
 }
 
 /// Sends `signal` to the process, or to its process group. Signal `"0"` only probes.
@@ -260,22 +261,83 @@ fn kill(pid: u32, signal: &str, _group: bool) -> Result<(), String> {
     }
 }
 
-type Running = Arc<Mutex<Vec<(u32, bool)>>>;
+/// The processes an engine started that have not exited, by pid and whether each leads a group.
+#[derive(Default)]
+struct Started {
+    running: Vec<(u32, bool)>,
+    /// The engine is gone: what starts from now on stops at once.
+    gone: bool,
+}
 
-/// The processes an engine started that have not exited. It goes with the engine's `spawn`
-/// native and stops what is left: the scopes that would have killed them never close once the
-/// engine is gone (a reload, a closed window, the end of a test).
+type Running = Arc<Mutex<Started>>;
+
+fn locked(running: &Running) -> MutexGuard<'_, Started> {
+    running.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an engine started. It goes with the engine's `spawn` native and stops what is left: the
+/// scopes that would have killed them never close once the engine is gone (a reload, a closed
+/// window, the end of a test).
 #[derive(Default)]
 struct Owned(Running);
 
 impl Drop for Owned {
     fn drop(&mut self) {
         // Held while signalling: a child that exits now stays a zombie, its pid not reusable.
-        let running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for &(pid, group) in running.iter() {
+        let mut started = locked(&self.0);
+        started.gone = true;
+        for &(pid, group) in &started.running {
             let _ = kill(pid, "SIGTERM", group);
         }
     }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The thread that starts every engine's processes, as long as the app runs. `fork` copies the page
+/// tables of the whole app, waits for the child to `exec`, and then each process needs its own
+/// threads: milliseconds the engine's thread, which draws, doesn't have.
+static STARTER: LazyLock<Result<Sender<Job>, String>> = LazyLock::new(|| {
+    let (tx, rx) = channel::<Job>();
+    spawn_thread("start", move || {
+        for job in rx {
+            // The kernel would stop every child with this thread.
+            drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+        }
+    })?;
+    Ok(tx)
+});
+
+/// The ends of a process's pipes that its engine already holds.
+struct Pipes {
+    stdin: Option<Receiver<WriteCmd>>,
+    outputs: [(&'static str, Option<Arc<Mailbox>>); 2],
+}
+
+/// Starts a process, on `STARTER`, and gives its pid.
+fn start(spec: &Spec, pipes: Pipes, exit: Completer, running: &Running) -> Result<u32, String> {
+    let mut child = command(spec).spawn().map_err(|e| io_error(&e))?;
+    let pid = child.id();
+    if let (Some(stdin), Some(commands)) = (child.stdin.take(), pipes.stdin) {
+        spawn_thread("stdin", move || write_loop(&commands, stdin, drop))?;
+    }
+    let sources = [
+        child.stdout.take().map(|r| Box::new(r) as Box<dyn io::Read + Send>),
+        child.stderr.take().map(|r| Box::new(r) as Box<dyn io::Read + Send>),
+    ];
+    for (source, (name, mailbox)) in sources.into_iter().zip(pipes.outputs) {
+        if let (Some(source), Some(mailbox)) = (source, mailbox) {
+            read_into(name, source, mailbox)?;
+        }
+    }
+    let mut started = locked(running);
+    started.running.push((pid, spec.group));
+    if started.gone {
+        let _ = kill(pid, "SIGTERM", spec.group);
+    }
+    drop(started);
+    watch(child, exit, running.clone())?;
+    Ok(pid)
 }
 
 pub(crate) fn install<'js>(
@@ -286,7 +348,7 @@ pub(crate) fn install<'js>(
     let o = Object::new(ctx.clone())?;
     let (h, s) = (handle.clone(), streams.clone());
     let owned = Owned::default();
-    // spawn(spec) -> { pid, stdin?, stdout?, stderr?, exit: Promise<{ code } | { signal }> }
+    // spawn(spec) -> { pid: Promise, stdin?, stdout?, stderr?, exit: Promise<{ code } | { signal }> }
     o.set(
         "spawn",
         Function::new(
@@ -294,27 +356,24 @@ pub(crate) fn install<'js>(
             host_fn(move |ctx, args| {
                 let spec = parse_spec(args.0.first().map(Data::from_js).as_ref().unwrap_or(&Data::Nil))
                     .map_err(|e| Exception::throw_type(&ctx, &e))?;
-                let mut child = command(&spec).spawn().map_err(|e| Exception::throw_message(&ctx, &io_error(&e)))?;
+                let starter = STARTER.as_ref().map_err(|e| Exception::throw_message(&ctx, e))?;
                 let out = Object::new(ctx.clone())?;
-                out.set("pid", child.id())?;
-                let fail = |ctx: &Ctx<'_>, e: String| Exception::throw_message(ctx, &e);
-                if let Some(stdin) = child.stdin.take() {
-                    let tx = write_from("stdin", stdin, drop).map_err(|e| fail(&ctx, e))?;
+                let mut pipes = Pipes { stdin: None, outputs: [("stdout", None), ("stderr", None)] };
+                if spec.stdio[0] == Io::Pipe {
+                    let (tx, commands) = channel();
+                    pipes.stdin = Some(commands);
                     out.set("stdin", s.add(Entry::writer(tx)))?;
                 }
-                for (name, source) in [
-                    ("stdout", child.stdout.take().map(|r| Box::new(r) as Box<dyn io::Read + Send>)),
-                    ("stderr", child.stderr.take().map(|r| Box::new(r) as Box<dyn io::Read + Send>)),
-                ] {
-                    if let Some(source) = source {
-                        let mailbox = Mailbox::new(16);
-                        read_into(name, source, mailbox.clone()).map_err(|e| fail(&ctx, e))?;
-                        out.set(name, s.add(Entry::reader(mailbox)))?;
-                    }
+                for ((name, mailbox), _) in pipes.outputs.iter_mut().zip(&spec.stdio[1..]).filter(|(_, io)| **io == Io::Pipe) {
+                    let mailbox = mailbox.insert(Mailbox::new(16));
+                    out.set(*name, s.add(Entry::reader(mailbox.clone())))?;
                 }
+                let (pid, started) = h.promise(&ctx)?;
                 let (promise, exit) = h.promise(&ctx)?;
-                owned.0.lock().unwrap_or_else(PoisonError::into_inner).push((child.id(), spec.group));
-                watch(child, exit, owned.0.clone()).map_err(|e| fail(&ctx, e))?;
+                let running = owned.0.clone();
+                let job = move || started.settle(start(&spec, pipes, exit, &running).map(|pid| Data::Num(f64::from(pid))));
+                starter.send(Box::new(job)).map_err(|_| Exception::throw_message(&ctx, "the thread that starts processes is gone"))?;
+                out.set("pid", pid)?;
                 out.set("exit", promise)?;
                 Ok(out.into_value())
             }),

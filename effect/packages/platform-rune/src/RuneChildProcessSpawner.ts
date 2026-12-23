@@ -193,8 +193,13 @@ const make = Effect.gen(function*() {
 
     const inputScope = Scope.makeUnsafe()
     let referenced = true
-    const { exitSignal, spawned } = yield* Effect.acquireRelease(
-      Effect.try({
+    const closeStreams = (spawned: { readonly [K in "stdin" | "stdout" | "stderr"]?: number }) => {
+      for (const id of [spawned.stdin, spawned.stdout, spawned.stderr]) {
+        if (id !== undefined) n.stream.close(id)
+      }
+    }
+    const { exitSignal, pid, spawned } = yield* Effect.acquireRelease(
+      Effect.tryPromise({
         try: () => {
           const spawned = n.process.spawn({
             command,
@@ -211,17 +216,21 @@ const make = Effect.gen(function*() {
             (status) => Deferred.doneUnsafe(exitSignal, Exit.succeed(status)),
             (cause) => Deferred.doneUnsafe(exitSignal, Exit.fail(failure(cmd, "exitCode")(cause)))
           )
-          return { spawned, exitSignal }
+          return spawned.pid.then(
+            (pid) => ({ pid, spawned, exitSignal }),
+            (cause) => {
+              closeStreams(spawned)
+              throw cause
+            }
+          )
         },
         catch: failure(cmd, "spawn")
       }),
-      Effect.fnUntraced(function*({ exitSignal, spawned }, exit) {
+      Effect.fnUntraced(function*({ exitSignal, pid, spawned }, exit) {
         yield* Scope.close(inputScope, exit)
-        for (const id of [spawned.stdin, spawned.stdout, spawned.stderr]) {
-          if (id !== undefined) n.stream.close(id)
-        }
+        closeStreams(spawned)
         if (!referenced) return
-        const { kill, signal } = control(spawned.pid, exitSignal)
+        const { kill, signal } = control(pid, exitSignal)
         if (Deferred.isDoneUnsafe(exitSignal)) {
           if (group) yield* Effect.ignore(signal(options.killSignal ?? "SIGTERM"))
           return
@@ -229,7 +238,6 @@ const make = Effect.gen(function*() {
         yield* Effect.ignore(kill())
       })
     )
-    const pid = spawned.pid
     const { kill } = control(pid, exitSignal)
 
     const pipeline = parent ?? makePipeline()

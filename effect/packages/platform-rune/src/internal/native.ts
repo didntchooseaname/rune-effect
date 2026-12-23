@@ -107,7 +107,8 @@ export interface Natives {
       readonly stderr: "pipe" | "inherit" | "ignore"
       readonly group: boolean
     }): {
-      readonly pid: number
+      /** Settles once the process runs, off this thread; the streams can be used before. */
+      readonly pid: Promise<number>
       readonly stdin?: number
       readonly stdout?: number
       readonly stderr?: number
