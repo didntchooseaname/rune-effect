@@ -16,18 +16,18 @@
     "devtools": "effect-ui-devtools"
   },
   "dependencies": {
-    "effect": "https://pkg.pr.new/Effect-TS/effect/effect@c50ac43b7994c7c7377bba2cca26fb8e3535cae6"
+    "effect": "https://pkg.pr.new/Effect-TS/effect/effect@41ae3ce37fa43400c9ec758dfaaaa07ee7708e82"
   },
   "devDependencies": {
-    "@effect/platform-node": "https://pkg.pr.new/Effect-TS/effect/@effect/platform-node@c50ac43b7994c7c7377bba2cca26fb8e3535cae6",
-    "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/effect/@effect/ui-devtools@c50ac43b7994c7c7377bba2cca26fb8e3535cae6",
-    "@effect/vitest": "https://pkg.pr.new/Effect-TS/effect/@effect/vitest@c50ac43b7994c7c7377bba2cca26fb8e3535cae6",
+    "@effect/platform-node": "https://pkg.pr.new/Effect-TS/effect/@effect/platform-node@41ae3ce37fa43400c9ec758dfaaaa07ee7708e82",
+    "@effect/ui-devtools": "https://pkg.pr.new/Effect-TS/effect/@effect/ui-devtools@41ae3ce37fa43400c9ec758dfaaaa07ee7708e82",
+    "@effect/vitest": "https://pkg.pr.new/Effect-TS/effect/@effect/vitest@41ae3ce37fa43400c9ec758dfaaaa07ee7708e82",
     "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "effect": "https://pkg.pr.new/Effect-TS/effect/effect@c50ac43b7994c7c7377bba2cca26fb8e3535cae6"
+    "effect": "https://pkg.pr.new/Effect-TS/effect/effect@41ae3ce37fa43400c9ec758dfaaaa07ee7708e82"
   }
 }
