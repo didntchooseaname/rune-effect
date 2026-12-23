@@ -8,6 +8,7 @@ import { textFilter } from "./internal/filter.ts"
 import { moveHighlight, slug } from "./internal/listbox.ts"
 import { MenubarKey, MenubarMessage, wait } from "./internal/menu.ts"
 import { chorded, layout, type LayoutTag, ownId, reading } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const MenuItem = Schema.Struct({
   value: Schema.String,
@@ -440,8 +441,7 @@ export const Menu = Rune.component({
       const el = b.style({
         id,
         ...(filtering ? {} : { role: "menu", focusGroup: true, orientation }),
-        enter: "fade scale:0.97",
-        exit: "fade",
+        ...Motion.appears,
         ...(context
           ? { layer: true, modal: true, anchor: pointId, side: "bottom", anchorAlign: "start", anchorGap: 0, anchorFit: true }
           : filtering

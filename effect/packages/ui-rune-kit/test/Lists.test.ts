@@ -5,7 +5,7 @@ import { Effect, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { SortableList } from "../src/SortableList.ts"
 import { VirtualGrid } from "../src/VirtualGrid.ts"
-import { VirtualList, type VirtualListScrollTo } from "../src/VirtualList.ts"
+import { VirtualList, type VirtualListItem, type VirtualListScrollTo } from "../src/VirtualList.ts"
 
 const ListMsg = UiSchema.TaggedEnum({ Scrolled: { first: Schema.Number, last: Schema.Number, atEnd: Schema.Boolean }, Jump: {} })
 
@@ -91,6 +91,29 @@ const Mail = Rune.component({ name: "Mail", model: Schema.Null, message: Schema.
     })
 })
 
+const drawn: Array<number> = []
+
+const line = (h: Rune.H<never>, item: VirtualListItem, i: number) => {
+  drawn.push(i)
+  return item({ element: h.row.key(String(i)).style({ id: `line-${i}` }), index: i }).children(h.text(`Line ${i}`))
+}
+
+const Log = Rune.component({ name: "Log", model: Schema.Struct({ sizes: Schema.Array(Schema.Number) }), message: UiSchema.TaggedEnum({ Grew: {} }) }).make({
+  init: () => ({ sizes: Array.from({ length: 1000 }, () => 20) }),
+  update: { Grew: ($) => $.evolve({ sizes: (sizes) => sizes.map((n) => n + 10) }) },
+  view: (h, model) =>
+    h.col.children(
+      h.row.style({ id: "grow" }).on("press", { _tag: "Grew" as const }),
+      VirtualList(h, {
+        props: { count: 1000, itemSize: 20, sizes: model.sizes, measure: false },
+        view: (list) =>
+          list.viewport(h.scroll.style({ h: 100 })).children(
+            list.list(h.col.style({ id: "log" })).children(...list.items.map((i) => Rune.lazy(h as Rune.H<never>, line, list.item, i)))
+          )
+      })
+    )
+})
+
 const rows = (start: number, end: number, first: number, last: number, changed = true) => ({
   start,
   end,
@@ -134,6 +157,22 @@ describe("VirtualList", () => {
       expect(t.text("range")).toBe("500-504")
       yield* t.emitTo(list, "rows", rows(988, 1000, 995, 999))
       expect(t.text("range")).toBe("995-999 end")
+    }).pipe(Effect.scoped))
+
+  it.effect("draws only the new items when they are lazy, and all of them when their sizes change", () =>
+    Effect.gen(function*() {
+      const t = yield* RuneTest.mount(Log, {})
+      const list = t.find("log")!
+      yield* t.emitTo(list, "rows", rows(100, 115, 105, 109))
+      drawn.length = 0
+      yield* t.emitTo(list, "rows", rows(103, 118, 108, 112))
+      expect(drawn).toEqual([115, 116, 117])
+      expect(t.find("line-102")).toBeUndefined()
+      expect([t.prop("line-103", "index"), t.prop("line-117", "h")]).toEqual([103, 20])
+      drawn.length = 0
+      yield* t.press("grow")
+      expect(drawn).toHaveLength(15)
+      expect(t.prop("line-117", "h")).toBe(30)
     }).pipe(Effect.scoped))
 
   it.effect("sends its keys to Rune once while they stay the same", () =>

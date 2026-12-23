@@ -5,6 +5,7 @@ import * as UiSchema from "effect/ui/UiSchema"
 import { directionRead, rightToLeft } from "./internal/direction.ts"
 import { wait } from "./internal/menu.ts"
 import { idOf, layout, ownId, reading } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const TooltipSide = Schema.Literals(["top", "bottom", "left", "right", "inline-start", "inline-end"])
 export type TooltipSide = typeof TooltipSide.Type
@@ -176,7 +177,7 @@ export const Tooltip = Rune.component({
       trigger: reading(triggerPart, (b) => (drawnTrigger = ownId(b) ?? drawnTrigger)),
       positioner: positionerPart,
       popup: p.part(layout, (b) =>
-        b.style({ id: popupId, ...(describes ? { role: "tooltip" } : {}), enter: "fade scale:0.97", exit: "fade" })),
+        b.style({ id: popupId, ...(describes ? { role: "tooltip" } : {}), ...Motion.appears })),
       arrow: p.part(layout, (b) => b)
     }
   }

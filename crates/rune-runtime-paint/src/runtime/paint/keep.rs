@@ -280,7 +280,7 @@ impl PaintRec {
     prev_growth_dirty_overflow: bool,
     deferred_recs: Vec<u32>,
     deferred_recs_all: bool,
-    deferred_recs_stamp: Option<(u64, usize)>,
+    deferred_recs_stamp: Option<(u64, usize, usize)>,
     #[doc(hidden)] pub cur_paint_index: usize,
     /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
     /// doesn't ask again.
@@ -382,7 +382,7 @@ fn logging() -> bool { log_level() != 0 }
 impl PaintKeepCoreExt for RuntimeCore {
     /// Whether this paint copies what it can, from the window's shared state, and if so which
     /// of its subtrees are as last paint left them.
-    fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
+    fn keep_begin(&mut self, mut tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
         let k = self.paint.keep.or_insert();
         k.pending_direct_fill = None; k.clean_inst_spans.clear();
         let retry_pass = std::mem::take(&mut k.in_retry);
@@ -395,7 +395,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         // Flying flights still paint out of order dynamically; `.raise()` and lifted anchors are
         // excluded per-node (lifted subtrees + ancestors) so Pass-0 sibling subtrees keep cleanly.
         let flying = !self.motion.flying.is_empty();
-        let has_lifted = !flying && (self.tree.has_raise || self.paint.has_lifted_anchors());
+        let mut has_lifted = !flying && (self.tree.has_raise || self.paint.has_lifted_anchors());
         let shareable = !flying && self.motion.flights().is_empty() && self.paint.paint_rank.is_none()
             && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot();
         let cur_focus = self.kbd.focus.path();
@@ -456,9 +456,13 @@ impl PaintKeepCoreExt for RuntimeCore {
             return;
         }
         #[cfg(any(test, feature = "test-helpers"))] debug_assert!(k.prev.iter().all(|r| r.id != NodeId(u64::MAX - 1)), "paint keep: uninitialized PaintRec survived previous recorded paint");
-        let layer_order_gen = self.paint.layer_order_gen;
-        if tree_order { cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n); }
-        else if k.deferred_recs_stamp.is_some() { cold::prepare_deferred_recs(k, None, 0, 0); }
+        let mut layer_order_gen = self.paint.layer_order_gen;
+        if tree_order {
+            if !cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n, n) {
+                (tree_order, has_lifted, layer_order_gen) = cold::recover_stale_layer_order(self, flying, live_n, n);
+            }
+        } else if k.deferred_recs_stamp.is_some() { k.clear_deferred_recs(); }
+        let k = self.paint.keep.or_insert();
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
         let (prev_paint_epoch, prev_layer_order_gen) = (k.prev_paint_epoch, k.cur_layer_order_gen);
         let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);
@@ -523,6 +527,9 @@ impl PaintKeepCoreExt for RuntimeCore {
         self.prepare_virtual_origins(n);
         if !self.paint.keep.or_init().on {
             let has_flights = flying || !self.motion.flights().is_empty();
+            self.paint.origin_moved.clear();
+            self.paint.deferred_width_rows.clear();
+            self.paint.deferred_width_spans.clear();
             self.paint.keep.or_insert().clear_dirty_slots();
             cold::finish_begin_off(self, cold::BeginOffCtx { n, live_n, has_flights, prev_key, key, retry_stamp_ok, was_off_once, has_sticky, prev_has_sticky, has_lifted, layer_order_gen, cur_epoch, text_fill_gen, cur_focus_flags, cur_default_ring, cur_links });
             self.paint.dirty_epochs_clean = true;
@@ -536,12 +543,53 @@ impl PaintKeepCoreExt for RuntimeCore {
         // `mark_focus_dirty`, `mark_links_dirty`, and the `has_sticky` branch above already set
         // `SCAN_LAYOUT_CAND` alongside `SCAN_MOVED`, so no extra `0..n` scan is needed here.
         k.cur_bank_stamps.clear();
-        if k.swapped_from_bank {
+        let swapped_from_bank = k.swapped_from_bank;
+        if swapped_from_bank {
+            self.paint.origin_moved.clear();
+            self.paint.deferred_width_rows.clear();
+            self.paint.deferred_width_spans.clear();
             // `k.moved` tracks deltas against the outgoing frame, not the swapped-in banked frame.
             cold::verify_bank_stamps(self, live_n);
         } else {
             for id in &k.moved {
                 if let Some(i) = self.tree.slot_of_id(*id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
+            }
+            if self.tree.implicit_static_count() != 0 && self.tree.topo_is_synced() && !self.paint.origin_moved.is_empty() {
+                const CASCADED: u8 = SCAN_CLEAN;
+                let state::PaintState { origin_moved, keep, .. } = &mut self.paint;
+                let k = keep.or_insert();
+                for &id in origin_moved.iter() {
+                    if let Some(i) = self.tree.slot_of_id(id) && i < n && (k.scan_flags[i] & CASCADED) == 0 && self.tree.first_present_child(i).is_some() {
+                        k.scan_flags[i] |= CASCADED;
+                        let mut cursor = self.tree.walk_present_from_skip(i);
+                        while let Some(c) = cursor.next() {
+                            if c == i { continue; }
+                            if c >= n || !self.tree.node(c).is_implicit_static() || (k.scan_flags[c] & CASCADED) != 0 {
+                                cursor.skip_subtree(c);
+                                continue;
+                            }
+                            k.scan_flags[c] |= SCAN_MOVED | CASCADED;
+                        }
+                    }
+                }
+                for &id in origin_moved.iter() {
+                    if let Some(i) = self.tree.slot_of_id(id) && i < n && (k.scan_flags[i] & CASCADED) != 0 {
+                        k.scan_flags[i] &= !CASCADED;
+                        let mut cursor = self.tree.walk_present_from_skip(i);
+                        while let Some(c) = cursor.next() {
+                            if c == i { continue; }
+                            if c >= n || (k.scan_flags[c] & CASCADED) == 0 {
+                                cursor.skip_subtree(c);
+                                continue;
+                            }
+                            k.scan_flags[c] &= !CASCADED;
+                        }
+                    }
+                }
+            }
+            self.paint.origin_moved.clear();
+            if !self.paint.deferred_width_rows.is_empty() {
+                layout_shift::offscreen::sync_deferred_width_rows_cold(self, n, same_topo);
             }
             self.reconcile_virtual_origin_steps(n, same_topo);
         }

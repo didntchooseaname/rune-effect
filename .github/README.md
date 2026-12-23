@@ -130,6 +130,8 @@ Anchored elements take `anchor` (an element id or a window rect), `side`, `ancho
 
 `@effect/ui-rune-kit` follows the API of `effect/ui/kit` for the components it shares: the same component names with the message and event shapes the host can support, Rune-specific props such as `id` and form constraints, and parts where the host differs. Behavior comes from Rune itself (focus groups with type-to-select, modal focus traps, anchored popups that flip to fit, slider keyboard and assistive actions).
 
+Components share the springs of `Motion`: what moves may pass its place by a little, colour and opacity never do, and what leaves is faster than what comes. An app's own views can use them too (`Motion.slides`, `Motion.feedback`), and an `enter`, `exit` or `spring` of your own on a part wins. Rune's motion gate runs over the gallery in `cargo test`: a jump, a flash or a one-pixel shake fails it.
+
 ```ts
 Switch(h, {
   props: { checked: model.notify },
@@ -249,12 +251,14 @@ effect + effect/ui ──> RuneHost ──tree ops──> mirror tree ──> El
 JavaScript runs only when the app's state changes. What moves every frame stays in Rust:
 
 - Animations (`enter`, `exit`, `layout`, springs) are played by Rune.
-- `VirtualList` and `VirtualGrid` sit on Rune's `virtual_rows`: scrolling runs no JavaScript, and the app is asked for rows only when the range it needs moves.
+- `VirtualList` and `VirtualGrid` sit on Rune's `virtual_rows`: scrolling runs no JavaScript, and the app is asked for rows only when the range it needs moves. `Rune.lazy` around a row then keeps those already drawn: it halves the cost of the frames that ask.
 - `translate`, `opacity`, `scale`, `rotate` and fractional sizes are live values, updated without rebuilding the view.
 - A `gesture` prop runs a drag in Rust and reports only its start, steps and end; the kit's Slider, SortableList, Drawer and ScrollArea use it.
 - Only the subtrees that changed are rebuilt, and the bundle loads as precompiled bytecode.
 
-`effect/examples/bench` measures table operations (create, replace, update, swap, remove, append, clear) and continuous scrolling and dragging, headless, with `cargo run --profile perf -p example-bench`.
+`effect/examples/bench` measures table operations (create, replace, update, swap, remove, append, clear), scrolling, dragging, typing in a filtered menu, startup and the JavaScript heap. It runs headless, in CPU time, with `cargo run --profile perf -p example-bench` (`--only NAME`, `--runs N`, `--json`, and `--bundle FILE` to run other JavaScript without building again). What it leaves out is the GPU: upload and presentation.
+
+`effect/tools/bench/compare.py OLD NEW` runs two builds in turns and prints what changed. `effect-bench` does so on every pull request, Rune syncs included, and fails when a step got 25 % slower.
 
 ## Status
 

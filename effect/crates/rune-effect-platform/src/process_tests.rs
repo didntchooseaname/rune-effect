@@ -77,6 +77,46 @@ fn commands_can_get_their_own_process_group() {
     }
 }
 
+/// The pid of the process that `spawn`, a call of the native, starts.
+#[cfg(unix)]
+fn pid(e: &rune_effect_js::Engine, spawn: &str) -> u32 {
+    let handle = e.async_handle();
+    e.enter(|ctx| {
+        if !ctx.globals().contains_key("__rune_platform")? {
+            crate::install(ctx, &handle)?;
+        }
+        ctx.eval::<(), _>(format!("globalThis.started = 0; {spawn}.pid.then((pid) => {{ globalThis.started = pid }})"))
+    })
+    .unwrap();
+    for _ in 0..500 {
+        e.wait_async(std::time::Duration::from_millis(10));
+        e.run_completions().unwrap();
+        let pid: u32 = e.enter(|ctx| ctx.globals().get("started")).unwrap();
+        if pid != 0 {
+            return pid;
+        }
+    }
+    panic!("nothing started");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_whose_engine_went_before_it_started_stops() {
+    let owned = Owned::default();
+    let running = owned.0.clone();
+    drop(owned);
+    let spec = parse_spec(&Data::map([("command", Data::str("sleep")), ("args", Data::List(vec![Data::str("30")]))])).unwrap();
+    let e = rune_effect_js::Engine::new(Default::default()).unwrap();
+    let handle = e.async_handle();
+    let exit = e.enter(|ctx| handle.promise(ctx).map(|(_, exit)| exit)).unwrap();
+    start(&spec, Pipes { stdin: None, outputs: [("stdout", None), ("stderr", None)] }, exit, &running).unwrap();
+    let start = std::time::Instant::now();
+    while !locked(&running).running.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "it outlived its engine");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn processes_stop_when_their_engine_goes() {
@@ -88,19 +128,10 @@ fn processes_stop_when_their_engine_goes() {
         // SAFETY: kill(2) with signal 0 only probes.
         unsafe { libc::kill(pid as i32, 0) == 0 }
     };
-    let spawn = |options: &str| format!("__rune_platform.process.spawn({{ stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', {options} }}).pid");
+    let spawn = |options: &str| format!("__rune_platform.process.spawn({{ stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', {options} }})");
     let e = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
-    let handle = e.async_handle();
-    let [lone, grouped, done] = e
-        .enter(|ctx| {
-            crate::install(ctx, &handle)?;
-            Ok([
-                ctx.eval::<u32, _>(spawn("command: 'sleep', args: ['30']"))?,
-                ctx.eval::<u32, _>(spawn("command: 'sleep', args: ['30'], group: true"))?,
-                ctx.eval::<u32, _>(spawn("command: 'true'"))?,
-            ])
-        })
-        .unwrap();
+    let [lone, grouped, done] =
+        ["command: 'sleep', args: ['30']", "command: 'sleep', args: ['30'], group: true", "command: 'true'"].map(|options| pid(&e, &spawn(options)));
     let start = Instant::now();
     while alive(done) && start.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(10));
@@ -126,13 +157,7 @@ fn processes_end_with_a_process_that_exits_at_once() {
     const NAME: &str = "process::tests::processes_end_with_a_process_that_exits_at_once";
     if let Some(out) = std::env::var_os("RUNE_PLATFORM_EXIT_HELPER") {
         let e = Engine::new(EngineOptions { clock: ClockMode::Manual, ..Default::default() }).unwrap();
-        let handle = e.async_handle();
-        let pid = e
-            .enter(|ctx| {
-                crate::install(ctx, &handle)?;
-                ctx.eval::<u32, _>("__rune_platform.process.spawn({ command: 'sleep', args: ['30'], stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', group: true }).pid")
-            })
-            .unwrap();
+        let pid = pid(&e, "__rune_platform.process.spawn({ command: 'sleep', args: ['30'], stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', group: true })");
         std::fs::write(out, pid.to_string()).unwrap();
         // SAFETY: ends this helper process at once, as Rune's fast exit does.
         unsafe { libc::_exit(0) }

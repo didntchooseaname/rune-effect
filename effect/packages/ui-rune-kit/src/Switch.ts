@@ -1,6 +1,7 @@
 import type { Rune } from "@effect/ui-rune"
 import { constraintStyle } from "./internal/parts.ts"
 import * as Validity from "./Validity.ts"
+import * as Motion from "./Motion.ts"
 
 export interface SwitchProps {
   readonly checked: boolean
@@ -77,6 +78,6 @@ export const Switch = <Msg, A>(
       }
       return interactive ? el.on("press", () => onToggle({ checked: !props.checked })) : el
     },
-    thumb: (b) => b.style({ layout: true })
+    thumb: (b) => b.style({ layout: true, spring: Motion.spatial.fast.slice("spring:".length) })
   })
 }

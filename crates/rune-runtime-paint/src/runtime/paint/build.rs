@@ -69,6 +69,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         let mut has_static_scales = self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
         let mut slide_outer = None::<(usize, [f32; 4], [f32; 4])>;
         let mut origin_stack = pose::PresentedOriginStack::new();
+        let mut offscreen_fail = pose::OffscreenFail::NONE;
         let flying_set = if flying && !self.tree.is_empty() { super::cache_layer::FlyingSet::from_flying(&self.motion.flying) } else { super::cache_layer::FlyingSet::Empty };
         let order_len = if tree_order { self.paint.layer_paint_order.len() } else { 0 };
         let mut slots = (!tree_order).then(|| AllSlots::new(&self.tree));
@@ -123,7 +124,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 self.paint.layer_paint_order.get(paint_index).map(|&idx| idx as usize)
             };
             let next_is_child = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
-            let presented_opt = origin_stack.get(&self.scene, i, node_id, node_parent, next_is_child);
+            let presented_opt = origin_stack.get(self.scene_ctx(), i, node_id, node_parent, next_is_child);
             let Some(mut p) = presented_opt else { continue };
             let raw_blur = p.blur; if !blur_allowed { p.blur = 0.0; }
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
@@ -150,13 +151,15 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             self.apply_row_pose(i, &mut pinh, &mut pcold_buf, s);
             if self.tree.node(i).above.is_some() && !self.apply_anchored_overlay_cold(i, node_id, parent_cold, &p, &mut pinh, &mut pcold_buf) { continue; }
-            if self.paint.spatial.needs_promoted_scope_check() { cold::try_open_spatial_promoted_cold(self, (i, is_flight, raised, s), &mut p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers); }
+            let mut p0_ok = !has_snapshot && !snap_disabled && raw_blur == 0.0;
+            if self.paint.spatial.needs_promoted_scope_check() { p0_ok = false; cold::try_open_spatial_promoted_cold(self, (i, is_flight, raised, s), &mut p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers); }
             let kids_fade = if self.tree.has_sticky { self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers) } else { 1.0 };
             let node_vp = self.paint.spatial.active_cull_vp(vp);
             #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
             if tree_order { self.paint.keep.or_insert().cur_paint_index = cur_paint_index; }
-            if let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
-                .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &p, raw_blur, &mut origin_stack, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, snap_scale, tree_order)).flatten())
+            let p0_hint = p0_ok.then(|| (&p, origin_stack.top_origin_if(i)));
+            if let Some(len) = self.keep_or_paint(i, p0_hint, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
+                .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &p, raw_blur, &mut origin_stack, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, snap_scale, tree_order, &mut offscreen_fail)).flatten())
             {
                 if let Some(ref mut cur) = slots {
                     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -464,7 +467,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold_snap.in_scroll);
             let sz = { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); [nw * size_frac[0].unwrap_or(1.0), nh * size_frac[1].unwrap_or(1.0)] };
             let sp = scroll_pose::resolve_scroll_pose_y(
-                &self.scene, n.id, masked_exact, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
+                self.scene_ctx(), n.id, masked_exact, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
                 self.paint.pixel_snap.or_init().layer_rigid_y(pcold_snap.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
@@ -508,8 +511,9 @@ impl PaintBuildCoreExt for RuntimeCore {
                     self.paint.pixel_snap.or_insert().at_rest_shifted(n.id, r_paint_exact, rigid, eff_shift, pcold_snap.snap_parent.filter(|_| !marquee_snap), cap_thin)
                 }
             } else {
+                let sctx = scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene);
                 motion_cold::snap_moving_node(
-                    self.paint.pixel_snap.or_insert(), &self.scene, n, &p,
+                    self.paint.pixel_snap.or_insert(), sctx, n, &p,
                     motion_cold::MovingSnapArgs {
                         row_h, exact_snap, unscaled, is_flight, flight_dest_none: flight_dest.is_none(),
                         has_children, rest, size_frac, off_d_rest, off_d_now, off_travel,

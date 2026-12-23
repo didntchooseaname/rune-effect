@@ -17,6 +17,7 @@ fn plan_exit_slots(
     tree: &types::TreeState,
     scene: &Scene,
     candidates: &[usize],
+    culled: &[bool],
     has_sticky: bool,
     had_slots: bool,
     live_slots: &mut HashMap<NodeId, NodeId>,
@@ -30,8 +31,9 @@ fn plan_exit_slots(
             continue;
         }
         let Some(old_n) = old.old_node(oi) else { continue };
+        let old_implicit = old_n.is_implicit_static() && !culled.get(oi).copied().unwrap_or(false);
         if tree.index_of_id(old_n.id).is_some_and(|i| tree.is_present(i))
-            || (!had_slots && !scene.contains(old_n.id))
+            || (!had_slots && !old_implicit && !scene.contains(old_n.id))
         {
             continue;
         }
@@ -400,6 +402,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     instant: bool,
     drew_nothing: &[bool],
     exit_parents: &HashSet<NodeId>,
+    park_scene_roots: &[u32],
     scratch: &mut apply_scratch::ApplyScratch,
     retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>,
     hover_within: &[String],
@@ -422,6 +425,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
     let mut actions: Vec<RetireAction> =
         Vec::with_capacity(delta.removed.len() + delta.parked.len() + tree.exiting_count());
     let text_epoch = text.text_epoch();
+    let mut materialized_present_out: Vec<usize> = Vec::new();
 
     // Phase 1: inspect pre-commit state under `OldTreeView` without mutating `tree` or `undo`.
     {
@@ -485,6 +489,7 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
             tree,
             scene,
             &candidates,
+            &scratch.culled,
             has_sticky,
             !tree.exit_slots.is_empty(),
             &mut scratch.exit_live_slots,
@@ -502,14 +507,14 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         let mut exits = take_exits_scratch();
         plan_hold_layout_collapses(
             &old, tree, &candidates, old_geom, new_geom, scene, taffy, virtuals, flying,
-            reduced_motion, tx, instant, drew_nothing, exit_parents, &mut exits,
+            reduced_motion, tx, instant, drew_nothing, &scratch.culled, exit_parents, &mut exits,
         );
         let ExitsScratch { plans: collapses, retiring_boxes, cut_unmounted, .. } = &mut *exits;
         for &oi in &candidates {
             if let Some(old_n) = old.old_node(oi)
                 && !old_n.geom_flags.is_exiting()
                 && !tree.index_of_id(old_n.id).is_some_and(|i| tree.is_present(i))
-                && scene.contains(old_n.id)
+                && (scene.contains(old_n.id) || (old_n.is_implicit_static() && !scratch.culled.get(oi).copied().unwrap_or(false)))
             {
                 let r = old_geom.local_of_old(&old, old_n);
                 let inset = old_geom.inset(old_n);
@@ -527,11 +532,28 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         let mut pending_exiting: HashMap<NodeId, usize> = HashMap::default();
         let mut dropped_exiting: HashSet<NodeId> = HashSet::default();
         let mut reinserted_set: HashSet<usize> = HashSet::default();
+        let mut parked_in_scene: HashSet<usize> = HashSet::default();
         let culled = &scratch.culled;
 
         for &(oi, was_removed) in &ordered {
             let Some(old_n) = old.old_node(oi) else { continue };
             let was_parked = was_removed && !tree.is_alive(oi) && tree.is_parked(oi);
+            if was_parked
+                && !parked_in_scene.is_empty()
+                && (parked_in_scene.contains(&oi)
+                    || old_n.parent().is_some_and(|p| parked_in_scene.contains(&p)))
+            {
+                parked_in_scene.insert(oi);
+                actions.push(RetireAction::Drop {
+                    oi,
+                    was_removed,
+                    was_parked: true,
+                    undo_ref: UndoRef::None,
+                    park: false,
+                    retire_text_only: false,
+                });
+                continue;
+            }
             let undo_ref = if was_removed && !was_parked {
                 find_undo_ref(undo, &undo_map, oi)
             } else {
@@ -550,7 +572,11 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
             }
             let old_parent_slot = old_n.parent();
             let old_parent_id = old_parent_slot.and_then(|p| old.old_node(p)).map(|n| n.id);
-            if !scene.contains(old_n.id) {
+            let old_in_scene = scene.contains(old_n.id);
+            let old_implicit = !old_in_scene
+                && old_n.is_implicit_static()
+                && !culled.get(oi).copied().unwrap_or(false);
+            if !old_in_scene && !old_implicit {
                 if let Some(l) = landed.as_mut()
                     && old_parent_id.is_some_and(|pid| cut_unmounted.contains(&pid))
                 {
@@ -567,15 +593,14 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 .is_none_or(|pid| tree.index_of_id(pid).is_some_and(|i| tree.is_present(i)));
             let mut collapse = None;
             if parent_remained_present {
-                let parent_node = old_parent_id
-                    .and_then(|pid| tree.index_of_id(pid))
-                    .map(|p| tree.node(p));
+                let parent_slot = old_parent_id.and_then(|pid| tree.index_of_id(pid));
+                let parent_node = parent_slot.map(|p| tree.node(p));
                 let parent_now_instant = parent_node.is_some_and(Node::instant_changes);
                 let kept_its_exit = old_n.animated_changes() && !old_n.instant_changes();
                 let instant_cut = parent_now_instant && !kept_its_exit;
                 let node_instant = instant || instant_cut;
                 let rides_parent = old_parent_id.is_some_and(|p| exit_parents.contains(&p));
-                let is_exiting = matches!(scene.phase(old_n.id), Some(PresencePhase::Exiting { .. }));
+                let is_exiting = !old_implicit && matches!(scene.phase(old_n.id), Some(PresencePhase::Exiting { .. }));
                 let unseen_cut = drew_nothing.get(oi).copied().unwrap_or(false);
                 if tx.commit.lands() || ((node_instant || tx.unprompted) && !rides_parent && !is_exiting) || unseen_cut {
                     if let Some(l) = landed.as_mut()
@@ -585,12 +610,69 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                     {
                         note_cut_unmounted_cold(l, cut_unmounted, old_n);
                     }
-                    scene.unmount(old_n.id);
+                    if old_in_scene {
+                        if was_parked
+                            && !is_exiting
+                            && park_scene_roots.binary_search(&(oi as u32)).is_ok()
+                            && scene.park_subtree(oi as u32)
+                        {
+                            parked_in_scene.insert(oi);
+                        } else {
+                            if !park_scene_roots.is_empty() {
+                                for &r in park_scene_roots {
+                                    let rs = r as usize;
+                                    if parked_in_scene.contains(&rs)
+                                        || !tree.is_parked(rs)
+                                        || tree.is_alive(rs)
+                                        || matches!(scene.phase_by_slot(r), Some(PresencePhase::Exiting { .. }))
+                                        || old.old_node(rs).is_some_and(|rn| tree.index_of_id(rn.id).is_some_and(|i| tree.is_present(i)))
+                                    {
+                                        continue;
+                                    }
+                                    let mut anc = old.old_parent_of(rs);
+                                    while let Some(a) = anc {
+                                        if a == oi {
+                                            if scene.park_subtree(r) {
+                                                parked_in_scene.insert(rs);
+                                            }
+                                            break;
+                                        }
+                                        anc = old.old_parent_of(a);
+                                    }
+                                }
+                            }
+                            scene.unmount(old_n.id);
+                        }
+                    }
                     if !was_removed {
                         dropped_exiting.insert(old_n.id);
                     }
                     actions.push(RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park: false, retire_text_only: false });
                     continue;
+                }
+                if old_implicit {
+                    if let Some(ps) = parent_slot && tree.is_implicit_static(ps) {
+                        scene_access::mount_implicit_present_in_retire(
+                            tree, scene, taffy, &old, ps, &mut materialized_present_out,
+                        );
+                    }
+                    let old_rect = old_geom.local_of_old(&old, old_n);
+                    let was_unpres = tree.is_implicit_unpresented(oi, scene.present_gen());
+                    let pslot = old_parent_id.and_then(|pid| scene.slot_of(pid));
+                    scene.insert_implicit_resting(
+                        None,
+                        !was_unpres,
+                        old_n.id,
+                        old_parent_id,
+                        pslot,
+                        old_rect,
+                        old_n.vis.opacity,
+                        Corners(old_n.vis.radii()),
+                        rune_motion::Color::TRANSPARENT,
+                        None,
+                        false,
+                        0.0,
+                    );
                 }
                 if let Some(vis) = parent_node.map(|p| &p.vis)
                     && (vis.child_exit.is_some()
@@ -612,6 +694,40 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 if let Some(plan) = collapses.get(&oi).copied() {
                     collapse = Some(apply_collapse_plan_cold(scene, old_n.id, plan));
                 }
+            } else if old_implicit {
+                // `ordered` is DFS preorder (parents before children): if our removed parent was
+                // instant-cut or dropped, drop this implicit descendant in O(1); if our parent
+                // entered an animated exit, materialize this descendant under it so it fades along.
+                let parent_kept_in_scene = old_parent_id.is_some_and(|pid| scene.contains(pid));
+                if !parent_kept_in_scene {
+                    if let Some(l) = landed.as_mut()
+                        && old_parent_id.is_some_and(|pid| cut_unmounted.contains(&pid))
+                    {
+                        note_cut_unmounted_cold(l, cut_unmounted, old_n);
+                    }
+                    if !was_removed {
+                        dropped_exiting.insert(old_n.id);
+                    }
+                    actions.push(RetireAction::Drop { oi, was_removed, was_parked, undo_ref, park: false, retire_text_only: false });
+                    continue;
+                }
+                let old_rect = old_geom.local_of_old(&old, old_n);
+                let was_unpres = tree.is_implicit_unpresented(oi, scene.present_gen());
+                let pslot = old_parent_id.and_then(|pid| scene.slot_of(pid));
+                scene.insert_implicit_resting(
+                    None,
+                    !was_unpres,
+                    old_n.id,
+                    old_parent_id,
+                    pslot,
+                    old_rect,
+                    old_n.vis.opacity,
+                    Corners(old_n.vis.radii()),
+                    rune_motion::Color::TRANSPARENT,
+                    None,
+                    false,
+                    0.0,
+                );
             } else if !tx.commit.lands()
                 && !old_n.vis.flight_in_place
                 && flying.contains(old_n.id)
@@ -656,6 +772,14 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 old_box,
                 collapse,
             });
+        }
+    }
+
+    // Clear IMPLICIT_STATIC on any surviving present ancestors materialized during Phase 1.
+    for s in materialized_present_out {
+        if tree.is_present(s) && tree.is_implicit_static(s) {
+            tree.set_implicit_static(s, false);
+            tree.clear_implicit_unpresented(s);
         }
     }
 
@@ -752,6 +876,9 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
                 collapse,
             } => {
                 if !need_reinsert {
+                    if scene.slot_raw(oi as u32) == rune_motion::SCENE_NONE {
+                        scene.set_external_slot(id, oi as u32);
+                    }
                     prepare_retiring_node(tree.node_mut(oi), text, old_box, scale);
                     tree.exiting_boxes.insert(id, old_box);
                     if tree.node(oi).text_layout().is_none() {
@@ -827,7 +954,9 @@ fn prepare_retiring_node(old: &mut Node, text: &mut TextSystem, old_box: rune_la
         if !tree.local_overrides.is_empty() {
             tree.local_overrides.remove(&node.id);
         }
+        let id = node.id;
         tree.reinsert_exiting_slot(slot, node, parent, origin, delta);
+        scene.set_external_slot(id, slot as u32);
         taffy.mark_slot_exiting(rune_layout::SlotId(slot as u32));
     }
 

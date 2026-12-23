@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
 import * as Subscription from "effect/ui/Subscription"
 import * as UiSchema from "effect/ui/UiSchema"
-import { indexed, layout } from "./internal/parts.ts"
+import { type Indexed, layout, type LayoutTag, styled } from "./internal/parts.ts"
 import { Align, alignOf, type Axis, range, Rows, requestKey, ScrollTarget, ScrollTo, sizeOf, specOf } from "./internal/virtual.ts"
 
 export const VirtualListScrollTarget = ScrollTarget
@@ -71,11 +71,37 @@ const axisOf = (props: VirtualListProps): Axis => ({
   keys: props.keys
 })
 
+/** `item`, as a row drawn on its own takes it. */
+export type VirtualListItem = Indexed<LayoutTag>
+
+const measured: VirtualListItem = styled(layout, (index) => ({ role: "listitem", index }))
+const uniform = {}
+const items = new WeakMap<object, Map<string, VirtualListItem>>()
+
+/** A list's `item`: the same function while its sizes are, for `Rune.lazy` to be given. */
+const itemOf = (axis: Axis, exact: boolean, horizontal: boolean): VirtualListItem => {
+  if (!exact) return measured
+  const of = axis.sizes ?? uniform
+  let known = items.get(of)
+  // One entry for each size in use; a size that changes all the time (a zoom) starts over.
+  if (known === undefined || known.size > 32) items.set(of, known = new Map())
+  const key = `${horizontal ? "w" : "h"}${axis.size}`
+  let item = known.get(key)
+  if (item === undefined) {
+    known.set(key, item = styled(layout, (index) => ({ role: "listitem", index, [horizontal ? "w" : "h"]: sizeOf(axis, index) })))
+  }
+  return item
+}
+
 /**
  * A list that draws only the items near the visible part of its viewport. Rune lays the list out
  * and scrolls it, and asks for items only when the ones it needs move, so scrolling runs no
  * JavaScript. Draw an `item` for each index in `items`. Items are measured, starting from
  * `itemSize` (or `sizes[index]`); with `measure: false` those sizes are exact.
+ *
+ * Each time it asks, the view draws every item it holds again. `Rune.lazy` keeps those already
+ * drawn, so a fast scroll builds the new ones alone: `v.items.map((i) => Rune.lazy(h, line, v.item, rows[i], i))`,
+ * where `line` is a function of the module that ends in `item({ element, index: i })`.
  *
  * To come back to a place after a remount, keep `first` and `firstOffset` from `Scrolled` and ask
  * for `Index` (or `Key`) with that `offset`: an `Offset` target would land elsewhere once the items
@@ -146,10 +172,7 @@ export const VirtualList = Rune.component({
       viewport: p.part(["scroll"], (b) => b.style(horizontal ? { scrollX: true } : {}).ref(viewportRef)),
       list: p.part(layout, (b) =>
         b.style({ role: "list", virtual: specOf(axis, { horizontal }) }).ref(listRef).on("rows", (r) => VirtualListMessage.ChangedRows(r))),
-      item: indexed(p.part(layout, (b, index: number) => {
-        const size = sizeOf(axis, index)
-        return b.style({ role: "listitem", index, ...(exact ? (horizontal ? { w: size } : { h: size }) : {}) })
-      }))
+      item: itemOf(axis, exact, horizontal)
     }
   }
 })

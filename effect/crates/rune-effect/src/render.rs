@@ -57,7 +57,7 @@ pub(crate) fn node<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, env: &E
         return build::<S>(tree, ui, id, n, env, state);
     }
     // A memo id becomes its root's key.
-    rune::memo::memo_with_hash(key_of(n, id), n.version, || build::<S>(tree, ui, id, n, env, state))
+    rune::memo::memo_with_hash(key_of(n, id), tree.version_of(n), || build::<S>(tree, ui, id, n, env, state))
 }
 
 fn build<S: HostState>(tree: &Tree, ui: &EffectUi, id: NodeId, n: &Node, env: &Env, state: Option<&S>) -> El {

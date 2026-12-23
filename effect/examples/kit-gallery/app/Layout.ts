@@ -75,7 +75,7 @@ export const Layout = Rune.component({
                   radioGroup.root(h.row.style({ gap: 12 })).children(
                     aligns.map(({ value }) =>
                       radioGroup.radio({ element: h.row.style({ id: `flow-${value}`, label: value, gap: 6, align: "center" }), value }).children(
-                        h.view.style({ w: 14, h: 14, radius: 7, border: radioGroup.value === value ? "accent" : "separator", borderWidth: 1.5 }),
+                        h.view.style({ w: 14, h: 14, radius: 7, border: radioGroup.value === value ? "accent" : "text-secondary", borderWidth: 1.5 }),
                         h.text(value)
                       ))
                   )

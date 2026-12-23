@@ -97,8 +97,17 @@ export type Indexed<Tag extends string, R = never> =
   & (<B extends View.PartTarget<Tag>>(options: { readonly element: B; readonly index: number }) => ReturnType<B["attr"]>)
   & Pick<View.Part<Tag, [index: number], R>, "~R">
 
-export const indexed = <Tag extends string, R>(part: View.Part<Tag, [index: number], R>): Indexed<Tag, R> =>
-  ((options: { readonly element: any; readonly index: number }) => part(options.element, options.index)) as Indexed<Tag, R>
+/**
+ * A part with an index that only styles its element. It writes on the consumer's builder itself:
+ * Effect's own parts merge a layer onto it, for handlers and refs, which costs several times what a
+ * row does, and a list draws one for each row it holds.
+ */
+export const styled = <Tag extends string>(tags: ReadonlyArray<Tag>, styleOf: (index: number) => Rune.Style): Indexed<Tag> =>
+  ((options: { readonly element: Styled & { readonly tag: Tag }; readonly index: number }) => {
+    const { element, index } = options
+    if (!tags.includes(element.tag)) throw new Error(`an item is a <${tags.join("> or <")}>, not a <${element.tag}>`)
+    return element.style(styleOf(index))
+  }) as Indexed<Tag>
 
 /**
  * A part drawn while `open`, or kept drawn and `hidden` while closed with `keepMounted`, and

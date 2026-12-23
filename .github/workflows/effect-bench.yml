@@ -1,0 +1,74 @@
+name: effect-bench
+
+# Builds the bench app before and after a pull request, runs both in turns on the same machine, and
+# fails when a step got a quarter slower. The table is in the run's summary.
+on:
+  pull_request:
+    paths:
+      - "effect/**"
+      - "crates/**"
+      - ".github/workflows/effect-bench.yml"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: What to compare the chosen branch with
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: effect-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUNE_ALLOW_NO_GPU: "1"
+  BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: effect
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: effect
+      - name: Build after
+        run: |
+          bun install --frozen-lockfile
+          cargo build --profile perf --locked -p example-bench
+          mkdir -p "$RUNNER_TEMP/after" "$RUNNER_TEMP/before"
+          cp target/perf/bench "$RUNNER_TEMP/after/"
+          cp tools/bench/compare.py "$RUNNER_TEMP/"
+      # In the same folder, so only what the pull request changed is built again.
+      - name: Build before
+        id: before
+        run: |
+          case "$BASE" in -*) echo "not a revision: $BASE"; exit 1 ;; esac
+          git checkout --quiet "$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify "origin/$BASE^{commit}")"
+          if [ ! -f tools/bench/compare.py ]; then
+            echo "The base has no comparable bench: nothing to compare." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          bun install --frozen-lockfile
+          cargo build --profile perf --locked -p example-bench
+          cp target/perf/bench "$RUNNER_TEMP/before/"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+      - name: Compare
+        if: steps.before.outputs.built == 'true'
+        run: |
+          code=0
+          python3 "$RUNNER_TEMP/compare.py" "$RUNNER_TEMP/before/bench" "$RUNNER_TEMP/after/bench" \
+            --rounds 5 --runs 5 --alert 25 --markdown "$RUNNER_TEMP/table.md" || code=$?
+          cat "$RUNNER_TEMP/table.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $code

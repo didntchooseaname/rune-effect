@@ -2,7 +2,7 @@ import { DateTime, Schema } from "effect"
 import { UiSchema } from "effect/ui"
 import { Rune } from "@effect/ui-rune"
 import { Calendar, type CalendarDayState, DateField, DatePicker, RangeCalendar, type RangeCalendarDayState, TimeField, TimeOfDay } from "@effect/ui-rune-kit"
-import { button, card } from "./ui.ts"
+import { button, card, icon } from "./ui.ts"
 
 // A fixed day keeps the page, and its tests, the same on every run.
 const today = DateTime.makeUnsafe("2026-12-01T00:00:00Z")
@@ -48,7 +48,7 @@ const rangeLook = (state: RangeCalendarDayState) => ({
 const dayText = <Msg>(h: Rune.H<Msg>, on: boolean, outside: boolean) =>
   h.text.style({ size: 12, ...(on ? { color: "white" } : outside ? { color: "text-secondary" } : {}) })
 
-const field = { h: 30, px: 8, radius: 6, border: "separator", fill: "bg", w: 150 } as const
+const field = { px: 8, py: 6, radius: 8, border: "separator", fill: "bg", w: 150 } as const
 const state = <Msg>(h: Rune.H<Msg>, id: string, text: string) => h.text.style({ id, size: 11, color: "text-secondary" }).children(text)
 
 export const Dates = Rune.component({
@@ -102,9 +102,9 @@ export const Dates = Rune.component({
             const [month] = calendar.months
             return calendar.root(h.col.style({ gap: 6, w: 222 })).children(
               h.row.style({ align: "center", gap: 6 }).children(
-                calendar.previous(button(h, "cal-prev").style({ px: 8 })).children(h.text("<")),
+                calendar.previous(button(h, "cal-prev").style({ px: 8 })).children(icon(h, "left")),
                 month.heading(h.text.style({ grow: 1, weight: "semibold", textAlign: "center" })).children(month.title),
-                calendar.next(button(h, "cal-next").style({ px: 8 })).children(h.text(">"))
+                calendar.next(button(h, "cal-next").style({ px: 8 })).children(icon(h, "right"))
               ),
               month.grid(h.col.style({ gap: 2 })).children(
                 calendar.row(h.row.style({ gap: 2 })).children(
@@ -145,9 +145,9 @@ export const Dates = Rune.component({
             const [month] = range.months
             return range.root(h.col.style({ gap: 6, w: 222 })).children(
               h.row.style({ align: "center", gap: 6 }).children(
-                range.previous(button(h, "stay-prev").style({ px: 8 })).children(h.text("<")),
+                range.previous(button(h, "stay-prev").style({ px: 8 })).children(icon(h, "left")),
                 month.heading(h.text.style({ grow: 1, weight: "semibold", textAlign: "center" })).children(month.title),
-                range.next(button(h, "stay-next").style({ px: 8 })).children(h.text(">"))
+                range.next(button(h, "stay-next").style({ px: 8 })).children(icon(h, "right"))
               ),
               month.grid(h.col.style({ gap: 2 })).children(
                 ...month.weeks.map((week) =>
@@ -213,9 +213,9 @@ export const Dates = Rune.component({
                   picker.popup(h.col.style({ label: "Departure", pad: 10, gap: 6, radius: 10, fill: "card", border: "card-border" })).children(
                     picker.root(h.col.style({ gap: 6, w: 222 })).children(
                       h.row.style({ align: "center", gap: 6 }).children(
-                        picker.previous(button(h, "trip-prev").style({ px: 8 })).children(h.text("<")),
+                        picker.previous(button(h, "trip-prev").style({ px: 8 })).children(icon(h, "left")),
                         month.heading(h.text.style({ grow: 1, weight: "semibold", textAlign: "center" })).children(month.title),
-                        picker.next(button(h, "trip-next").style({ px: 8 })).children(h.text(">"))
+                        picker.next(button(h, "trip-next").style({ px: 8 })).children(icon(h, "right"))
                       ),
                       month.grid(h.col.style({ gap: 2 })).children(
                         ...month.weeks.map((week) =>

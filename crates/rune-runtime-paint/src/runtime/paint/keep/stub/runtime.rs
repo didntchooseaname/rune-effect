@@ -286,6 +286,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn note_marquee(
         &mut self,
         _tree: &crate::runtime::types::TreeState,
+        _geom: crate::runtime::types::NodeGeom<'_>,
         _anchors: (bool, Option<&KeyIndex>),
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
@@ -325,7 +326,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn slide_anchor(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
     fn note_slide(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
     fn marquee_snaps(tree: &crate::runtime::types::TreeState, motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
-    fn note_marquee(&mut self, _tree: &crate::runtime::types::TreeState, _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
+    fn note_marquee(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
 }
 
 impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
@@ -405,6 +406,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_or_paint(
         &mut self,
         _i: usize,
+        _p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>,
         _pinh: &Inh,
         _pinh_clips: ([f32; 4], [f32; 4]),
         _pcold_buf: Option<&InhCold>,
@@ -421,6 +423,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>,
         _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32,
         _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool,
+        _fail: &mut crate::runtime::paint::build::pose::OffscreenFail,
     ) -> Option<usize> {
         None
     }
@@ -757,8 +760,8 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_painted(&mut self, _i: usize, _painted_ok: bool, _shift_node: Option<ShiftNode>);
     fn keep_close(&mut self, _parent: Option<Option<usize>>, _layers: &mut Vec<(usize, usize, usize)>, _active_cache: &mut Option<ActiveCache>, _glyph_count: &mut usize);
     fn keep_end(&mut self);
-    fn keep_or_paint(&mut self, _i: usize, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _glyph_count: &mut usize, _tree_order: bool) -> Option<usize>;
-    fn try_skip_offscreen_subtree(&mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32, _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool) -> Option<usize>;
+    fn keep_or_paint(&mut self, _i: usize, _p0_hint: Option<(&rune_motion::Presented, Option<([f64; 2], u32)>)>, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _glyph_count: &mut usize, _tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree(&mut self, _i: usize, _p0: &rune_motion::Presented, _raw_blur: f32, _origins: &mut crate::runtime::paint::build::pose::PresentedOriginStack, _pinh: &Inh, _pinh_clips: ([f32; 4], [f32; 4]), _pcold_buf: Option<&InhCold>, _parent_cold: u32, _parent_clip_id: u16, _vp: [f32; 4], _s: f32, _snap_scale: rune_motion::snap::SnapScale, _tree_order: bool, _fail: &mut crate::runtime::paint::build::pose::OffscreenFail) -> Option<usize>;
     fn try_skip_deferred_cull_run(&mut self, _i: usize, _node_parent: Option<usize>, _vp: [f32; 4], _tree_order: bool) -> Option<usize>;
     fn apply_keep_leaf_splice(&mut self, _i: usize, _delta: isize, _new_insts: &[Instance], _spliced_rev: u64, _shape_flags: crate::runtime::paint::shape::ShapeEmitFlags);
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String>;

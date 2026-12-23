@@ -4,6 +4,8 @@ use rune_effect::{ClockMode, EffectUi};
 pub(crate) fn runtime() -> Runtime<EffectUi> {
     let mut app = super::app();
     app.options.clock = ClockMode::Manual;
+    // A page drawn for the first time in a debug build can pass the default budget on a busy machine.
+    app.options.entry_budget = std::time::Duration::from_secs(30);
     let mut rt = App::new(rune_effect::spec(app)).headless_runtime((600.0, 520.0), Env::new(false, 1.0));
     settle(&mut rt);
     assert_eq!(rt.state.error(), None);

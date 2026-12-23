@@ -1,6 +1,9 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use rune_effect_js::Data;
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use crate::protocol::{EventMask, Prop, Tag};
 
 pub type NodeId = u32;
@@ -21,7 +24,7 @@ pub struct Node {
     pub props: Vec<(Prop, Data)>,
     pub unknown: Vec<(String, Data)>,
     pub events: EventMask,
-    pub version: u64,
+    version: u64,
 }
 
 impl Node {
@@ -56,13 +59,19 @@ pub struct Changes {
 
 #[derive(Debug)]
 pub struct Tree {
-    nodes: HashMap<NodeId, Node>,
+    nodes: FxHashMap<NodeId, Node>,
     clock: u64,
-    detached: HashSet<NodeId>,
+    /// The version the changes since a view last read any are given. They share it, so a change
+    /// climbs only to the first ancestor that has it: those above it do too.
+    version: u64,
+    read: Cell<bool>,
+    detached: FxHashSet<NodeId>,
     layered: BTreeSet<NodeId>,
     /// Lists with a `virtual` prop, and the clock when it last changed.
-    virtuals: HashMap<NodeId, u64>,
+    virtuals: FxHashMap<NodeId, u64>,
     windows: BTreeSet<NodeId>,
+    /// Text fields and editors.
+    inputs: BTreeSet<NodeId>,
     dirty: bool,
     /// The clock at the last commit that changed anything.
     committed: u64,
@@ -72,15 +81,18 @@ pub struct Tree {
 
 impl Default for Tree {
     fn default() -> Self {
-        let mut nodes = HashMap::new();
+        let mut nodes = FxHashMap::default();
         nodes.insert(ROOT, Node::new(Kind::Element(Tag::View)));
         Self {
             nodes,
             clock: 1,
-            detached: HashSet::new(),
+            version: 1,
+            read: Cell::new(true),
+            detached: FxHashSet::default(),
             layered: BTreeSet::new(),
-            virtuals: HashMap::new(),
+            virtuals: FxHashMap::default(),
             windows: BTreeSet::new(),
+            inputs: BTreeSet::new(),
             dirty: true,
             committed: 1,
             changes: Changes::default(),
@@ -122,17 +134,22 @@ impl Tree {
         }
     }
 
-    pub fn touch(&mut self, mut id: NodeId) {
+    pub fn touch(&mut self, id: NodeId) {
         self.clock += 1;
-        let v = self.clock;
-        loop {
-            let Some(n) = self.nodes.get_mut(&id) else { return };
-            n.version = v;
-            match n.parent {
-                Some(p) => id = p,
-                None => return,
-            }
+        if self.read.take() {
+            self.version = self.clock;
         }
+        let mut next = Some(id);
+        while let Some(n) = next.and_then(|id| self.nodes.get_mut(&id)).filter(|n| n.version != self.version) {
+            n.version = self.version;
+            next = n.parent;
+        }
+    }
+
+    /// `n`'s version, for a view that keeps what it builds until the version changes.
+    pub fn version_of(&self, n: &Node) -> u64 {
+        self.read.set(true);
+        n.version
     }
 
     pub fn create(&mut self, id: NodeId, tag: Tag) {
@@ -142,6 +159,9 @@ impl Tree {
         }
         if crate::content::is_content(tag) {
             self.changes.content.push(id);
+        }
+        if matches!(tag, Tag::Input | Tag::Textarea) || crate::content::is_editor(tag) {
+            self.inputs.insert(id);
         }
     }
 
@@ -169,41 +189,40 @@ impl Tree {
         if n.tag().is_some_and(crate::content::is_content) {
             self.changes.content.push(id);
         }
-        let i = n.props.binary_search_by_key(&prop, |(k, _)| *k);
-        let changed = match (i, &value) {
-            (Ok(i), Data::Nil) => {
+        let on = value == Data::Bool(true);
+        let unset = value == Data::Nil;
+        let changed = match n.props.binary_search_by_key(&prop, |(k, _)| *k) {
+            Ok(i) if unset => {
                 n.props.remove(i);
                 true
             }
-            (Ok(i), v) if n.props[i].1 == *v => false,
-            (Ok(i), v) => {
-                n.props[i].1 = v.clone();
-                true
+            Ok(i) => {
+                let changed = n.props[i].1 != value;
+                n.props[i].1 = value;
+                changed
             }
-            (Err(_), Data::Nil) => false,
-            (Err(i), v) => {
-                n.props.insert(i, (prop, v.clone()));
+            Err(_) if unset => false,
+            Err(i) => {
+                n.props.insert(i, (prop, value));
                 true
             }
         };
-        if prop == Prop::Layer {
-            if value == Data::Bool(true) {
+        match prop {
+            Prop::Layer if on => {
                 self.layered.insert(id);
-            } else {
+            }
+            Prop::Layer => {
                 self.layered.remove(&id);
             }
-        }
-        if prop == Prop::Virtual && changed {
-            if value == Data::Nil {
+            Prop::Virtual if changed && unset => {
                 self.virtuals.remove(&id);
-            } else {
+            }
+            Prop::Virtual if changed => {
                 self.virtuals.insert(id, self.clock + 1);
             }
-        }
-        match prop {
             // Controlled props are re-sent after every patch.
             Prop::Value => self.changes.values.push(id),
-            Prop::Focused if value == Data::Bool(true) => self.changes.focus.push(id),
+            Prop::Focused if on => self.changes.focus.push(id),
             Prop::Secure | Prop::Revealed if changed => self.changes.edits.push(id),
             Prop::Selection if changed => self.changes.selections.push(id),
             _ => {}
@@ -255,7 +274,12 @@ impl Tree {
     fn detach(&mut self, id: NodeId) {
         let Some(parent) = self.nodes.get_mut(&id).and_then(|n| n.parent.take()) else { return };
         if let Some(p) = self.nodes.get_mut(&parent) {
-            p.children.retain(|&c| c != id);
+            // Views take children off from either end, or one.
+            if p.children.last() == Some(&id) {
+                p.children.pop();
+            } else if let Some(at) = p.children.iter().position(|&c| c == id) {
+                p.children.remove(at);
+            }
         }
         self.touch(parent);
     }
@@ -285,6 +309,7 @@ impl Tree {
                 self.layered.remove(&id);
                 self.virtuals.remove(&id);
                 self.windows.remove(&id);
+                self.inputs.remove(&id);
             }
         }
     }
@@ -363,18 +388,12 @@ impl Tree {
     /// Whether the element keyed `key` (its `id` prop, or `ru<node id>` without one) is an input
     /// or an editor.
     pub fn is_input(&self, key: &str) -> bool {
-        let unkeyed = key.strip_prefix("ru").and_then(|n| n.parse::<NodeId>().ok()).and_then(|id| self.nodes.get(&id));
-        let input = |n: &Node| n.tag().is_some_and(|t| matches!(t, Tag::Input | Tag::Textarea) || crate::content::is_editor(t));
-        if let Some(n) = unkeyed.filter(|n| n.prop(Prop::Id).is_none()) {
-            return input(n);
-        }
-        self.nodes.values().any(|n| {
-            input(n)
-                && match n.prop(Prop::Id) {
-                    Some(Data::Str(s)) => &**s == key,
-                    Some(Data::Num(v)) => v.to_string() == key,
-                    _ => false,
-                }
+        self.inputs.iter().any(|&id| {
+            self.nodes.get(&id).is_some_and(|n| match n.prop(Prop::Id) {
+                Some(Data::Str(s)) => &**s == key,
+                Some(Data::Num(v)) => v.to_string() == key,
+                _ => key.strip_prefix("ru").and_then(|n| n.parse().ok()) == Some(id),
+            })
         })
     }
 
@@ -407,7 +426,7 @@ mod tests {
         t.insert(1, 2, None);
         t.insert(1, 3, None);
         t.commit();
-        let v = |t: &Tree, id| t.get(id).unwrap().version;
+        let v = |t: &Tree, id| t.version_of(t.get(id).unwrap());
         let (root, row) = (v(&t, ROOT), v(&t, 2));
         t.set_prop(3, Prop::Color, Data::str("text"));
         assert!(v(&t, 3) > root && v(&t, 1) > root && v(&t, ROOT) > root);
@@ -415,6 +434,60 @@ mod tests {
         let before = v(&t, ROOT);
         t.set_prop(3, Prop::Color, Data::str("text"));
         assert_eq!(v(&t, ROOT), before, "setting the same value changes nothing");
+    }
+
+    #[test]
+    fn changes_share_a_version_until_a_view_reads_one() {
+        let mut t = Tree::default();
+        for id in 1..=3 {
+            t.create(id, Tag::Col);
+            t.insert(id - 1, id, None);
+        }
+        let read = |t: &Tree, id| t.version_of(t.get(id).unwrap());
+        let mut before = [ROOT, 1, 2, 3].map(|id| read(&t, id));
+        for round in 0..3 {
+            // Changed twice between two reads, and once lower than the other time.
+            t.set_prop(2, Prop::Gap, Data::Num(round.into()));
+            t.set_prop(3, Prop::Gap, Data::Num(round.into()));
+            let after = [ROOT, 1, 2, 3].map(|id| read(&t, id));
+            assert!(after.iter().zip(before).all(|(a, b)| *a > b), "{before:?} then {after:?}");
+            before = after;
+        }
+    }
+
+    #[test]
+    fn a_node_changed_before_its_place_changes_what_it_is_put_in() {
+        let mut t = Tree::default();
+        for id in 1..=3 {
+            t.create(id, Tag::Col);
+        }
+        t.insert(ROOT, 1, None);
+        t.insert(ROOT, 2, None);
+        t.insert(1, 3, None);
+        let read = |t: &Tree, id| t.version_of(t.get(id).unwrap());
+        let [root, one, two] = [ROOT, 1, 2].map(|id| read(&t, id));
+        t.set_prop(3, Prop::Gap, Data::Num(1.0));
+        t.insert(2, 3, None);
+        t.set_prop(3, Prop::Gap, Data::Num(2.0));
+        assert!(read(&t, ROOT) > root && read(&t, 1) > one && read(&t, 2) > two);
+    }
+
+    #[test]
+    fn only_fields_and_editors_are_inputs_by_their_key() {
+        let mut t = Tree::default();
+        t.create(1, Tag::Input);
+        t.create(2, Tag::Textarea);
+        t.create(3, Tag::Row);
+        for id in 1..=3 {
+            t.insert(ROOT, id, None);
+        }
+        t.set_prop(1, Prop::Id, Data::str("name"));
+        t.set_prop(3, Prop::Id, Data::str("row"));
+        assert!(t.is_input("name") && t.is_input("ru2"));
+        assert!(!t.is_input("ru1") && !t.is_input("row") && !t.is_input("ru3"), "keyed by `id`, or no field");
+        t.remove(1);
+        t.commit();
+        assert!(!t.is_input("name"));
     }
 
     #[test]

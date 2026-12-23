@@ -4,6 +4,7 @@ import * as UiSchema from "effect/ui/UiSchema"
 import type * as View from "effect/ui/View"
 import { clamp, heading, layout, mounted, ownId, reading, text } from "./internal/parts.ts"
 import { restingSnap, type Snap, snapsOf } from "./internal/snap.ts"
+import * as Motion from "./Motion.ts"
 
 export const DrawerSwipeDirection = Schema.Literals(["up", "down", "left", "right"])
 export type DrawerSwipeDirection = typeof DrawerSwipeDirection.Type
@@ -85,10 +86,10 @@ const snapping = (props: DrawerProps, viewport: number) => {
 }
 
 const edges = {
-  down: { justify: "end", align: "stretch", enter: "slide-up:48 fade", exit: "slide-down:48 fade" },
-  up: { justify: "start", align: "stretch", enter: "slide-down:48 fade", exit: "slide-up:48 fade" },
-  left: { justify: "start", align: "start", enter: "slide-right:48 fade", exit: "slide-left:48 fade" },
-  right: { justify: "start", align: "end", enter: "slide-left:48 fade", exit: "slide-right:48 fade" }
+  down: { justify: "end", align: "stretch", enter: `slide-up:48 fade ${Motion.spatial.normal}`, exit: `slide-down:48 fade ${Motion.effects.normal}` },
+  up: { justify: "start", align: "stretch", enter: `slide-down:48 fade ${Motion.spatial.normal}`, exit: `slide-up:48 fade ${Motion.effects.normal}` },
+  left: { justify: "start", align: "start", enter: `slide-right:48 fade ${Motion.spatial.normal}`, exit: `slide-left:48 fade ${Motion.effects.normal}` },
+  right: { justify: "start", align: "end", enter: `slide-left:48 fade ${Motion.spatial.normal}`, exit: `slide-right:48 fade ${Motion.effects.normal}` }
 } as const
 
 /**
@@ -205,7 +206,7 @@ export const Drawer = Rune.component({
       trigger: reading(triggerPart, (b) => (drawnTrigger = ownId(b) ?? drawnTrigger)),
       portal: mounted(p.part(layout, (b, hidden: boolean) => b.style({ hidden })), props.open, props.keepMounted === true),
       backdrop: p.part(layout, (b) => {
-        const el = b.style({ layer: true, w: "full", h: "full", justify: edge.justify, align: edge.align, enter: "fade", exit: "fade" })
+        const el = b.style({ layer: true, w: "full", h: "full", justify: edge.justify, align: edge.align, ...Motion.fades })
         return (props.snapPoints ?? []).length === 0 ? el : el.on("layout", (l) => DrawerMessage.MeasuredViewport({ height: l.height }))
       }),
       viewport: p.part(layout, (b) => b),

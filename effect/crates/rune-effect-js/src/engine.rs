@@ -217,14 +217,14 @@ impl Engine {
             self.shared.deadline.set(Some(Instant::now() + budget));
             self.gc_step(gc::Event::Enter);
         }
-        let result = self.ctx.with(|ctx| {
+        let (result, threshold) = self.ctx.with(|ctx| {
             let out = f(&ctx).map_err(|e| self.error(&ctx, e));
             self.drain_in(&ctx);
-            out
+            (out, gc::threshold(&ctx))
         });
         if outer {
             self.shared.deadline.set(None);
-            self.gc_step(gc::Event::Leave { now: self.now() });
+            self.gc_step(gc::Event::Leave { now: self.now(), threshold });
         }
         result
     }

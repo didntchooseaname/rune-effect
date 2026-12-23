@@ -29,6 +29,7 @@ rune-i18n.workspace = true
 rune-notify.workspace = true
 rune-effect-js.workspace = true
 rune-kit = { workspace = true, optional = true }
+rustc-hash = "2"
 
 # Open, save and folder dialogs (XDG portal, rfd on macOS, IFileDialog on Windows).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

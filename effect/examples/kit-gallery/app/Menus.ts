@@ -7,7 +7,7 @@ import { Menu, type MenuEvents, type MenuItem } from "@effect/ui-rune-kit/Menu"
 import { Menubar } from "@effect/ui-rune-kit/Menubar"
 import { NavigationMenu } from "@effect/ui-rune-kit/NavigationMenu"
 import { PreviewCard } from "@effect/ui-rune-kit/PreviewCard"
-import { button, card } from "./ui.ts"
+import { button, card, choice, icon, popup as floating } from "./ui.ts"
 
 // The page draws several menus and overlays, so a message names which one with `menu`.
 const MenusMessage = UiSchema.TaggedEnum({
@@ -33,9 +33,9 @@ const opened = (menu: string) => ({
 })
 
 const popup = <Msg>(h: Rune.H<Msg>, id: string) =>
-  h.col.style({ id, pad: 4, gap: 1, radius: 8, fill: "card", border: "card-border", minW: 160 })
+  h.col.style({ ...floating, id, minW: 160 })
 
-const entry = <Msg>(h: Rune.H<Msg>, id: string) => h.row.style({ id, px: 10, py: 5, radius: 5, gap: 8, align: "center", hover: "hover" })
+const entry = <Msg>(h: Rune.H<Msg>, id: string) => choice(h).style({ id })
 
 const actions: ReadonlyArray<MenuItem> = [
   { value: "duplicate", label: "Duplicate" },
@@ -139,7 +139,7 @@ export const Menus = Rune.component({
                         h.col.children(
                           sub.submenuTrigger(menu.item({ element: entry(h, "share"), value: "share" })).children(
                             h.text.style({ grow: 1 }).children("Share"),
-                            h.text.style({ color: "text-secondary" }).children(">")
+                            icon(h, "right")
                           ),
                           sub.open && sub.positioner(h.view).children(
                             sub.popup(popup(h, "share-popup")).children(

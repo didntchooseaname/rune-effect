@@ -2,6 +2,7 @@ import { Rune } from "@effect/ui-rune"
 import * as Schema from "effect/Schema"
 import * as UiSchema from "effect/ui/UiSchema"
 import { heading, idOf, layout, mounted, ownId, reading, targets, text } from "./internal/parts.ts"
+import * as Motion from "./Motion.ts"
 
 export const DialogProps = Schema.Struct({
   open: Schema.Boolean,
@@ -79,15 +80,14 @@ export const Dialog = Rune.component({
         modal: props.modal !== false,
         labelledBy: titleId,
         describedBy: descriptionId,
-        enter: "fade scale:0.96",
-        exit: "fade scale:0.96"
+        ...Motion.rises
       }).on("dismiss", (d) => DialogMessage.Dismissed({ reason: d.reason })))
     return {
       open: props.open,
       triggerId: props.open ? triggerId : null,
       trigger: reading(triggerPart, (b) => (drawnTrigger = ownId(b) ?? drawnTrigger)),
       portal: mounted(p.part(layout, (b, hidden: boolean) => b.style({ hidden })), props.open, props.keepMounted === true),
-      backdrop: p.part(layout, (b) => b.style({ layer: true, w: "full", h: "full", enter: "fade", exit: "fade" })),
+      backdrop: p.part(layout, (b) => b.style({ layer: true, w: "full", h: "full", ...Motion.fades })),
       viewport: p.part(layout, (b) => b.style({ w: "full", h: "full", center: true })),
       popup: reading(popupPart, (b) => ownId(b) ?? popupId),
       title: p.part(heading, (b) => b.style({ id: titleId, role: "heading", level: 2 })),
