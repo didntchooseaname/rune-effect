@@ -14,6 +14,7 @@ fn link(fc: u32, lc: u32, ps: u32, ns: u32) -> SlotTopo {
 fn swap_topos(keep: &mut PaintKeep) {
     std::mem::swap(&mut keep.cur_topo, &mut keep.prev_topo);
     std::mem::swap(&mut keep.cur_topo_gen, &mut keep.prev_topo_gen);
+    std::mem::swap(&mut keep.cur_topo_parked_gen, &mut keep.prev_topo_parked_gen);
 }
 
 #[test]
@@ -207,6 +208,98 @@ fn sync_cur_topo_patches_across_two_frame_swap_and_falls_back() {
     keep_topo::sync_cur_topo(&mut keep, &tree, g5);
     assert!(keep.cur_topo.is_empty());
     assert_eq!(keep.cur_topo_gen, None);
+}
+
+#[test]
+fn sync_cur_topo_refreshes_after_free_parked_slot_clears_non_empty_topo() {
+    use crate::runtime::types::CommitUndo;
+
+    let mut tree = TreeState::new();
+    let mut undo = CommitUndo::default();
+    let mut delta = CommitDelta::default();
+    tree.insert_slot(0, test_node(1, None, false), None, &mut undo, &mut delta);
+    tree.insert_slot(1, test_node(2, None, false), None, &mut undo, &mut delta);
+    tree.insert_slot(2, test_node(3, None, false), None, &mut undo, &mut delta);
+    tree.insert_slot(3, test_node(4, None, false), None, &mut undo, &mut delta);
+    tree.attach_child_tail(0, 1, &mut undo, &mut delta);
+    tree.attach_child_tail(1, 2, &mut undo, &mut delta);
+    tree.attach_child_tail(0, 3, &mut undo, &mut delta);
+    tree.set_root_slot(Some(0));
+    // Park multi-node subtree [1, 2] (slot 1 keeps non-empty first_child/last_child) and leaf [3].
+    tree.stage_park_subtree(&[1], &[1, 2], &mut undo, &mut delta);
+    tree.stage_park_subtree(&[3], &[3], &mut undo, &mut delta);
+    tree.nodes_changed();
+    tree.mark_topo_synced();
+    let g0 = tree.nodes_gen();
+    let p0 = tree.parked_topo_gen();
+
+    let mut keep = PaintKeep::default();
+    keep.cur_topo = tree.topo.clone();
+    keep.cur_topo_gen = Some(g0);
+    keep.cur_topo_parked_gen = p0;
+    keep.prev_topo = tree.topo.clone();
+    keep.prev_topo_gen = Some(g0);
+    keep.prev_topo_parked_gen = p0;
+    keep.cur_nodes_gen = Some(g0);
+
+    // Freeing a single-node parked slot whose topo is already EMPTY must not bump parked_topo_gen.
+    assert_eq!(tree.topo[3], SlotTopo::EMPTY);
+    tree.free_parked_slot(3);
+    assert_eq!(tree.parked_topo_gen(), p0);
+
+    // Freeing a multi-node parked subtree clears slot 1's non-empty topo and bumps parked_topo_gen.
+    assert_ne!(tree.topo[1], SlotTopo::EMPTY);
+    tree.free_parked_slot(1);
+    tree.free_parked_slot(2);
+    let p1 = tree.parked_topo_gen();
+    assert_ne!(p1, p0);
+
+    // Same-gen post-commit paint refreshes cur_topo despite matching nodes_gen.
+    keep_topo::sync_cur_topo(&mut keep, &tree, g0);
+    assert!(!keep.pending_topo.last_patched);
+    assert_eq!(keep.cur_topo_parked_gen, p1);
+    assert_eq!(keep.cur_topo, tree.topo);
+
+    // Simulate rest() clearing prev_topo while cur_topo still holds stale (G0, p0).
+    keep.cur_topo[1] = link(2, 2, TOPO_NONE, TOPO_NONE);
+    keep.cur_topo_parked_gen = p0;
+    keep.prev_topo.clear();
+    keep.prev_topo_gen = None;
+    keep.pending_topo.clear();
+
+    // Commit G0 -> G1 (empty topo delta): stale cur_topo moves to prev_topo; empty prev_topo copies.
+    tree.nodes_changed();
+    tree.mark_topo_synced();
+    let g1 = tree.nodes_gen();
+    keep.note_commit_delta(g0, g1, 4, &CommitDelta { updated: vec![0], ..Default::default() }, 0);
+    swap_topos(&mut keep);
+    keep_topo::sync_cur_topo(&mut keep, &tree, g1);
+    assert_eq!(keep.cur_topo_parked_gen, p1);
+    assert_eq!(keep.cur_topo, tree.topo);
+    keep.cur_nodes_gen = Some(g1);
+
+    // Commit G1 -> G2 (empty topo delta): stale (G0, p0) rotates back in; must copy, not panic.
+    tree.nodes_changed();
+    tree.mark_topo_synced();
+    let g2 = tree.nodes_gen();
+    keep.note_commit_delta(g1, g2, 4, &CommitDelta { updated: vec![0], ..Default::default() }, 0);
+    swap_topos(&mut keep);
+    keep_topo::sync_cur_topo(&mut keep, &tree, g2);
+    assert!(!keep.pending_topo.last_patched);
+    assert_eq!(keep.cur_topo_parked_gen, p1);
+    assert_eq!(keep.cur_topo, tree.topo);
+    keep.cur_nodes_gen = Some(g2);
+
+    // Commit G2 -> G3: both buffers are at p1, so incremental patching resumes.
+    tree.nodes_changed();
+    tree.mark_topo_synced();
+    let g3 = tree.nodes_gen();
+    keep.note_commit_delta(g2, g3, 4, &CommitDelta { updated: vec![0], ..Default::default() }, 0);
+    swap_topos(&mut keep);
+    keep_topo::sync_cur_topo(&mut keep, &tree, g3);
+    assert!(keep.pending_topo.last_patched);
+    assert_eq!(keep.cur_topo_parked_gen, p1);
+    assert_eq!(keep.cur_topo, tree.topo);
 }
 fn test_node(id: u64, parent: Option<usize>, raised: bool) -> Node {
     let mut node = Node::tombstone();
@@ -402,5 +495,114 @@ fn invalidate_and_rest_clear_deferred_recs_and_lifted_stamp() {
         seed(&mut k);
         k.rest_with_side_tables(0, 0, [0; 5], 0, (0, 0, 0, 0), idle);
         assert_cleared(&k, if idle { "rest(idle)" } else { "rest(active)" });
+    }
+}
+
+#[test]
+fn clear_dead_keep_slots_handles_dense_sparse_multiword_and_mismatched_kept_lens() {
+    use super::super::buffers::clear_dead_keep_slots;
+
+    let make_rec = |s: usize| PaintRec {
+        id: NodeId(s as u64 + 10),
+        own: s as u64 + 1,
+        inh: s as u64 + 2,
+        epoch: s as u32 + 3,
+        parent_slot: s as u32,
+        subtree_len: 4,
+        inst_start: s as u32 * 5 + 1,
+        extra_base_and_slot: 7,
+        inst_len: 9,
+        range_mask: RANGE_HITS,
+        flags: 3,
+    };
+    let make_shift = |s: usize| shift::ShiftRec {
+        inh_base: s as u64 + 100,
+        origin_id: s as u32 + 1,
+        bounds: [1.0, 2.0, 3.0, 4.0],
+        cull: [5.0, 6.0, 7.0, 8.0],
+        flags: 0x55,
+        contain: 2,
+        extra_flags: 1,
+    };
+    let rec_key = |r: PaintRec| {
+        (
+            r.id,
+            r.own,
+            r.inh,
+            r.epoch,
+            r.parent_slot,
+            r.subtree_len,
+            r.inst_start,
+            r.extra_base_and_slot,
+            r.inst_len,
+            r.range_mask,
+            r.flags,
+        )
+    };
+    let shift_key = |sr: shift::ShiftRec| {
+        (
+            sr.inh_base,
+            sr.origin_id,
+            sr.bounds.map(f32::to_bits),
+            sr.cull.map(f32::to_bits),
+            sr.flags,
+            sr.contain,
+            sr.extra_flags,
+        )
+    };
+    let def_rec = rec_key(PaintRec::default());
+    let def_shift = shift_key(shift::ShiftRec::default());
+
+    // Dense table (`live_len == slot_cap`) returns immediately in O(1) without touching entries.
+    let mut recs: Vec<PaintRec> = (0..70).map(make_rec).collect();
+    let mut shift: Vec<shift::ShiftRec> = (0..70).map(make_shift).collect();
+    clear_dead_keep_slots(&[0], 70, 70, 70, 70, &mut recs, &mut shift);
+    for s in 0..70 {
+        assert_eq!(rec_key(recs[s]), rec_key(make_rec(s)), "dense slot {s} rec mutated");
+        assert_eq!(shift_key(shift[s]), shift_key(make_shift(s)), "dense slot {s} shift mutated");
+    }
+
+    // Empty kept ranges and zero-cap tables are no-ops.
+    clear_dead_keep_slots(&[], 0, 70, 0, 0, &mut recs, &mut shift);
+    assert_eq!(rec_key(recs[0]), rec_key(make_rec(0)));
+    assert_eq!(shift_key(shift[0]), shift_key(make_shift(0)));
+    clear_dead_keep_slots(&[], 0, 0, 10, 10, &mut recs, &mut shift);
+
+    // Sparse multi-word (> 64 slots) with dead holes in word 0, word 1, and a missing word 2 tail,
+    // plus mismatched `kept_recs` / `kept_shift` in both directions.
+    let slot_cap = 140usize;
+    let live_slots = [0usize, 1, 17, 63, 64, 95, 127];
+    let mut alive_bits = [0u64; 2]; // omits word 2 (slots 128..140) so tail words default to dead
+    for &s in &live_slots {
+        alive_bits[s >> 6] |= 1u64 << (s & 63);
+    }
+    let is_live = |s: usize| live_slots.contains(&s);
+
+    for (kept_recs, kept_shift) in [(66usize, 135usize), (135usize, 66usize), (140usize, 140usize)] {
+        let mut recs: Vec<PaintRec> = (0..slot_cap).map(make_rec).collect();
+        let mut shift: Vec<shift::ShiftRec> = (0..slot_cap).map(make_shift).collect();
+        clear_dead_keep_slots(
+            &alive_bits,
+            live_slots.len(),
+            slot_cap,
+            kept_recs,
+            kept_shift,
+            &mut recs,
+            &mut shift,
+        );
+        for s in 0..slot_cap {
+            let want_rec = if s < kept_recs && !is_live(s) { def_rec } else { rec_key(make_rec(s)) };
+            let want_shift = if s < kept_shift && !is_live(s) { def_shift } else { shift_key(make_shift(s)) };
+            assert_eq!(
+                rec_key(recs[s]),
+                want_rec,
+                "kept=({kept_recs},{kept_shift}) slot {s} rec mismatch"
+            );
+            assert_eq!(
+                shift_key(shift[s]),
+                want_shift,
+                "kept=({kept_recs},{kept_shift}) slot {s} shift mismatch"
+            );
+        }
     }
 }
