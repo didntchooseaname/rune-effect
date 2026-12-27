@@ -1674,6 +1674,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-rand"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rune-render-core"
 version = "0.0.1"
 dependencies = [
@@ -1797,6 +1804,7 @@ dependencies = [
  "rune-json",
  "rune-motion",
  "rune-objc",
+ "rune-rand",
  "rune-staging",
  "rune-transfer",
  "rune-wayland",
