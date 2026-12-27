@@ -2,6 +2,7 @@
 //! leaf block dispatch.
 
 mod copy;
+mod details;
 mod estimate;
 mod list_chunks;
 mod stack;
@@ -47,7 +48,7 @@ impl Renderer<'_> {
         dirs: &bidi::Dirs,
         copy_src: Option<Rc<CopySourceOwner>>,
     ) -> El {
-        if top_level && self.windowed && blocks.len() > WINDOW_BLOCKS_MIN {
+        if top_level && ((self.windowed && blocks.len() > WINDOW_BLOCKS_MIN) || self.on_visible_blocks.is_some()) {
             return self.windowed_top_level_blocks(blocks, pre, chunks, maps, starts, keys, copy_src);
         }
         if top_level
@@ -102,7 +103,7 @@ impl Renderer<'_> {
         let Some((_, trailing_child)) = self.trailing_last_line.borrow_mut().take() else { return done };
         let mt = if done_blocks.is_empty() { 0.0 } else { 4.0 };
         let cap = done_blocks.last().is_some_and(|b| is_prose_block(b) || (self.s.prose_center && !matches!(b, Block::Table(_))));
-        done.child(cap_prose_width(row().w_full().justify_end().child(trailing_child), self.s.prose_width.filter(|_| cap), self.s.prose_center).mt(mt))
+        done.child(cap_prose_width(row().w_full().justify_end().child(trailing_child), self.s, cap, done_blocks.last().is_some_and(is_prose_block)).mt(mt))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,17 +184,33 @@ impl Renderer<'_> {
         r
     }
 
-    fn list_marker(&self, start: Option<u64>, k: usize, indent: f32, space: &mut Option<f32>) -> El {
+    fn list_marker(&self, number: Option<u64>, indent: f32, space: &mut Option<f32>) -> El {
         let s = &self.s;
         let body = s.list_body();
-        if start.is_none() && s.list_outside {
-            el().w(indent).h(body.line_px()).child(el().outside_list_disc(body).fill(s.muted))
+        let color = if number.is_some() { s.list_number_color } else { s.list_bullet_color }.unwrap_or(s.muted);
+        let depth = (self.flow.get().lists as usize).saturating_sub(1).min(2);
+        let shape = s.list_marker_shapes[depth];
+        if number.is_none() && s.list_outside {
+            let glyph = el().outside_list_disc(body);
+            let glyph = match shape {
+                ListMarker::Disc => glyph.fill(color),
+                ListMarker::Circle => glyph.border(1.0, color),
+                ListMarker::Square => glyph.radius(0.0).fill(color),
+            };
+            el().w(indent).h(body.line_px()).child(glyph)
         } else {
-            let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num.saturating_add(k as u64)));
+            let words = number.map_or_else(
+                || match shape {
+                    ListMarker::Disc => "•",
+                    ListMarker::Circle => "◦",
+                    ListMarker::Square => "▪",
+                }.into(),
+                |num| format!("{num}."),
+            );
             // CSS Lists Level 3 / Blink UA stylesheet sets `::marker { font-variant-numeric: tabular-nums; }`
             // so `1.` aligns with `2.` and `3.`.
-            let font = if start.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };
-            let marker = text(words).font(font).color(s.muted).exact_lines().w(indent);
+            let font = if number.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };
+            let marker = text(words).font(font).color(color).exact_lines().w(indent);
             if s.list_outside {
                 let sp = *space.get_or_insert_with(|| s.list_marker_space());
                 marker.align(Align::End).pr(sp)
@@ -211,7 +228,8 @@ impl Renderer<'_> {
         // The width a code block or equation actually gets: the text width, less the prose
         // measure where a block is capped by it (top-level under `prose_center`, or inside a
         // top-level quote or list, which `prose_width` always caps).
-        let cap_w = s.prose_width.filter(|_| s.prose_center || !top_level);
+        let cap_w = if top_level && !is_prose_block(b) { s.prose_width } else { s.prose_cap() };
+        let cap_w = cap_w.filter(|_| s.prose_center || !top_level);
         let eff_w = match (s.text_width, cap_w) {
             (Some(w), Some(pw)) => Some(w.min(pw)),
             (w, pw) => w.or(pw),
@@ -434,11 +452,24 @@ pub(super) fn is_prose_block(b: &Block) -> bool {
     matches!(b, Block::Para(_) | Block::Heading(..) | Block::List { .. } | Block::Quote(_))
 }
 
-pub(super) fn cap_prose_width(el: El, width: Option<f32>, center: bool) -> El {
-    match width {
-        Some(w) if center => el.max_w(w).self_center(),
-        Some(w) => el.max_w(w),
-        None => el,
+impl MarkdownStyle {
+    /// The width prose wraps at: `prose_width`, or under `prose_center` a narrower `prose_text_width`.
+    pub(in crate::markdown) fn prose_cap(&self) -> Option<f32> {
+        let text = self.prose_text_width.filter(|_| self.prose_center);
+        self.prose_width.map(|w| text.map_or(w, |t| t.min(w)))
+    }
+}
+
+/// Caps a `capped` top-level block at the style's prose width. `prose` is whether it is a prose
+/// block, which `prose_text_width` narrows further from the start edge.
+pub(super) fn cap_prose_width(el: El, s: &MarkdownStyle, capped: bool, prose: bool) -> El {
+    let Some(w) = s.prose_width.filter(|_| capped) else { return el };
+    if !s.prose_center {
+        return el.max_w(w);
+    }
+    match s.prose_cap().filter(|t| prose && *t < w) {
+        Some(t) => col().w_full().max_w(w).self_center().child(el.max_w(t)),
+        None => el.max_w(w).self_center(),
     }
 }
 

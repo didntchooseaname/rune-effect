@@ -164,6 +164,8 @@ impl PaintRec {
     #[doc(hidden)] pub direct_fill_slots: HashMap<NodeId, super::content::live_fill::DirectFillSlot>,
     /// In-flight direct `live_fill` rect emitted by `paint_node_box`, finalized in `finish_node_paint`.
     #[doc(hidden)] pub pending_direct_fill: Option<super::content::live_fill::PendingDirectFill>,
+    /// Reusable scratch buffer of validated in-place direct live-color patches.
+    #[doc(hidden)] pub direct_fill_scratch: Vec<super::content::live_fill::PendingDirectPatch>,
     /// Tests: count of direct unsmoothed `live_fill` frames patched in place without `build()`.
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub direct_live_fill_patches: u64,
@@ -222,6 +224,8 @@ impl PaintRec {
     prev_topo: Vec<crate::runtime::types::SlotTopo>,
     cur_topo_gen: Option<u64>,
     prev_topo_gen: Option<u64>,
+    cur_topo_parked_gen: u64,
+    prev_topo_parked_gen: u64,
     pending_topo: topo::PendingTopo,
     cur_root_slot: Option<u32>,
     prev_root_slot: Option<u32>,

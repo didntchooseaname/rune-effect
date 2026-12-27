@@ -289,6 +289,10 @@ pub(super) fn enter_node_prefix(
     let slot = t.taffy.alloc_slot_for_key(id.0);
     let me = slot.0 as usize;
     t.tree.ensure_slot_len(t.taffy.slot_len());
+    #[cfg(debug_assertions)]
+    if t.memo_ctx.committing {
+        t.tree.key_index.record_source(id.0, el_ref.key.source());
+    }
     debug_assert!(old_slot.is_none_or(|os| os == me));
     let had_old = old_slot.is_some();
     let motion = el_ref
@@ -407,6 +411,10 @@ pub(super) fn enter_node_prefix(
     let window_drag = el_ref.window_drag_mode();
     let virtual_list = el_ref.cold.virtual_estimate.is_some();
     let virtual_items = el_ref.cold.virtual_items.is_some();
+    #[cfg(not(any(feature = "virtual-list", test, feature = "test-helpers")))]
+    if virtual_list || virtual_items {
+        crate::runtime::virtual_list::warn_feature_disabled(path.as_str(), el_ref, virtual_items);
+    }
     let mut focus = el_ref.cold.focus.clone();
     if (focus.disabled || focus.opt_out) && (focus.enabled || !focus.opt_out) {
         let f = &mut *focus;
@@ -627,7 +635,18 @@ pub(super) fn push_flattened_node(
     let in_flow = !matches!(style.position(), Position::Absolute | Position::Fixed)
         && style.display() != Display::None;
     let in_whole_rows = inherited_whole_rows || style.whole_rows_column();
-    let layout_flags = types::NodeLayoutFlags::from_style(&style).with_inline_cold_bits(inline_cold_bits);
+    let no_hard_break = text.as_deref().is_some_and(|t| {
+        t.collapses_hard_breaks()
+            && !t.redacted
+            && !t.is_input_plain_content()
+            && t.cold.get().is_none()
+            && t.spans.is_empty()
+            && t.flags.case().is_none()
+            && !rune_el::text::CaseSource::contains_hard_line_break_bytes(t.content.as_bytes())
+    });
+    let layout_flags = types::NodeLayoutFlags::from_style(&style)
+        .with_inline_cold_bits(inline_cold_bits)
+        .with_text_no_hard_break(no_hard_break);
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
     node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);
