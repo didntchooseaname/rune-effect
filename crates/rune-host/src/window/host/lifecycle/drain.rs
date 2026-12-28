@@ -65,7 +65,27 @@ impl Host {
         // `AppHandle::update_if` callbacks (including UI-thread stalls) do not interrupt worker
         // presentation; revoke immediately below if the drain actually mutated state or requested
         // host/window/shell work.
+        let (commits_before, repaint_before, was_animating) = (
+            self.app.rt().commit_generation(),
+            self.app.rt().paint.repaint_pending,
+            self.app.rt().animating || self.app.compositor_animating(),
+        );
         let (requests, had_updates, updated) = self.app.drain_window(&self.shortcuts, &mut self.menus);
+        if self.app.rt().commit_generation() != commits_before
+            || (!repaint_before && self.app.rt().paint.repaint_pending)
+        {
+            // An `AppHandle::inspect` call stepped a zero-dt frame during drain: clear
+            // resting-frame caches so the next paced draw presents it instead of skipping.
+            if !was_animating && self.app.rt().animating {
+                self.clock.hold(crate::time::now());
+            }
+            self.idle = false;
+            if let Some(w) = self.win.as_mut() {
+                crate::window::Presented::invalidate(&mut w.presented);
+                w.timer_frame.no_longer_quiet();
+                w.loop_frame.touched();
+            }
+        }
         let poll_only = requests.poll_only();
         let changed = clipboard
             || captured
@@ -95,6 +115,7 @@ impl Host {
             quiet = !frame;
             self.clipboard.flush_core(self.app.rt_mut());
         }
+        if !quiet || !requests.only_updates() { self.revoke_stall_present(); } else { self.drain_stall_present_records(); }
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
             return;
@@ -117,7 +138,10 @@ impl Host {
         if let Some(position) = requests.position { self.set_position(event_loop, position); }
         if let Some(position) = requests.logical_position { self.set_logical_position(event_loop, position); }
         if let Some(place) = requests.place { self.place(event_loop, place); }
-        if let Some(request) = requests.window { self.window_request(event_loop, request); }
+        if let Some(request) = requests.window {
+            self.native_handle.record_host_visibility_applied(&request);
+            self.window_request(event_loop, request);
+        }
         if requests.activation == Some(Activation::Focus) { self.focus(event_loop); }
         // After the show it may follow; `focus` and `minimize` are last-wins (`AppHandle`).
         if requests.activation == Some(Activation::Minimize) {

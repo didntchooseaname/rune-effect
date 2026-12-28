@@ -87,6 +87,8 @@ pub enum Attention {
     #[cfg(not(any(target_os = "ios", target_os = "android")))] #[doc(hidden)] pub window: Mutex<Weak<Window>>,
     #[doc(hidden)] pub number: AtomicU32,
     #[doc(hidden)] pub transient_outcome: std::sync::atomic::AtomicU8,
+    #[doc(hidden)] pub visibility_fence: Mutex<transient::VisibilityFence>,
+    #[cfg(target_os = "macos")] #[doc(hidden)] pub transient_parent: Mutex<Weak<NativeWindow>>,
     #[doc(hidden)] pub ready: AtomicBool,
     /// Whether the host currently considers this window shown (`Life::shown() && win.is_some()`).
     #[doc(hidden)] pub shown: AtomicBool,
@@ -100,6 +102,8 @@ pub enum Attention {
     /// Logical scale bits published by non-winit hosts while shown (0 = unset/closed).
     #[doc(hidden)] pub scale_bits: std::sync::atomic::AtomicU64,
     #[doc(hidden)] pub non_winit_placement: Mutex<Option<(crate::windows::WindowPlacement, (f32, f32))>>,
+    /// Pre-vanish placement (and macOS restorable state) captured before `Host::vanish` hides the window.
+    #[doc(hidden)] pub vanished: Mutex<Option<frame::VanishSnapshot>>,
     /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
     #[doc(hidden)] pub keep_awake: std::sync::atomic::AtomicU8,
     #[doc(hidden)] pub inhibit_shortcuts: std::sync::atomic::AtomicU8,
@@ -537,9 +541,11 @@ impl WindowHandle {
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             let Ok(window) = self.window() else { return crate::sync::lock_unpoisoned(&self.native.non_winit_placement).as_ref().map(|(p, _)| *p); };
-            #[cfg(target_os = "macos")] let panel = crate::platform::macos::is_panel(&window);
-            #[cfg(not(target_os = "macos"))] let panel = false;
-            crate::window::placement::sample_native_placement(&window, panel, None)
+            self.resolve_live_placement(|| {
+                #[cfg(target_os = "macos")] let panel = crate::platform::macos::is_panel(&window);
+                #[cfg(not(target_os = "macos"))] let panel = false;
+                crate::window::placement::sample_native_placement(&window, panel, None)
+            })
         }
     }
     /// Captures macOS AppKit's opaque restorable state for this window (`NSKeyedArchiver` +
@@ -558,6 +564,7 @@ impl WindowHandle {
         #[cfg(target_os = "macos")]
         {
             let window = self.window().ok()?;
+            if let Some(bytes) = self.vanished_restorable_state() { return Some(bytes); }
             crate::platform::macos::restorable_state::capture(&window)
         }
         #[cfg(not(target_os = "macos"))]
@@ -672,7 +679,8 @@ impl WindowHandle {
     /// Brings an open, visible window in front of this app's other windows without activating it
     /// or stealing keyboard focus, so a held press or drag on another window is not cancelled.
     ///
-    /// Supported on macOS (`orderFront:`) and Windows (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
+    /// Supported on macOS (`orderFront:`, or above sibling child windows when attached via
+    /// `transient_for`) and Windows (`SetWindowPos(HWND_TOP, SWP_NOACTIVATE)`).
     /// Returns `false` elsewhere, or when closed or hidden. Call on the UI thread.
     pub fn raise(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -772,6 +780,7 @@ mod appearance;
 #[doc(hidden)] pub mod frame;
 #[doc(hidden)] pub mod requests;
 #[doc(hidden)] pub mod tabbing;
+#[doc(hidden)] pub mod transient;
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 #[doc(hidden)] pub use frame::{MacZoomAction, macos_zoom_action};
 #[cfg(any(not(any(target_os = "macos", target_os = "windows", target_arch = "wasm32", target_os = "ios", target_os = "android")), test, feature = "test-hooks"))]

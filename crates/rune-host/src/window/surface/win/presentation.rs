@@ -153,6 +153,7 @@ impl Win {
             }
             if let Some(panel) = &self.native.panel {
                 panel.show(std::time::Duration::ZERO);
+                crate::platform::macos::transient::ensure_attached_weak(&self.window, &self.native.transient_parent);
                 if focus {
                     panel.request_keys();
                 }
@@ -165,7 +166,9 @@ impl Win {
             // keep presuming shown until AppKit reports occlusion or `REVEAL_PRIME_LIMIT` expires.
             self.native.prime.arm_window(crate::time::now());
             if !focus {
-                crate::platform::macos::show_without_focus(&self.window);
+                if !crate::platform::macos::transient::show_attached_without_focus(&self.window, &self.native.transient_parent) {
+                    crate::platform::macos::show_without_focus(&self.window);
+                }
                 return;
             }
         }
@@ -184,6 +187,8 @@ impl Win {
             self.request_redraw();
         }
         self.window.set_visible(true);
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::transient::ensure_attached_weak(&self.window, &self.native.transient_parent);
         if focus {
             self.window.focus_window();
         }
@@ -258,7 +263,10 @@ impl Win {
             crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_hidden(&self.window);
         }
         #[cfg(target_os = "macos")]
-        self.native.attention.cancel();
+        {
+            self.native.attention.cancel();
+            crate::platform::macos::transient::detach(&self.window);
+        }
         #[cfg(target_os = "macos")]
         if let Some(shadow) = &self.native.shadow {
             shadow.hidden();
@@ -570,5 +578,26 @@ impl Win {
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn set_sync_resize_transaction(&mut self, on: bool) {
         self.native.materials.set_sync_resize(self.surface.as_ref(), on);
+    }
+
+    /// Enters borderless full screen on `monitor` (or the current/compositor-chosen display when
+    /// `None`). Adopted macOS panels ignore it.
+    #[doc(hidden)] pub fn set_full_screen_on(&self, monitor: Option<winit::monitor::MonitorHandle>) {
+        if self.is_panel() {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let changing = !self.is_full_screen() || monitor.is_some();
+        #[cfg(target_os = "windows")]
+        if changing {
+            self.native
+                .cloak
+                .hold_transition(&self.window, crate::time::now() + READY_FALLBACK);
+        }
+        crate::window::chrome::set_full_screen_on(&self.window, monitor);
+        #[cfg(target_os = "windows")]
+        if changing {
+            self.request_redraw();
+        }
     }
 }

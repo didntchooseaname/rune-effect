@@ -14,7 +14,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
 #[inline(never)]
 #[doc(hidden)] pub fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
     use crate::frame::stage::PaintKeepMissReason;
-    if !n.live.is_empty() {
+    if !super::invalidation::live_bindings_static_ok(n) {
         return PaintKeepMissReason::LiveBinding;
     }
     if n.vis.has_surface()
@@ -32,6 +32,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
                 || vc.shader.is_some()
                 || vc.mask.is_some()
                 || vc.motion_blur.is_some()
+                || vc.render_effect.is_some()
                 || vc.alpha_cast != 0
         })
         || n.cold.get().is_some_and(|c| {

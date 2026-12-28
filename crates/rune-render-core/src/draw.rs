@@ -11,10 +11,11 @@ mod frame;
 pub mod glyph_pack;
 pub mod ground;
 mod plain;
+pub mod replay;
 pub mod runs;
 mod tracked;
 
-pub use tracked::TrackedEncoder;
+pub use tracked::{ExternalSubmitGuard, TrackedEncoder};
 
 pub(crate) use culled::{emit_culled_wide_runs, for_each_range_overlap, range_overlaps_runs};
 #[cfg(any(feature = "partial-damage", test))]
@@ -36,13 +37,12 @@ pub use glyph_pack::{
 };
 pub use runs::{
     RunKind, RunPipeline, SpanRunPolicy, can_use_pinned, emit_span_draws, has_draw_pinned,
-    pinned_mask,
+    is_fast_rect, is_opaque_flat_rect, pinned_mask,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use runs::{
     LARGE_IMAGE_MIN_AREA, MAX_IMAGE_SPAN_RUNS, MAX_RUNS, MIN_OPAQUE_RECT_RUN, MIN_RUN,
-    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, is_fast_rect,
-    is_opaque_flat_rect, pipeline_runs,
+    MIN_TRIANGLE_PINNED_RUN, coalesced_pipeline_runs, is_fast_image, pipeline_runs,
 };
 
 /// Selects the bounding-box source for draw-time disjoint run hoisting, preferring compact
@@ -560,6 +560,39 @@ impl Renderer {
     /// premultiplied values, encoded by the `*Srgb` target on write.
     pub fn srgb_blend(&self) -> bool { self.srgb_blend }
 
+    /// Whether element-local TPDF dithering is enabled for gradients, soft shadows, and flagged
+    /// isolated-layer composites on 8-bit render targets (`true` by default). Floating-point and
+    /// 10-bit targets (such as `Rgba16Float` and `Rgb10a2Unorm`) never dither.
+    #[inline]
+    pub fn dither(&self) -> bool { self.uploads.dither }
+
+    /// Enables or disables element-local TPDF dithering on 8-bit render targets.
+    pub fn set_dither(&mut self, enabled: bool) {
+        if self.uploads.dither == enabled {
+            return;
+        }
+        self.uploads.dither = enabled;
+        self.uploads.dither_mask = None;
+        self.invalidate_damage();
+        let layer_fmt = self.layer_format();
+        if crate::layers_core::policy::is_sdr_8bit(layer_fmt) {
+            self.invalidate_layer_format(layer_fmt);
+        }
+    }
+
+    /// Packed `Globals::pad.y` dither bitmask: bit 0 = main window target is 8-bit SDR,
+    /// bit 1 = offscreen layer target is 8-bit SDR; `0` when dithering is disabled.
+    #[doc(hidden)]
+    #[inline]
+    pub fn dither_mask(&self) -> u8 {
+        if !self.uploads.dither {
+            return 0;
+        }
+        let win = u8::from(crate::layers_core::policy::is_sdr_8bit(self.format));
+        let lay = u8::from(crate::layers_core::policy::is_sdr_8bit(self.layer_format())) << 1;
+        win | lay
+    }
+
     /// Creates a `wgpu::CommandEncoder` wrapped in a [`TrackedEncoder`] RAII guard scoped to this
     /// renderer's descriptor-commit registry, avoiding per-frame descriptor and staging-retirement
     /// completion callbacks while guaranteeing deterministic settlement on submit or `Drop`.
@@ -607,6 +640,27 @@ impl Renderer {
 
     pub fn submit(&self, queue: &rune_gpu::Queue, encoder: rune_gpu::CommandEncoder) -> rune_gpu::SubmissionIndex {
         self.submit_tracked(queue, self.track_command_encoder(encoder))
+    }
+
+    /// Runs [`Self::before_submit`] on `encoder` and captures owned, `'static` post-submit
+    /// settlement state without taking ownership of `encoder`, so multiple `Renderer` instances
+    /// can share one caller-submitted [`rune_gpu::CommandEncoder`].
+    ///
+    /// Call [`ExternalSubmitGuard::settle_submitted`] strictly after queue submission succeeds, or
+    /// drop the guard on submit error or unwind to unpin budgeted image atlas heads without
+    /// confirming unsubmitted layer descriptors.
+    pub fn prepare_external_submit(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+    ) -> ExternalSubmitGuard {
+        self.before_submit(encoder);
+        ExternalSubmitGuard::new(
+            rune_staging::encoder_key(encoder),
+            self.layers.descriptor_commit.tracked_table(),
+            crate::layers_core::encode_tracker::EncoderKey::from_encoder(encoder),
+            std::sync::Arc::clone(&self.first_frame_submitted),
+            self.uploads.pinned_budget_atlases.take_guard(),
+        )
     }
 
     /// Whether `submit` is `queue.submit` after `before_submit` and nothing more: no native video

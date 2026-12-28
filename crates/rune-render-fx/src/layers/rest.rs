@@ -57,6 +57,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.drop_shadow.release_targets();
+        if let Some(re) = self.render_effect.as_mut() { re.release(); }
         self.blur_atlas.release_targets();
         self.release_blur_pool();
         self.spare.clear();
@@ -111,12 +112,14 @@ impl LayersRestFxExt for crate::Renderer {
             fx.blend_pipelines.clear();
             fx.affine = None;
             fx.filtered_affine = None;
+            fx.difference = None;
             fx.mipmap_gen = None;
             fx.mask = None;
             fx.cutout = None;
             fx.motion_blur = None;
             fx.scroll_fade_blur.pipelines = None;
             fx.drop_shadow.pipelines = None;
+            fx.render_effect = None;
             fx.blur_atlas.pipelines = None;
             if targets {
                 fx.targets.clear();
@@ -269,6 +272,7 @@ impl LayersRestFxExt for crate::Renderer {
     /// stays while it holds them and isn't four times their area. (A frosted pill in a
     /// 2560x1440 window keeps kilobytes where two copies of the window were 43 MB.)
     fn backdrop_frame(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> ([u32; 2], [u32; 2]) {
+        if super::difference::has_backdrop_blend(self) { return ([0, 0], [vw.max(1), vh.max(1)]); }
         let mut reads: Option<[u32; 4]> = None;
         for (at, i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
@@ -324,13 +328,13 @@ impl LayersRestFxExt for crate::Renderer {
     /// left it in `self.extra`. Unused copies age out via [`pass::BackdropRetention`], unbinding
     /// their `BackdropBlur` source bind groups so `wgpu` releases the GPU textures.
     fn prepare_backdrops(&mut self, device: &rune_gpu::Device, viewport: (u32, u32), cull_root_blurs: bool) {
-        if self.effects.is_empty() && self.backdrops.is_empty() {
+        let (diff_main, diff_layer) = super::difference::backdrop_usage(self);
+        if self.effects.is_empty() && self.backdrops.is_empty() && !diff_main && !diff_layer {
             self.backdrop_used = false;
             return;
         }
         let bb_hooked = backdrop_blur::hooks::get().is_some();
-        let mut main_used = false;
-        let mut layer_used = false;
+        let (mut main_used, mut layer_used) = (diff_main, diff_layer);
         for &(at, ref i) in &self.effects {
             let is_blur = i.kind() == Some(Kind::BackdropBlur);
             if !is_blur && i.params[0] == 0.0 {
@@ -382,6 +386,7 @@ impl LayersRestFxExt for crate::Renderer {
             }
             keep
         });
+        super::difference::sync_after_prepare(self, device, diff_main || diff_layer);
     }
 
     /// What a window at rest gives back (`window::rest`): every spare target, cache textures no

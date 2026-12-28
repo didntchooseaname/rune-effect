@@ -228,6 +228,8 @@ impl PaintKeep {
         self.end_nodes_gen = None;
         self.end_present_count = 0;
         self.pending_direct_fill = None;
+        self.direct_fill_scratch.clear();
+        shrink_live_vec(&mut self.direct_fill_scratch, 8, idle_rest);
         if idle_rest {
             self.direct_fill_slots.clear();
             shrink_tight_map(&mut self.direct_fill_slots, 0);
@@ -282,6 +284,7 @@ impl PaintKeep {
                     crate::runtime::paint::content::live_fill::DirectFillSlot,
                 )>() + 1,
             )
+            + vb(&self.direct_fill_scratch)
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
             + self.cycles.retained_bytes()
             + self.bank.retained_bytes()
@@ -351,7 +354,7 @@ impl PaintStateReclipRestExt for PaintState {
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
             + vb(&self.row_phase_pt) + vb(&self.row_after_phase_pt) + vb(&self.row_dy_exact) + vb(&self.growth_dirty_nodes)
             + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
-            + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.backdrop_filters) + vb(&self.effect_backdrops) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
+            + vb(&self.layer_scroll_fade_blurs) + vb(&self.layer_drop_shadows) + vb(&self.layer_render_effects) + vb(&self.backdrop_filters) + vb(&self.effect_backdrops) + vb(&self.presence_blur_cohort) + vb(&self.open_sfb_exempt)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta)
             + vb(&self.offset_snap_now) + vb(&self.row_lifts)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
@@ -429,6 +432,7 @@ impl PaintStateReclipRestExt for PaintState {
         self.layer_motion_blurs = Vec::new();
         self.layer_scroll_fade_blurs = Vec::new();
         self.layer_drop_shadows = Vec::new();
+        self.layer_render_effects = Vec::new();
         self.backdrop_filters = Vec::new();
         self.effect_backdrops = Vec::new();
         self.presence_blur_cohort = Vec::new();
@@ -539,6 +543,7 @@ impl PaintStateReclipRestExt for PaintState {
     shrink_live_vec(&mut ps.layer_motion_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.layer_scroll_fade_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.layer_drop_shadows, 16, idle_rest);
+    shrink_live_vec(&mut ps.layer_render_effects, 16, idle_rest);
     shrink_live_vec(&mut ps.backdrop_filters, 16, idle_rest);
     shrink_live_vec(&mut ps.effect_backdrops, 16, idle_rest);
     shrink_live_vec(&mut ps.presence_blur_cohort, 16, idle_rest);

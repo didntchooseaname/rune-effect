@@ -93,6 +93,7 @@ impl Host {
                     }
                     WakeEvent::Zoom(_) => self.zoom(),
                     WakeEvent::Place(_, place) => self.place(event_loop, *place),
+                    WakeEvent::FullScreen(_, target) => self.set_full_screen_target(event_loop, target),
                     WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
                     WakeEvent::ExcludeFromCapture(_, exclude) => {
                         self.set_exclude_from_capture(exclude)
@@ -237,7 +238,7 @@ impl Host {
                 }
             }
             WakeEvent::Window(_, request) => {
-                self.window_request(event_loop, request);
+                self.handle_window_wake(event_loop, request);
                 self.shell(event_loop);
             }
             WakeEvent::Focus(_) => self.focus(event_loop),
@@ -254,6 +255,9 @@ impl Host {
             }
             WakeEvent::Place(_, place) => {
                 self.place(event_loop, *place);
+            }
+            WakeEvent::FullScreen(_, target) => {
+                self.set_full_screen_target(event_loop, target);
             }
             WakeEvent::Level(_, on) => self.set_always_on_top(event_loop, on),
             WakeEvent::ExcludeFromCapture(_, exclude) => self.set_exclude_from_capture(exclude),
@@ -373,6 +377,8 @@ impl Host {
             WakeEvent::MaterialPolicyChanged => {}
             #[cfg(target_os = "windows")]
             WakeEvent::SessionRevalidate => {}
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+            WakeEvent::AppIconChanged => {}
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             WakeEvent::SaveDevState(_) | WakeEvent::SaveDevStateAndExit => {}
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
@@ -393,6 +399,7 @@ impl Host {
             | WakeEvent::DesktopPointer
             | WakeEvent::MemoryWarning
             | WakeEvent::NetworkStatus(..)
+            | WakeEvent::InputSourceChanged
             | WakeEvent::ClockChange(_) => {}
         }
     }

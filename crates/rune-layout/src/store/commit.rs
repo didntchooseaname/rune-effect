@@ -134,7 +134,7 @@ impl LayoutStore {
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(any(feature = "size-lean", target_arch = "wasm32")), inline(always))]
     pub fn can_reuse(&self, key: u64, slot: SlotId) -> bool {
         let idx = slot.0 as usize;
         self.slot_owns_key(key, slot)
@@ -148,25 +148,23 @@ impl LayoutStore {
             .is_some_and(|s| self.slot_state.get(s as usize).copied().is_some_and(is_mounted))
     }
 
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_full_flattening(&self) -> bool { self.phase == CommitPhase::Flattening }
+
     #[inline]
     pub fn reuse_slot(&mut self, slot: SlotId, node_idx: u32) {
         let idx = slot.0 as usize;
-        debug_assert!(idx < self.meta.len());
-        debug_assert!(is_valid_node_idx(node_idx));
+        debug_assert!(idx < self.meta.len() && is_valid_node_idx(node_idx));
         let prev = self.slot_state[idx];
         debug_assert!(is_mounted(prev) || prev == STATE_UNMOUNTED);
-        if self.phase == CommitPhase::PartialFlattening {
-            if prev == STATE_UNMOUNTED {
-                self.visited_existing += 1;
-            } else if idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
-                self.record_partial_slot_undo(slot.0);
-            }
-            self.set_slot_state(idx, STATE_MOUNTED);
-            self.set_mounted_node_idx(slot.0, node_idx);
-            return;
-        }
         if prev == STATE_UNMOUNTED {
             self.visited_existing += 1;
+        } else if self.phase == CommitPhase::PartialFlattening
+            && idx < self.partial.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen
+        {
+            self.record_partial_slot_undo(slot.0);
         }
         self.set_slot_state(idx, STATE_MOUNTED);
         self.set_mounted_node_idx(slot.0, node_idx);
@@ -178,11 +176,7 @@ impl LayoutStore {
     }
 
     #[inline]
-    pub fn reuse_slots_iter(
-        &mut self,
-        slots: impl ExactSizeIterator<Item = SlotId>,
-        first_node_idx: u32,
-    ) {
+    pub fn reuse_slots_iter(&mut self, slots: impl ExactSizeIterator<Item = SlotId>, first_node_idx: u32) {
         self.reuse_slots_with(slots, Some(first_node_idx));
     }
 
@@ -193,52 +187,50 @@ impl LayoutStore {
         self.reuse_slots_with(slots, None);
     }
 
+    /// Reuses contiguous resident slots `start..start + len` with identity mapping (`node_idx[s] = s`).
+    /// During `CommitPhase::Flattening` every slot in the range must be `STATE_UNMOUNTED`.
     #[inline]
-    fn reuse_slots_with(
-        &mut self,
-        slots: impl ExactSizeIterator<Item = SlotId>,
-        first_node_idx: Option<u32>,
-    ) {
-        let count = slots.len();
-        if count == 0 {
+    #[doc(hidden)]
+    pub fn reuse_slot_range_identity(&mut self, start: u32, len: u32) {
+        if len == 0 { return; }
+        let (s, n) = (start as usize, len as usize);
+        let end = s + n;
+        debug_assert!(end <= self.meta.len() && end <= self.slot_state.len());
+        if self.phase != CommitPhase::Flattening || !self.custom_node_idx.is_empty() {
+            self.reuse_slots_identity((0..len).map(|k| SlotId(start + k)));
             return;
         }
+        debug_assert!(self.slot_state[s..end].iter().all(|&st| st == STATE_UNMOUNTED));
+        self.slot_state[s..end].fill(STATE_MOUNTED);
+        self.visited_existing += n;
+        let (first_word, last_word) = (s >> 6, (end - 1) >> 6);
+        let (start_mask, end_mask) = (!0u64 << (s & 63), !0u64 >> (end.wrapping_neg() & 63));
+        if first_word == last_word {
+            self.mounted_bits[first_word] |= start_mask & end_mask;
+        } else {
+            self.mounted_bits[first_word] |= start_mask;
+            self.mounted_bits[first_word + 1..last_word].fill(u64::MAX);
+            self.mounted_bits[last_word] |= end_mask;
+        }
+    }
+
+    #[inline]
+    fn reuse_slots_with(&mut self, slots: impl ExactSizeIterator<Item = SlotId>, first_node_idx: Option<u32>) {
+        if slots.len() == 0 { return; }
         let identity_only = first_node_idx.is_none() && self.custom_node_idx.is_empty();
-        if self.phase == CommitPhase::PartialFlattening {
-            let saved_meta = self.partial.saved_meta_len;
-            for (k, slot) in slots.enumerate() {
-                let idx = slot.0 as usize;
-                debug_assert!(idx < self.meta.len());
-                let prev = self.slot_state[idx];
-                debug_assert!(is_mounted(prev) || prev == STATE_UNMOUNTED);
-                if prev == STATE_UNMOUNTED {
-                    self.visited_existing += 1;
-                } else if idx < saved_meta && self.born_commit[idx] != self.commit_gen {
-                    self.record_partial_slot_undo(slot.0);
-                }
-                self.set_slot_state(idx, STATE_MOUNTED);
-                if !identity_only {
-                    self.set_mounted_node_idx(
-                        slot.0,
-                        first_node_idx.map_or(slot.0, |base| base + k as u32),
-                    );
-                }
-            }
-            return;
-        }
-        if identity_only {
+        if self.phase == CommitPhase::Flattening && identity_only {
             for slot in slots {
                 let idx = slot.0 as usize;
                 debug_assert!(idx < self.meta.len());
                 let prev = self.slot_state[idx];
                 debug_assert!(is_mounted(prev) || prev == STATE_UNMOUNTED);
-                if prev == STATE_UNMOUNTED {
-                    self.visited_existing += 1;
-                }
+                self.visited_existing += usize::from(prev == STATE_UNMOUNTED);
                 self.set_slot_state(idx, STATE_MOUNTED);
             }
             return;
         }
+        let partial = self.phase == CommitPhase::PartialFlattening;
+        let saved_meta = self.partial.saved_meta_len;
         for (k, slot) in slots.enumerate() {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
@@ -246,15 +238,15 @@ impl LayoutStore {
             debug_assert!(is_mounted(prev) || prev == STATE_UNMOUNTED);
             if prev == STATE_UNMOUNTED {
                 self.visited_existing += 1;
+            } else if partial && idx < saved_meta && self.born_commit[idx] != self.commit_gen {
+                self.record_partial_slot_undo(slot.0);
             }
             self.set_slot_state(idx, STATE_MOUNTED);
-            self.set_mounted_node_idx(
-                slot.0,
-                first_node_idx.map_or(slot.0, |base| base + k as u32),
-            );
+            if !identity_only {
+                self.set_mounted_node_idx(slot.0, first_node_idx.map_or(slot.0, |b| b + k as u32));
+            }
         }
     }
-
 
     pub fn sync_node(
         &mut self,
@@ -569,6 +561,21 @@ impl LayoutStore {
                 // Out-of-flow (`Position::Absolute` / `Fixed`) children cannot change an ancestor's
                 // `RunMode::ComputeSize` probe, though `PerformLayout` must still re-enter the
                 // containing block to place the child and refresh `scrollable_overflow_rect`.
+                // A leaf whose size is fully fixed by style cannot change `ComputeSize` probes when
+                // only its `leaf_hash` changes; keep `ComputeSize` caches and re-run `PerformLayout`
+                // so baselines, overflow, and caller text-layout side effects stay fresh.
+                let sized_by_style_leaf = measure_changed
+                    && had_measure
+                    && has_measure
+                    && !force_measure_dirty
+                    && !style_changed
+                    && !kids_changed
+                    && !was_exiting
+                    && !ancestors_stale
+                    && !(was_mutated && self.caches[idx].is_empty())
+                    && child_len == 0
+                    && first_visit
+                    && self.styles[idx].is_leaf_sized_by_style();
                 let oof_only_children = dirty
                     && !self_dirty
                     && first_visit
@@ -577,11 +584,18 @@ impl LayoutStore {
                     && child_len > 0
                     && child_len <= 256
                     && {
+                        use crate::types::AlignItemsKeyword::Baseline;
+                        let baseline_parent = self.styles[idx].align_items().keyword == Baseline
+                            || self.styles[idx].justify_items().keyword == Baseline;
                         let mut saw_oof = false;
                         let mut ok = true;
                         for &cs in &self.child_scratch[child_mark..] {
                             let ci = cs as usize;
                             if self.meta[ci].is_oof_only_dirty() {
+                                if baseline_parent && !self.styles[ci].position().is_out_of_flow() {
+                                    ok = false;
+                                    break;
+                                }
                                 saw_oof = true;
                             } else if self.caches[ci].is_empty() {
                                 ok = false;
@@ -590,14 +604,15 @@ impl LayoutStore {
                         }
                         ok && saw_oof
                     };
+                let keep_compute_size = oof_only_children || sized_by_style_leaf;
                 if dirty {
                     if is_preexisting_partial {
-                        if oof_only_children {
+                        if keep_compute_size {
                             self.partial_clear_cache_final(idx);
                         } else {
                             self.partial_clear_cache(idx);
                         }
-                    } else if oof_only_children {
+                    } else if keep_compute_size {
                         self.caches[idx]
                             .clear_final(&mut self.cache_overflow[idx], &mut self.cache_overflows);
                     } else {
@@ -609,7 +624,7 @@ impl LayoutStore {
                 // Do not propagate `OOF_ONLY_DIRTY` past a node that `clear_final` left empty
                 // (no retained `ComputeSize` entries): ancestors must clear fully so a later
                 // `mark_dirty_and_ancestors` cannot stop early on `ClearState::AlreadyEmpty`.
-                let kept_measure_cache = oof_only_children && !self.caches[idx].is_empty();
+                let kept_measure_cache = keep_compute_size && !self.caches[idx].is_empty();
                 let oof_only = dirty && (kept_measure_cache || stayed_oof);
                 (dirty, was_commit_dirty || (dirty && track_grids), false, oof_only)
             }

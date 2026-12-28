@@ -32,6 +32,7 @@ impl RuntimeCore {
             || self.is_line_widget_child(i)
             || n.text().and_then(|t| t.cold.get()).is_some_and(|c| {
                 !c.links.is_empty()
+                    || !c.span_hovers.is_empty()
                     || c.on_hover_offset.is_some()
                     || (self.tree.has_text_help && !c.helps.is_empty())
                     || (self.tree.has_icon_help && !c.pills.is_empty())
@@ -60,11 +61,12 @@ impl RuntimeCore {
         let drop_before = self.hit.drop_hits.len();
         let takes_overlay = n.vis_flags.hit();
         let takes_input_hit = !n.is_delegated_text_provider() && (n.input.is_some() || n.role() == "textbox");
+        let mut wheel_hit_behind_modal = false;
         if (takes_overlay || n.handlers.get().is_some_and(crate::el::Handlers::takes_hit) || takes_input_hit || n.window_drag() != crate::el::WindowDrag::None || n.focus.get().is_some_and(|f| f.enabled)
             || n.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
             || self.is_selectable(i)
             || self.is_line_widget_child(i)
-            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
+            || (n.text().is_some_and(|t| !t.cold.links.is_empty() || !t.cold.span_hovers.is_empty() || t.cold.on_hover_offset.is_some()) && !self.is_text_hidden(i)))
             && !self.subtree_exiting(i)
             && !n.inert() && effective_opacity > 0.001 && visible
         {
@@ -73,6 +75,7 @@ impl RuntimeCore {
             // pointer events to the overlay for modal controls and click-outside dismissal, while
             // in-window `hits` stay gated on `modal_member(i)`.
             let modal_ok = self.modal_member(i);
+            wheel_hit_behind_modal = !modal_ok;
             if modal_ok || takes_overlay {
                 let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
                 let rect_pt = if (press_k - 1.0).abs() > 1e-5 {
@@ -99,6 +102,9 @@ impl RuntimeCore {
                         ay + (rect_pt[3] - ay) / py,
                     ]
                 } else { rect_pt };
+                let rect_pt = if let Some(slop) = n.handlers.get().and_then(|h| h.rare_get()).map(|r| r.hit_slop).filter(|&e| e != [0.0; 4]) {
+                    [rect_pt[0] - slop[3], rect_pt[1] - slop[0], rect_pt[2] + slop[1], rect_pt[3] + slop[2]]
+                } else { rect_pt };
                 let cr = [
                     rect_pt[0].max(c[0] / s),
                     rect_pt[1].max(c[1] / s),
@@ -110,7 +116,7 @@ impl RuntimeCore {
                 if modal_ok {
                     let full_text_hit = self.tree.node(i)
                         .text()
-                        .is_some_and(|t| t.cold.on_hover_offset.is_some());
+                        .is_some_and(|t| t.cold.on_hover_offset.is_some() || !t.cold.span_hovers.is_empty());
                     if full_text_hit || !self.push_link_hits(i, rect_pt, rect) {
                         self.hit.push_hit(node_id, rect);
                     }
@@ -149,13 +155,14 @@ impl RuntimeCore {
         // element with `pointer-events: none` does.
         let n = self.tree.node(i);
         if (self.hit.hits_len() > hits_before
+            || wheel_hit_behind_modal
             || n.scroll.is_some()
             || n.above.is_some()
             || n.is_portal_surface()
             || n.vis_flags.raise()
             || n.sticky.is_some()
             || n.handlers.get().is_some_and(|h| h.edge_drags.is_some()))
-            && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible
+            && !self.subtree_exiting(i) && self.wheel_allowed(i) && effective_opacity > 0.001 && visible
         {
             let c = if n.parent().is_some() { pinh_clip } else { self.paint.inh_clip_of(&self.paint.inh_scratch[0]) };
             let r = if n.parent().is_some() {

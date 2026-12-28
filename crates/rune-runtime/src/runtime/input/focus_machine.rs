@@ -381,6 +381,11 @@ impl TypeSelect {
         }
     }
 
+    /// Whether a typed prefix is still active at `now` (has not timed out).
+    #[doc(hidden)] pub fn is_active(&self, now: f64) -> bool {
+        matches!(self, Self::Typing { at, .. } if now - at <= TYPE_SELECT_PAUSE)
+    }
+
     /// A key that moves by position (an arrow, Home, End) ends the prefix.
     #[doc(hidden)] pub fn reset(&mut self) {
         *self = Self::Idle;
@@ -556,8 +561,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub focus_before_commit: Option<String>,
     /// `Tx::focus*` or `Tx::blur`: the focus change the next commit applies.
     #[doc(hidden)] pub focus_request: Option<FocusRequest>,
-    /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
-    #[doc(hidden)] pub focus_owed: Option<(Option<String>, String, bool)>,
+    /// `Tx::focus_when_shown*` still waiting for its element: `(scope, key, ring, reveal)`.
+    #[doc(hidden)] pub focus_owed: Option<(Option<String>, String, bool, bool)>,
     /// Deferred focus transfer into an unmounted virtual list row scrolled in by `focus_group` nav.
     #[doc(hidden)] pub pending_virtual_focus: Option<PendingVirtualFocus>,
     /// Pending `Tx::focus_next_in` / `Tx::focus_previous_in` deferred to `finalize_apply`:
@@ -580,8 +585,8 @@ impl ArmedSpace {
     #[doc(hidden)] pub key_modifier_state: crate::KeyModifierState,
     /// `keys_lost` queued its `FocusLost` since the window last had focus.
     #[doc(hidden)] pub keys_lost: bool,
-    /// The queued window-deactivation `FocusLost` already ran; suppress duplicate element-move
-    /// `FocusLost` until window focus returns.
+    /// The queued window-deactivation `FocusLost` already ran for the current focus; suppress one
+    /// duplicate element-move `FocusLost` until focus moves or window focus returns.
     #[doc(hidden)] pub focus_lost_sent: bool,
     /// `physical_focus_lost` ran a handler that dirtied app state (not `live_only`).
     #[doc(hidden)] pub focus_lost_dirty: bool,
@@ -596,9 +601,11 @@ impl ArmedSpace {
     /// Active [`KeyPlatform`](crate::KeyPlatform) for chords, keymaps, and built-in editing
     /// shortcuts (`Runtime::set_key_platform`, defaulting to `KeyPlatform::current()`).
     #[doc(hidden)] pub key_platform: crate::KeyPlatform,
-    /// This commit's focus is a `Tx::return_focus` hand-back, which a modal opening in it
-    /// doesn't take as where focus was.
-    focus_returned: bool,
+    /// Whether `Shift+Insert` triggers built-in paste off macOS (`Runtime::set_shift_insert_pastes`).
+    #[doc(hidden)] pub shift_insert_pastes: bool,
+    /// This commit's focus is a `Tx::return_focus` hand-back (ignored as a new modal's restore
+    /// target), or an explicit `Tx::blur` (which keeps a closing modal from restoring its opener).
+    focus_returned: bool, pub(crate) focus_blurred: bool,
     /// Whether `App::preserve_host_focus` / `WebIsland::preserve_host_focus` is active for this
     /// surface (resolved false in `web_document` mode and on native targets by default).
     #[doc(hidden)] pub preserve_host_focus: bool,
@@ -648,13 +655,14 @@ impl KeyboardState {
             tab_visits_controls: false,
             media_keys: false,
             key_platform: crate::KeyPlatform::current(),
+            shift_insert_pastes: true,
             modal_focus: crate::runtime::modal_focus::ModalFocus::Closed,
             focus_before_commit: None,
             focus_request: None,
             focus_owed: None,
             pending_virtual_focus: None,
             pending_focus_step: None,
-            focus_returned: false,
+            focus_returned: false, focus_blurred: false,
             preserve_host_focus: false,
             last_tab_exit: None,
             last_key_consumed: false,
