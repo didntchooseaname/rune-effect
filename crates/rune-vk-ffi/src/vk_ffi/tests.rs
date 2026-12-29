@@ -193,6 +193,21 @@ fn default_s_types_and_push_next_chain_order() {
     assert_eq!(drm.s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
     assert_eq!(PhysicalDevice16BitStorageFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
     assert_eq!(PhysicalDeviceShaderFloat16Int8Features::default().s_type, StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
+    let ded_req = MemoryDedicatedRequirements::default();
+    assert_eq!(ded_req.s_type, StructureType::MEMORY_DEDICATED_REQUIREMENTS);
+    assert_eq!((ded_req.prefers_dedicated_allocation, ded_req.requires_dedicated_allocation), (FALSE, FALSE));
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<MemoryDedicatedRequirements>(), 24);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, prefers_dedicated_allocation), 16);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, requires_dedicated_allocation), 20);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<MemoryDedicatedRequirements>(), 16);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, prefers_dedicated_allocation), 8);
+        assert_eq!(offset_of!(MemoryDedicatedRequirements, requires_dedicated_allocation), 12);
+    }
     assert!(props2.p_next.is_null());
 
     // SAFETY: all three structs start with `(StructureType, *mut c_void)` and live on stack.
@@ -271,6 +286,7 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     let d10 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_0, DeviceExtensions::default()) }.unwrap();
     assert!(!d10.has_trim_command_pool());
     assert!(!d10.has_bind_image_memory2());
+    assert!(!d10.has_get_image_memory_requirements2());
     assert!(!d10.has_timeline_semaphore());
     assert!(!d10.has_swapchain());
     assert!(!d10.has_display_timing());
@@ -284,6 +300,7 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     let d11 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_1, dexts) }.unwrap();
     assert!(d11.has_trim_command_pool());
     assert!(d11.has_bind_image_memory2());
+    assert!(d11.has_get_image_memory_requirements2());
     assert!(d11.has_timeline_semaphore());
     assert!(d11.has_swapchain());
     assert!(d11.has_display_timing());
@@ -392,4 +409,48 @@ fn transient_attachment_and_lazy_memory_flags_match_vulkan_spec() {
         | MemoryPropertyFlags::HOST_COHERENT
         | MemoryPropertyFlags::HOST_CACHED;
     assert!(!other_mem.intersects(MemoryPropertyFlags::LAZILY_ALLOCATED));
+}
+
+#[test]
+fn entry_exposes_get_instance_proc_addr_and_external_fence_fd_name() {
+    use core::ffi::{CStr, c_char};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn dummy_fn() {}
+    unsafe extern "system" fn fake_gipa(_inst: InstanceHandle, name: *const c_char) -> PFN_vkVoidFunction {
+        // SAFETY: caller passes a static NUL-terminated C string literal.
+        if unsafe { CStr::from_ptr(name) } == c"vkCreateInstance" {
+            CALLED.store(true, Ordering::SeqCst);
+            Some(dummy_fn)
+        } else {
+            None
+        }
+    }
+    unsafe extern "system" fn fake_enum_ext(
+        _layer: *const c_char,
+        _count: *mut u32,
+        _props: *mut ExtensionProperties,
+    ) -> Result {
+        Result::SUCCESS
+    }
+    unsafe extern "system" fn fake_create_inst(
+        _info: *const InstanceCreateInfo,
+        _alloc: *const c_void,
+        _out: *mut InstanceHandle,
+    ) -> Result {
+        Result::SUCCESS
+    }
+
+    assert_eq!(KHR_EXTERNAL_FENCE_FD_NAME, c"VK_KHR_external_fence_fd");
+
+    let lib = Arc::new(DynLib::open_self());
+    let entry = Entry::from_raw_for_test(lib, fake_gipa, fake_enum_ext, fake_create_inst);
+    let gipa: PFN_vkGetInstanceProcAddr = entry.get_instance_proc_addr();
+    CALLED.store(false, Ordering::SeqCst);
+    // SAFETY: invokes `fake_gipa` with null instance and a static C string literal.
+    let resolved = unsafe { gipa(InstanceHandle::null(), c"vkCreateInstance".as_ptr()) };
+    assert!(resolved.is_some());
+    assert!(CALLED.load(Ordering::SeqCst));
 }

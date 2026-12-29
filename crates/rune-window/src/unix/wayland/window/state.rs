@@ -159,6 +159,8 @@ pub(crate) struct WaylandWindowState {
     pub(crate) icon_manager: Option<XdgToplevelIconManagerV1>,
     #[cfg(feature = "wayland-full")]
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
+    #[cfg(feature = "wayland-full")]
+    pub(crate) color: super::super::color::WindowColorState,
 
     pub(crate) size: LogicalSize<u32>,
     pub(crate) floating_size: LogicalSize<u32>,
@@ -169,6 +171,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) scale_factor: f64,
     pub(crate) preferred_buffer_scale: Option<i32>,
     pub(crate) has_fractional_scale: bool,
+    pub(crate) has_subcompositor: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) entered_outputs: Vec<WlOutput>,
 
     pub(crate) title: String,
@@ -178,6 +181,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) enabled_buttons: WindowButtons,
     pub(crate) theme: Option<Theme>,
     pub(crate) content_corner_radius: Option<f32>,
+    pub(crate) input_region: Option<Vec<[i32; 4]>>,
 
     pub(crate) initial_configure_done: bool,
     pub(crate) frame_callback_state: FrameCallbackState,
@@ -496,6 +500,7 @@ impl WaylandWindowState {
         }
         #[cfg(feature = "wayland-full")]
         {
+            self.color.destroy();
             self.toplevel_icon = None;
         }
         self.xdg_toplevel.destroy();

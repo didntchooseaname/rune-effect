@@ -535,6 +535,12 @@ impl ImageAtlas {
         false
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn clear_defer_reloads(&mut self) -> bool {
+        self.clear()
+    }
+
     #[inline]
     pub fn page_needs_upload(&self, _index: usize) -> bool {
         false
@@ -676,6 +682,19 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn page_gpu_handle(&self, _index: usize, _device_key: u64) -> Option<GpuImageHandle> {
+        None
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn publish_standalone_page_handle(
+        &self,
+        _index: usize,
+        _device_key: u64,
+        _generation: u64,
+        _alive: std::sync::Weak<std::sync::atomic::AtomicBool>,
+        _handle: GpuImageHandle,
+    ) -> Option<std::sync::Weak<super::gpu::gpu_upload::GpuResidentSlot>> {
         None
     }
 

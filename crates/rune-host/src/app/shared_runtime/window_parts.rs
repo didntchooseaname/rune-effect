@@ -17,6 +17,7 @@ struct SharedWindowCoreParams<'a> {
     title: &'a str,
     srgb_blend: Option<bool>,
     blur_policy: Option<crate::BlurPolicy>,
+    backdrop_blur_batching: Option<crate::BackdropBlurBatching>,
     text_drag_and_drop: Option<bool>,
     font_smoothing: Option<crate::FontSmoothing>,
     defaults: &'a SharedWindowDefaults,
@@ -49,12 +50,14 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     #[cfg(not(feature = "hot"))]
     let _ = p.waker;
     core.set_srgb_blend(p.srgb_blend.unwrap_or(p.defaults.srgb_blend));
+    core.set_dither(p.defaults.dither);
     let smoothing = p
         .font_smoothing_override
         .or(p.font_smoothing)
         .unwrap_or(p.defaults.font_smoothing);
     core.set_respect_user_font_smoothing(p.respect_user_font_smoothing);
     core.set_font_smoothing(smoothing);
+    core.set_text_tuning(p.defaults.text_tuning);
     if let Some(emoji) = p.defaults.emoji_family.as_deref() {
         core.set_emoji_family(Some(emoji));
     }
@@ -64,10 +67,14 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     if let Some(on) = p.defaults.trackpad_momentum {
         core.set_trackpad_momentum(on);
     }
+    core.set_scroll_physics(p.defaults.scroll_physics.clone());
+    core.set_key_scroll(p.defaults.key_scroll);
+    core.set_focus_reveal(p.defaults.focus_reveal);
     core.set_in_window_popup_menus(p.defaults.in_window_popup_menus);
     core.set_tab_visits_controls(p.defaults.tab_visits_controls);
     core.set_max_native_materials(p.defaults.max_native_materials);
     core.set_blur_policy(p.blur_policy.unwrap_or(p.defaults.blur_policy));
+    core.set_backdrop_blur_batching(p.backdrop_blur_batching.unwrap_or(p.defaults.backdrop_blur_batching));
     core.set_text_drag_and_drop(p.text_drag_and_drop.unwrap_or(p.defaults.text_drag_and_drop));
     core.set_virtual_row_cold_budget(
         p.defaults.virtual_row_cold_budget.0,
@@ -99,6 +106,7 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
         title: &spec.title,
         srgb_blend: spec.srgb_blend,
         blur_policy: spec.options.blur_policy_override(),
+        backdrop_blur_batching: spec.options.backdrop_blur_batching_override(),
         text_drag_and_drop: spec.options.text_drag_and_drop_override(),
         font_smoothing: spec.font_smoothing,
         defaults,
@@ -118,6 +126,8 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     hooks.on_visibility = spec.on_visibility;
     hooks.on_network_change = spec.on_network_change;
     core.host.has_on_network_change = spec.on_network_change.is_some();
+    hooks.on_input_source_change = spec.on_input_source_change;
+    core.host.has_on_input_source_change = spec.on_input_source_change.is_some();
     hooks.on_clock_change = spec.on_clock_change;
     core.host.has_on_clock_change = spec.on_clock_change.is_some();
     hooks.on_frame_landed = spec.on_frame_landed.as_ref().map(|f| {

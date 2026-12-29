@@ -41,7 +41,7 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
     }
 
     let mut pending = PendingSelectionUi::default();
-    let (consumed, needs_wake) = {
+    let (consumed, needs_wake, caret_move) = {
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return false;
         };
@@ -104,7 +104,7 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
         }
 
         if was_claiming_3f || inner.undo_gestures.claims_touches() {
-            (true, wake)
+            (true, wake, None)
         } else {
             let was_claiming_handle = inner.field_touch.claims_touch(id);
             let ft_ev = match phase {
@@ -114,10 +114,26 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
                 TouchPhase::Cancelled => FieldTouchEvent::TouchCancelled { id },
             };
             let ft_effs = field_touch::step_field_touch(&mut inner.field_touch, ft_ev);
-            let (w, _) = apply_field_touch_effects(inner, ft_effs, &mut pending);
+            let (w, target) = apply_field_touch_effects(inner, ft_effs, &mut pending);
             wake |= w;
-            let claimed = was_claiming_handle || inner.field_touch.claims_touch(id);
-            (claimed, wake)
+            let now_claiming = inner.field_touch.claims_touch(id);
+            if !was_claiming_handle && now_claiming && phase == TouchPhase::Moved {
+                for (tid, kind) in inner.state.touches.cancel_all_with_kind() {
+                    let telemetry = crate::el::PointerTelemetry { kind, id: tid, metrics: None };
+                    inner.app.touch(tid, TouchPhase::Cancelled, 0.0, 0.0, time_secs, telemetry);
+                    wake = true;
+                }
+            }
+            let caret_move = target.and_then(|pt| {
+                let session = inner.text_sessions.active()?;
+                let sid = session.id;
+                if session.needs_layout_rebind() {
+                    inner.app.rebind_text_session(&inner.text_sessions, sid);
+                }
+                Some((sid, session.closest_position_to_point(pt, None)))
+            });
+            let claimed = was_claiming_handle || now_claiming;
+            (claimed, wake, caret_move)
         }
     };
 
@@ -131,6 +147,9 @@ pub(in crate::platform::ios::view) unsafe fn route_touch(
                 (*cell).slot.is_alive(),
             );
         }
+    }
+    if let Some((sid, pos)) = caret_move {
+        unsafe { mutate_text_session(view, sid, |doc| doc.set_selected_range(pos, pos)) };
     }
     if needs_wake {
         unsafe { step_view_retained(view, Event::Wake) };
@@ -402,7 +421,7 @@ pub(in crate::platform::ios) unsafe fn handle_motion_ended(
         return false;
     }
     let mut pending = PendingSelectionUi::default();
-    let handled = {
+    let (handled, needs_wake) = {
         let Ok(mut guard) = (unsafe { (*cell).inner.try_borrow_mut() }) else {
             return false;
         };
@@ -422,13 +441,29 @@ pub(in crate::platform::ios) unsafe fn handle_motion_ended(
             },
         );
         let mut shook = false;
+        let mut wake = false;
         for eff in effs {
             if let UndoEffect::PresentShakeAlert { can_undo, can_redo } = eff {
                 pending.shake_present = Some((can_undo, can_redo));
                 shook = true;
             }
         }
-        shook
+        if !shook
+            && inner.state.can_draw()
+            && undo::should_forward_app_shake(
+                &inner.undo_gestures,
+                subtype,
+                now_secs,
+                can_undo,
+                can_redo,
+            )
+            && inner.app.shake()
+        {
+            inner.undo_gestures.note_shake(now_secs);
+            shook = true;
+            wake = true;
+        }
+        (shook, wake)
     };
     if !pending.is_empty() {
         unsafe {
@@ -440,6 +475,10 @@ pub(in crate::platform::ios) unsafe fn handle_motion_ended(
                 (*cell).slot.is_alive(),
             );
         }
+    }
+    if needs_wake {
+        // SAFETY: `view` is a strongly retained live `RuneView` on UIKit's main thread.
+        unsafe { step_view_retained(&view, Event::Wake) };
     }
     handled
 }

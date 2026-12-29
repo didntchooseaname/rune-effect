@@ -65,6 +65,9 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         // Blur is baked into the target, unlike opacity and clipping on the composite.
         h.write_u32(instances[start].params[2].to_bits());
         h.write_u8(self.srgb_blend as u8 | (text.smoothing as u8) << 1);
+        for bits in text.text_tuning().key_bits() {
+            h.write_u32(bits);
+        }
         if instances[start].layer_mips() {
             h.write_u8(0xA5);
         }
@@ -179,6 +182,9 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         }
         while self.layer_drop_shadows.last().is_some_and(|d| d.layer_instance >= cut) {
             self.layer_drop_shadows.pop();
+        }
+        while self.layer_render_effects.last().is_some_and(|d| d.layer_instance >= cut) {
+            self.layer_render_effects.pop();
         }
         while self.backdrop_filters.last().is_some_and(|d| d.instance >= cut) {
             self.backdrop_filters.pop();

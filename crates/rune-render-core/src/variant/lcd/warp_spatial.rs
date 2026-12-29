@@ -185,6 +185,7 @@ pub(crate) const fn conservative_ready_mask(
         return [false; PINNED_SLOTS];
     }
     ready[PINNED_SLOT_RECT_OPAQUE] = false;
+    ready[crate::variant::PINNED_SLOT_GRADIENT] = false;
     if sp_blocks.1 {
         ready[PINNED_SLOT_RECT_FAST] = false;
     }
@@ -353,7 +354,13 @@ impl crate::Renderer {
         if self.pinned_building.warp.force_no_wgsl_compiler {
             return false;
         }
-        if rune_gpu::dx12::shader::wgsl_compiler().is_none() {
+        let has_compiler = {
+            #[cfg(feature = "dx12-backend")]
+            { rune_gpu::dx12::shader::wgsl_compiler().is_some() }
+            #[cfg(not(feature = "dx12-backend"))]
+            { false }
+        };
+        if !has_compiler {
             return false;
         }
         let classic = crate::uber_wgsl::classic();

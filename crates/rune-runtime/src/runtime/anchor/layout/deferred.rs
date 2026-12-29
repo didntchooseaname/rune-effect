@@ -143,8 +143,19 @@ rune_core::tls::thread_local! {
     static PLACE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn trim_place_scratch() { place_pool().trim(); }
-fn release_place_scratch() { place_pool().release(); }
+fn trim_place_scratch() {
+    place_pool().trim();
+    super::incremental::clear_place_clean_cache();
+}
+fn release_place_scratch() {
+    place_pool().release();
+    super::incremental::clear_place_clean_cache();
+}
+
+#[inline(always)]
+pub(super) fn ensure_place_hooks() {
+    place_pool().ensure_hooks();
+}
 
 #[inline(always)]
 fn place_pool() -> PooledScratchPool<PlaceScratch> {
@@ -698,6 +709,18 @@ impl Measurement<'_> {
             propagate_placed_subtree_undo(tl.nodes, tl.topo, taffy, tl.local_overrides, tl.root_origins, i, rec.as_mut(), &mut |cleared| moved_roots.push(cleared));
         }
         if y0_changed || y1_changed { moved_roots.push(i); }
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn place_span_y(&mut self, taffy: &LayoutEngine, i: usize) {
+        if !self.tree.topo_is_synced() { self.tree.sync_topo(); }
+        self.tree.ensure_origins();
+        let mut skip_node_undo = Vec::new();
+        populate_skip_node_undo(&mut skip_node_undo, &self.undo, &self.delta);
+        let mut moved_roots = Vec::new();
+        self.apply_span_y(taffy, i, &mut moved_roots, &mut skip_node_undo);
+        if !moved_roots.is_empty() {
+            self.re_resolve_moved_overlays_with(taffy, &moved_roots, &mut skip_node_undo);
+        }
     }
 }
 

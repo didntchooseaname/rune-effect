@@ -11,6 +11,9 @@ pub mod bundle;
 pub mod detect;
 pub mod handoff_spawn;
 pub mod plain;
+mod platform;
+pub(crate) mod progress;
+mod publish;
 pub mod receipt;
 pub(crate) mod recovery;
 mod stage;
@@ -45,6 +48,8 @@ pub use bundle::{
 pub use detect::{is_externally_managed, verify_publisher_policy_supported};
 pub use handoff_spawn::{FAULT_CROSS_DEVICE_EXDEV, hand_off_staged};
 pub use supervisor::{run_if_asked, run_if_asked_with, run_if_asked_with_digest};
+#[cfg(feature = "win-install")]
+pub use supervisor::{run_if_asked_with_ui, run_if_asked_with_ui_and_digest};
 
 pub(super) static SEQ: AtomicU64 = AtomicU64::new(1);
 /// Thin-launcher executables are small stubs (< 4 MiB) that load a companion DLL; legacy
@@ -102,13 +107,8 @@ pub struct WindowsPlatform {
     last_stage_allows_fallback: AtomicBool,
 }
 
-/// Constructs the default [`Platform`] backend for [`crate::platform::make_platform`].
-///
-/// Requires a configured feed/transport via [`WindowsPlatform::build`] for network updates;
-/// returns `None` when called without a feed.
-pub fn platform(_exe: &Path, _config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {
-    None
-}
+pub use platform::platform;
+pub(crate) use platform::platform_with;
 
 impl WindowsPlatform {
     /// Builds a Windows updater backend wired to explicit `feed`, `transport`, `store`, and `hooks`.

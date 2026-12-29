@@ -21,7 +21,7 @@ impl PageStack {
 
     pub(super) fn register_spec(&mut self, spec: AnyWindowSpec, force_root: bool) -> Option<(usize, bool)> {
         if self.key_is_open(spec.key()) {
-            eprintln!("rune: a window keyed {:?} is already open", spec.key());
+            rune_core::eprintln_lossy!("rune: a window keyed {:?} is already open", spec.key());
             return None;
         }
         let mut incoming = None;
@@ -310,8 +310,9 @@ impl PageStack {
         while slot < self.slots.len() {
             let env = self.env.clone();
             let wake = self.waker.clone();
+            let visible = self.host_visible && self.visible_stack.last().copied() == Some(slot);
             let batch = match self.slots[slot].as_mut() {
-                Some(page) => page.drain_shared(env, &wake),
+                Some(page) => page.drain_shared(env, &wake, visible),
                 None => {
                     slot += 1;
                     continue;
@@ -384,5 +385,100 @@ impl PageStack {
             }
         }
         any
+    }
+
+    /// Runs a non-drawing background turn across the stack (`pump` for shared/handle updates
+    /// followed by `poll_hidden` on initialized pages) without touching any surface, renderer,
+    /// or layout.
+    ///
+    /// Returns `(dirty, wake_after_secs)` where `wake_after_secs` is the earliest finite
+    /// `poll_wake_deadline` across initialized pages (ignoring paused UI animations).
+    pub(crate) fn background_tick(&mut self) -> (bool, Option<f64>) {
+        let mut dirty = self.pump();
+        let mut wake_after_secs: Option<f64> = None;
+        for slot in 0..self.slots.len() {
+            let Some(page) = self.slots[slot].as_mut() else {
+                continue;
+            };
+            let (page_dirty, page_wake) = page.background_tick();
+            dirty |= page_dirty;
+            if let Some(secs) = page_wake.filter(|s| s.is_finite()) {
+                wake_after_secs = Some(wake_after_secs.map_or(secs, |cur| cur.min(secs)));
+            }
+        }
+        if self.pump() {
+            dirty = true;
+            wake_after_secs = None;
+            for slot in 0..self.slots.len() {
+                if let Some(secs) = self.slots[slot]
+                    .as_deref()
+                    .and_then(AndroidPage::poll_wake_after_secs)
+                    .filter(|s| s.is_finite())
+                {
+                    wake_after_secs = Some(wake_after_secs.map_or(secs, |cur| cur.min(secs)));
+                }
+            }
+        }
+        (dirty, wake_after_secs)
+    }
+
+    /// Bitmask of opt-in device signals subscribed by any visible page in this activity
+    /// (`1 = App::on_shake`, `2 = App::on_screenshot`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn device_signal_mask(&self) -> i32 {
+        self.visible_stack.iter().fold(0, |mask, &slot| {
+            mask | self
+                .slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .map_or(0, AndroidPage::device_signal_mask)
+        })
+    }
+
+    /// Dispatches a device shake to the topmost visible page that registered `App::on_shake`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn dispatch_shake(&mut self) -> bool {
+        let mut handled = false;
+        for idx in (0..self.visible_stack.len()).rev() {
+            let slot = self.visible_stack[idx];
+            if let Some(Some(page)) = self.slots.get_mut(slot)
+                && page.dispatch_shake()
+            {
+                handled = true;
+                break;
+            }
+        }
+        if handled {
+            _ = self.pump();
+        }
+        handled
+    }
+
+    /// Dispatches a screenshot notification to the topmost visible page that registered
+    /// `App::on_screenshot`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn dispatch_screenshot(&mut self) -> bool {
+        let mut handled = false;
+        for idx in (0..self.visible_stack.len()).rev() {
+            let slot = self.visible_stack[idx];
+            if let Some(Some(page)) = self.slots.get_mut(slot)
+                && page.dispatch_screenshot()
+            {
+                handled = true;
+                break;
+            }
+        }
+        if handled {
+            _ = self.pump();
+        }
+        handled
+    }
+
+    /// Union of [`crate::Compositor::features`] requested by all pages currently in the stack.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn compositor_features(&self) -> rune_gpu::Features {
+        self.slots.iter().flatten().fold(rune_gpu::Features::empty(), |acc, page| {
+            acc | page.compositor_features()
+        })
     }
 }

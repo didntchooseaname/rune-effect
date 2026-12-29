@@ -27,6 +27,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
@@ -101,6 +102,20 @@ open class RuneView @JvmOverloads constructor(
     private var firstFramePresented = false
     private var lastRenderError: String? = null
     private var backGestureInterceptEnabled = false
+    private val deviceSignals = RuneDeviceSignals(
+        context = context,
+        findActivity = { findActivity(context) },
+        onShake = {
+            if (!detached && !destroyed && isAttachedToWindow) {
+                nativeShake()
+            }
+        },
+        onScreenshot = {
+            if (!detached && !destroyed && isAttachedToWindow) {
+                nativeScreenshot()
+            }
+        },
+    )
     private var currentColorScheme: Int = COLOR_SCHEME_SYSTEM
     private var colorSchemeApplied = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
@@ -115,8 +130,11 @@ open class RuneView @JvmOverloads constructor(
     private var autofillVirtualId: Int = 0
     private var nextAutofillVirtualId: Int = 1
     private val autofillFieldBounds = Rect()
-    private val autofillManager: AutofillManager? =
+    private val autofillManager: Any? = if (Build.VERSION.SDK_INT >= 26) {
         context.getSystemService(AutofillManager::class.java)
+    } else {
+        null
+    }
     private val wakeRunnable = Runnable { if (!detached) nativeWake() }
     private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
     private val showSoftInputRunnable = Runnable {
@@ -128,8 +146,8 @@ open class RuneView @JvmOverloads constructor(
             }
             imm.restartInput(this)
             imm.showSoftInput(this, 0)
-            if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
-                autofillManager?.notifyViewEntered(
+            if (Build.VERSION.SDK_INT >= 26 && autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
+                (autofillManager as? AutofillManager)?.notifyViewEntered(
                     this,
                     autofillVirtualId,
                     resolveAutofillScreenBounds(),
@@ -138,24 +156,27 @@ open class RuneView @JvmOverloads constructor(
         }
     }
     private var a11yWakeRunnable: Runnable? = null
-    private val clipboard: RuneClipboard
-    private val credentials: RuneCredentials
-    private val appWidget: RuneAppWidget
-    private val spellChecker: RuneSpellChecker
-    private val selectionOverlay: RuneSelectionOverlay
+    private val clipboardBridge: RuneClipboard by lazy { RuneClipboard.getOrCreate(context) }
+    private val credentialsBridge: RuneCredentials by lazy { RuneCredentials.getOrCreate(context) }
+    private val appWidgetBridge: RuneAppWidget by lazy { RuneAppWidget.getOrCreate(context) }
+    private var spellChecker: RuneSpellChecker? = null
+    private var pendingSpellLocale: String = ""
+    private var selectionOverlay: RuneSelectionOverlay? = null
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
     @Volatile
     private var destroyed = false
     private var componentCallbacks: ComponentCallbacks2? = null
     private var clockReceiver: BroadcastReceiver? = null
-    private var crossWindowBlurListener: Consumer<Boolean>? = null
+    private var crossWindowBlurListener: Any? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetwork: Network? = null
     private var lastNetworkStatusKey: Int = -1
     private var lastNetworkPathKey: String? = null
     private var contrastChangeListener: Any? = null
+    private var touchExplorationStateChangeListener:
+        AccessibilityManager.TouchExplorationStateChangeListener? = null
     private val activeImeAnimations: MutableSet<Any> =
         Collections.newSetFromMap(IdentityHashMap())
     private var imeAnimationPrepared = false
@@ -429,31 +450,6 @@ open class RuneView @JvmOverloads constructor(
     init {
         System.loadLibrary(libName)
         RuneMediaPlayer.init(context)
-        clipboard = RuneClipboard.getOrCreate(context)
-        credentials = RuneCredentials.getOrCreate(context)
-        appWidget = RuneAppWidget.getOrCreate(context)
-        spellChecker = RuneSpellChecker(
-            context = context,
-            onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
-                if (!detached) {
-                    nativeSpellCheckResult(
-                        requestId,
-                        offsetsUtf16,
-                        lengthsUtf16,
-                        suggestionCounts,
-                        flatSuggestions,
-                    )
-                }
-            },
-        )
-        selectionOverlay = RuneSelectionOverlay(
-            hostView = this,
-            onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
-            onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
-            onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
-            onCaretTap = { if (!detached) nativeSelectionCaretTap() },
-            onToolbarAction = { action -> if (!detached) nativeSelectionToolbarAction(action) },
-        )
         holder.addCallback(this)
         isFocusable = true
         isFocusableInTouchMode = true
@@ -468,7 +464,7 @@ open class RuneView @JvmOverloads constructor(
         val pendingSavedState = takeStagedSavedState()
         val launchRecreated = takeStagedNotificationLaunch()
         hostActivity()?.let { nativeNotifyAttachActivity(it, launchRecreated) }
-        spellChecker.updateLocale(initialLocales)
+        pendingSpellLocale = initialLocales
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
             nativeSetLocales(initialLocales)
@@ -528,8 +524,8 @@ open class RuneView @JvmOverloads constructor(
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
-        selectionOverlay.dismissAll()
-        spellChecker.releaseSession()
+        selectionOverlay?.dismissAll()
+        spellChecker?.releaseSession()
         super.onDetachedFromWindow()
     }
 
@@ -783,7 +779,9 @@ open class RuneView @JvmOverloads constructor(
         val prev = autofillVirtualId
         if (prev != 0) {
             autofillVirtualId = 0
-            autofillManager?.notifyViewExited(this, prev)
+            if (Build.VERSION.SDK_INT >= 26) {
+                (autofillManager as? AutofillManager)?.notifyViewExited(this, prev)
+            }
         }
     }
 
@@ -795,6 +793,7 @@ open class RuneView @JvmOverloads constructor(
         autofillHint: String?,
         autofillOff: Boolean,
     ) {
+        if (Build.VERSION.SDK_INT < 26) return
         if (!enabled || autofillOff || autofillHint == null) {
             exitAutofillSession()
             if (enabled && autofillOff) {
@@ -817,7 +816,7 @@ open class RuneView @JvmOverloads constructor(
             autofillVirtualId = id
         }
         if (windowToken != null) {
-            autofillManager?.notifyViewEntered(this, autofillVirtualId, resolveAutofillScreenBounds())
+            (autofillManager as? AutofillManager)?.notifyViewEntered(this, autofillVirtualId, resolveAutofillScreenBounds())
         }
     }
 
@@ -1103,7 +1102,8 @@ open class RuneView @JvmOverloads constructor(
     private fun syncLocales(config: Configuration = resources.configuration) {
         if (!detached) {
             val tags = localeTags(config)
-            spellChecker.updateLocale(tags)
+            pendingSpellLocale = tags
+            spellChecker?.updateLocale(tags)
             nativeSetLocales(tags)
         }
     }
@@ -1171,8 +1171,10 @@ open class RuneView @JvmOverloads constructor(
         crossWindowBlurListener = null
         if (Build.VERSION.SDK_INT < 31) return
         val wm = context.getSystemService(WindowManager::class.java) ?: return
+        @Suppress("UNCHECKED_CAST")
+        val consumer = listener as? Consumer<Boolean> ?: return
         try {
-            wm.removeCrossWindowBlurEnabledListener(listener)
+            wm.removeCrossWindowBlurEnabledListener(consumer)
         } catch (_: Throwable) {
             // Ignore teardown races.
         }
@@ -1223,12 +1225,24 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
-    private fun syncSystemAccessibility(uiContrastOverride: Float? = null) {
-        if (detached) return
+    private fun readTouchExplorationEnabled(): Boolean {
+        return try {
+            accessibilityManager?.isTouchExplorationEnabled == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun syncSystemAccessibility(
+        uiContrastOverride: Float? = null,
+        touchExplorationOverride: Boolean? = null,
+    ) {
+        if (detached || destroyed) return
         val animatorScale = readAnimatorDurationScale()
         val animatorsEnabled = readAnimatorsEnabled()
         val highTextContrast = readHighTextContrastEnabled()
         val uiContrast = uiContrastOverride ?: readUiModeContrast()
+        val touchExploration = touchExplorationOverride ?: readTouchExplorationEnabled()
         nativeSystemAccessibility(
             animatorScale != null,
             animatorScale ?: 1.0f,
@@ -1237,6 +1251,7 @@ open class RuneView @JvmOverloads constructor(
             highTextContrast,
             uiContrast != null,
             uiContrast ?: 0.0f,
+            touchExploration,
         )
     }
 
@@ -1306,7 +1321,7 @@ open class RuneView @JvmOverloads constructor(
         linkPropertiesOverride: LinkProperties? = null,
         isLost: Boolean = false,
     ) {
-        if (detached || destroyed) return
+        if (detached || destroyed || Build.VERSION.SDK_INT < 23) return
         try {
             val currentNetwork = cm.activeNetwork
             // Drop queued callbacks from superseded networks so stale capabilities/LinkProperties
@@ -1422,6 +1437,28 @@ open class RuneView @JvmOverloads constructor(
                 }
             }
         }
+        if (touchExplorationStateChangeListener == null) {
+            val am = accessibilityManager
+            if (am != null) {
+                val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        syncSystemAccessibility(touchExplorationOverride = enabled)
+                    } else {
+                        mainHandler.post {
+                            if (!detached && !destroyed) {
+                                syncSystemAccessibility()
+                            }
+                        }
+                    }
+                }
+                try {
+                    am.addTouchExplorationStateChangeListener(listener)
+                    touchExplorationStateChangeListener = listener
+                } catch (_: Throwable) {
+                    // Ignore AccessibilityManager environments that refuse listeners.
+                }
+            }
+        }
     }
 
     private fun unregisterAccessibilityObservers() {
@@ -1446,6 +1483,15 @@ open class RuneView @JvmOverloads constructor(
                         // Ignore teardown races.
                     }
                 }
+            }
+        }
+        val touchExplorationListener = touchExplorationStateChangeListener
+        touchExplorationStateChangeListener = null
+        if (touchExplorationListener != null) {
+            try {
+                accessibilityManager?.removeTouchExplorationStateChangeListener(touchExplorationListener)
+            } catch (_: Throwable) {
+                // Ignore teardown races.
             }
         }
     }
@@ -1928,6 +1974,7 @@ open class RuneView @JvmOverloads constructor(
         val d = activeDisplay() ?: return 0f
         val fallback = d.refreshRate
         var best = if (fallback.isFinite() && fallback > 0f) fallback else 0f
+        if (Build.VERSION.SDK_INT < 23) return best
         try {
             val current = d.mode
             val w = current.physicalWidth
@@ -2028,7 +2075,7 @@ open class RuneView @JvmOverloads constructor(
         surfaceAttached = false
         mousePrimaryPressed = false
         votedRefreshHz = 0f
-        selectionOverlay.dismissAll()
+        selectionOverlay?.dismissAll()
         cancelFrame()
         if (!detached) {
             nativeSurfaceDestroyed()
@@ -2085,19 +2132,29 @@ open class RuneView @JvmOverloads constructor(
     /** Called by Rust (UI thread) when a redraw is needed on the next vsync. */
     fun scheduleFrame() {
         if (detached || frameScheduled) return
+        mainHandler.removeCallbacks(timerWakeRunnable)
         frameScheduled = true
         postChoreographerFrame()
     }
 
-    /** Called by Rust (UI thread) on pause, surface loss, or destroy. */
+    /**
+     * Called by Rust (UI thread) on pause, surface loss, or destroy to stop Choreographer vsync
+     * delivery. Leaves `wakeRunnable` and `timerWakeRunnable` intact so cross-thread wakes and
+     * background `AppSpec::poll` timers survive `onPause` / `surfaceDestroyed` while the process
+     * stays alive (for example under a foreground service); teardown removes all callbacks in
+     * [teardownViewCallbacks], and idle/resume paths disarm timers via [cancelWakeTimer].
+     */
     fun cancelFrame() {
         if (frameScheduled) {
             frameScheduled = false
             removeChoreographerFrame()
         }
-        mainHandler.removeCallbacks(wakeRunnable)
-        mainHandler.removeCallbacks(timerWakeRunnable)
         cancelA11yWake()
+    }
+
+    /** Called by Rust (UI thread) to cancel any pending delayed runtime wake timer. */
+    fun cancelWakeTimer() {
+        mainHandler.removeCallbacks(timerWakeRunnable)
     }
 
     /** Called by Rust (UI thread) when a runtime timer needs a wake after [delayMs] ms. */
@@ -2165,14 +2222,51 @@ open class RuneView @JvmOverloads constructor(
         performHapticFeedback(feedbackConstant)
     }
 
+    private fun getOrCreateSpellChecker(): RuneSpellChecker {
+        spellChecker?.let { return it }
+        val created = RuneSpellChecker(
+            context = context,
+            onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
+                if (!detached) {
+                    nativeSpellCheckResult(
+                        requestId,
+                        offsetsUtf16,
+                        lengthsUtf16,
+                        suggestionCounts,
+                        flatSuggestions,
+                    )
+                }
+            },
+        )
+        if (pendingSpellLocale.isNotEmpty()) {
+            created.updateLocale(pendingSpellLocale)
+        }
+        spellChecker = created
+        return created
+    }
+
+    private fun getOrCreateSelectionOverlay(): RuneSelectionOverlay {
+        selectionOverlay?.let { return it }
+        val created = RuneSelectionOverlay(
+            hostView = this,
+            onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
+            onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
+            onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
+            onCaretTap = { if (!detached) nativeSelectionCaretTap() },
+            onToolbarAction = { action -> if (!detached) nativeSelectionToolbarAction(action) },
+        )
+        selectionOverlay = created
+        return created
+    }
+
     /** Called by Rust during [nativeInit] to bind the process-wide clipboard wrapper. */
-    fun getClipboard(): RuneClipboard = clipboard
+    fun getClipboard(): RuneClipboard = clipboardBridge
 
     /** Called by Rust during [nativeInit] to bind the process-wide Keystore credential store. */
-    fun getCredentials(): RuneCredentials = credentials
+    fun getCredentials(): RuneCredentials = credentialsBridge
 
     /** Called by Rust during [nativeInit] to bind the process-wide AppWidget refresh bridge. */
-    fun getAppWidget(): RuneAppWidget = appWidget
+    fun getAppWidget(): RuneAppWidget = appWidgetBridge
 
     /**
      * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
@@ -2181,7 +2275,7 @@ open class RuneView @JvmOverloads constructor(
      */
     fun requestSpellCheck(requestId: Long, text: String, maxSuggestions: Int): Boolean {
         if (detached) return false
-        return spellChecker.check(requestId, text, maxSuggestions)
+        return getOrCreateSpellChecker().check(requestId, text, maxSuggestions)
     }
 
     /**
@@ -2265,12 +2359,19 @@ open class RuneView @JvmOverloads constructor(
     }
 
     /**
-     * Called by Rust (via JNI) to open an `http:`, `https:`, or `mailto:` link using
+     * Called by Rust (via JNI) to open an `http:`, `https:`, `mailto:`, `tel:`, or `sms:` link
+     * using `Intent.ACTION_DIAL` (`tel:`), `Intent.ACTION_SENDTO` (`sms:`), or
      * `Intent.ACTION_VIEW`. Returns `null` on success, or an error string when no app handles
      * the link or the launch fails.
      */
     fun openUrl(url: String): String? {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val uri = Uri.parse(url)
+        val action = when (uri.scheme?.lowercase(java.util.Locale.ROOT)) {
+            "tel" -> Intent.ACTION_DIAL
+            "sms" -> Intent.ACTION_SENDTO
+            else -> Intent.ACTION_VIEW
+        }
+        val intent = Intent(action, uri)
         val target = findActivity(context)
         if (target == null) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2612,18 +2713,23 @@ open class RuneView @JvmOverloads constructor(
     }
 
     /**
-     * Opens a SAF `content://` URI with [mode] (`"r"` or `"wt"`) and returns a detached POSIX
-     * file descriptor owned by the caller. Called by Rust from worker threads via JNI.
+     * Opens a SAF `content://` URI with [mode] (`"r"` or `"wt"`) and returns a live
+     * [ParcelFileDescriptor] owned by the caller.
+     *
+     * Keeping the [ParcelFileDescriptor] open until after the caller closes its file stream and
+     * then calling [ParcelFileDescriptor.close] preserves Android's provider close-notification
+     * channel (so MediaStore rescans written files after the last byte and cloud providers commit
+     * completed uploads), unlike [ParcelFileDescriptor.detachFd] which signals detachment
+     * immediately. Called by Rust from worker threads via JNI.
      */
-    fun openDocumentFd(uriString: String, mode: String): Int {
+    fun openDocument(uriString: String, mode: String): ParcelFileDescriptor {
         val uri = Uri.parse(uriString)
         val scheme = uri.scheme
         if (scheme == null || !scheme.equals("content", ignoreCase = true) || uri.authority.isNullOrEmpty()) {
             throw SecurityException("only content:// URIs are supported")
         }
-        val pfd = context.applicationContext.contentResolver.openFileDescriptor(uri, mode)
+        return context.applicationContext.contentResolver.openFileDescriptor(uri, mode)
             ?: throw IOException("ContentResolver returned null descriptor for $uriString")
-        return pfd.detachFd()
     }
 
     /** Forwards a raw [Activity.onActivityResult] from a document picker back to Rust. */
@@ -2875,12 +2981,15 @@ open class RuneView @JvmOverloads constructor(
     }
 
     fun onStart() {
-        if (!detached) nativeStart()
+        if (detached) return
+        deviceSignals.onStart()
+        nativeStart()
     }
 
     fun onResume() {
         if (detached) return
-        spellChecker.onResume()
+        deviceSignals.onResume()
+        spellChecker?.onResume()
         voteHighRefreshRate(holder.surface)
         registerAccessibilityObservers()
         registerTimeFormatReceiver()
@@ -2897,14 +3006,16 @@ open class RuneView @JvmOverloads constructor(
     }
 
     fun onPause() {
+        deviceSignals.onPause()
         mousePrimaryPressed = false
         clearRefreshRateVote(holder.surface)
-        selectionOverlay.dismissAll()
+        selectionOverlay?.dismissAll()
         cancelFrame()
         if (!detached) nativePause()
     }
 
     fun onStop() {
+        deviceSignals.onStop()
         if (!detached) nativeStop()
     }
 
@@ -2963,7 +3074,8 @@ open class RuneView @JvmOverloads constructor(
     fun onLocalesChanged(languageTags: String) {
         if (!detached) {
             val merged = mergeLocaleTags(applicationLocaleTags(context), languageTags)
-            spellChecker.updateLocale(merged)
+            pendingSpellLocale = merged
+            spellChecker?.updateLocale(merged)
             nativeSetLocales(merged)
             syncHourCycle()
         }
@@ -2998,6 +3110,19 @@ open class RuneView @JvmOverloads constructor(
         if (detached || backGestureInterceptEnabled == enabled) return
         backGestureInterceptEnabled = enabled
         onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /**
+     * Called by Rust (UI thread) whenever the opt-in device-signal subscription mask changes
+     * (`1 = App::on_shake`, `2 = App::on_screenshot`).
+     */
+    fun setDeviceSignalMask(mask: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setDeviceSignalMask(mask) }
+            return
+        }
+        if (detached || destroyed) return
+        deviceSignals.setMask(mask)
     }
 
     /**
@@ -3151,7 +3276,10 @@ open class RuneView @JvmOverloads constructor(
         learnSpellingLabel: String?,
         rectLeft: Float, rectTop: Float, rectRight: Float, rectBottom: Float,
     ) {
-        selectionOverlay.update(
+        val hasAny = hasStart || hasEnd || hasCaret || hasMagnifier ||
+            toolbarActions != 0 || spellSuggestions.isNotEmpty() || learnSpellingLabel != null
+        val overlay = if (hasAny) getOrCreateSelectionOverlay() else selectionOverlay ?: return
+        overlay.update(
             hasStart, startX, startTop, startBottom,
             hasEnd, endX, endTop, endBottom,
             hasCaret, caretX, caretTop, caretBottom,
@@ -3165,6 +3293,7 @@ open class RuneView @JvmOverloads constructor(
 
     private fun teardownViewCallbacks() {
         detached = true
+        deviceSignals.teardown()
         unregisterClockReceiver()
         unregisterComponentCallbacks()
         mousePrimaryPressed = false
@@ -3198,8 +3327,8 @@ open class RuneView @JvmOverloads constructor(
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
-        selectionOverlay.dismissAll()
-        spellChecker.close()
+        selectionOverlay?.dismissAll()
+        spellChecker?.close()
         clearRefreshRateVote(holder.surface)
         votedRefreshHz = 0f
         cancelFrame()
@@ -3298,6 +3427,7 @@ open class RuneView @JvmOverloads constructor(
         highTextContrast: Boolean,
         hasUiContrast: Boolean,
         uiContrast: Float,
+        touchExplorationEnabled: Boolean,
     )
     private external fun nativeTextScale(fontScale: Float)
     private external fun nativeSetLocales(languageTags: String)
@@ -3350,6 +3480,8 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeReattach(token: Long): Boolean
     private external fun nativeTrimMemory(level: Int)
     private external fun nativeClockChanged(kind: Int)
+    private external fun nativeShake()
+    private external fun nativeScreenshot()
     private external fun nativeDestroy()
     private external fun nativeConfigureInspectSocket(endpoint: String?)
     private external fun nativeFilePickResult(
@@ -3678,7 +3810,13 @@ open class RuneView @JvmOverloads constructor(
         }
 
         internal fun resolveLocaleTags(context: Context, config: Configuration): String {
-            return mergeLocaleTags(applicationLocaleTags(context), config.locales.toLanguageTags())
+            val systemTags = if (Build.VERSION.SDK_INT >= 24) {
+                config.locales.toLanguageTags()
+            } else {
+                @Suppress("DEPRECATION")
+                config.locale?.toLanguageTag() ?: ""
+            }
+            return mergeLocaleTags(applicationLocaleTags(context), systemTags)
         }
 
         @JvmStatic

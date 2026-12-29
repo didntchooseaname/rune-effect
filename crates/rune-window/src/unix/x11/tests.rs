@@ -22,7 +22,7 @@ use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 use super::connection::{bounded_property_long_length, take_bounded_property_bytes};
 use super::cursor::plan_put_image_row_band;
 use super::dnd::MAX_DND_URI_LIST_BYTES;
-use super::event_loop::{restore_scratch, should_drain_ime};
+use super::event_loop::{restore_scratch, root_xinput_event_mask, should_drain_ime};
 use super::events::{
     MAP_CLEAR_OCCLUSION_MASK, VISIBILITY_FULLY_OBSCURED, apply_configure_notify_state,
     apply_map_notify_state, apply_reparent_notify_state, apply_unmap_notify_state,
@@ -53,6 +53,7 @@ fn make_window_state(
         parent,
         inner_size: size,
         inner_position: pos,
+        initial_position: None,
         scale_factor: 1.0,
         title: String::new(),
         resizable: true,
@@ -581,4 +582,87 @@ fn visibility_notify_obscured_tracks_occlusion_separately_from_minimized_and_cle
     assert_eq!(hidden.load(Ordering::Acquire) & (HIDDEN_MASK | OCCLUDED_OBSCURED), 0);
     assert_eq!(update_hidden_flag(&hidden, MAP_CLEAR_OCCLUSION_MASK, false), Some(false));
     assert_eq!(hidden.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn root_xinput_event_mask_always_tracks_hierarchy_and_device_changes() {
+    use rune_x11::xinput::XIEventMask;
+
+    let base = XIEventMask::HIERARCHY | XIEventMask::DEVICE_CHANGED;
+    assert_eq!(root_xinput_event_mask(false), base);
+
+    let with_raw = root_xinput_event_mask(true);
+    assert_eq!(
+        with_raw,
+        base | XIEventMask::RAW_MOTION
+            | XIEventMask::RAW_BUTTON_PRESS
+            | XIEventMask::RAW_BUTTON_RELEASE
+            | XIEventMask::RAW_KEY_PRESS
+            | XIEventMask::RAW_KEY_RELEASE,
+    );
+}
+
+#[test]
+fn x11_fullscreen_initial_position_and_normal_hints_target_requested_monitor() {
+    use rune_x11::properties::WmSizeHintsSpecification;
+
+    use super::hints::{build_normal_hints, fullscreen_target_move, initial_x11_position};
+    use crate::dpi::Position;
+    use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId};
+
+    let mon2 = MonitorHandle::new(MonitorInfo {
+        name: Some("DP-2".into()),
+        size: PhysicalSize::new(2560, 1440),
+        position: PhysicalPosition::new(1920, 0),
+        scale_factor: 1.0,
+        refresh_rate_millihertz: Some(60_000),
+        native_id: MonitorNativeId::X11(2),
+        video_modes: vec![],
+    });
+    let fs_mon2 = Fullscreen::Borderless(Some(mon2));
+
+    // No position + explicit fullscreen monitor -> monitor origin.
+    assert_eq!(initial_x11_position(None, Some(&fs_mon2), 1.0), Some((1920, 0)));
+    // Position already on target monitor -> keep saved position.
+    assert_eq!(
+        initial_x11_position(Some(Position::Physical(PhysicalPosition::new(2100, 120))), Some(&fs_mon2), 1.0),
+        Some((2100, 120)),
+    );
+    // Stale position on monitor 1 + explicit monitor 2 -> monitor 2 origin.
+    assert_eq!(
+        initial_x11_position(Some(Position::Physical(PhysicalPosition::new(100, 100))), Some(&fs_mon2), 1.0),
+        Some((1920, 0)),
+    );
+    // Neither position nor explicit monitor -> WM chooses.
+    assert_eq!(initial_x11_position(None, Some(&Fullscreen::Borderless(None)), 1.0), None);
+
+    // Move only when the window's center is outside the target monitor.
+    assert_eq!(
+        fullscreen_target_move(Some(&fs_mon2), PhysicalPosition::new(100, 100), PhysicalSize::new(800, 600)),
+        Some((1920, 0)),
+    );
+    assert_eq!(
+        fullscreen_target_move(Some(&fs_mon2), PhysicalPosition::new(2000, 100), PhysicalSize::new(800, 600)),
+        None,
+    );
+
+    // `USPosition` is emitted before the window is mapped, and omitted once mapped.
+    let state = make_window_state(
+        1,
+        PhysicalSize::new(1280, 800),
+        PhysicalPosition::new(1920, 0),
+        Visibility::YesWait,
+        true,
+        Some(Some(Fullscreen::Borderless(None))),
+    );
+    {
+        let mut st = state.lock().unwrap();
+        st.initial_position = Some((1920, 0));
+        assert_eq!(
+            build_normal_hints(&st).position,
+            Some((WmSizeHintsSpecification::UserSpecified, 1920, 0)),
+        );
+        st.visibility = Visibility::Yes;
+        assert_eq!(build_normal_hints(&st).position, None);
+    }
 }

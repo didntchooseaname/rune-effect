@@ -14,6 +14,8 @@ mod a11y;
 mod accessibility_prefs_tests;
 #[cfg(test)]
 mod back_gesture_tests;
+#[cfg(test)]
+mod background_poll_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
 #[cfg(all(test, not(target_os = "android")))]
@@ -30,12 +32,18 @@ mod color_scheme_tests;
 pub(crate) mod commit_content;
 #[cfg(test)]
 mod commit_content_tests;
+#[cfg(test)]
+mod device_signals_tests;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod dirs;
 #[cfg(test)]
 mod dirs_tests;
 #[cfg(target_os = "android")]
 mod document;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod document_file;
+#[cfg(all(test, unix))]
+mod document_tests;
 pub(crate) mod editor;
 #[cfg(test)]
 mod editor_tests;
@@ -121,6 +129,8 @@ mod widget_tests;
 
 #[cfg(target_os = "android")]
 pub(crate) use bridge::open_url;
+#[cfg(target_os = "android")]
+pub use bridge::{application_context, java_vm};
 #[cfg(target_os = "android")]
 pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
 #[cfg(target_os = "android")]

@@ -74,6 +74,12 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
         Effect::ScheduleFrame => unsafe { call_void_0(env, view.obj, view.schedule_frame) },
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
         Effect::CancelFrame => unsafe { call_void_0(env, view.obj, view.cancel_frame) },
+        Effect::CancelWakeTimer => {
+            if !view.cancel_wake_timer.is_null() {
+                // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
+                unsafe { call_void_0(env, view.obj, view.cancel_wake_timer) };
+            }
+        }
         Effect::ScheduleWakeAfter(secs) => {
             let ms = (secs * 1000.0).ceil().clamp(1.0, i64::MAX as f64) as jlong;
             // SAFETY: `env` is the UI thread's `JNIEnv*` and `view` is locked alive.
@@ -84,7 +90,9 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
 }
 
 fn apply_schedule(env: *mut JNIEnv, host: &Host, effect: Effect) {
-    if host.stack.render_fallback.is_failed() && !matches!(effect, Effect::CancelFrame) {
+    if host.stack.render_fallback.is_failed()
+        && !matches!(effect, Effect::CancelFrame | Effect::CancelWakeTimer)
+    {
         return;
     }
     apply_view_schedule(env, &host.bridge, effect);
@@ -184,6 +192,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
+    let mut pending_device_signals: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_color_scheme: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_first_frame: Option<(LocalRef, jmethodID)> = None;
     let mut pending_render_error: Option<(LocalRef, jmethodID, String)> = None;
@@ -319,6 +328,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetReducedTransparency(reduced) => host.stack.set_reduced_transparency(reduced),
                 Effect::SetReducedMotion(reduced) => host.stack.set_reduced_motion(reduced),
                 Effect::SetIncreasedContrast(increased) => host.stack.set_increased_contrast(increased),
+                Effect::SetScreenReader(active) => host.stack.set_screen_reader(active),
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
                 Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
@@ -403,6 +413,23 @@ pub(super) fn dispatch_with_target(
                 }
                 Effect::ScheduleWakeAfter(_) => {
                     apply_schedule(env, host, effect);
+                }
+                Effect::CancelWakeTimer => {
+                    apply_view_schedule(env, &host.bridge, effect);
+                }
+                Effect::BackgroundTick => {
+                    let (dirty, wake_after_secs) = host.stack.background_tick();
+                    let _ = host.stack.take_haptics();
+                    let follow = machine::step(
+                        &mut host.state,
+                        Event::BackgroundTickDone {
+                            dirty,
+                            wake_after_secs,
+                        },
+                    );
+                    for next in follow {
+                        apply_schedule(env, host, next);
+                    }
                 }
                 Effect::DrawFrame => {
                     if host.stack.render_fallback.is_failed() {
@@ -600,6 +627,7 @@ pub(super) fn dispatch_with_target(
                     // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
                     unsafe { cancel_a11y_wake(env, host) };
                     apply_view_schedule(env, &host.bridge, Effect::CancelFrame);
+                    apply_view_schedule(env, &host.bridge, Effect::CancelWakeTimer);
                     if let Some(detached) = host.take_bridge_for_detach(env) {
                         shutdown_bridge.bridge = Some(detached);
                     }
@@ -621,6 +649,12 @@ pub(super) fn dispatch_with_target(
                         for next in follow {
                             apply_schedule(env, host, next);
                         }
+                    }
+                }
+                Effect::Shake | Effect::Screenshot => {
+                    let handled = if matches!(effect, Effect::Shake) { host.stack.dispatch_shake() } else { host.stack.dispatch_screenshot() };
+                    if handled && host.state.can_draw() {
+                        for next in machine::step(&mut host.state, Event::Wake) { apply_schedule(env, host, next); }
                     }
                 }
                 Effect::Shutdown => {
@@ -650,6 +684,7 @@ pub(super) fn dispatch_with_target(
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_device_signals = host.take_device_signals_sync(env);
             pending_color_scheme = host.take_color_scheme_sync(env);
             if pending_render_error.is_none() {
                 pending_render_error = host.take_render_error_notify(env);
@@ -677,6 +712,7 @@ pub(super) fn dispatch_with_target(
             call_void_int(env, obj.obj(), method, icon_type);
         }
         super::apply_bool_sync(env, pending_back_intercept);
+        super::apply_int_sync(env, pending_device_signals);
         super::apply_int_sync(env, pending_color_scheme);
     }
 

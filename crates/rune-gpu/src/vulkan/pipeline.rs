@@ -255,10 +255,12 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
             resolve_refs.push(unused);
             continue;
         };
+        let samples = super::try_sample_count_to_vk(att.samples)
+            .ok_or(VulkanError::InvalidArgument("invalid color attachment sample count"))?;
         let idx = descriptions.len() as u32;
         descriptions.push(vk::AttachmentDescription {
             format: super::texture_format_to_vk(att.format),
-            samples: super::sample_count_to_vk(att.samples),
+            samples,
             load_op: vk_load_op(att.load_op),
             store_op: vk_store_op(att.store_op),
             stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
@@ -288,26 +290,31 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
         }
     }
 
-    let depth_ref = key.depth_stencil.map(|ds| {
-        let idx = descriptions.len() as u32;
-        descriptions.push(vk::AttachmentDescription {
-            format: super::texture_format_to_vk(ds.format),
-            samples: super::sample_count_to_vk(ds.samples),
-            load_op: vk_load_op(ds.depth_load),
-            store_op: vk_store_op(ds.depth_store),
-            stencil_load_op: vk_load_op(ds.stencil_load),
-            stencil_store_op: vk_store_op(ds.stencil_store),
-            initial_layout: ds.initial_layout,
-            final_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            ..Default::default()
-        });
-        vk::AttachmentReference { attachment: idx, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
-    });
+    let depth_ref = key
+        .depth_stencil
+        .map(|ds| -> Result<vk::AttachmentReference, VulkanError> {
+            let samples = super::try_sample_count_to_vk(ds.samples)
+                .ok_or(VulkanError::InvalidArgument("invalid depth-stencil attachment sample count"))?;
+            let idx = descriptions.len() as u32;
+            descriptions.push(vk::AttachmentDescription {
+                format: super::texture_format_to_vk(ds.format),
+                samples,
+                load_op: vk_load_op(ds.depth_load),
+                store_op: vk_store_op(ds.depth_store),
+                stencil_load_op: vk_load_op(ds.stencil_load),
+                stencil_store_op: vk_store_op(ds.stencil_store),
+                initial_layout: ds.initial_layout,
+                final_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                ..Default::default()
+            });
+            Ok(vk::AttachmentReference { attachment: idx, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL })
+        })
+        .transpose()?;
 
     let mut subpass = vk::SubpassDescription {
         pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
         color_attachment_count: color_refs.len() as u32,
-        p_color_attachments: color_refs.as_ptr(),
+        p_color_attachments: if color_refs.is_empty() { core::ptr::null() } else { color_refs.as_ptr() },
         ..Default::default()
     };
     if any_resolve { subpass.p_resolve_attachments = resolve_refs.as_ptr(); }
@@ -388,7 +395,7 @@ pub struct ComputePipelineDesc<'a> {
 pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::Pipeline,
-    pub(crate) layout: Arc<VulkanPipelineLayout>, pub(crate) required_vertex_slots: u32,
+    pub(crate) layout: Arc<VulkanPipelineLayout>, pub(crate) required_vertex_slots: u32, pub(crate) has_color_targets: bool,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
 }
@@ -421,8 +428,16 @@ impl VulkanRenderPipeline {
     ) -> Result<Self, VulkanError> {
         check_same_device(shared, &desc.layout.shared)?;
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
-        if desc.vertex_buffers.len() > shared.limits.max_vertex_buffers as usize { return Err(VulkanError::InvalidArgument("vertex buffer slots exceed max_vertex_buffers")); }
-        if desc.targets.len() > shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color targets exceed max_color_attachments")); }
+        let caps = super::pipeline_check::RenderPipelineCaps::from_shared(shared);
+        super::pipeline_check::validate_color_targets(desc.targets, &caps)?;
+        super::pipeline_check::validate_primitive_features(&desc.primitive, &caps)?;
+        let raster_samples = super::pipeline_check::validate_multisample_count(
+            desc.multisample.count,
+            desc.targets.iter().any(Option::is_some),
+            desc.depth_stencil.as_ref().map(|d| d.format),
+            caps.pipeline_limits,
+        )?;
+        let validated_vertex = super::pipeline_check::validate_vertex_input(desc.vertex_buffers, &caps)?;
         let (fragment_module, frag_renames) = fragment.map_or((None, &[][..]), |(m, r)| (Some(m), r));
         let vert_cstr = resolve_entry_cstr(vertex_renames, desc.vertex_entry)?;
         let frag_cstr = desc.fragment_entry.map(|e| resolve_entry_cstr(frag_renames, e)).transpose()?;
@@ -442,32 +457,12 @@ impl VulkanRenderPipeline {
             });
         }
 
-        let (mut bindings, mut attrs, mut required_vertex_slots) = (Vec::with_capacity(desc.vertex_buffers.len()), Vec::new(), 0u32);
-        for (slot, vb_opt) in desc.vertex_buffers.iter().enumerate() {
-            let Some(vb) = vb_opt else { continue };
-            if slot < 32 { required_vertex_slots |= 1u32 << slot; }
-            bindings.push(vk::VertexInputBindingDescription {
-                binding: slot as u32,
-                stride: vb.array_stride as u32,
-                input_rate: match vb.step_mode {
-                    VertexStepMode::Vertex => vk::VertexInputRate::VERTEX,
-                    VertexStepMode::Instance => vk::VertexInputRate::INSTANCE,
-                },
-            });
-            for attr in vb.attributes {
-                attrs.push(vk::VertexInputAttributeDescription {
-                    location: attr.shader_location,
-                    binding: slot as u32,
-                    format: super::vertex_format_to_vk(attr.format),
-                    offset: attr.offset as u32,
-                });
-            }
-        }
+        let required_vertex_slots = validated_vertex.required_vertex_slots;
         let vertex_input = vk::PipelineVertexInputStateCreateInfo {
-            vertex_binding_description_count: bindings.len() as u32,
-            p_vertex_binding_descriptions: bindings.as_ptr(),
-            vertex_attribute_description_count: attrs.len() as u32,
-            p_vertex_attribute_descriptions: attrs.as_ptr(),
+            vertex_binding_description_count: validated_vertex.bindings.len() as u32,
+            p_vertex_binding_descriptions: validated_vertex.bindings.as_ptr(),
+            vertex_attribute_description_count: validated_vertex.attributes.len() as u32,
+            p_vertex_attribute_descriptions: validated_vertex.attributes.as_ptr(),
             ..Default::default()
         };
 
@@ -498,7 +493,7 @@ impl VulkanRenderPipeline {
 
         let sample_mask = [desc.multisample.mask as u32, (desc.multisample.mask >> 32) as u32];
         let multisample = vk::PipelineMultisampleStateCreateInfo {
-            rasterization_samples: super::sample_count_to_vk(desc.multisample.count),
+            rasterization_samples: raster_samples,
             alpha_to_coverage_enable: vk::Bool32::from(desc.multisample.alpha_to_coverage_enabled),
             p_sample_mask: sample_mask.as_ptr(),
             ..Default::default()
@@ -508,7 +503,7 @@ impl VulkanRenderPipeline {
         let blend_attachments = build_color_blend_attachments(desc.targets, shared.has_independent_blend)?;
         let color_blend = vk::PipelineColorBlendStateCreateInfo {
             attachment_count: blend_attachments.len() as u32,
-            p_attachments: blend_attachments.as_ptr(),
+            p_attachments: if blend_attachments.is_empty() { core::ptr::null() } else { blend_attachments.as_ptr() },
             ..Default::default()
         };
         let dynamic_states = [
@@ -523,13 +518,13 @@ impl VulkanRenderPipeline {
 
         let rp_key = RenderPassKey {
             color_attachments: desc.targets.iter().map(|t_opt| t_opt.as_ref().map(|t| ColorAttachmentKey {
-                format: t.format, samples: desc.multisample.count.max(1), load_op: 0, store_op: 0,
+                format: t.format, samples: desc.multisample.count, load_op: 0, store_op: 0,
                 has_resolve: false,
                 initial_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             })).collect(),
             depth_stencil: desc.depth_stencil.as_ref().map(|ds| DepthStencilAttachmentKey {
-                format: ds.format, samples: desc.multisample.count.max(1),
+                format: ds.format, samples: desc.multisample.count,
                 depth_load: 0, depth_store: 0, stencil_load: 0, stencil_store: 0,
                 initial_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             }),
@@ -567,7 +562,7 @@ impl VulkanRenderPipeline {
             inner: Arc::new(VulkanRenderPipelineInner {
                 shared: Arc::clone(shared),
                 raw,
-                layout: Arc::clone(desc.layout), required_vertex_slots,
+                layout: Arc::clone(desc.layout), required_vertex_slots, has_color_targets: desc.targets.iter().any(Option::is_some),
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),

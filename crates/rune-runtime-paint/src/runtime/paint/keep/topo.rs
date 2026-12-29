@@ -322,7 +322,7 @@ impl PaintKeep {
     /// True when `i`'s `len`-node subtree occupies contiguous dense pre-order slots `i..i + len`
     /// in the current frame.
     #[inline(always)]
-    pub(super) fn cur_subtree_dense(&self, i: usize, len: usize) -> bool {
+    pub(in crate::runtime::paint) fn cur_subtree_dense(&self, i: usize, len: usize) -> bool {
         len <= 1 || self.cur_dense_preorder || self.cur_dense_sub.get(i).copied().unwrap_or(false)
     }
 
@@ -568,12 +568,17 @@ pub(super) fn sync_cur_topo(k: &mut PaintKeep, tree: &TreeState, nodes_gen: u64)
         return;
     }
     let src = tree.topo();
-    if k.cur_topo_gen == Some(nodes_gen) && k.cur_topo.len() == src.len() {
+    let parked_gen = tree.parked_topo_gen();
+    if k.cur_topo_gen == Some(nodes_gen)
+        && k.cur_topo_parked_gen == parked_gen
+        && k.cur_topo.len() == src.len()
+    {
         k.pending_topo.advance_after_paint(k.prev_topo_gen, nodes_gen);
         return;
     }
     let cap = tree.slot_cap();
     if src.len() == cap
+        && k.cur_topo_parked_gen == parked_gen
         && let Some(base_gen) = k.cur_topo_gen
         && k.pending_topo.try_patch(&mut k.cur_topo, src, cap, base_gen, nodes_gen)
     {
@@ -589,6 +594,7 @@ pub(super) fn sync_cur_topo(k: &mut PaintKeep, tree: &TreeState, nodes_gen: u64)
     reserve_twin_headroom(&mut k.cur_topo, src.len(), 64);
     k.cur_topo.extend_from_slice(src);
     k.cur_topo_gen = Some(nodes_gen);
+    k.cur_topo_parked_gen = parked_gen;
     k.pending_topo.advance_after_paint(k.prev_topo_gen, nodes_gen);
 }
 
