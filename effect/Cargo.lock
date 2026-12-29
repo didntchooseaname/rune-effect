@@ -1621,6 +1621,7 @@ dependencies = [
  "procwatch",
  "rune",
  "rune-core",
+ "rune-shape",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -1674,6 +1675,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-rand"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rune-render-core"
 version = "0.0.1"
 dependencies = [
@@ -1708,6 +1716,7 @@ dependencies = [
  "rune-present",
  "rune-render-core",
  "rune-staging",
+ "rune-wgsl",
  "rune-win32",
 ]
 
@@ -1767,6 +1776,7 @@ dependencies = [
  "rune-render-core",
  "rune-runtime",
  "rune-spell",
+ "rune-svg",
  "rune-text",
 ]
 
@@ -1797,6 +1807,7 @@ dependencies = [
  "rune-json",
  "rune-motion",
  "rune-objc",
+ "rune-rand",
  "rune-staging",
  "rune-transfer",
  "rune-wayland",
