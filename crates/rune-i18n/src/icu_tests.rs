@@ -333,15 +333,15 @@ fn nested_plural_and_selectordinal_quote_hash_with_braces() {
         "x"
     );
 
-    assert!(matches!(super::parse_block_header("{n, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
-    assert!(matches!(super::parse_block_header("{ n , selectordinal , other {#}}", 0), Some((super::BlockKind::SelectOrdinal, _))));
-    assert!(matches!(super::parse_block_header("{café, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
-    assert!(matches!(super::parse_block_header("{n, select, other {x}}", 0), Some((super::BlockKind::Select, _))));
-    assert!(super::parse_block_header("{{n, plural, other {#}}}", 0).is_none());
-    assert!(super::parse_block_header("{, plural, other {#}}", 0).is_none());
-    assert!(super::parse_block_header("{n, plural}", 0).is_none());
-    assert!(super::parse_block_header("plain", 0).is_none());
-    assert!(super::parse_block_header("{", 1).is_none());
+    assert!(matches!(super::brace::parse_block_header("{n, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::brace::parse_block_header("{ n , selectordinal , other {#}}", 0), Some((super::BlockKind::SelectOrdinal, _))));
+    assert!(matches!(super::brace::parse_block_header("{café, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::brace::parse_block_header("{n, select, other {x}}", 0), Some((super::BlockKind::Select, _))));
+    assert!(super::brace::parse_block_header("{{n, plural, other {#}}}", 0).is_none());
+    assert!(super::brace::parse_block_header("{, plural, other {#}}", 0).is_none());
+    assert!(super::brace::parse_block_header("{n, plural}", 0).is_none());
+    assert!(super::brace::parse_block_header("plain", 0).is_none());
+    assert!(super::brace::parse_block_header("{", 1).is_none());
     assert_eq!(super::find_matching_branch_brace(" other {x, select, a {'#}}", 7, true), Some(25));
     assert_eq!(super::find_matching_brace("{'#}", 0, true), Some(3));
     assert!(super::find_matching_brace("{", usize::MAX, false).is_none());
@@ -480,4 +480,149 @@ fn large_offset_plural_and_decimal_ordinal_reduction() {
     for bad in ["", " ", "-", "+", ".", ".0", "1.", "1.5", "1e2", "1.0E3", "12a", "--1", "1.0.0"] {
         assert_eq!(super::reduce_integral_decimal_for_ordinal(bad), None, "bad={bad:?}");
     }
+}
+
+#[test]
+fn unclosed_braces_do_not_rescan_quadratically() {
+    let mut tpl = "{".repeat(20_000);
+    tpl.push('}');
+    assert_eq!(crate::render(&tpl, &[]), tpl);
+    assert_eq!(crate::render("{{a} {{b}} {{}}{{c}}", &[("b", &"B"), ("c", &"C")]), "{{a} B {{}}C");
+
+    let fmt = LocaleFormats::new("en");
+    let unclosed = "{a,select,x{".repeat(4_000);
+    assert_eq!(fmt.format_icu(&unclosed, &[]), unclosed);
+
+    let with_tail = format!("{unclosed}{{name}}");
+    let expected = format!("{unclosed}Ada");
+    assert_eq!(fmt.format_icu(&with_tail, &[("name", Arg::Text("Ada"))]), expected);
+
+    let with_single_close = format!("{unclosed}}}");
+    assert_eq!(fmt.format_icu(&with_single_close, &[]), with_single_close);
+
+    let many_open = format!("{}}}", "{".repeat(20_000));
+    assert_eq!(fmt.format_icu(&many_open, &[]), many_open);
+}
+
+#[test]
+fn text_arg_plural_and_exact_matches() {
+    let en = LocaleFormats::new("en");
+    let tpl = "{count, plural, =0 {nobody} one {# person} other {# people}}";
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("0"))]), "nobody");
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("-0"))]), "nobody");
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("00"))]), "nobody");
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("1"))]), "1 person");
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("-1"))]), "-1 person");
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("01"))]), "01 person");
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("2"))]), "2 people");
+    assert_eq!(en.format_icu(tpl, &[("count", Arg::Text("1000"))]), "1000 people");
+
+    let bounds = "{n, plural, =-9223372036854775808 {min} =-1 {neg1} =-0 {zero} =9223372036854775808 {mid} =18446744073709551615 {max} other {#}}";
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("-9223372036854775808"))]), "min");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("-1"))]), "neg1");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("0"))]), "zero");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("-0"))]), "zero");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("9223372036854775808"))]), "mid");
+    assert_eq!(en.format_icu(bounds, &[("n", Arg::Text("18446744073709551615"))]), "max");
+    assert_eq!(
+        en.format_icu(bounds, &[("n", Arg::Text("18446744073709551616"))]),
+        "18446744073709551616"
+    );
+
+    let pl = LocaleFormats::new("pl");
+    let pl_tpl = "{n, plural, one {# plik} few {# pliki} many {# plików} other {# pliku}}";
+    assert_eq!(pl.format_icu(pl_tpl, &[("n", Arg::Text("1"))]), "1 plik");
+    assert_eq!(pl.format_icu(pl_tpl, &[("n", Arg::Text("2"))]), "2 pliki");
+    assert_eq!(pl.format_icu(pl_tpl, &[("n", Arg::Text("5"))]), "5 plików");
+    assert_eq!(pl.format_icu(pl_tpl, &[("n", Arg::Text("22"))]), "22 pliki");
+}
+
+#[test]
+fn text_arg_selectordinal_offset_and_wide_integers() {
+    let en = LocaleFormats::new("en");
+    let de = LocaleFormats::new("de");
+    let ru = LocaleFormats::new("ru");
+
+    let ord = "{rank, selectordinal, =1 {first} one {#st} two {#nd} few {#rd} other {#th}}";
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("1"))]), "first");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("2"))]), "2nd");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("3"))]), "3rd");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("4"))]), "4th");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("12"))]), "12th");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("21"))]), "21st");
+    assert_eq!(en.format_icu(ord, &[("rank", Arg::Text("23"))]), "23rd");
+
+    let off = "{count, plural, offset:1 =0 {nobody} =1 {you} one {you and {g, select, other {# other}}} other {you and # others}}";
+    assert_eq!(en.format_icu(off, &[("count", Arg::Text("0"))]), "nobody");
+    assert_eq!(en.format_icu(off, &[("count", Arg::Text("1"))]), "you");
+    assert_eq!(en.format_icu(off, &[("count", Arg::Text("2"))]), "you and 1 other");
+    assert_eq!(en.format_icu(off, &[("count", Arg::Text("3"))]), "you and 2 others");
+    assert_eq!(en.format_icu(off, &[("count", Arg::Text("1001"))]), "you and 1,000 others");
+    assert_eq!(de.format_icu(off, &[("count", Arg::Text("1001"))]), "you and 1.000 others");
+
+    let neg_cross = "{n, plural, offset:2 one {# delta} other {# deltas}}";
+    assert_eq!(en.format_icu(neg_cross, &[("n", Arg::Text("1"))]), "-1 delta");
+
+    let ord_off = "{n, selectordinal, offset:1 one {#st} two {#nd} few {#rd} other {#th}}";
+    assert_eq!(en.format_icu(ord_off, &[("n", Arg::Text("2"))]), "1st");
+    assert_eq!(en.format_icu(ord_off, &[("n", Arg::Text("3"))]), "2nd");
+
+    // Exact match still runs before `offset:1` at `u64::MAX`.
+    assert_eq!(
+        en.format_icu(
+            "{n, plural, offset:1 =18446744073709551615 {max} other {other}}",
+            &[("n", Arg::Text("18446744073709551615"))],
+        ),
+        "max"
+    );
+
+    // Wide integers beyond `i64::MIN..=u64::MAX` (and `i64::MIN` with a large offset).
+    assert_eq!(
+        ru.format_icu(
+            "{n, plural, one {# one} few {# few} many {# many} other {# other}}",
+            &[("n", Arg::Text("18446744073709551621"))],
+        ),
+        "18446744073709551621 one"
+    );
+    assert_eq!(
+        en.format_icu(ord, &[("rank", Arg::Text("-100000000000000000023"))]),
+        "-100000000000000000023rd"
+    );
+    assert_eq!(
+        en.format_icu(
+            "{n, selectordinal, offset:1 one {st} two {nd} few {rd} other {th}}",
+            &[("n", Arg::Text("100000000000000000002"))],
+        ),
+        "st"
+    );
+    assert_eq!(
+        en.format_icu(
+            "{n, selectordinal, offset:9223372036854775813 one {#st} two {#nd} few {#rd} other {#th}}",
+            &[("n", Arg::Text("-9223372036854775808"))],
+        ),
+        "-18,446,744,073,709,551,621st"
+    );
+}
+
+#[test]
+fn text_arg_non_integer_and_select_fall_back_to_other() {
+    let en = LocaleFormats::new("en");
+    let de = LocaleFormats::new("de");
+    let fr = LocaleFormats::new("fr");
+    let tpl = "{n, plural, =0 {zero} =1 {exact-one} one {one:#} other {other:#}}";
+    let off_tpl = "{n, plural, offset:1 =1 {exact-one} one {one:#} other {other:#}}";
+
+    for raw in [
+        "", "-", "--1", "+1", " 1", "1 ", "1.0", "1.000", "1.234", "1.5", "1,000", "1,5", "0.0",
+        "12a", "1e2", "many", "\u{0661}",
+    ] {
+        let expected = format!("other:{raw}");
+        assert_eq!(en.format_icu(tpl, &[("n", Arg::Text(raw))]), expected, "en raw={raw:?}");
+        assert_eq!(de.format_icu(tpl, &[("n", Arg::Text(raw))]), expected, "de raw={raw:?}");
+        assert_eq!(fr.format_icu(tpl, &[("n", Arg::Text(raw))]), expected, "fr raw={raw:?}");
+        assert_eq!(en.format_icu(off_tpl, &[("n", Arg::Text(raw))]), expected, "off raw={raw:?}");
+    }
+
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Select("0"))]), "other:0");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Select("1"))]), "other:1");
 }

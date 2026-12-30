@@ -64,6 +64,8 @@ pub mod runtime {
             pub use rune_runtime::runtime::paint::blend::premul;
             #[allow(unused_imports)]
             pub use rune_runtime::runtime::paint::blend::*;
+            #[path = "paint/blend_mode_conformance_tests.rs"]
+            mod blend_mode_conformance_tests;
             #[path = "paint/blend_mode_tests.rs"]
             mod blend_mode_tests;
             #[path = "paint/color_matrix_tests.rs"]
@@ -84,6 +86,8 @@ pub mod runtime {
             mod frame_perf_tests;
             #[path = "paint/build/outline_parity_tests.rs"]
             mod outline_parity_tests;
+            #[path = "paint/build/spatial_scroll_chunk_tests.rs"]
+            mod spatial_scroll_chunk_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod drag_preview {
@@ -382,6 +386,8 @@ pub mod runtime {
                 mod copy_inh_tests;
                 #[path = "paint/keep/copy_tests.rs"]
                 mod copy_tests;
+                #[path = "paint/keep/live_geometry_tests.rs"]
+                mod live_geometry_tests;
             }
             #[doc(hidden)]
             #[path = "."]
@@ -510,6 +516,8 @@ pub mod runtime {
                 mod contain_tests;
                 #[path = "paint/shift/fade_tests.rs"]
                 mod fade_tests;
+                #[path = "paint/shift/fade_text_hit_tests.rs"]
+                mod fade_text_hit_tests;
                 #[path = "paint/shift/fling_virtual_tests.rs"]
                 mod fling_virtual_tests;
                 #[path = "paint/shift/hidden_hover_tests.rs"]
@@ -649,6 +657,8 @@ pub mod runtime {
             pub use rune_runtime_paint::runtime::paint::shape::*;
             #[path = "paint/shape_active_splice_isolation_tests.rs"]
             mod active_splice_isolation_tests;
+            #[path = "paint/live_text_splice_tests.rs"]
+            mod live_text_splice_tests;
             #[path = "paint/shape_active_splice_tests.rs"]
             mod active_splice_tests;
             #[path = "paint/shape/diagram_tests.rs"]
@@ -746,6 +756,8 @@ pub mod runtime {
                 pub use rune_runtime::runtime::paint::state::layer_order::*;
                 #[path = "paint/state/layer_order_tests.rs"]
                 mod tests;
+                #[path = "paint/state/layer_order_sticky_tests.rs"]
+                mod sticky_tests;
             }
         }
         #[doc(hidden)]

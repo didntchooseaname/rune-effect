@@ -13,7 +13,7 @@ use rune_toml::Value;
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::bundle::{BundleArch, BundleArgs, BundleFormat, BundleTargetOs};
-use crate::bundle::workspace::resolve_workspace_member_manifest;
+use crate::bundle::workspace::{default_bundle_out_dir, resolve_workspace_member_manifest};
 use crate::config::{find_manifest, load_crate_meta, parse_toml};
 
 pub const DEFAULT_MIN_MACOS: &str = "13.0";
@@ -22,14 +22,7 @@ pub const DEFAULT_TIMESTAMP_URL: &str = "http://timestamp.digicert.com";
 pub const MIC_USAGE_KEY: &str = "NSMicrophoneUsageDescription";
 pub const CAMERA_USAGE_KEY: &str = "NSCameraUsageDescription";
 
-const FORBIDDEN_SECRET_PATTERNS: &[&str] = &[
-    "password",
-    "secret",
-    "notary_key",
-    "pfx_pass",
-    "private_key",
-    "passphrase",
-];
+const FORBIDDEN_SECRET_PATTERNS: &[&str] = &["password", "secret", "notary_key", "pfx_pass", "private_key", "passphrase"];
 
 /// An extra file or directory resource staged into a bundle at a validated relative destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +102,9 @@ pub struct FileBundleConfig {
     pub copyright: Option<String>,
     pub min_macos: Option<String>,
     pub entitlements: Option<PathBuf>,
+    pub signing: crate::bundle::nested_sign::FileNestedSignConfig,
+    pub dmg: crate::bundle::dmg::FileDmgConfig,
+    pub privileged_updater: crate::bundle::privileged_updater::FilePrivilegedUpdaterConfig,
     pub usage_descriptions: BTreeMap<String, String>,
     pub mic: Option<bool>,
     pub camera: Option<bool>,
@@ -149,6 +145,10 @@ pub struct ResolvedBundleConfig {
     pub copyright: Option<String>,
     pub min_macos: String,
     pub entitlements: Option<PathBuf>,
+    pub signing: crate::bundle::nested_sign::NestedSignConfig,
+    pub dmg: crate::bundle::dmg::DmgConfig,
+    pub privileged_updater: Option<crate::bundle::privileged_updater::PrivilegedUpdaterConfig>,
+    pub allow_unsigned_privileged_updater: bool,
     pub usage_descriptions: BTreeMap<String, String>,
     pub formats: Vec<BundleFormat>,
     pub sign_identity: Option<String>,
@@ -177,11 +177,8 @@ impl ResolvedBundleConfig {
 }
 
 /// Resolves effective `rune bundle` configuration using the live process environment.
-pub fn resolve_bundle_config(
-    args: &BundleArgs,
-    cwd: &Path,
-) -> Result<ResolvedBundleConfig, CliError> {
-    resolve_bundle_config_with_env(args, cwd, &BundleEnv::from_env())
+pub fn resolve_bundle_config(args: &BundleArgs, cwd: &Path) -> Result<ResolvedBundleConfig, CliError> {
+    resolve_bundle_config_inner(args, cwd, &BundleEnv::from_env(), true)
 }
 
 /// Resolves effective `rune bundle` configuration with an injected [`BundleEnv`].
@@ -189,6 +186,15 @@ pub fn resolve_bundle_config_with_env(
     args: &BundleArgs,
     cwd: &Path,
     env: &BundleEnv,
+) -> Result<ResolvedBundleConfig, CliError> {
+    resolve_bundle_config_inner(args, cwd, env, false)
+}
+
+fn resolve_bundle_config_inner(
+    args: &BundleArgs,
+    cwd: &Path,
+    env: &BundleEnv,
+    live_target: bool,
 ) -> Result<ResolvedBundleConfig, CliError> {
     let (manifest_path, crate_dir, workspace_root, meta_pkg, meta_ver) =
         load_project_context(args, cwd)?;
@@ -239,16 +245,9 @@ pub fn resolve_bundle_config_with_env(
     };
 
     let target_dir = args.target_dir.as_deref().map(|p| resolve_relative(cwd, p));
-    let out_dir = args
-        .out_dir
-        .as_deref()
-        .map(|p| resolve_relative(cwd, p))
-        .or(merged.out_dir)
+    let out_dir = args.out_dir.as_deref().map(|p| resolve_relative(cwd, p)).or(merged.out_dir)
         .unwrap_or_else(|| {
-            target_dir
-                .clone()
-                .unwrap_or_else(|| workspace_root.join("target"))
-                .join("bundle")
+            default_bundle_out_dir(target_dir.as_deref(), manifest_path.as_deref(), &workspace_root, cwd, live_target)
         });
 
     let name = args.name.clone().or(merged.name).unwrap_or_else(|| package.clone());
@@ -308,6 +307,8 @@ pub fn resolve_bundle_config_with_env(
         BundleFormat::defaults_for(target_os)
     };
 
+    let priv_bin = args.privileged_updater_bin_path.as_deref().map(|p| resolve_relative(cwd, p));
+    let privileged_updater = merged.privileged_updater.resolve(&bin, &app_id, priv_bin)?;
     let resolved = ResolvedBundleConfig {
         manifest_path,
         crate_dir,
@@ -335,6 +336,10 @@ pub fn resolve_bundle_config_with_env(
         copyright: args.copyright.clone().or(merged.copyright),
         min_macos: args.min_macos.clone().or(merged.min_macos).unwrap_or_else(|| DEFAULT_MIN_MACOS.to_string()),
         entitlements: args.entitlements.as_deref().map(|p| resolve_relative(cwd, p)).or(merged.entitlements),
+        signing: merged.signing.resolve(),
+        dmg: merged.dmg.resolve(),
+        privileged_updater,
+        allow_unsigned_privileged_updater: args.allow_unsigned_privileged_updater,
         usage_descriptions,
         formats,
         sign_identity: args.sign_identity.clone().or_else(|| env.apple_sign_identity.clone()).or(merged.sign_identity),
@@ -690,6 +695,9 @@ fn parse_bundle_table(table: &Value, path: &Path, base_dir: &Path) -> Result<Fil
     cfg.copyright = get_str("copyright")?;
     cfg.min_macos = get_str("min_macos")?;
     cfg.entitlements = get_str("entitlements")?.map(|s| resolve_relative(base_dir, Path::new(&s)));
+    cfg.signing = crate::bundle::nested_sign::FileNestedSignConfig::parse(table, path, base_dir)?;
+    cfg.dmg = crate::bundle::dmg::FileDmgConfig::parse(table, path, base_dir)?;
+    cfg.privileged_updater = crate::bundle::privileged_updater::FilePrivilegedUpdaterConfig::parse(table, path, base_dir)?;
     if let Some(item) = table.get("usage") {
         let sub = item.as_table().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
         for (k, v) in sub {
@@ -722,6 +730,9 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     ov!(entitlements); ov!(mic); ov!(camera); ov!(formats); ov!(sign_identity); ov!(notarize);
     ov!(sign); ov!(publisher); ov!(shortcut_basename);
     for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
+    base.signing.apply_overlay(o.signing);
+    base.dmg.apply_overlay(o.dmg);
+    base.privileged_updater.apply_overlay(o.privileged_updater);
 }
 
 /// Detects Unix absolute paths as well as Windows drive-letter (`C:\...`, `C:/...`) and UNC (`\\...`)
@@ -763,7 +774,7 @@ pub(crate) fn expect_string(item: &Value, key: &str, path: &Path) -> Result<Stri
     item.as_str().map(ToString::to_string).ok_or_else(|| invalid_field(path, key, "must be a string"))
 }
 
-fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
+pub(crate) fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
     item.as_bool().ok_or_else(|| invalid_field(path, key, "must be a boolean"))
 }
 

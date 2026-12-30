@@ -68,12 +68,15 @@ impl<S> TurnScope<S> {
     #[doc(hidden)] pub on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
     #[doc(hidden)] pub on_service_worker_update: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    #[doc(hidden)] pub on_input_source_change: Option<fn(&mut S, crate::InputSource, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<OnClockChange<S>>,
     #[doc(hidden)] pub on_file_drag: Option<OnFileDrag<S>>,
     #[doc(hidden)] pub on_frame_landed: Option<OnFrameLanded<S>>,
     #[doc(hidden)] pub on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
+    #[doc(hidden)] pub on_shake: Option<fn(&mut S, &mut Tx)>,
+    #[doc(hidden)] pub on_screenshot: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     #[doc(hidden)] pub turn_scope: Option<TurnScope<S>>,
@@ -125,12 +128,15 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_url_change: self.on_url_change,
             on_service_worker_update: self.on_service_worker_update,
             on_network_change: self.on_network_change,
+            on_input_source_change: self.on_input_source_change,
             on_clock_change: self.on_clock_change,
             on_file_drag: self.on_file_drag.clone(),
             on_frame_landed: self.on_frame_landed.clone(),
             on_ime: self.on_ime,
             on_magic_tap: self.on_magic_tap,
             on_back_gesture: self.on_back_gesture,
+            on_shake: self.on_shake,
+            on_screenshot: self.on_screenshot,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
             turn_scope: self.turn_scope,
@@ -155,12 +161,15 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_url_change: None,
             on_service_worker_update: None,
             on_network_change: None,
+            on_input_source_change: None,
             on_clock_change: None,
             on_file_drag: None,
             on_frame_landed: None,
             on_ime: None,
             on_magic_tap: None,
             on_back_gesture: None,
+            on_shake: None,
+            on_screenshot: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
@@ -181,19 +190,27 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub tab_visits_controls: bool,
     #[doc(hidden)] pub text_drag_and_drop: bool,
     #[doc(hidden)] pub srgb_blend: bool,
+    #[doc(hidden)] pub dither: bool,
     #[doc(hidden)] pub font_smoothing: crate::FontSmoothing,
+    #[doc(hidden)] pub text_tuning: crate::text::TextTuning,
     #[doc(hidden)] pub respect_user_font_smoothing: bool,
     #[doc(hidden)] pub emoji_family: Option<String>,
     #[doc(hidden)] pub script_fallbacks: crate::text::ScriptFallbackMap,
     #[doc(hidden)] pub family_features: crate::text::FamilyFeatureMap,
+    #[doc(hidden)] pub family_size_adjust: crate::text::FamilySizeAdjustMap,
     #[doc(hidden)] pub lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     #[doc(hidden)] pub max_native_materials: usize,
     #[doc(hidden)] pub blur_policy: crate::BlurPolicy,
+    #[doc(hidden)] pub backdrop_blur_batching: crate::BackdropBlurBatching,
     #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
     #[doc(hidden)] pub wheel_line: Option<f32>,
     #[doc(hidden)] pub trackpad_momentum: Option<bool>,
+    #[doc(hidden)] pub scroll_physics: Option<crate::SharedScrollPhysics>,
+    #[doc(hidden)] pub web_trackpad_bounce: bool,
+    #[doc(hidden)] pub key_scroll: crate::KeyScroll,
+    #[doc(hidden)] pub focus_reveal: crate::FocusReveal,
     #[doc(hidden)] pub test_id_attribute: Option<String>,
     #[doc(hidden)] pub dev_stats: Option<fn() -> String>,
     #[doc(hidden)] pub scene_setup: Option<crate::SceneSetup>,
@@ -219,12 +236,15 @@ pub(crate) fn configure_parts<S: 'static>(
         on_url_change,
         on_service_worker_update,
         on_network_change,
+        on_input_source_change,
         on_clock_change,
         on_file_drag,
         on_frame_landed,
         on_ime,
         on_magic_tap,
         on_back_gesture,
+        on_shake,
+        on_screenshot,
         on_field_menu,
         on_popup_menu,
         turn_scope,
@@ -238,6 +258,7 @@ pub(crate) fn configure_parts<S: 'static>(
         has_on_file_drag: on_file_drag.is_some(),
         has_on_frame_landed: on_frame_landed.is_some(),
         has_on_network_change: on_network_change.is_some(),
+        has_on_input_source_change: on_input_source_change.is_some(),
         has_on_clock_change: on_clock_change.is_some(),
     };
     hooks.map_pointer = map_pointer;
@@ -250,12 +271,15 @@ pub(crate) fn configure_parts<S: 'static>(
     hooks.on_url_change = on_url_change;
     hooks.on_service_worker_update = on_service_worker_update;
     hooks.on_network_change = on_network_change;
+    hooks.on_input_source_change = on_input_source_change;
     hooks.on_clock_change = on_clock_change;
     hooks.on_file_drag = on_file_drag;
     hooks.on_frame_landed = on_frame_landed;
     hooks.on_ime = on_ime;
     hooks.on_magic_tap = on_magic_tap;
     hooks.on_back_gesture = on_back_gesture;
+    hooks.on_shake = on_shake;
+    hooks.on_screenshot = on_screenshot;
     hooks.on_field_menu = on_field_menu;
     hooks.on_popup_menu = on_popup_menu;
     hooks.turn_scope = turn_scope;
@@ -289,14 +313,18 @@ fn default_core_config() -> CoreConfig {
         tab_visits_controls: false,
         text_drag_and_drop: true,
         srgb_blend: true,
+        dither: true,
         font_smoothing: crate::FontSmoothing::default(),
+        text_tuning: crate::text::TextTuning::DEFAULT,
         respect_user_font_smoothing: true,
         emoji_family: None,
         script_fallbacks: crate::text::ScriptFallbackMap::new(),
         family_features: crate::text::FamilyFeatureMap::new(),
+        family_size_adjust: crate::text::FamilySizeAdjustMap::new(),
         lazy_pua_fonts: Vec::new(),
         max_native_materials: crate::MAX_NATIVE_MATERIALS,
         blur_policy: crate::BlurPolicy::default(),
+        backdrop_blur_batching: crate::BackdropBlurBatching::default(),
         virtual_row_cold_budget: (
             crate::memo::VIRTUAL_ROW_COLD_MAX_BYTES,
             crate::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES,
@@ -305,6 +333,10 @@ fn default_core_config() -> CoreConfig {
         wheel_curve: crate::WheelCurve::Chromium,
         wheel_line: None,
         trackpad_momentum: None,
+        scroll_physics: None,
+        web_trackpad_bounce: false,
+        key_scroll: crate::KeyScroll::new(),
+        focus_reveal: crate::FocusReveal::new(),
         test_id_attribute: None,
         dev_stats: None,
         scene_setup: None,
@@ -320,6 +352,7 @@ struct HookPresenceFlags {
     has_on_file_drag: bool,
     has_on_frame_landed: bool,
     has_on_network_change: bool,
+    has_on_input_source_change: bool,
     has_on_clock_change: bool,
 }
 
@@ -335,6 +368,7 @@ fn apply_runtime_core_config(
     core.set_has_on_file_drag(flags.has_on_file_drag);
     core.host.has_on_frame_landed = flags.has_on_frame_landed;
     core.host.has_on_network_change = flags.has_on_network_change;
+    core.host.has_on_input_source_change = flags.has_on_input_source_change;
     core.host.has_on_clock_change = flags.has_on_clock_change;
     core.configure_core(config);
 }

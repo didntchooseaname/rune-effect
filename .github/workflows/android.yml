@@ -121,7 +121,7 @@ jobs:
         run: >-
           cargo check --target ${{ matrix.target }}
           -p rune -p rune-headless -p rune-kit -p rune-notify -p rune-speech -p android-gallery -p android-hello
-          --features rune/embedded-fonts,rune/accessibility,rune/tooling,rune/segmenter-dictionaries,rune/speech,rune/svg,rune/avif,rune-kit/markdown,rune-kit/mermaid
+          --features rune/embedded-fonts,rune/accessibility,rune/tooling,rune/segmenter-dictionaries,rune/speech,rune/pay,rune/svg,rune/avif,rune-kit/markdown,rune-kit/mermaid
 
   apk:
     needs: changes
@@ -156,6 +156,20 @@ jobs:
             crates/rune/android/src/main/java/dev/rune/RunePhotoPickerState.kt \
             crates/rune/android/src/test/java/dev/rune/RunePhotoPickerStateTest.kt
           java -jar /tmp/rune-photo-picker-state-test.jar
+      - name: Test Android media audio clock and state helpers
+        shell: bash
+        run: |
+          kotlinc -jvm-target 11 -include-runtime -d /tmp/rune-media-audio-state-test.jar \
+            crates/rune/android/src/main/java/dev/rune/RuneMediaAudioState.kt \
+            crates/rune/android/src/test/java/dev/rune/RuneMediaAudioStateTest.kt
+          java -jar /tmp/rune-media-audio-state-test.jar
+      - name: Test Android media session state helpers
+        shell: bash
+        run: |
+          kotlinc -jvm-target 11 -include-runtime -d /tmp/rune-media-session-state-test.jar \
+            crates/rune/android/src/main/java/dev/rune/RuneMediaSessionState.kt \
+            crates/rune/android/src/test/java/dev/rune/RuneMediaSessionStateTest.kt
+          java -jar /tmp/rune-media-session-state-test.jar
       - name: Build and verify android-hello APK
         shell: bash
         run: bash scripts/android-run.sh --build-only --abi x86_64

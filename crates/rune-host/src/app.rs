@@ -35,12 +35,15 @@ mod active_trim;
 #[doc(hidden)] pub mod app_args;
 mod chrome_spec;
 #[doc(hidden)] pub mod config;
+#[doc(hidden)] pub mod crash;
 #[doc(hidden)] pub mod dev_state;
 #[doc(hidden)] pub mod frame_sink;
 #[doc(hidden)] pub mod handle;
 #[doc(hidden)] pub mod headless;
 #[doc(hidden)] pub mod hooks;
+#[doc(hidden)] pub mod io_source;
 mod keymap;
+#[doc(hidden)] pub mod launch_reason;
 mod observability;
 #[doc(hidden)] pub mod options;
 mod pacing;
@@ -62,12 +65,18 @@ pub use app_args::{
     RELAUNCH_DROPS, extra_args, is_headless, set_app_id, set_extra_args, without_relaunch_drops,
 };
 pub use chrome_spec::Chrome;
+pub use crash::{
+    CrashFrame, CrashKind, CrashReport, MAX_CRASH_REPORTS, take_crash_reports,
+    take_crash_reports_in,
+};
 pub use frame_sink::{
     CaptureEncode, CapturedFrame, CapturedGpuFrame, FnFrameSink, FrameSink, GpuFrameRequest,
     GpuFrameSink, capture_color_info, frame_sink_fn,
 };
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
+pub use io_source::{IoAction, IoControl, IoInterest, IoReadiness, IoSourceError, IoSourceHandle, NativeIoSource, io_sources_supported};
+pub use launch_reason::{LaunchReason, launch_reason, launched_at_login};
 pub use quit_request::{QuitKeyEvent, QuitKeyResponse, QuitResponse};
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
@@ -147,9 +156,12 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub init: run::AppInit<S>,
     #[doc(hidden)] pub argv: Option<Vec<String>>,
     #[doc(hidden)] pub open: bool,
+    #[doc(hidden)] pub windowless_if: Option<Box<dyn FnOnce(LaunchReason) -> bool>>,
     #[doc(hidden)] pub release_gpu: bool,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     #[doc(hidden)] pub release_gpu_minimized: Option<std::time::Duration>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[doc(hidden)] pub release_surface_hidden: Option<std::time::Duration>,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
     #[doc(hidden)] pub pointer_dispatch: crate::PointerDispatch,
@@ -301,6 +313,9 @@ pub struct App<S: 'static> {
     /// `App::font_url_on_demand` / `App::font_url_for` fonts, fetched on web only when needed.
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub on_demand_fonts: Vec<crate::text::LazyFont>,
+    /// `App::css_font_url` / `App::css_font_url_with` `(family, url, weight, style)` entries.
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub css_font_urls: Vec<(String, String, String, String)>,
     #[doc(hidden)] pub float_on_open: bool,
     /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -329,6 +344,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(target_os = "android", allow(dead_code))]
     #[doc(hidden)] pub dev_state: Option<DevState<S>>,
     #[doc(hidden)] pub saved_state: SavedStateHooks<S>,
+    #[doc(hidden)] pub crash: crash::CrashConfig<S>,
 }
 
 impl<S: 'static> App<S> {
@@ -346,8 +362,10 @@ impl<S: 'static> App<S> {
             init: run::AppInit::Spec,
             argv: None,
             open: true,
+            windowless_if: None,
             release_gpu: false,
             release_gpu_minimized: None,
+            release_surface_hidden: None,
             cpu_first: crate::CpuFirst::Auto,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
@@ -457,6 +475,8 @@ impl<S: 'static> App<S> {
             late_font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             on_demand_fonts: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            css_font_urls: Vec::new(),
             float_on_open: false,
             app_id: None,
             flash_wait: None,
@@ -472,6 +492,7 @@ impl<S: 'static> App<S> {
             #[cfg(debug_assertions)]
             dev_state: None,
             saved_state: SavedStateHooks::with_staged_root(),
+            crash: crash::CrashConfig::default(),
         }
     }
 
@@ -509,6 +530,9 @@ impl<S: 'static> App<S> {
             }
             if spec.runtime.family_features.is_empty() {
                 spec.runtime.family_features = self.runtime.family_features.clone();
+            }
+            if spec.runtime.family_size_adjust.is_empty() {
+                spec.runtime.family_size_adjust = self.runtime.family_size_adjust.clone();
             }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
@@ -549,6 +573,7 @@ impl<S: 'static> App<S> {
             emoji_family: self.runtime.emoji_family.clone(),
             script_fallbacks: self.runtime.script_fallbacks.clone(),
             family_features: self.runtime.family_features.clone(),
+            family_size_adjust: self.runtime.family_size_adjust.clone(),
             font_smoothing: self.runtime.font_smoothing,
             wheel_glide: self.runtime.wheel_glide,
             wheel_curve: self.runtime.wheel_curve,
@@ -581,6 +606,8 @@ impl<S: 'static> App<S> {
     /// to the primary window.
     pub fn window<T: 'static>(&mut self, spec: crate::WindowSpec<T>) -> (AppHandle<T>, crate::WindowHandle) {
         let (app, window) = (spec.app.handle(), crate::WindowHandle::new(&spec.key));
+        #[cfg(not(target_arch = "wasm32"))]
+        window.set_update_owner(spec.app.shared.core.id());
         self.windows.push(crate::AnyWindowSpec::secondary(spec, window.clone()));
         (app, window)
     }
@@ -601,6 +628,8 @@ impl<S: 'static> App<S> {
             .get_or_insert_with(crate::runtime::SharedState::empty)
             .clone();
         let window = crate::WindowHandle::new(&spec.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        window.set_update_owner(self.shared.core.id());
         self.windows.push(crate::AnyWindowSpec::shared_secondary(
             spec,
             shared_state,
@@ -632,6 +661,18 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn clipboard_keep_alive(self, keep_alive: Option<std::time::Duration>) -> Self {
         shell_hooks::clipboard_set_keep_alive(keep_alive);
+        self
+    }
+
+    /// Sets the process-wide deadline for handing an owned non-secret X11 `CLIPBOARD` offer to
+    /// `CLIPBOARD_MANAGER` via `SAVE_TARGETS` during shutdown.
+    ///
+    /// Defaults to 200 ms (`clipboard::DEFAULT_HANDOFF_TIMEOUT`). Passing `Duration::ZERO` skips
+    /// the handoff without waiting. Secret offers and `PRIMARY` are always excluded. To trigger
+    /// the handoff explicitly and inspect its outcome, call `clipboard::save_targets`. Ignored on
+    /// non-X11 backends and on the web.
+    pub fn clipboard_handoff_timeout(self, timeout: std::time::Duration) -> Self {
+        rune_transfer::clipboard::set_handoff_timeout(timeout);
         self
     }
 

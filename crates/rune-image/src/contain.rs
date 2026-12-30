@@ -124,8 +124,13 @@ pub fn raster_rgba_contain(
     let (w, h, rgba, gamut) = if bmff::is_avif(bytes) {
         #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
         {
-            let (cw, ch) = bmff::avif_dimensions_with_limits(bytes, limits.for_source_decode())?;
-            let [up_w, up_h] = bmff::upright_size(bytes, cw, ch).unwrap_or([cw, ch]);
+            let [up_w, up_h] = if bmff::is_avif_sequence(bytes) {
+                let (w, h) = avif::sequence_dimensions_with_limits(bytes, limits.for_source_decode())?;
+                [w, h]
+            } else {
+                let (cw, ch) = bmff::avif_dimensions_with_limits(bytes, limits.for_source_decode())?;
+                bmff::upright_size(bytes, cw, ch).unwrap_or([cw, ch])
+            };
             let (out_w, out_h) = contain_dimensions(up_w, up_h, max_width, max_height);
             if !limits.fits(out_w, out_h, 4) {
                 return Err(over_budget());
@@ -139,7 +144,7 @@ pub fn raster_rgba_contain(
     } else if bmff::is_heif(bytes) {
         #[cfg(all(feature = "heif", any(unix, windows)))]
         {
-            let (cw, ch) = bmff::heif_dimensions_with_limits(bytes, limits.for_source_decode())?;
+            let (cw, ch) = crate::header::heif_seq::dimensions_with_limits(bytes, limits.for_source_decode())?;
             if let Some([up_w, up_h]) = bmff::heif_upright_size(bytes, cw, ch) {
                 let (out_w, out_h) = contain_dimensions(up_w, up_h, max_width, max_height);
                 if !limits.fits(out_w, out_h, 4) {
@@ -149,6 +154,19 @@ pub fn raster_rgba_contain(
         }
         heif::rgba_with_limits(bytes, limits.for_source_decode()).map_err(ImageError::from)?
     } else {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if crate::header::webm_probe::is_webm(bytes) {
+            #[cfg(all(feature = "webm", any(unix, windows)))]
+            {
+                let (cw, ch) = crate::header::webm_probe::dimensions_with_limits(bytes, limits.for_source_decode())?;
+                let (out_w, out_h) = contain_dimensions(cw, ch, max_width, max_height);
+                if !limits.fits(out_w, out_h, 4) {
+                    return Err(over_budget());
+                }
+            }
+            let (w, h, rgba, gamut) = crate::webm::rgba_with_limits(bytes, limits.for_source_decode())?;
+            return finish_contain(w, h, rgba, gamut, max_width, max_height, limits);
+        }
         decode_other_raster(bytes, max_width, max_height, limits)?
     };
 

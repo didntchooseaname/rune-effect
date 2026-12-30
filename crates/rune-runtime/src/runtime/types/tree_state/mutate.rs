@@ -27,6 +27,7 @@ impl TreeState {
         self.implicit_static_count = 0;
         self.implicit_unpresented_gen = u64::MAX;
         self.implicit_all_unpresented = false;
+        self.implicit_materialized = false;
         self.implicit_unpresented_slots.clear();
         self.exiting_slots.clear();
         self.topo.clear();
@@ -1012,8 +1013,9 @@ impl TreeState {
             let _ = self.parked_exiting_backup.remove(&slot);
         } else {
             self.slots[slot] = Node::tombstone();
-            if slot < self.topo.len() {
+            if slot < self.topo.len() && self.topo[slot] != SlotTopo::EMPTY {
                 self.topo[slot] = SlotTopo::EMPTY;
+                self.parked_topo_gen = self.parked_topo_gen.wrapping_add(1);
             }
         }
     }

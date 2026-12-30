@@ -251,6 +251,8 @@ pub(super) fn memory_warning_app_with_drop(
     fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
     fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard);
     fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool);
+    /// Runs a [`Tx::in_window`](crate::Tx::in_window) callback against this window's runtime.
+    fn run_window_tx(&mut self, f: Box<dyn FnOnce(&mut crate::Tx)>) -> bool;
     fn has_updates(&self) -> bool;
     /// Syncs this window's dirty flag against any shared-state mutation from a peer window.
     fn sync_shared_state(&mut self) -> bool;
@@ -328,8 +330,23 @@ impl dyn WindowApp + '_ {
         self.driver(|rt, app| rt.cancel_shares(app));
     }
 
+    #[doc(hidden)] pub fn auth_session_cancel(&mut self) {
+        self.driver(|rt, app| rt.cancel_auth_sessions(app));
+    }
+
     #[doc(hidden)] pub fn user_presence_cancel(&mut self) {
         self.driver(|rt, app| rt.cancel_user_presence(app));
+    }
+
+    #[doc(hidden)] pub fn payment_cancel(&mut self) {
+        self.driver(|rt, app| rt.cancel_payments(app));
+    }
+
+    #[doc(hidden)] pub fn cancel_registered_sheets(&mut self) {
+        if crate::runtime::hooks::share_registered() { self.share_cancel(); }
+        if crate::runtime::hooks::auth_session_registered() { self.auth_session_cancel(); }
+        if crate::runtime::hooks::user_presence_registered() { self.user_presence_cancel(); }
+        if crate::runtime::hooks::payment_registered() { self.payment_cancel(); }
     }
 
     #[doc(hidden)] pub fn frame_capture_cancel(&mut self, error: crate::CaptureError) {

@@ -41,6 +41,8 @@ use super::surface::{AndroidSurface, ChoreographerTarget};
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
 pub(crate) mod inspect;
 mod lifecycle;
+#[cfg(target_os = "android")]
+mod pay;
 pub(crate) mod render_error;
 mod saved_state;
 mod shutdown;
@@ -86,6 +88,8 @@ pub(crate) struct PageStack {
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
     pending_presence_owner: Option<(u64, usize)>,
+    #[cfg(target_os = "android")]
+    pending_payment_owner: Option<(u64, usize)>,
     active_share: Option<(u64, usize, crate::share::Reply)>,
     pub(crate) render_fallback: render_error::RenderFallbackState,
 }
@@ -107,6 +111,8 @@ impl PageStack {
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
             pending_presence_owner: None,
+            #[cfg(target_os = "android")]
+            pending_payment_owner: None,
             active_share: None,
             render_fallback: render_error::RenderFallbackState::default(),
         }
@@ -144,8 +150,8 @@ impl PageStack {
     }
 
     pub(crate) fn set_viewport(&mut self, viewport: (f32, f32), scale: f32) {
-        self.env.viewport = viewport;
-        self.env.scale = scale;
+        if self.env.viewport == viewport && self.env.scale.to_bits() == scale.to_bits() { return; }
+        (self.env.viewport, self.env.scale) = (viewport, scale);
         self.sync_top_env();
     }
 
@@ -186,6 +192,11 @@ impl PageStack {
 
     pub(crate) fn set_increased_contrast(&mut self, increased: bool) {
         self.env.increased_contrast = increased;
+        self.sync_top_env();
+    }
+
+    pub(crate) fn set_screen_reader(&mut self, active: bool) {
+        self.env.screen_reader = active;
         self.sync_top_env();
     }
 

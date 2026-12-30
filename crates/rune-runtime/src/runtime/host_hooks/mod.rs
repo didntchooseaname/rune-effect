@@ -37,7 +37,10 @@ mod defaults;
 #[cfg(feature = "media")]
 #[doc(hidden)] pub use defaults::{register_media_headless, register_media_headless_bootstrap};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use defaults::{register_share_host, register_share_host_bootstrap};
+#[doc(hidden)] pub use defaults::{
+    register_auth_session_host, register_auth_session_host_bootstrap, register_share_host,
+    register_share_host_bootstrap,
+};
 #[doc(hidden)] pub use defaults::{
     ensure_runtime_tooling_hooks, register_platform, register_platform_bootstrap,
     register_runtime_tooling_bootstrap, register_subtree_cpu, register_subtree_cpu_bootstrap,
@@ -76,6 +79,7 @@ mod defaults;
     #[doc(hidden)] pub button_shapes: fn() -> bool,
     #[doc(hidden)] pub differentiate_without_color: fn() -> bool,
     #[doc(hidden)] pub invert_colors: fn() -> bool,
+    #[doc(hidden)] pub natural_scrolling: fn() -> Option<bool>,
     #[doc(hidden)] pub has_rtl_keyboard_layout: fn() -> bool,
 
     // OS probes & browser history/URL.
@@ -168,6 +172,14 @@ mod defaults;
     #[doc(hidden)] pub forget_native: fn(&rune_el::runtime_pods::share::Sharing),
 }
 
+/// Lazy host in-app auth-session callbacks with `&winit::window::Window` erased to `&dyn Any`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub struct AuthSessionHostHooks {
+    #[doc(hidden)] pub show_in_window: fn(&mut RuntimeCore, Option<&dyn Any>, Waker) -> bool,
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub forget_native: fn(&rune_el::runtime_pods::auth_session::AuthSessions),
+}
+
 /// Headless media clock callbacks (`recorder` and `video`) supplied by the host crate when
 /// `feature = "media"` is enabled.
 #[cfg(feature = "media")]
@@ -180,6 +192,8 @@ static PLATFORM: OnceLock<PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW: OnceLock<WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST: OnceLock<ShareHostHooks> = OnceLock::new();
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+static AUTH_SESSION_HOST: OnceLock<AuthSessionHostHooks> = OnceLock::new();
 static SUBTREE_CPU: OnceLock<SubtreeCpuHooks> = OnceLock::new();
 #[cfg(feature = "media")]
 static MEDIA_HEADLESS: OnceLock<MediaHeadlessHooks> = OnceLock::new();
@@ -209,6 +223,17 @@ pub fn share_host() -> &'static ShareHostHooks {
         return hooks;
     }
     defaults::share_host_cold()
+}
+
+/// Returns the lazy auth-session host callbacks, populating them on first registration.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline]
+#[doc(hidden)]
+pub fn auth_session_host() -> &'static AuthSessionHostHooks {
+    if let Some(hooks) = AUTH_SESSION_HOST.get() {
+        return hooks;
+    }
+    defaults::auth_session_host_cold()
 }
 
 #[inline]
@@ -407,6 +432,13 @@ pub fn reduced_transparency_preset() -> bool {
 #[doc(hidden)]
 pub fn text_scale_preset() -> Option<f32> {
     (platform().text_scale_preset)()
+}
+
+#[cfg(any(feature = "a11y-tree", test, feature = "test-helpers"))]
+#[inline]
+#[doc(hidden)]
+pub fn natural_scrolling() -> Option<bool> {
+    (platform().natural_scrolling)()
 }
 
 #[cfg(any(feature = "a11y-tree", test, feature = "test-helpers"))]

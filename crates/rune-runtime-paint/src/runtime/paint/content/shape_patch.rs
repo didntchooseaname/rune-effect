@@ -99,6 +99,10 @@ use super::*;
     /// `ShapeBuilder::cached` untouched until commit).
     #[doc(hidden)] pub staged_shape_spares: HashMap<NodeId, std::rc::Rc<crate::Shape>>,
     #[doc(hidden)] pub pending_shape_slot: Option<PendingShapeSlot>,
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub live_text_slots: HashMap<NodeId, super::live_text::LiveTextSlot>,
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub pending_live_text: Option<super::live_text::PendingLiveText>,
     #[doc(hidden)] pub node_unshiftable_shape: bool,
     #[doc(hidden)] pub node_clip_culled_shape: bool,
     #[doc(hidden)] pub retained_unshiftable_shape: bool,
@@ -157,6 +161,8 @@ use super::*;
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub active_shape_splices: u64,
     #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub live_text_splices: u64,
+    #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub quiet_loop_patches: u64,
 }
 
@@ -188,6 +194,8 @@ impl PaintFastState {
     #[inline]
     #[doc(hidden)] pub fn begin_build(&mut self, tree_order: bool) {
         self.pending_shape_slot = None;
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        { self.pending_live_text = None; }
         self.node_unshiftable_shape = false;
         self.node_clip_culled_shape = false;
         self.retained_unshiftable_shape = false;
@@ -305,6 +313,7 @@ impl PaintFastState {
 #[inline]
 #[doc(hidden)] pub fn shape_uses_outlines(shape: &crate::Shape) -> bool {
     shape.ops.iter().any(|op| matches!(op, crate::shape::Op::FillDiagram { .. }))
+        || paint::shape::mask::shape_may_use_mask(shape)
 }
 
 /// Whether any spliced instance in `slice` overlaps an active Core Animation `DotCycle`
@@ -356,6 +365,7 @@ fn slice_overlaps_clips<T>(slice: &[Instance], items: &[T], clip_of: impl Fn(&T)
     s: f32,
     srgb: bool,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
+    images: Option<&mut crate::pixels::ImageAtlas>,
 ) -> crate::runtime::paint::shape::ShapeEmitFlags {
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
@@ -395,11 +405,11 @@ fn slice_overlaps_clips<T>(slice: &[Instance], items: &[T], clip_of: impl Fn(&T)
     };
     if let Some(t) = a.trim {
         let end = t.x + (t.y - t.x) * a.draw;
-        paint::shape::push_shape_culled(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines)
+        paint::shape::push_shape_culled_with_images(out, &shape.trimmed(t.x, end), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
     } else if a.draw < 1.0 {
-        paint::shape::push_shape_culled(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines)
+        paint::shape::push_shape_culled_with_images(out, &shape.drawn(a.draw), origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
     } else {
-        paint::shape::push_shape_culled(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines)
+        paint::shape::push_shape_culled_with_images(out, shape, origin, k, k_px, stroke_k_px, rect_snap, a.direct_turn, a.o, srgb, a.clip, a.cull_clip, a.fade, outlines, images)
     }
 }
 

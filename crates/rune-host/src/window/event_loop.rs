@@ -31,6 +31,7 @@ use super::Factory;
     #[doc(hidden)] pub single_instance_dbus: bool,
     #[doc(hidden)] pub prewarm: bool,
     #[doc(hidden)] pub opens_at_launch: bool,
+    #[doc(hidden)] pub needs_launch_reason: bool,
     #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fonts: &'static [&'static [u8]],
@@ -51,6 +52,7 @@ impl LaunchConfig {
             single_instance_dbus: app.single_instance_dbus,
             prewarm: app.gpu.is_none() && opens_at_launch,
             opens_at_launch,
+            needs_launch_reason: app.needs_launch_reason(),
             cpu_first: app.cpu_first,
             fonts: app.spec.fonts,
             service_messages: app.collect_service_messages(),
@@ -67,6 +69,7 @@ impl LaunchConfig {
             single_instance_dbus: true,
             prewarm: opens_at_launch,
             opens_at_launch,
+            needs_launch_reason: false,
             cpu_first,
             #[cfg(not(target_arch = "wasm32"))]
             fonts: &[],
@@ -227,11 +230,23 @@ fn run_configured(
     )
     .with_inspect_background(
         args.inspect_background && super::tooling_hooks::dev_tooling_enabled(),
-    );
+    )
+    .with_handover_incoming(rune_core::handover::is_incoming());
+    #[cfg(target_os = "macos")]
+    {
+        crate::platform::macos::handover::register();
+        crate::platform::macos::handover::note_launch_regular(!config.accessory);
+    }
+    #[cfg(target_os = "windows")]
+    crate::platform::win32::handover::register();
     // AppKit's saved window state would hold the first window off the screen until the app has
     // launched.
     #[cfg(target_os = "macos")]
     crate::platform::macos::launch::ignore_saved_windows();
+    // Deliver events at once and keep main-thread display links from being capped to a slower main
+    // display's refresh rate (for example a 120 Hz screen beside a 60 Hz main display).
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::launch::take_events_at_once();
     // Beside AppKit's start: whether there is a window server session to launch in (read below,
     // before the loop runs), and what AppKit would otherwise wait for on this thread.
     #[cfg(target_os = "macos")]
@@ -263,7 +278,8 @@ fn run_configured(
     // initialize. `RUNE_WINDOW_BEFORE_LAUNCH` opts back into `applicationWillFinishLaunching:`;
     // `RUNE_WINDOW_AFTER_LAUNCH` always keeps post-launch order.
     #[cfg(target_os = "macos")]
-    if crate::platform::macos::launch_policy::should_init_before_finish_launching(
+    if !config.needs_launch_reason
+        && crate::platform::macos::launch_policy::should_init_before_finish_launching(
         config.accessory,
         std::env::var_os("RUNE_WINDOW_AFTER_LAUNCH").is_some(),
         std::env::var_os("RUNE_WINDOW_BEFORE_LAUNCH").is_some(),
@@ -320,6 +336,13 @@ fn run_configured(
     #[cfg(target_os = "macos")]
     crate::platform::app_icon::launched();
     let proxy = event_loop.create_proxy();
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    let _app_icon_guard = {
+        let icon_proxy = proxy.clone();
+        crate::platform::app_icon::install_waker(std::sync::Arc::new(move || {
+            icon_proxy.send_event(WakeEvent::AppIconChanged).ok();
+        }))
+    };
     let turn = proxy.clone();
     crate::overlay::runtime_hooks::shell_presenters::popup_menu_start(std::sync::Arc::new(move || {
         // Coalesce pending turns while a modal loop's timer fires so at most one `WakeEvent::Turn`
@@ -374,6 +397,7 @@ fn run_configured(
         clipboard_watch: Default::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
         network_watch: crate::platform::network::NetworkWatch::default(),
+        input_source_watch: crate::platform::input_source::InputSourceWatch::default(),
         clock_watch: crate::clock::ClockWatch::default(),
         session_lock: super::session_lock::SessionLockController::default(),
         focus_order: super::app_drag::FocusOrder::default(),
@@ -387,6 +411,8 @@ fn run_configured(
         inspect,
     };
     super::shell_hooks::incoming_prepare();
+    #[cfg(target_os = "macos")]
+    let _launch_reason_guard = crate::app::launch_reason::install_macos_guard();
     #[cfg(target_os = "macos")]
     let _remote_notifications_guard = {
         crate::app::remote_notification::prepare();
@@ -423,14 +449,20 @@ fn run_configured(
             desktop_pointer_proxy.send_event(WakeEvent::DesktopPointer).is_ok()
         }),
     );
+    let _io_source_guard = crate::app::io_source::enter_running(event_loop.io_source_registry());
     crate::marks::mark("loop.run");
     let stall_watchdog = config.stall_watchdog.and_then(crate::watchdog::StallWatchdog::start);
     let result = event_loop.run_app(&mut windows);
     drop(stall_watchdog);
     crate::marks::mark("loop.exited");
+    drop(_io_source_guard);
     drop(_desktop_pointer_guard);
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    drop(_app_icon_guard);
     #[cfg(target_os = "macos")]
     drop(_remote_notifications_guard);
+    #[cfg(target_os = "macos")]
+    drop(_launch_reason_guard);
     // Mark every surviving Wayland helper dead, detach any surviving `SessionLockWire`, and shut
     // down global TLS helpers *before* `linux_display_guard` / `wayland_owned_display` drops the
     // last `OwnedDisplayHandle` and closes `wl_display`.

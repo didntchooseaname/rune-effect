@@ -46,6 +46,9 @@ pub(crate) trait EventLoopBackend<T: Send + 'static>: Sized {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError>;
     fn listen_device_events(&self, allowed: DeviceEvents);
     fn set_control_flow(&self, control_flow: ControlFlow);
+    fn io_source_registry(&self) -> Option<crate::io_source::IoSourceRegistry> {
+        None
+    }
     fn run_app(
         self,
         app: &mut dyn ApplicationHandler<T>,
@@ -138,6 +141,9 @@ pub(crate) trait WindowBackend: Send + Sync {
     }
     fn show_window_menu(&self, _position: Position) {}
     fn set_cursor_hittest(&self, _hittest: bool) -> Result<(), ExternalError> {
+        Err(ExternalError::NotSupported(NotSupportedError::new()))
+    }
+    fn set_input_region(&self, _rects: Option<&[[i32; 4]]>) -> Result<(), ExternalError> {
         Err(ExternalError::NotSupported(NotSupportedError::new()))
     }
     fn current_monitor(&self) -> Option<MonitorHandle>;

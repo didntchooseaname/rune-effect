@@ -484,6 +484,7 @@ pub(crate) mod probe {
         Exr,
         Ktx2,
         Heif,
+        Webm,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -547,6 +548,7 @@ const _: fn() = || {
     assert_send_sync::<blocks::BlockPageMeta>();
     assert_send_sync::<blocks::Blocks>();
     assert_send_sync::<cache::ImageCache>();
+    assert_send_sync::<cache::ImageSlot>();
     assert_send_sync::<cache::RgbaError>();
     assert_send_sync::<crate::CropRect>();
     assert_send_sync::<crate::EncodeFormat>();

@@ -46,8 +46,7 @@ impl Host {
                 .unwrap_or(crate::quit::After::Exit);
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+            self.app.cancel_registered_sheets();
             crate::quit::cleanup::queue_pending_quit(after, crate::QuitReason::User, true);
             if self.app.rt().needs_commit()
                 && let Some(w) = self.shown_win()
@@ -60,6 +59,7 @@ impl Host {
             }
             return;
         }
+        self.revoke_stall_present();
         self.reset_frame_hold();
         self.app.rt_mut().minimize_step(MinimizeEvent::Lost);
         if let Some(w) = &mut self.win {
@@ -139,8 +139,7 @@ impl Host {
         if !self.keep_running {
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-            if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+            self.app.cancel_registered_sheets();
             self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
             self.cancel_window_after_presented();
             self.app.rt_mut().reset_window_focus();
@@ -170,6 +169,7 @@ impl Host {
     /// Tears down a native window that the OS or window manager already destroyed
     /// (`WindowEvent::Destroyed`) without invoking live native handle calls against a dead XID/HWND.
     #[doc(hidden)] pub fn destroyed(&mut self, event_loop: &ActiveEventLoop) {
+        self.shutdown_stall_present();
         if self.life.finished() {
             return;
         }
@@ -177,7 +177,7 @@ impl Host {
         self.deferred_flash_close.clear();
         let window_existed = self.win.is_some();
         self.ends_app = false;
-        self.reset_minimized_gpu();
+        self.reset_minimized_gpu(); self.reset_hidden_surface();
         self.reset_frame_hold();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.recover_wake.disconnect();
@@ -299,7 +299,7 @@ impl Host {
                 if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
                     self.app.rt_mut().drop_images();
                 }
-                if self.release_gpu && !launcher {
+                if self.release_gpu && !launcher && !super::super::minimized_gpu::rtss_hooks_loaded() {
                     self.release();
                 } else {
                     self.clear_backdrop_runtime_state();
@@ -321,7 +321,7 @@ impl Host {
         if let Some(window) = self.native_handle.native_window() {
             crate::window::shell_hooks::taskbar_remove_window(&window);
         }
-        self.reset_minimized_gpu();
+        self.reset_minimized_gpu(); self.reset_hidden_surface();
         self.life.finish();
         self.native_handle.mark_closed(None);
         self.app.close_shared();
@@ -331,7 +331,8 @@ impl Host {
     /// `on_open_failed` then `on_close` once, freeing its key, and closing its handles) unless
     /// this is a startup `keep_running` / `windowless` host or a window that already showed.
     #[doc(hidden)] pub fn create(&mut self, event_loop: &ActiveEventLoop, token: Option<String>, focus: bool) {
-        let result = self.try_create(event_loop, token, focus);
+        let result = self.try_create_with_fallback(event_loop, token, focus);
+        if result.is_err() { self.first_present.create_failed(); }
         if let Err(ref error) = result && self.is_terminal_gpu_policy() {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, error.clone());
         }
@@ -390,6 +391,7 @@ impl Host {
             crate::window::shell_hooks::taskbar_remove_window(&window);
         }
         *crate::sync::lock_unpoisoned(&self.native_handle.native.window) = std::sync::Weak::new();
+        self.native_handle.clear_vanish_snapshot();
         self.native_handle.native.ready.store(false, Ordering::Release);
         self.native_handle.clear_minimized_state();
         self.native_handle.native.number.store(0, Ordering::Release);
@@ -425,6 +427,8 @@ impl Host {
     }
 
     fn hide_window(&mut self, event_loop: &ActiveEventLoop, already_hidden: bool) {
+        self.first_present.cancel();
+        self.revoke_stall_present();
         if !already_hidden {
             self.record_live_window_state();
         }
@@ -441,8 +445,8 @@ impl Host {
         if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
             self.app.rt_mut().drop_images();
         }
-        if self.release_gpu && !launcher {
-            self.release();
+        if self.release_gpu && !launcher && !super::super::minimized_gpu::rtss_hooks_loaded() {
+            self.release_on_hide();
         } else if is_wayland(event_loop) {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
             self.reset_minimized_gpu();
@@ -471,8 +475,10 @@ impl Host {
                 && w.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide);
             self.reset_frame_presented();
             #[cfg(target_os = "macos")]
-            if hidden_busy {
-                self.arm_macos_hidden_drawable_retire(crate::time::now());
+            {
+                let now = crate::time::now();
+                if hidden_busy { self.arm_macos_hidden_drawable_retire(now); }
+                self.note_hidden_surface_away(now);
             }
         }
         if rest_ran {
@@ -611,8 +617,7 @@ impl Host {
         self.app.rt_mut().cancel_timer_frame();
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
-        if crate::runtime::hooks::share_registered() { self.app.share_cancel(); }
-        if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
+        self.app.cancel_registered_sheets();
         self.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
         self.cancel_window_after_presented();
         self.app.rt_mut().cancel_pointer();
@@ -679,8 +684,7 @@ impl Host {
                     state.app.run_on_close();
                     state.clipboard.flush_core(state.app.rt_mut());
                 }
-                if crate::runtime::hooks::share_registered() { state.app.share_cancel(); }
-                if crate::runtime::hooks::user_presence_registered() { state.app.user_presence_cancel(); }
+                state.app.cancel_registered_sheets();
                 state.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
                 state.app.rt_mut().cancel_pointer();
                 *state.startup_error = Some(format!("could not create the window {key}: {error}"));
@@ -740,8 +744,7 @@ impl Host {
     state.app.rt_mut().cancel_timer_frame();
     state.app.popup_cancel(state.popup);
     state.app.file_dialog_cancel(state.file_dialog);
-    if crate::runtime::hooks::share_registered() { state.app.share_cancel(); }
-    if crate::runtime::hooks::user_presence_registered() { state.app.user_presence_cancel(); }
+    state.app.cancel_registered_sheets();
     state.app.frame_capture_cancel(crate::CaptureError::WindowClosed);
     state.app.rt_mut().cancel_pointer();
 

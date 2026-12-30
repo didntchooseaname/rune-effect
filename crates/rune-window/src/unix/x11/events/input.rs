@@ -1,6 +1,7 @@
 //! X11 keyboard, XInput2 pointer/scroll/focus/touch, and raw device event handlers.
 
 use std::sync::Weak;
+use std::time::Duration;
 
 use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::{xinput, xproto};
@@ -35,18 +36,23 @@ impl X11EventProcessor {
             return;
         }
         if self.xim.as_mut().is_some_and(|xim| xim.filter_key_event(ev, pressed)) {
+            if pressed {
+                self.ime_spots.on_filtered_key_press(ev.event, rune_core::time::now());
+            }
             return;
         }
         if ev.detail != 0 && !self.composing_windows.contains(&ev.event) {
-            push_xkb_key_event_with_state(
+            let time_ms = ev.time;
+            let sink = &mut self.events_sink;
+            emit_xkb_key_event_with_state(
                 &mut self.xkb,
                 &mut self.pressed_keys,
                 self.active_window,
-                &mut self.events_sink,
                 ev.event,
                 u32::from(ev.detail),
                 pressed,
                 u16::from(ev.state),
+                |wid, event| sink.push_window_event(stamp_key_time(event, time_ms), wid),
             );
         }
     }
@@ -69,6 +75,7 @@ impl X11EventProcessor {
                     device_id: DeviceId(u64::from(ev.deviceid)),
                     state: if pressed { ElementState::Pressed } else { ElementState::Released },
                     button,
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
                 },
                 make_window_id(ev.event),
             );
@@ -86,6 +93,11 @@ impl X11EventProcessor {
                     delta: MouseScrollDelta::LineDelta(dx, dy),
                     phase: TouchPhase::Moved,
                     source: MouseScrollSource::Wheel,
+                    inverted: None,
+                    momentum: None,
+                    may_begin: None,
+                    momentum_follows: None,
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
                 },
                 make_window_id(ev.event),
             );
@@ -109,6 +121,7 @@ impl X11EventProcessor {
             WindowEvent::CursorMoved {
                 device_id,
                 position: PhysicalPosition::new(fp1616_to_f64(ev.event_x), fp1616_to_f64(ev.event_y)),
+                time: Some(Duration::from_millis(u64::from(ev.time))),
             },
             wid,
         );
@@ -127,6 +140,11 @@ impl X11EventProcessor {
                     delta: MouseScrollDelta::LineDelta(scroll_x, scroll_y),
                     phase: TouchPhase::Moved,
                     source: self.valuators.source_of(ev.sourceid),
+                    inverted: None,
+                    momentum: None,
+                    may_begin: None,
+                    momentum_follows: None,
+                    time: Some(Duration::from_millis(u64::from(ev.time))),
                 },
                 wid,
             );
@@ -136,6 +154,7 @@ impl X11EventProcessor {
     fn unfocus_window_ime(&mut self, window: u32) {
         self.collect_ime_events();
         self.composing_windows.remove(&window);
+        self.ime_spots.on_unfocused(window);
         if let Some(xim) = self.xim.as_mut() {
             xim.unfocus(window);
         }
@@ -150,6 +169,7 @@ impl X11EventProcessor {
             &mut self.composing_windows,
             xwin,
         );
+        self.ime_spots.remove_window(xwin);
     }
 
     pub(super) fn on_xi_focus_in(
@@ -268,7 +288,23 @@ fn build_xkb_key_event_inner(
     let state = if pressed { ElementState::Pressed } else { ElementState::Released };
     let mut ctx = xkb.key_context()?;
     let event = ctx.process_key_event(keycode, state, repeat);
-    Some(WindowEvent::KeyboardInput { device_id: DeviceId(1), event, is_synthetic: false })
+    Some(WindowEvent::KeyboardInput {
+        device_id: DeviceId(1),
+        event,
+        is_synthetic: false,
+        time: None,
+    })
+}
+
+/// Attaches a non-zero X11 server timestamp (in 32-bit wrapping milliseconds) to a
+/// `KeyboardInput` event, leaving `0` (`CurrentTime`) and bracketing modifier events untouched.
+pub(super) fn stamp_key_time(mut event: WindowEvent, time_ms: u32) -> WindowEvent {
+    if time_ms != 0
+        && let WindowEvent::KeyboardInput { time, .. } = &mut event
+    {
+        *time = Some(Duration::from_millis(u64::from(time_ms)));
+    }
+    event
 }
 
 /// Decodes `keycode` under `ev_state`'s effective 8-bit X11 modifier mask when it diverges from
@@ -314,6 +350,7 @@ pub(super) fn emit_xkb_key_event_with_state(
 
 /// Pushes the key event (and any bracketing `ModifiersChanged`) produced by
 /// [`emit_xkb_key_event_with_state`] into `events_sink`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_xkb_key_event_with_state(
     xkb: &mut KeyboardContext,

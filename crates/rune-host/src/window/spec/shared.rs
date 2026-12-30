@@ -1,6 +1,6 @@
 //! Secondary native windows that share an existing app's state `S`.
 
-use super::{LinuxWindowOptions, MacWindowOptions, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
+use super::{LinuxWindowOptions, MacWindowOptions, OffscreenPlacement, OpenAs, ResizeAnchor, ResizeEdges, TransientSpec, WindowOptions, WindowPlacement, WindowsWindowOptions};
 use crate::{CloseResponse, ColorScheme, Cx, El, FontSmoothing, Ime, KeyEvent, Mods, Titlebar, Tx, WindowBackdrop, WindowHandle};
 
 /// Description of a secondary native window that renders and mutates an existing app's shared
@@ -32,6 +32,7 @@ pub struct SharedWindowSpec<S: 'static> {
     #[doc(hidden)] pub on_mods: Option<fn(&mut S, Mods, &mut Tx)>,
     #[doc(hidden)] pub on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
+    #[doc(hidden)] pub on_input_source_change: Option<fn(&mut S, crate::InputSource, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<crate::clock::OnClockChange<S>>,
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub on_frame_landed: Option<std::sync::Arc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync>>,
@@ -177,7 +178,7 @@ impl<S: 'static> SharedWindowSpec<S> {
         Self {
             key, title, size, min_size: None, view,
             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
-            on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_clock_change: None, on_frame_landed: None, on_ime: None,
+            on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_input_source_change: None, on_clock_change: None, on_frame_landed: None, on_ime: None,
             on_back_gesture: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_event: None,
@@ -286,6 +287,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
         on_network_change(f: fn(&mut S, crate::NetworkStatus, &mut Tx)) => on_network_change;
+        /// Runs when the active OS keyboard input source or IME conversion mode changes, like [`App::on_input_source_change`].
+        on_input_source_change(f: fn(&mut S, crate::InputSource, &mut Tx)) => on_input_source_change;
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => on_clock_change;
@@ -456,6 +459,13 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
+    /// Sets how a restored window frame is handled when it lies outside the connected displays,
+    /// like [`App::offscreen_placement`](crate::App::offscreen_placement).
+    pub fn offscreen_placement(mut self, policy: OffscreenPlacement) -> Self {
+        self.placement.offscreen_placement = policy;
+        self
+    }
+
     /// Sets this window's initial outer position in logical desktop points, like
     /// [`WindowSpec::logical_position`](crate::WindowSpec::logical_position).
     pub fn logical_position(mut self, position: (f64, f64)) -> Self {
@@ -519,7 +529,6 @@ impl<S: 'static> SharedWindowSpec<S> {
 
 type SharedWindowPayload = (Box<dyn std::any::Any>, WindowHandle);
 
-#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub fn new_shared_window_request<S: 'static>(
     spec: SharedWindowSpec<S>,
     handle: WindowHandle,
@@ -539,13 +548,7 @@ impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
 
     fn into_shared_window_open(self) -> (WindowHandle, Option<crate::el::SharedWindowRequest>) {
         let handle = WindowHandle::new(&self.key);
-        #[cfg(not(target_arch = "wasm32"))]
         let request = Some(new_shared_window_request(self, handle.clone()));
-        #[cfg(target_arch = "wasm32")]
-        let request = {
-            let _ = self;
-            None
-        };
         (handle, request)
     }
 }
