@@ -6,6 +6,7 @@ use std::str::FromStr;
 use super::KeymapError;
 
 const MAX_PREDICATE_DEPTH: usize = 64;
+const MODE_KEY: &str = "mode";
 
 /// Structured tags and key-value pairs attached to an [`El`](crate::El) along the focus path.
 ///
@@ -86,6 +87,23 @@ impl KeyContext {
     #[inline]
     pub fn insert_kv(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
         self.insert_kv_owned(key.into(), value.into())
+    }
+
+    /// Builder that sets the `"mode"` key-value entry, matching `mode == <name>` predicates.
+    pub fn with_mode(self, mode: impl Into<String>) -> Self {
+        self.with_kv(MODE_KEY, mode)
+    }
+
+    /// Sets the `"mode"` key-value entry in place, matching `mode == <name>` predicates.
+    #[inline]
+    pub fn set_mode(&mut self, mode: impl Into<String>) -> &mut Self {
+        self.insert_kv(MODE_KEY, mode)
+    }
+
+    /// The `"mode"` key-value entry, if set.
+    #[inline]
+    pub fn mode(&self) -> Option<&str> {
+        self.get(MODE_KEY)
     }
 
     /// Non-generic body of [`insert_kv`](Self::insert_kv).
@@ -192,8 +210,8 @@ enum Expr {
     Eq(String, String),
     NotEq(String, String),
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
 }
 
 impl Expr {
@@ -204,8 +222,8 @@ impl Expr {
             Self::Eq(key, val) => ctx.get(key) == Some(val.as_str()),
             Self::NotEq(key, val) => ctx.get(key) != Some(val.as_str()),
             Self::Not(inner) => !inner.eval(ctx),
-            Self::And(a, b) => a.eval(ctx) && b.eval(ctx),
-            Self::Or(a, b) => a.eval(ctx) || b.eval(ctx),
+            Self::And(items) => items.iter().all(|e| e.eval(ctx)),
+            Self::Or(items) => items.iter().any(|e| e.eval(ctx)),
         }
     }
 
@@ -214,7 +232,7 @@ impl Expr {
             Self::Bool(_) => 0,
             Self::Ident(_) | Self::Eq(_, _) | Self::NotEq(_, _) => 1,
             Self::Not(inner) => inner.specificity(),
-            Self::And(a, b) | Self::Or(a, b) => a.specificity() + b.specificity(),
+            Self::And(items) | Self::Or(items) => items.iter().map(Self::specificity).sum(),
         }
     }
 
@@ -223,9 +241,10 @@ impl Expr {
             Self::Bool(_) => {}
             Self::Ident(name) | Self::Eq(name, _) | Self::NotEq(name, _) => f(name),
             Self::Not(inner) => inner.visit_names(f),
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.visit_names(f);
-                b.visit_names(f);
+            Self::And(items) | Self::Or(items) => {
+                for item in items {
+                    item.visit_names(f);
+                }
             }
         }
     }
@@ -248,19 +267,21 @@ impl Expr {
                 f.write_str("!")?;
                 inner.fmt_prec(f, 3)
             }
-            Self::And(a, b) => {
+            Self::And(items) => {
                 if parent_prec > 2 { f.write_str("(")?; }
-                a.fmt_prec(f, 2)?;
-                f.write_str(" && ")?;
-                b.fmt_prec(f, 2)?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { f.write_str(" && ")?; }
+                    item.fmt_prec(f, 2)?;
+                }
                 if parent_prec > 2 { f.write_str(")")?; }
                 Ok(())
             }
-            Self::Or(a, b) => {
+            Self::Or(items) => {
                 if parent_prec > 1 { f.write_str("(")?; }
-                a.fmt_prec(f, 1)?;
-                f.write_str(" || ")?;
-                b.fmt_prec(f, 1)?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { f.write_str(" || ")?; }
+                    item.fmt_prec(f, 1)?;
+                }
                 if parent_prec > 1 { f.write_str(")")?; }
                 Ok(())
             }
@@ -331,6 +352,41 @@ impl KeyPredicate {
         self.expr.eval(context)
     }
 
+    /// Builds a `mode == <mode>` predicate.
+    pub fn mode(mode: impl Into<String>) -> Self {
+        Self::mode_owned(mode.into())
+    }
+
+    /// Non-generic body of [`mode`](Self::mode).
+    fn mode_owned(mode: String) -> Self {
+        Self { expr: Expr::Eq(MODE_KEY.to_owned(), mode) }
+    }
+
+    /// Combines two predicates with logical AND, flattening top-level `&&` operands in order.
+    pub fn and(self, other: Self) -> Self {
+        let mut items = Vec::new();
+        push_and_operands(self.expr, &mut items);
+        push_and_operands(other.expr, &mut items);
+        Self { expr: Expr::And(items) }
+    }
+
+    /// The first top-level `mode == value` (or `!(mode != value)`) constraint, if any.
+    pub fn required_mode(&self) -> Option<&str> {
+        find_required_mode(&self.expr)
+    }
+
+    /// Conservative check returning `true` only when no single context can satisfy both
+    /// predicates because of their mode constraints (or an explicit `false`).
+    pub fn is_mode_disjoint_from(&self, other: &Self) -> bool {
+        let a = ModeConstraint::from_expr(&self.expr);
+        let b = ModeConstraint::from_expr(&other.expr);
+        if a.is_disjoint_with(&b) {
+            return true;
+        }
+        expr_disjoint_from_constraint(&self.expr, &b, 0)
+            || expr_disjoint_from_constraint(&other.expr, &a, 0)
+    }
+
     /// Number of leaf predicate terms (`tag`, `key == value`, `key != value`). Used to break
     /// ties between bindings matched at the same context depth.
     #[inline]
@@ -348,6 +404,187 @@ impl KeyPredicate {
             }
         });
         deepest
+    }
+}
+
+fn push_and_operands(expr: Expr, out: &mut Vec<Expr>) {
+    match expr {
+        Expr::And(items) => out.extend(items),
+        other => out.push(other),
+    }
+}
+
+fn find_required_mode(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::And(items) => items.iter().find_map(find_required_mode),
+        Expr::Eq(key, value) if key.as_str() == MODE_KEY => Some(value.as_str()),
+        Expr::Not(inner) => match inner.as_ref() {
+            Expr::NotEq(key, value) if key.as_str() == MODE_KEY => Some(value.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Borrowed mode constraints collected from the top-level conjuncts of a predicate.
+struct ModeConstraint<'a> {
+    eq: Option<&'a str>,
+    not_eq: Vec<&'a str>,
+    unsat: bool,
+}
+
+impl<'a> ModeConstraint<'a> {
+    fn from_expr(expr: &'a Expr) -> Self {
+        Self::from_expr_depth(expr, 0)
+    }
+
+    fn from_expr_depth(expr: &'a Expr, depth: usize) -> Self {
+        let mut constraint = Self { eq: None, not_eq: Vec::new(), unsat: false };
+        constraint.collect(expr, false, depth);
+        constraint
+    }
+
+    fn require_eq(&mut self, value: &'a str) {
+        if self.unsat {
+            return;
+        }
+        if let Some(prev) = self.eq {
+            if prev != value {
+                self.unsat = true;
+            }
+            return;
+        }
+        if self.not_eq.contains(&value) {
+            self.unsat = true;
+            return;
+        }
+        self.eq = Some(value);
+    }
+
+    fn require_not_eq(&mut self, value: &'a str) {
+        if self.unsat {
+            return;
+        }
+        if self.eq == Some(value) {
+            self.unsat = true;
+            return;
+        }
+        if !self.not_eq.contains(&value) {
+            self.not_eq.push(value);
+        }
+    }
+
+    fn collect(&mut self, expr: &'a Expr, negated: bool, depth: usize) {
+        if self.unsat || depth > MAX_PREDICATE_DEPTH {
+            return;
+        }
+        match expr {
+            Expr::Bool(value) => {
+                if *value == negated {
+                    self.unsat = true;
+                }
+            }
+            Expr::Ident(_) => {}
+            Expr::Eq(key, value) if key.as_str() == MODE_KEY => {
+                if negated {
+                    self.require_not_eq(value.as_str());
+                } else {
+                    self.require_eq(value.as_str());
+                }
+            }
+            Expr::NotEq(key, value) if key.as_str() == MODE_KEY => {
+                if negated {
+                    self.require_eq(value.as_str());
+                } else {
+                    self.require_not_eq(value.as_str());
+                }
+            }
+            Expr::Eq(..) | Expr::NotEq(..) => {}
+            Expr::Not(inner) => self.collect(inner, !negated, depth + 1),
+            Expr::And(items) if !negated => {
+                for item in items {
+                    self.collect(item, false, depth + 1);
+                }
+            }
+            Expr::Or(items) if negated => {
+                for item in items {
+                    self.collect(item, true, depth + 1);
+                }
+            }
+            Expr::Or(items) => {
+                if items.is_empty() {
+                    self.unsat = true;
+                    return;
+                }
+                let mut shared: Option<&'a str> = None;
+                let mut all_unsat = true;
+                for item in items {
+                    let branch = Self::from_expr_depth(item, depth + 1);
+                    if branch.unsat {
+                        continue;
+                    }
+                    all_unsat = false;
+                    match (shared, branch.eq) {
+                        (_, None) => return,
+                        (Some(prev), Some(value)) if prev != value => return,
+                        (None, Some(value)) => shared = Some(value),
+                        (Some(_), Some(_)) => {}
+                    }
+                }
+                if all_unsat {
+                    self.unsat = true;
+                } else if let Some(value) = shared {
+                    self.require_eq(value);
+                }
+            }
+            Expr::And(_) => {}
+        }
+    }
+
+    fn is_disjoint_with(&self, other: &Self) -> bool {
+        self.unsat
+            || other.unsat
+            || (self.eq.is_some() && other.eq.is_some() && self.eq != other.eq)
+            || self.eq.is_some_and(|value| other.not_eq.contains(&value))
+            || other.eq.is_some_and(|value| self.not_eq.contains(&value))
+    }
+}
+
+fn expr_disjoint_from_constraint(expr: &Expr, constraint: &ModeConstraint<'_>, depth: usize) -> bool {
+    if depth > MAX_PREDICATE_DEPTH {
+        return false;
+    }
+    match expr {
+        Expr::Bool(false) => true,
+        Expr::Bool(true) | Expr::Ident(_) => false,
+        Expr::Eq(key, value) if key.as_str() == MODE_KEY => {
+            constraint.unsat
+                || constraint.eq.is_some_and(|prev| prev != value.as_str())
+                || constraint.not_eq.contains(&value.as_str())
+        }
+        Expr::NotEq(key, value) if key.as_str() == MODE_KEY => {
+            constraint.unsat || constraint.eq == Some(value.as_str())
+        }
+        Expr::Eq(..) | Expr::NotEq(..) => false,
+        Expr::Not(inner) => match inner.as_ref() {
+            Expr::Bool(value) => *value,
+            Expr::Eq(key, value) if key.as_str() == MODE_KEY => {
+                constraint.unsat || constraint.eq == Some(value.as_str())
+            }
+            Expr::NotEq(key, value) if key.as_str() == MODE_KEY => {
+                constraint.unsat
+                    || constraint.eq.is_some_and(|prev| prev != value.as_str())
+                    || constraint.not_eq.contains(&value.as_str())
+            }
+            Expr::Not(inner) => expr_disjoint_from_constraint(inner, constraint, depth + 1),
+            _ => false,
+        },
+        Expr::And(items) => {
+            items.iter().any(|item| expr_disjoint_from_constraint(item, constraint, depth + 1))
+        }
+        Expr::Or(items) => {
+            items.iter().all(|item| expr_disjoint_from_constraint(item, constraint, depth + 1))
+        }
     }
 }
 
@@ -403,21 +640,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_or(&mut self) -> Result<Expr, KeymapError> {
-        let mut lhs = self.parse_and()?;
-        while self.eat("||") {
-            let rhs = self.parse_and()?;
-            lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
+        let first = self.parse_and()?;
+        if !self.eat("||") {
+            return Ok(first);
         }
-        Ok(lhs)
+        let mut items = vec![first, self.parse_and()?];
+        while self.eat("||") {
+            items.push(self.parse_and()?);
+        }
+        Ok(Expr::Or(items))
     }
 
     fn parse_and(&mut self) -> Result<Expr, KeymapError> {
-        let mut lhs = self.parse_unary()?;
-        while self.eat("&&") {
-            let rhs = self.parse_unary()?;
-            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
+        let first = self.parse_unary()?;
+        if !self.eat("&&") {
+            return Ok(first);
         }
-        Ok(lhs)
+        let mut items = vec![first, self.parse_unary()?];
+        while self.eat("&&") {
+            items.push(self.parse_unary()?);
+        }
+        Ok(Expr::And(items))
     }
 
     fn parse_unary(&mut self) -> Result<Expr, KeymapError> {

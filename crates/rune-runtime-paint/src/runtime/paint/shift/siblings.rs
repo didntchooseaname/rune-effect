@@ -32,6 +32,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         && a.rigid_gliding == b.rigid_gliding
         && a.in_scroll == b.in_scroll
         && a.group_hidden == b.group_hidden
+        && a.target_opacity_hidden == b.target_opacity_hidden
         && a.first_fade.to_bits() == b.first_fade.to_bits()
         && a.snap_phase.to_bits() == b.snap_phase.to_bits()
         && a.snap_phase_err.to_bits() == b.snap_phase_err.to_bits()
@@ -344,6 +345,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
                 || !contain::visible_safe_bounds(
                     sr_next,
                     pcold,
+                    pcold.rounded,
                     (prev_vp, cur_vp),
                     (plan.old_outer_clip, plan.old_outer_paint_clip),
                     (plan.outer_clip, plan.outer_paint_clip),

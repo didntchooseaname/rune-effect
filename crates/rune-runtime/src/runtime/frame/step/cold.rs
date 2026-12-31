@@ -77,8 +77,10 @@ impl RuntimeCore {
             self.fire_touch_hold(app);
         }
         self.fire_mouse_long_press();
+        self.fire_key_long_press();
         self.fire_keymap_timeout();
         self.fire_paste_timeout();
+        self.fire_web_wheel_phase_timeout();
         let (wake, spell_marked) =
             hooks::spell_pause_tick(&mut self.edit.spell_watch, self.clock);
         if let Some(at) = wake
@@ -108,7 +110,7 @@ impl RuntimeCore {
         self.fire_touch_press_delay();
         self.fire_touch_hold(app);
         if !self.frame.queue.is_empty() {
-            let hold_queue = std::mem::take(&mut self.frame.queue);
+            let hold_queue = self.take_action_queue();
             self.run_action_queue(
                 app,
                 hold_queue,
@@ -190,7 +192,8 @@ impl RuntimeCore {
         let mut popup_input = StageGuard::enter(FrameStage::Input);
         if self.release_pointer_for_popup() {
             let mut popup_handler_ran = false;
-            for queued in std::mem::take(&mut self.frame.queue) {
+            let mut taken = self.take_action_queue().into_vec();
+            for queued in taken.drain(..) {
                 if !matches!(
                     queued.action,
                     Action::HoverChange(..)
@@ -225,10 +228,12 @@ impl RuntimeCore {
                     *why |= if queued.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
                 }
             }
+            self.recycle_action_vec(taken);
             popup_input.end();
             let cold_follow = tx.cold().is_some_and(|c| {
                 !c.keys.is_empty()
                     || !c.dispatch_actions.is_empty()
+                    || !c.scoped_pointers.is_empty()
                     || c.keymap_op.is_some()
                     || c.cancel_pending_key_sequence
             });
@@ -311,6 +316,7 @@ impl RuntimeCore {
             opaque,
             title,
         );
+        self.check_scroll_spill_warnings_cold();
     }
 
     #[cold]
@@ -424,5 +430,49 @@ impl RuntimeCore {
             self.commit.layout_seen.pending_unprompted_scroll_read = true;
         }
         still_pending
+    }
+
+    /// Runs any attached shared-state `PopupHost` sync before the app's own `poll` so popup
+    /// handlers mutate `S` and enqueue notifications before the parent window inspects them.
+    #[inline]
+    pub(crate) fn invoke_poll_with_shared_popups(
+        app: &mut dyn AppDriver,
+        commit_gen: u64,
+        clock: f64,
+        one: &mut Tx,
+    ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let popup_changed = if app.has_shared_popup_sync() {
+            app.sync_shared_popups(commit_gen, one)
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let popup_changed = {
+            let _ = commit_gen;
+            false
+        };
+        let user_changed = app.poll(clock, one);
+        popup_changed || user_changed
+    }
+
+    /// Propagates a parent window commit to any open shared-state popups in the same frame so
+    /// changes made by window handlers redraw open popups without waiting for another wake.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_shared_popups_after_commit_cold(&mut self, app: &mut dyn AppDriver) {
+        let commit_gen = self.commit.commit_gen();
+        let mut one = self.transaction(app);
+        let changed = app.sync_shared_popups(commit_gen, &mut one);
+        if !one.wakes.is_empty() || one.cold().is_some() {
+            crate::runtime::input::action::queue::merge(&mut self.frame.pending, one);
+        }
+        if changed {
+            self.commit.dirty = true;
+            self.commit.note_state_mutated();
+            app.notify_state_changed();
+            self.frame.pending.wakes.push(std::time::Duration::ZERO);
+        }
     }
 }

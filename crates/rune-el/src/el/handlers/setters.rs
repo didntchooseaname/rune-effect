@@ -464,9 +464,13 @@ impl El {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
+            escape: true,
             wheel_outside: false,
+            wheel_through: false,
+            primary_repost: false,
             secondary_repost: None,
             scope: None,
+            accessories: Vec::new(),
             dismiss: Some(dismiss.0),
         });
         self

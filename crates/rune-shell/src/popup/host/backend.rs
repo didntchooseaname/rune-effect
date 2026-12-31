@@ -5,7 +5,8 @@ use std::rc::Rc;
 use crate::input::host_events::WheelInput;
 use crate::runtime::RuntimeCore;
 use crate::{
-    KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, WindowHandle,
+    KeyEvent, KeyModifierState, Modifier, Mods, PhysicalKeyCode, PointerButton, TouchPhase,
+    WindowHandle,
 };
 
 use super::super::placement::PopupPlacement;
@@ -128,9 +129,22 @@ impl PresentOutcome {
         y: f32,
         wheel: WheelInput,
     },
+    Touch {
+        id: PopupId,
+        touch_id: u64,
+        seat: u32,
+        serial: u32,
+        phase: TouchPhase,
+        x: f32,
+        y: f32,
+    },
     OutsidePointerPress,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMoved,
+    #[cfg_attr(not(any(test, feature = "test-hooks", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
+    ParentMovedPopup {
+        id: PopupId,
+    },
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))), allow(dead_code))]
     ParentMinimized,
     #[cfg_attr(
@@ -209,6 +223,11 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
         allow(dead_code)
     )]
     pub dismiss_on_escape: bool,
+    #[cfg_attr(
+        not(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")),
+        allow(dead_code)
+    )]
+    pub dismiss_on_outside_click: bool,
     #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "macos")), allow(dead_code))]
     pub native_shadow: bool,
     pub shadow_insets: f32,
@@ -221,6 +240,8 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
     /// the caller has not yet attached custom `El` content.
     fn needs_runtime(&self) -> bool;
     fn attach_parent(&mut self, parent: &WindowHandle);
+    /// Binds an overlay (such as a Wayland `zwlr_layer_surface_v1`) as the popup parent.
+    fn attach_overlay(&mut self, _overlay: std::sync::Arc<rune_host::overlay::SharedCore>) {}
     /// Immediately releases any held parent-window serial listener guard (for example on parent
     /// close) instead of retaining it until rebind or host drop.
     fn release_serial_guard(&mut self);
@@ -286,6 +307,15 @@ const _: () = assert!(std::mem::size_of::<BackendEvent>() <= 56);
     /// (`0.0` when `shadow_insets == 0.0` or when an opaque WSI fallback clamped insets to zero).
     fn effective_shadow_insets(&self, _id: PopupId) -> f32 {
         0.0
+    }
+    /// Creates an OS accessibility adapter for mapped popup `id`, waking the parent host with
+    /// `wake`. Callers must drop the returned adapter strictly before [`Self::destroy`].
+    fn create_a11y_adapter(
+        &mut self,
+        _id: PopupId,
+        _wake: crate::Waker,
+    ) -> Option<crate::a11y_host::Adapter> {
+        None
     }
     fn destroy(&mut self, id: PopupId);
     fn drain_events(&mut self) -> Vec<BackendEvent>;
@@ -387,11 +417,29 @@ impl PopupBackend for UnsupportedBackend {
         all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     Unsupported(UnsupportedBackend),
+    Simulated(Box<super::simulated::SimulatedBackend>),
     #[cfg(any(test, feature = "test-hooks"))]
     Mock(Box<dyn PopupBackend>),
 }
 
 impl HostBackend {
+    #[doc(hidden)] pub fn native(host_id: u64) -> Self {
+        let _ = host_id;
+        #[cfg(target_os = "macos")]
+        { Self::Mac(MacBackend::new(host_id)) }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        { Self::Unix(super::unix::UnixDesktopBackend::new(host_id)) }
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(feature = "x11")))]
+        { Self::Wayland(WaylandBackend::new(host_id)) }
+        #[cfg(target_os = "windows")]
+        { Self::Win32(Win32Backend::new()) }
+        #[cfg(not(any(
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android"))
+        )))]
+        { Self::Unsupported(UnsupportedBackend) }
+    }
+
     #[doc(hidden)] pub fn as_ref(&self) -> &dyn PopupBackend {
         match self {
             #[cfg(target_os = "macos")]
@@ -407,6 +455,7 @@ impl HostBackend {
                 all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
+            Self::Simulated(b) => &**b,
             #[cfg(any(test, feature = "test-hooks"))]
             Self::Mock(b) => &**b,
         }
@@ -427,6 +476,7 @@ impl HostBackend {
                 all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
+            Self::Simulated(b) => &mut **b,
             #[cfg(any(test, feature = "test-hooks"))]
             Self::Mock(b) => &mut **b,
         }

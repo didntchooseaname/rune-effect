@@ -29,6 +29,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     unquantized_tri: node_unquantized_tri,
                     unshiftable: node_unshiftable_shape,
                     clip_culled: node_clip_culled_shape,
+                    needs_images: false,
                 },
                 open_start.pages as usize,
                 inst_start,
@@ -104,11 +105,23 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     let lifted = if layer_paint_order.is_empty() { &[][..] } else { lifted_anchors.as_slice() };
                     k.invalidate_clean_inst_spans_from(start);
                     scan::unmark_after(&self.tree, k, owner, start, owner_slot, layer_opacity, lifted);
-                } else if self.instances.len() != before + 1 {
-                    // A cached scope elided or replaced what it drew.
-                    let k = self.paint.keep.or_insert();
-                    k.invalidate_clean_inst_spans_from(start);
-                    k.recs[owner].set_keep(false);
+                } else {
+                    if self.instances.len() != before + 1 {
+                        // A cached scope elided or replaced what it drew.
+                        let k = self.paint.keep.or_insert();
+                        k.invalidate_clean_inst_spans_from(start);
+                        k.recs[owner].set_keep(false);
+                    }
+                    if self.paint.spatial.has_open() {
+                        #[cfg(debug_assertions)]
+                        {
+                            let n = self.tree.node(owner);
+                            let (id, reason) = (n.id, crate::runtime::paint::spatial::spill_warn::describe_layer_spill(n));
+                            self.paint.spatial.mark_active_spilled_for(id, reason);
+                        }
+                        self.spill_active_spatial();
+                        if self.paint.spatial.needs_retry { return; }
+                    }
                 }
             }
             let k = self.paint.keep.or_insert();
@@ -118,6 +131,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             let rec = &mut k.recs[r];
             let inst_end = self.instances.len() as u32;
             let glyphs = (*glyph_count as u32) - open_start.glyphs;
+            if k.on && !k.has_lifted && !k.swapped_from_bank && k.last_same_topo && r < k.subtree_len.len() {
+                rec.subtree_len = k.subtree_len[r];
+            }
             rec.store_ranges(&mut k.rec_extras, [
                 [open_start.hits, self.hit.hits.len() as u32],
                 [open_start.wheel, self.hit.wheel_hits.len() as u32],
@@ -149,6 +165,11 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// The end of a paint: what was moved is painted, and what wasn't kept is said.
     fn keep_end(&mut self) {
         self.paint.close_slide(self.instances.len(), self.env.scale);
+        rune_runtime::runtime::anchor::layout::incremental::validate_place_clean_gens(
+            &self.tree,
+            self.commit.eager_scroll_cull.release_gen,
+            self.frame.live_layout_gen,
+        );
         let (n, cap) = (self.tree.live_len(), self.tree.slot_cap());
         let k = self.paint.keep.or_insert();
         for sl in &mut k.cycles.slides {
@@ -222,9 +243,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 k.bank.finish_capture(next_guard, 0, n);
                 #[cfg(debug_assertions)]
                 {
-                    let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
-                    debug_assert!(k.cur_bank_stamps == expected, "pre-captured BankStamp diverged from capture_all");
+                    // Reuse the now-dead `prev_bank_stamps` twin buffer so debug verification stays zero-alloc.
+                    super::bank::capture_all(&mut k.prev_bank_stamps, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == k.prev_bank_stamps, "pre-captured BankStamp diverged from capture_all");
+                    k.prev_bank_stamps.clear();
                 }
             } else if !k.swapped_from_bank
                 && k.on
@@ -264,9 +286,10 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 k.bank.finish_capture(next_guard, copied, recomputed);
                 #[cfg(debug_assertions)]
                 if incremental.is_some() {
-                    let mut expected = Vec::new();
-                    super::bank::capture_all(&mut expected, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
-                    debug_assert!(k.cur_bank_stamps == expected, "incremental BankStamp diverged from capture_all");
+                    // Reuse the now-dead `prev_bank_stamps` twin buffer so debug verification stays zero-alloc.
+                    super::bank::capture_all(&mut k.prev_bank_stamps, &mut k.bank, &self.scene, &self.tree, geom, &self.text, inh);
+                    debug_assert!(k.cur_bank_stamps == k.prev_bank_stamps, "incremental BankStamp diverged from capture_all");
+                    k.prev_bank_stamps.clear();
                 }
             } else {
                 super::bank::capture_all(
@@ -288,13 +311,32 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");
         // Subtree lengths: reuse `k.subtree_len` from `keep_begin` when `k.on`, else derive once.
         let present_count = self.tree.present_count();
-        if !k.on || k.subtree_len.len() != cap || k.end_present_count != present_count {
+        let recomputed = !k.on || k.subtree_len.len() != cap || k.end_present_count != present_count;
+        if recomputed {
             k.cur_dense_preorder = topo::compute_subtree_lens(&self.tree, &mut k.subtree_len, &mut k.cur_dense_sub);
             k.end_present_count = present_count;
             k.end_nodes_gen = Some(nodes_gen);
         }
-        for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
-            k.recs[i].subtree_len = k.subtree_len[i];
+        // Under identical topology to the prior completed recorded paint (`prev_topo_gen` only
+        // advances in `keep_begin` under `same_topo_known`), copied records preserve `subtree_len`
+        // from `k.prev` and freshly painted records populated it in `keep_close`.
+        let skip_subtree_fill = !recomputed
+            && k.last_same_topo
+            && !k.has_lifted
+            && !k.swapped_from_bank
+            && !k.in_retry
+            && k.deferred_recs_stamp.is_none()
+            && k.prev.len() == cap
+            && k.prev_topo_gen == Some(nodes_gen);
+        if !skip_subtree_fill {
+            for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+                k.recs[i].subtree_len = k.subtree_len[i];
+            }
+        } else {
+            #[cfg(debug_assertions)]
+            for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+                debug_assert_eq!(k.recs[i].subtree_len, k.subtree_len[i], "paint keep: skipped subtree_len fill diverged at slot {i}");
+            }
         }
         k.frame_hits = k.frame_hits.saturating_add(k.kept.min(u32::MAX as usize) as u32);
         k.frame_misses = k.frame_misses.saturating_add(n.saturating_sub(k.kept).min(u32::MAX as usize) as u32);

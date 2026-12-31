@@ -140,7 +140,11 @@ impl RuntimeCore {
                 }
             }
             if !live_colors.text && let Some(c) = paint_tracks::text_color(node) {
-                paint_tracks::commit_paint(scene, id, P_TEXT, prev_text, c, spring_tc, instant);
+                if let Some(&anim) = vis.text_color_motion.as_deref() {
+                    paint_tracks::commit_paint_anim(scene, id, P_TEXT, prev_text, c, anim, instant);
+                } else {
+                    paint_tracks::commit_paint(scene, id, P_TEXT, prev_text, c, spring_tc, instant);
+                }
             }
             if vis.cold.get().is_some_and(|c| c.icon.is_some())
                 && (vis.icon_turn != 0.0 || (was_present && scene.store().has(id, P_ICON_TURN)))
@@ -258,6 +262,17 @@ impl RuntimeCore {
                     *reduced_motion,
                 );
             }
+        } else if !self.motion.reveals_is_empty()
+            && (!was_present
+                || (tx_commit.snaps() && !matches!(tx_commit, Commit::Unprompted))
+                || concealing
+                || hidden_snap
+                || mount_whole_enter)
+        {
+            // A live animated commit keeps a negative-reveal node's tracked prefix and running
+            // fade (see `El::reveal`), but a remount or snapping commit without `.reveal(...)`
+            // must drop any retained reveal so settled text does not stay blank or mid-fade.
+            self.motion.remove_reveal(id);
         }
     }
 }
