@@ -17,10 +17,11 @@ rune-fs-watch = { workspace = true }
 rune-json = { workspace = true }
 rune-preview = { workspace = true }
 rune-toml = { workspace = true }
+rune-update = { workspace = true, features = ["macos-privileged-core"] }
 wasmparser = { version = "0.239", default-features = false, features = ["std", "validate", "features", "simd"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 rune-update = { workspace = true, features = ["manifest-sign", "win-install"] }

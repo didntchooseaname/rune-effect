@@ -3,11 +3,13 @@
 
 #![allow(unsafe_code)]
 
+use super::super::super::pcm::decode_f32_samples;
 use super::super::super::playout::heard_wait;
 use super::super::mf::Sound;
+use crate::win_com::mf::IMFSample;
 use crate::audio::wasapi::{
-    OwnedEvent, SHARED_STREAM_FLAGS, WasapiErrorKind, WasapiSampleFormat, classify_wasapi_hresult,
-    is_wasapi_rebind_hresult, wave_format_ex,
+    OwnedEvent, RenderBufferGuard, SHARED_STREAM_FLAGS, WasapiErrorKind, WasapiSampleFormat,
+    classify_wasapi_hresult, is_wasapi_rebind_hresult, wave_format_ex, write_wasapi_f32_buffer,
 };
 use rune_core::time::Instant;
 use std::sync::Arc;
@@ -461,6 +463,51 @@ impl Stream {
                 }
             }
         }
+        self.stop_and_reset(restore_volume);
+        interrupted
+    }
+
+    /// Writes `frames` interleaved `f32` frames from `src` into the WASAPI render buffer, marking
+    /// `self.broken` on endpoint-invalidation HRESULTs. Returns `true` when committed.
+    pub(super) fn write_f32_frames(&mut self, frames: u32, src: &[f32]) -> bool {
+        if frames == 0 {
+            return true;
+        }
+        // SAFETY: `self.render` is owned by this thread; callers bound `frames` by
+        // `self.frames.saturating_sub(padding)`.
+        let data = match unsafe { self.render.GetBuffer(frames) } {
+            Ok(data) => data,
+            Err(err) => {
+                if is_rebind_hresult(err) {
+                    self.broken = true;
+                }
+                return false;
+            }
+        };
+        let buf_guard = RenderBufferGuard::new(&self.render);
+        if data.is_null() {
+            return false;
+        }
+        // SAFETY: `GetBuffer(frames)` succeeded for `self.format`, so non-null `data` points to
+        // `frames * self.format.block_align` writable bytes valid until `buf_guard` releases it,
+        // disjoint from initialized `src`.
+        if unsafe { write_wasapi_f32_buffer(data, frames as usize, self.format, src) }.is_err() {
+            return false;
+        }
+        match buf_guard.release(frames, 0) {
+            Ok(()) => true,
+            Err(err) => {
+                if is_rebind_hresult(err) {
+                    self.broken = true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Stops and empties this stream's WASAPI render buffer, optionally restoring per-stream
+    /// mixer volume to `1.0` while stopped.
+    pub(super) fn stop_and_reset(&mut self, restore_volume: bool) {
         // SAFETY: Stops and empties this stream's WASAPI render buffer.
         unsafe {
             if let Err(err) = self.client.Stop()
@@ -484,7 +531,6 @@ impl Stream {
                 self.broken = true;
             }
         }
-        interrupted
     }
 
     /// When the next sample written will be heard. Running, uses `IAudioClock::GetPosition`
@@ -508,6 +554,26 @@ impl Stream {
         let qpc = reading.map(|_| query_performance_counter());
         let wait = heard_wait(self.latency, padding, rate, bias, written, reading, qpc);
         Duration::try_from_secs_f64(wait).ok().and_then(|d| now.checked_add(d)).unwrap_or(now)
+    }
+}
+
+/// A decoded float sample's interleaved values.
+pub(in super::super) fn samples(sample: &IMFSample) -> Option<Vec<f32>> {
+    // SAFETY: the buffer is locked for the copy and unlocked unconditionally by
+    // `MfBufferLockGuard` on return or unwind; Media Foundation promises neither alignment nor a
+    // non-null pointer for an empty buffer, so the bytes are read as bytes.
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer().ok()?;
+        let (mut base, mut len) = (std::ptr::null_mut(), 0u32);
+        buffer.Lock(&mut base, None, Some(&mut len)).ok()?;
+        let _lock = super::super::mf::MfBufferLockGuard::OneD(&buffer);
+        let len = usize::try_from(len).ok().filter(|&n| n <= isize::MAX as usize)?;
+        let bytes: &[u8] = if base.is_null() || len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(base, len)
+        };
+        Some(decode_f32_samples(bytes))
     }
 }
 

@@ -5,9 +5,9 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use crate::bridge::{HostCtx, Val};
-use rune::{Shadow, TextStyle, Tx};
+use rune::{El, Shadow, TextStyle, Tx};
 
-use crate::error::JsResult;
+use crate::error::{JsResult, ScriptError};
 use crate::ui::host::HostNode;
 use crate::ui::{Palette, default_palette};
 use crate::vm::Host;
@@ -47,6 +47,7 @@ pub struct Reload {
 }
 
 pub(crate) type LogFn = dyn Fn(LogLevel, &str);
+pub(crate) type ReloadErrorFn = dyn Fn(&ScriptError);
 pub(crate) type SetupFn = dyn Fn(&mut Host<'_>) -> JsResult<()>;
 pub(crate) type StartFn = dyn Fn(&mut HostCtx<'_>, Val, u64) -> JsResult<()>;
 pub(crate) type AroundFn = dyn Fn(&mut dyn Any, Option<&mut Tx>, &mut dyn FnMut(Option<&mut Tx>));
@@ -54,6 +55,15 @@ pub(crate) type AroundReadFn = dyn Fn(&dyn Any, &mut dyn FnMut());
 
 /// Maps an elevation name (`raised`, `floating`, `overlay`) to its shadows for light or dark mode.
 pub type Shadows = Rc<dyn Fn(&str, bool) -> Option<Vec<Shadow>>>;
+
+/// Wraps a scrollable viewport `El` built by `@rune/ui` (`scrollX`, `scrollY`, or
+/// `ui.virtualList` with its own viewport), for example to attach a host-styled scrollbar.
+///
+/// Receives `(viewport, (scroll_x, scroll_y), dark)` after scroll axes, `onScroll`, `key`, and
+/// children (or `virtual_rows`) are attached to `viewport`, and returns the wrapped `El`.
+/// Unkeyed built-in scroll containers receive a per-render fallback key before the hook runs so
+/// sibling viewports wrapped from a single call site do not collide.
+pub type ScrollWrap = Rc<dyn Fn(El, (bool, bool), bool) -> El>;
 
 /// An owned, deferrable UI callback invocation passed to an [`EventRouter`].
 ///
@@ -150,6 +160,7 @@ impl Default for PollBudget {
 pub struct ScriptOptions {
     pub(crate) palette: Palette,
     pub(crate) shadows: Option<Shadows>,
+    pub(crate) scroll_wrap: Option<ScrollWrap>,
     pub(crate) setup: Option<Rc<SetupFn>>,
     pub(crate) start: Option<Rc<StartFn>>,
     pub(crate) around: Option<Rc<AroundFn>>,
@@ -161,6 +172,8 @@ pub struct ScriptOptions {
     pub(crate) completion_limits: CompletionLimits,
     pub(crate) poll_budget: PollBudget,
     pub(crate) on_log: Option<Rc<LogFn>>,
+    pub(crate) on_reload_error: Option<Rc<ReloadErrorFn>>,
+    pub(crate) dry_render_surfaces: Vec<Box<str>>,
     pub(crate) text: TextStyle,
     pub(crate) weights: [f32; 4],
     pub(crate) strict_props: bool,
@@ -172,6 +185,7 @@ impl Default for ScriptOptions {
         ScriptOptions {
             palette: default_palette(),
             shadows: None,
+            scroll_wrap: None,
             setup: None,
             start: None,
             around: None,
@@ -183,6 +197,8 @@ impl Default for ScriptOptions {
             completion_limits: CompletionLimits::DEFAULT,
             poll_budget: PollBudget::DEFAULT,
             on_log: None,
+            on_reload_error: None,
+            dry_render_surfaces: Vec::new(),
             text: TextStyle::new(13.0, 400.0),
             weights: [400.0, 500.0, 600.0, 700.0],
             strict_props: cfg!(debug_assertions),
@@ -206,6 +222,10 @@ impl ScriptOptions {
     setters! {
         palette(palette: Palette) => palette = palette;
         shadows(shadows: Shadows) => shadows = Some(shadows);
+        /// Wraps scrollable `@rune/ui` viewports (`scrollX`, `scrollY`, and `ui.virtualList`) with
+        /// host chrome such as a scrollbar, receiving `(viewport, (scroll_x, scroll_y), dark)`.
+        scroll_wrap(wrap: impl Fn(El, (bool, bool), bool) -> El + 'static)
+            => scroll_wrap = Some(Rc::new(wrap));
         /// Binds host modules, globals, signals, and async Promise functions into each new VM.
         setup(setup: impl Fn(&mut Host<'_>) -> JsResult<()> + 'static) => setup = Some(Rc::new(setup));
         /// Runs once a new VM's entry module returns, receiving `(ctx, module_val, vm_id)`.
@@ -229,7 +249,11 @@ impl ScriptOptions {
         poll_budget(budget: PollBudget) => poll_budget = budget;
         /// Receives `console.{log,warn,error}` and script error lines as they occur.
         on_log(f: impl Fn(LogLevel, &str) + 'static) => on_log = Some(Rc::new(f));
-        /// Whether unknown `ui.*` props throw a runtime error (`true`) or log a one-time warning (`false`).
+        /// Receives compile, swap, and dry-render errors from manual and watched reloads.
+        on_reload_error(f: impl Fn(&ScriptError) + 'static) => on_reload_error = Some(Rc::new(f));
+        /// Whether unknown `ui.*` props—and standard handler props (`onPress`, `onHover`,
+        /// `onMiddlePress`, `onDrag`, `onLink`, `onScroll`) left unread by a [`HostNode`] without
+        /// a `.props(...)` list—throw a runtime error (`true`) or log a one-time warning (`false`).
         ///
         /// Defaults to `true` in debug builds and `false` in release builds.
         strict_props(strict: bool) => strict_props = strict;
@@ -251,6 +275,21 @@ impl ScriptOptions {
     pub fn text(mut self, base: TextStyle, weights: [f32; 4]) -> Self {
         self.text = base;
         self.weights = weights;
+        self
+    }
+
+    /// Surfaces (for example `&["render"]`) to dry-render on a candidate VM during hot reload
+    /// before aborting and disposing the previous live VM.
+    ///
+    /// Runs after entry load, [`ScriptOptions::start`], and `loadHotState` only when a previous
+    /// VM is already running. If any listed surface is missing, throws, fails `strict_props`, or
+    /// exceeds `time_limit`, the candidate VM is aborted and dropped and the previous VM stays
+    /// live. Event handlers are bound with a discarded `()` state type, staged `scrollToIndex`
+    /// operations are dropped, and the memo salt is isolated from the live VM; custom
+    /// [`HostNode`]s invoked during dry render must not require an active `Runtime::view`
+    /// context, and hosts using [`ScriptOptions::start`] should key registrations by `vm_id`.
+    pub fn dry_render_surfaces(mut self, surfaces: &[&str]) -> Self {
+        self.dry_render_surfaces = surfaces.iter().map(|&s| Box::<str>::from(s)).collect();
         self
     }
 }
