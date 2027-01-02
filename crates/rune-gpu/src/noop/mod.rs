@@ -164,7 +164,7 @@ impl NoopInstance {
         let enabled = if cfg!(feature = "test-gpu-noop") {
             desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         } else {
-            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
+            cfg!(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "test-gpu-noop", all(target_vendor = "apple", not(feature = "metal-backend")), all(target_os = "windows", not(feature = "dx12-backend")), not(any(target_vendor = "apple", target_os = "windows", target_os = "linux", target_os = "android"))))) || desc.backend_options.noop.enable || desc.backends == Backends::NOOP
         };
         Self {
             id: DeviceKey::next(),
@@ -363,18 +363,20 @@ impl NoopDevice {
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
         self.inner.hub.fire_pending_destroy_on_poll();
         let last = self.inner.last_submission.load(Ordering::Acquire);
-        let (target, status) = match poll_type {
+        let (target, wait_all) = match poll_type {
             PollType::Wait { submission_index: Some(idx), .. } => {
                 if idx.index > last {
                     return Err(PollError::WrongSubmissionIndex(idx.index, last));
                 }
-                (idx.index, PollStatus::WaitSucceeded)
+                self.inner.drain_callbacks_through(idx.index);
+                return Ok(PollStatus::WaitSucceeded);
             }
-            PollType::Wait { submission_index: None, .. } => (last, PollStatus::WaitSucceeded),
-            PollType::Poll => (last, PollStatus::QueueEmpty),
+            PollType::Wait { submission_index: None, .. } => (last, true),
+            PollType::Poll => (last, false),
         };
         self.inner.drain_callbacks_through(target);
-        Ok(status)
+        let busy = wait_all && self.inner.last_submission.load(Ordering::Acquire) > target;
+        Ok(if busy { PollStatus::WaitSucceeded } else { PollStatus::QueueEmpty })
     }
 
     #[must_use]
@@ -445,6 +447,12 @@ impl NoopDevice {
     #[must_use]
     pub fn create_compute_pipeline(&self, _desc: &ComputePipelineDescriptor<'_>) -> NoopComputePipeline {
         NoopComputePipeline::new(&self.inner)
+    }
+
+    /// Creates a no-op empty pipeline cache matching the native signature.
+    #[must_use]
+    pub fn create_empty_pipeline_cache(&self, _label: Label<'_>) -> NoopPipelineCache {
+        NoopPipelineCache
     }
 
     #[must_use]

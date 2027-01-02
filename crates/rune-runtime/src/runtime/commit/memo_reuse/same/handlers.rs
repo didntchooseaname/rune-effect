@@ -87,6 +87,9 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         menu_shortcut_fallback,
         modified_presses,
         on_any_press,
+        on_press_within,
+        on_layout_bounds,
+        keeps_press_from_within,
         secondary_repost,
         pointer_lock,
         gestures,
@@ -94,9 +97,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         drag_out,
         drag_threshold,
         click_slop,
+        hit_slop,
         touch_at_once,
         touch_drag_axis,
         claims_drag_axis,
+        claims_drag_axis_ratio,
         edge_drags,
         long_press,
         system_context_menu,
@@ -104,6 +109,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         keymap,
         control_click_presses,
         on_drag_start,
+        on_drag_action,
         on_drag_end,
         drop,
         app_drag,
@@ -112,6 +118,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_scroll_snap,
         on_growth_settled,
         on_anim_complete,
+        on_sequence_end,
         on_far_from_bottom,
         on_near_top,
         on_visible_rows,
@@ -127,8 +134,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         reveal_caret,
         on_scroll_offset,
         on_scroll_offset_tx,
+        on_scroll_end,
+        on_scroll_end_tx,
         selection_copy,
         selection_copy_html,
+        selection_drag_image,
         virtual_document_copy,
         on_selection_change,
         local_only,
@@ -180,6 +190,9 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
             _ => false,
         }
         && opt_rc_eq(&a.on_any_press, on_any_press)
+        && opt_rc_eq(&a.on_press_within, on_press_within)
+        && opt_rc_eq(&a.on_layout_bounds, on_layout_bounds)
+        && a.keeps_press_from_within == *keeps_press_from_within
         && a.secondary_repost == *secondary_repost
         && opt_rc_eq(&a.pointer_lock, pointer_lock)
         && same_gestures(&a.gestures, gestures)
@@ -187,9 +200,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && opt_rc_eq(&a.drag_out, drag_out)
         && a.drag_threshold == *drag_threshold
         && a.click_slop.map(f32::to_bits) == click_slop.map(f32::to_bits)
+        && a.hit_slop.map(f32::to_bits) == hit_slop.map(f32::to_bits)
         && a.touch_at_once == *touch_at_once
         && a.touch_drag_axis == *touch_drag_axis
         && a.claims_drag_axis == *claims_drag_axis
+        && a.claims_drag_axis_ratio.map(f32::to_bits) == claims_drag_axis_ratio.map(f32::to_bits)
         && match (&a.edge_drags, edge_drags) {
             (None, None) => true,
             (Some(ea), Some(eb)) => ea.same(eb),
@@ -217,6 +232,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         }
         && a.control_click_presses == *control_click_presses
         && opt_rc_eq(&a.on_drag_start, on_drag_start)
+        && opt_rc_eq(&a.on_drag_action, on_drag_action)
         && opt_rc_eq(&a.on_drag_end, on_drag_end)
         && same_drop(&a.drop, drop)
         && same_app_drag(&a.app_drag, app_drag)
@@ -225,6 +241,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && opt_rc_eq(&a.on_scroll_snap, on_scroll_snap)
         && opt_rc_eq(&a.on_growth_settled, on_growth_settled)
         && opt_rc_eq(&a.on_anim_complete, on_anim_complete)
+        && opt_rc_eq(&a.on_sequence_end, on_sequence_end)
         && match (&a.on_far_from_bottom, on_far_from_bottom) {
             (None, None) => true,
             (Some((da, ba, fa)), Some((db, bb, fb))) => da == db && ba == bb && Rc::ptr_eq(fa, fb),
@@ -264,8 +281,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         }
         && opt_rc_eq(&a.on_scroll_offset, on_scroll_offset)
         && opt_rc_eq(&a.on_scroll_offset_tx, on_scroll_offset_tx)
+        && opt_rc_eq(&a.on_scroll_end, on_scroll_end)
+        && opt_rc_eq(&a.on_scroll_end_tx, on_scroll_end_tx)
         && opt_rc_eq(&a.selection_copy, selection_copy)
         && opt_rc_eq(&a.selection_copy_html, selection_copy_html)
+        && opt_rc_eq(&a.selection_drag_image, selection_drag_image)
         && match (&a.virtual_document_copy, virtual_document_copy) {
             (None, None) => true,
             (Some(va), Some(vb)) => va.revision == vb.revision && Rc::ptr_eq(&va.call, &vb.call),

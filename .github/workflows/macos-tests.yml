@@ -38,10 +38,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          # Only skip on schedule when a prior run on dev succeeded at this SHA (failed runs retry
-          # on the next 2-hourly tick); workflow_dispatch intentionally bypasses SHA dedup so manual re-runs always execute.
+          # Skip on schedule when a prior completed (non-cancelled, non-skipped) run on dev already
+          # tested this SHA so a failing commit is not retried every 2 hours; workflow_dispatch always runs.
           last=$(gh api "repos/$REPO/actions/workflows/macos-tests.yml/runs?branch=dev&per_page=50" \
-            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .status == \"completed\" and .conclusion != \"cancelled\" and .conclusion != \"skipped\" and .head_sha == \"$SHA\")][0].head_sha // empty" || true)
           if [ "$EVENT" = schedule ] && [ "$last" = "$SHA" ]; then
             echo "test=false" >> "$GITHUB_OUTPUT"
             echo "dev is still at ${SHA:0:9}, which the last run tested." >> "$GITHUB_STEP_SUMMARY"
@@ -152,6 +152,7 @@ jobs:
         run: |
           cargo nextest run --profile ci --no-fail-fast -p rune-cli --all-targets
           cargo nextest run --profile ci --no-fail-fast --locked -p rune-update --all-features
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-update-helper
           cargo nextest run --profile ci --no-fail-fast -p rune-ref
           cargo nextest run --profile ci --no-fail-fast -p rune-i18n
           cargo nextest run --profile ci --no-fail-fast -p rune-psychoscript --all-features
@@ -203,9 +204,13 @@ jobs:
         run: |
           cargo build --locked --release -p hello --bin hello
           cargo build --locked -p rune-window -p rune-text --lib --features rune-window/macos
+          cargo build --locked -p rune-update --lib --features privileged-helper
+          cargo build --locked -p rune-update-helper --lib
       - name: Audit default macOS artifacts for private Apple APIs
         run: >-
           bash scripts/check-apple-private-apis.sh
           target/release/hello
           target/debug/librune_window.rlib
           target/debug/librune_text.rlib
+          target/debug/librune_update.rlib
+          target/debug/librune_update_helper.rlib

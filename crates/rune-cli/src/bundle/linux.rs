@@ -18,6 +18,12 @@ use crate::bundle::config::{
     ResolvedBundleConfig, env_path, env_str, expect_string, invalid_field, read_optional_file,
     resolve_relative, validate_single_line_text,
 };
+pub use crate::bundle::linux_config::{
+    FileLinuxConfig, LinuxBundleConfig, LinuxFileEntry, StagedLinuxFile, StagedLinuxIcon,
+    parse_linux_file_spec, read_png_dimensions, resolve_linux_files, resolve_linux_icons,
+    validate_deb_relation, validate_linux_file_dst,
+};
+use crate::bundle::linux_config::{select_appdir_icon, validate_deb_relations};
 use crate::bundle::macos::icon_composer_stem;
 use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::windows::DEFAULT_MSIX_ICON_PNG;
@@ -96,7 +102,8 @@ fn linux_icon_file(cfg: &ResolvedBundleConfig) -> Option<&Path> {
 
 /// Renders an injection-safe FreeDesktop `<app_id>.desktop` file.
 pub fn render_desktop_entry(cfg: &ResolvedBundleConfig) -> Result<String, CliError> {
-    render_desktop_entry_with_icon(cfg, linux_icon_file(cfg).is_some())
+    let has_icon = !cfg.linux.icons.is_empty() || linux_icon_file(cfg).is_some();
+    render_desktop_entry_with_icon(cfg, has_icon)
 }
 
 fn render_desktop_entry_with_icon(
@@ -178,6 +185,14 @@ pub fn render_deb_control(
     writeln!(out, "Priority: optional").ok();
     writeln!(out, "Architecture: {}", cfg.arch.deb_arch()).ok();
     writeln!(out, "Installed-Size: {}", installed_size_kib.max(1)).ok();
+    if !cfg.linux.deb_depends.is_empty() {
+        let deps = validate_deb_relations("deb.depends", &cfg.linux.deb_depends)?;
+        writeln!(out, "Depends: {}", deps.join(", ")).ok();
+    }
+    if !cfg.linux.deb_recommends.is_empty() {
+        let recs = validate_deb_relations("deb.recommends", &cfg.linux.deb_recommends)?;
+        writeln!(out, "Recommends: {}", recs.join(", ")).ok();
+    }
     writeln!(out, "Maintainer: {maintainer}").ok();
     writeln!(out, "Description: {}", cfg.name).ok();
     Ok(out)
@@ -416,14 +431,95 @@ pub fn assemble_linux_dir(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<P
     fs::write(apps_dir.join(format!("{}.desktop", cfg.app_id)), desktop.as_bytes())
         .map_err(|err| error_fmt(format_args!("failed to write .desktop file: {err}")))?;
 
-    if let (Some(icon), Some(rel)) = (linux_icon_file(cfg), icon_fhs_rel_path(cfg)) {
+    if !cfg.linux.icons.is_empty() {
+        for staged in resolve_linux_icons(&cfg.linux.icons, &cfg.app_id)? {
+            copy_path_recursive(&staged.src, &dir.join(staged.rel_path))?;
+        }
+    } else if let (Some(icon), Some(rel)) = (linux_icon_file(cfg), icon_fhs_rel_path(cfg)) {
         copy_path_recursive(icon, &dir.join(rel))?;
     }
     let res_root = dir.join("usr").join("share").join(debian_package_name(&cfg.package));
     for res in &cfg.resources {
         copy_path_recursive(&res.src, &res_root.join(&res.dst))?;
     }
+    stage_linux_files(&dir, &cfg.linux.files)?;
     Ok(dir)
+}
+
+fn stage_linux_files(dir: &Path, files: &[LinuxFileEntry]) -> Result<(), CliError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    for file in resolve_linux_files(files)? {
+        let mut dst = dir.to_path_buf();
+        let mut segs = file.rel_path.split('/').peekable();
+        while let Some(seg) = segs.next() {
+            dst.push(seg);
+            if segs.peek().is_some()
+                && let Ok(meta) = fs::symlink_metadata(&dst)
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                return Err(usage_fmt(format_args!(
+                    "`linux.files` destination `{}` conflicts with existing non-directory path in bundle",
+                    file.rel_path
+                )));
+            }
+        }
+        if fs::symlink_metadata(&dst).is_ok() {
+            return Err(usage_fmt(format_args!(
+                "`linux.files` destination `{}` conflicts with an existing bundled path",
+                file.rel_path
+            )));
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                error_fmt(format_args!(
+                    "failed to create parent directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::copy(&file.src, &dst).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to copy {} -> {}: {err}",
+                file.src.display(),
+                dst.display()
+            ))
+        })?;
+        set_staged_file_permissions(&dst, file.executable)?;
+    }
+    Ok(())
+}
+
+fn set_staged_file_permissions(path: &Path, executable: bool) -> Result<(), CliError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|err| {
+            error_fmt(format_args!(
+                "failed to set permissions on {}: {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, executable);
+    }
+    Ok(())
+}
+
+/// Formats the warning emitted when building an `.AppImage` with `[bundle.linux].files`.
+pub(crate) fn appimage_linux_files_warning(files: &[LinuxFileEntry]) -> String {
+    let count = files.len();
+    let noun = if count == 1 { "entry" } else { "entries" };
+    format!(
+        "warning: AppImage cannot install system-wide files at runtime; \
+         {count} `[bundle.linux].files` {noun} will be staged inside the AppDir only \
+         (paths such as /etc or /usr/lib/udev are not installed onto the host system; \
+         ship a `.deb` or install them separately)"
+    )
 }
 
 /// Packs an assembled Linux FHS directory into a deterministic `.tar.gz`.
@@ -484,7 +580,17 @@ pub fn stage_appdir(
     fs::write(&apprun_path, apprun.as_bytes())
         .map_err(|err| error_fmt(format_args!("failed to write AppRun: {err}")))?;
     set_executable_permissions(&apprun_path)?;
-    if let Some(icon) = linux_icon_file(cfg) {
+    let staged_icons = if cfg.linux.icons.is_empty() {
+        Vec::new()
+    } else {
+        resolve_linux_icons(&cfg.linux.icons, &cfg.app_id)?
+    };
+    let primary_icon = if cfg.linux.icons.is_empty() {
+        linux_icon_file(cfg)
+    } else {
+        select_appdir_icon(&staged_icons).map(|icon| icon.src.as_path())
+    };
+    if let Some(icon) = primary_icon {
         let ext = icon
             .extension()
             .and_then(|s| s.to_str())
@@ -545,6 +651,9 @@ pub fn package_linux_with_options(
                 "AppImage runtime file not found: {}",
                 runtime.display()
             )));
+        }
+        if !cfg.linux.files.is_empty() {
+            eprintln!("{}", appimage_linux_files_warning(&cfg.linux.files));
         }
         let appdir = cfg.out_dir.join(format!("{}-linux-{}.AppDir", cfg.artifact_stem(), cfg.arch));
         stage_appdir(cfg, &linux_dir, &appdir)?;

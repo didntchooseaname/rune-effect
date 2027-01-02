@@ -26,6 +26,27 @@ use super::{
     first_start, flush, log, plain, receipt, stamp, sweep, verify_publisher_policy_supported,
 };
 
+/// Maximum attempts for the final staging-to-ready directory rename on Windows, covering brief
+/// `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, and `ERROR_LOCK_VIOLATION` holds left behind
+/// by extraction, verification, or filesystem scanners.
+const STAGE_RENAME_TRIES: usize = 12;
+
+fn rename_staged_with_retry(
+    op: impl FnMut() -> std::io::Result<()>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    let mut backoff_ms = 25u64;
+    crate::tx::windows::retry_transient(
+        STAGE_RENAME_TRIES,
+        crate::tx::windows::is_transient_restore_err,
+        op,
+        |_| {
+            sleep(std::time::Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(250);
+        },
+    )
+}
+
 pub(super) fn build_inner(
     exe: &Path,
     config: UpdaterConfig,
@@ -42,9 +63,8 @@ pub(super) fn build_inner(
         log("updater: off (MSIX package-managed install)");
         return None;
     }
-    #[cfg(feature = "win-install")]
     if let Some(key) = opts.policy_key.as_ref()
-        && crate::win_install::updates_disabled_by_policy(key)
+        && super::platform::updates_disabled_by_policy(key)
     {
         log(&format!("updater: off (DisableUpdates is set under {key})"));
         return None;
@@ -73,7 +93,11 @@ pub(super) fn build_inner(
         }
     }
 
-    let root = exe.parent()?.to_path_buf();
+    let versioned = super::versioned::VersionedLayout::detect(exe);
+    let root = match versioned.as_ref() {
+        Some(layout) => layout.root().to_path_buf(),
+        None => exe.parent()?.to_path_buf(),
+    };
     let exe_name = exe.file_name()?.to_string_lossy().into_owned();
     let updates_dir = default_updates_dir(&root, config.updates_dir.as_deref());
     if rune_core::handoff::is_inside_install_dir(&updates_dir, &root) {
@@ -88,7 +112,7 @@ pub(super) fn build_inner(
         store.unwrap_or_else(|| Arc::new(MemoryUpdateStore::default()));
     let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
 
-    if !root.join(&exe_name).is_file() {
+    if versioned.is_none() && !root.join(&exe_name).is_file() {
         plain::repair_interrupted_with(
             &root,
             &exe_name,
@@ -97,8 +121,11 @@ pub(super) fn build_inner(
             digest,
         );
     }
+    let active_dir = versioned
+        .as_ref()
+        .map(|l| l.current_dir().unwrap_or_else(|| l.running_version_dir().to_path_buf()));
     let _ = receipt::at_with_digest(
-        &root,
+        active_dir.as_deref().unwrap_or(&root),
         &exe_name,
         config.companion_dll.as_deref(),
         store.as_ref(),
@@ -115,6 +142,9 @@ pub(super) fn build_inner(
         None,
         digest,
     );
+    if let Some(ref layout) = versioned {
+        super::versioned::sweep_old_versions(layout, None);
+    }
 
     let owned = resolve_owned(&root, &config, &opts);
     let preferred_targets = if opts.preferred_targets.is_empty() {
@@ -130,6 +160,7 @@ pub(super) fn build_inner(
         .map(|u| u.trim().to_owned())
         .filter(|u| !u.is_empty());
     let engine = make_engine(config.clone(), store.clone());
+    engine.set_resume_dir(updates_dir.clone());
 
     Some(Arc::new(WindowsPlatform {
         config,
@@ -137,6 +168,7 @@ pub(super) fn build_inner(
         store,
         hooks,
         root,
+        versioned,
         exe_name,
         updates_dir,
         owned,
@@ -327,7 +359,7 @@ impl WindowsPlatform {
                 dest.display()
             )));
         }
-        std::fs::rename(&app, &dest)
+        rename_staged_with_retry(|| std::fs::rename(&app, &dest), std::thread::sleep)
             .map_err(|e| UpdateError::io(format!("could not stage the update: {e}")))?;
         let stage_channel = if cand.channel.trim().is_empty() {
             self.engine.feed_channel()

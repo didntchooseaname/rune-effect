@@ -4,6 +4,12 @@
 pub use rune_shell::popup::*;
 #[path = "../../src/popup/popup_tests.rs"]
 mod tests;
+#[cfg(any(
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
+))]
+#[path = "../../src/popup/cpu_surface_tests.rs"]
+mod cpu_surface_tests;
 #[cfg(any(test, target_os = "macos"))]
 #[doc(hidden)]
 #[path = "../../src/popup"]
@@ -173,6 +179,8 @@ pub mod wayland {
             use crate::{KeyModifierState, Mods};
             #[path = "wayland/wire/input/tests.rs"]
             mod tests;
+            #[path = "wayland/wire/input/touch_tests.rs"]
+            mod touch_tests;
         }
         #[doc(hidden)]
         #[path = "."]
@@ -372,5 +380,7 @@ pub mod x11 {
         use super::geometry::{X11Rect, physical_to_logical};
         #[path = "x11/machine_tests.rs"]
         mod tests;
+        #[path = "x11/reactive_tests.rs"]
+        mod reactive_tests;
     }
 }

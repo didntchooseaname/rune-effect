@@ -122,6 +122,8 @@ pub use options::PollBudget;
 #[cfg(feature = "runtime")]
 pub use options::ScriptOptions;
 #[cfg(feature = "runtime")]
+pub use options::ScrollWrap;
+#[cfg(feature = "runtime")]
 pub use options::Shadows;
 pub use psychoscript;
 #[cfg(feature = "runtime")]
@@ -154,6 +156,8 @@ pub use ui::default_palette;
 pub use ui::host::Handler;
 #[cfg(feature = "runtime")]
 pub use ui::host::HostNode;
+#[cfg(feature = "runtime")]
+pub use ui::host::Invoker;
 #[cfg(feature = "runtime")]
 pub use ui::host::NodeArgs;
 #[cfg(feature = "runtime")]

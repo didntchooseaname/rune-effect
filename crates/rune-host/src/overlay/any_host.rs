@@ -4,45 +4,14 @@
 use super::*;
 use crate::window::DriverBridge;
 
+#[path = "any_host/a11y.rs"]
+pub(super) mod a11y;
 #[path = "pacing.rs"]
 mod pacing;
 #[path = "any_host/window_event.rs"]
 mod window_event;
 
 impl OverlayCore {
-    /// Answers what assistive clients asked of the overlay and sends its tree's changes. An
-    /// action draws the frame that runs it.
-    fn a11y_turn(&mut self, rt: &mut RuntimeCore) -> bool {
-        if crate::a11y::env_a11y_disabled() {
-            return false;
-        }
-        #[cfg(target_os = "windows")]
-        let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut()).or_else(|| self.cpu.as_mut().and_then(|c| c.a11y.as_mut()));
-        #[cfg(not(target_os = "windows"))]
-        let adapter = self.surface.live_mut().and_then(|l| l.a11y.as_mut());
-        let Some(adapter) = adapter else { return false };
-        let sr_queued = Self::refresh_screen_reader_if_woken(
-            self.presence.shown(),
-            self.a11y_woken.as_deref(),
-            rt,
-            crate::a11y_host::system_screen_reader_active,
-        );
-        let queued = adapter.service_paced_core(rt, self.name) || sr_queued;
-        if queued {
-            self.dirty = true;
-            self.idle = false;
-            self.release_frame_hold();
-        }
-        queued
-    }
-
-    fn a11y_deadline(&self) -> Option<Instant> {
-        let a = self.surface.live().and_then(|l| l.a11y.as_ref());
-        #[cfg(target_os = "windows")]
-        let a = a.or_else(|| self.cpu.as_ref().and_then(|c| c.a11y.as_ref()));
-        a.and_then(crate::a11y_host::Adapter::sync_deadline)
-    }
-
     /// Releases host-side pointer and drag-position ownership on blur. When already unfocused,
     /// cancels any stale pointer interaction or held button and calls `keys_lost` before flushing
     /// deferred input and cursor state.
@@ -67,6 +36,7 @@ impl OverlayCore {
         let was_focused = app.rt().window_has_focus();
         app.window_focus(focused);
         if !focused {
+            self.clear_a11y_focus();
             self.finish_blur(app, was_focused, false);
             self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
                 | winit::keyboard::ModifiersState::NUM_LOCK
@@ -112,6 +82,8 @@ impl AnyHost for OverlayHost {
     fn finished(&self) -> bool {
         self.core.closed
     }
+    #[cfg(target_os = "macos")]
+    fn work_interval_budget(&self) -> Option<std::time::Duration> { self.core.work_interval_budget() }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
         if self.core.closed || self.core.poll_terminal_gpu_loss(&mut *self.app) { return; }
@@ -138,18 +110,22 @@ impl AnyHost for OverlayHost {
     }
 
     fn wants_display_watch(&self) -> bool {
-        !self.core.closed && !self.core.shared.is_closed() && self.app.has_on_displays()
+        !self.core.closed && !self.core.shared.is_closed() && (self.app.has_on_displays() || cfg!(target_os = "windows"))
     }
 
     fn displays_changed(
         &mut self,
-        _event_loop: &ActiveEventLoop,
+        event_loop: &ActiveEventLoop,
         event: &crate::DisplayEvent,
         displays: &[crate::Display],
     ) {
         if self.core.closed || self.core.shared.is_closed() || self.core.poll_terminal_gpu_loss(&mut *self.app) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        self.core.sync_windows_display_change(&mut *self.app, event_loop);
+        #[cfg(not(target_os = "windows"))]
+        let _ = event_loop;
         if self.app.notify_displays(event, displays) {
             finish_overlay_notify(&mut self.core, &mut *self.app);
         }
@@ -227,10 +203,13 @@ impl AnyHost for OverlayHost {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             self.core.after_hidden.sync = None;
+            self.core.clear_raw_handles();
             let _ = self.core.surface.take_live();
             let _ = self.core.surface.take_parked();
+            self.core.reset_a11y_focus();
             crate::overlay::surface::clear_detached_render_tier(self.app.rt_mut());
             self.core.wayland_globals = None;
+            self.core.owned_display = None;
         }
     }
 
@@ -463,7 +442,9 @@ impl AnyHost for OverlayHost {
             }
             _ => {}
         }
-        if !core.presence.shown() { return; }
+        if !core.presence.shown() {
+            return core.handle_hidden_window_event(app, event_loop, &event);
+        }
         #[cfg(all(
             unix,
             not(target_os = "macos"),
@@ -630,6 +611,8 @@ impl AnyHost for OverlayHost {
             crate::platform::wayland::drop::ensure_clipboard_for_event_loop(_event_loop);
         }
         core.poll_activation_tokens(crate::time::now());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let more = more | core.sync_native_drop_target(app.rt_mut());
         core.apply_cursor(app.rt());
         let a11y = core.a11y_turn(app.rt_mut());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -729,6 +712,9 @@ impl PendingOverlay for OverlayHost {
     fn inherit_wheel_line(&mut self, points: Option<f32>) {
         OverlayHost::inherit_wheel_line(self, points);
     }
+    fn inherit_trackpad_scroll_multiplier(&mut self, multiplier: f32) {
+        OverlayHost::inherit_trackpad_scroll_multiplier(self, multiplier);
+    }
     fn inherit_trackpad_momentum(&mut self, on: bool) {
         OverlayHost::inherit_trackpad_momentum(self, on);
     }
@@ -767,6 +753,10 @@ impl PendingOverlay for OverlayHost {
     #[cfg(any(test, feature = "test-hooks"))]
     fn wheel_line(&self) -> Option<f32> {
         self.app.rt().wheel_line()
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn trackpad_scroll_multiplier(&self) -> f32 {
+        self.app.rt().trackpad_scroll_multiplier()
     }
     #[cfg(any(test, feature = "test-hooks"))]
     fn trackpad_momentum(&self) -> bool {

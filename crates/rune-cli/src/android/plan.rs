@@ -1,7 +1,6 @@
 //! Pure Android APK build planning and external tool command-argument builders.
 
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::CliError;
@@ -180,6 +179,18 @@ pub fn resolve_rune_proguard_rules(
     None
 }
 
+/// Optional `.aar` library inputs forwarded to `aapt2 link`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Aapt2LinkExtras<'a> {
+    /// Compiled `.aar` resource archives in declared library order (earlier libraries take
+    /// precedence over later ones; the app's own `compiled_res_zip` takes precedence over all).
+    pub library_res_zips: &'a [PathBuf],
+    /// Unpacked `.aar` `assets/` directories in declared library order (first wins in `aapt2`).
+    pub asset_dirs: &'a [PathBuf],
+    /// Additional Java package names for which `aapt2 link --extra-packages` emits `R.java`.
+    pub extra_packages: &'a [String],
+}
+
 /// Constructs `aapt2 link` arguments, including `--min-sdk-version`, optional `--proguard`
 /// manifest keep-rule generation, optional compiled resources, and `R.java` generation.
 pub fn build_aapt2_link_args(
@@ -189,6 +200,33 @@ pub fn build_aapt2_link_args(
     compiled_res_zip: Option<&Path>,
     java_gen_dir: Option<&Path>,
     proguard_out: Option<&Path>,
+    base_apk: &Path,
+) -> Vec<OsString> {
+    build_aapt2_link_args_with_libraries(
+        android_jar,
+        manifest,
+        min_sdk,
+        compiled_res_zip,
+        java_gen_dir,
+        proguard_out,
+        Aapt2LinkExtras::default(),
+        base_apk,
+    )
+}
+
+/// Constructs `aapt2 link` arguments including optional `.aar` library resources, assets, and
+/// `--extra-packages` `R.java` outputs.
+///
+/// When `extras` is empty, the argument list matches [`build_aapt2_link_args`] verbatim.
+#[allow(clippy::too_many_arguments)]
+pub fn build_aapt2_link_args_with_libraries(
+    android_jar: &Path,
+    manifest: &Path,
+    min_sdk: u32,
+    compiled_res_zip: Option<&Path>,
+    java_gen_dir: Option<&Path>,
+    proguard_out: Option<&Path>,
+    extras: Aapt2LinkExtras<'_>,
     base_apk: &Path,
 ) -> Vec<OsString> {
     let mut args = vec![
@@ -204,13 +242,37 @@ pub fn build_aapt2_link_args(
         args.push(OsString::from("--proguard"));
         args.push(pg_out.as_os_str().to_os_string());
     }
-    if let Some(res_zip) = compiled_res_zip {
+    let has_any_res = compiled_res_zip.is_some() || !extras.library_res_zips.is_empty();
+    if has_any_res {
         args.push(OsString::from("--auto-add-overlay"));
         if let Some(gen_dir) = java_gen_dir {
             args.push(OsString::from("--java"));
             args.push(gen_dir.as_os_str().to_os_string());
+            if !extras.extra_packages.is_empty() {
+                args.push(OsString::from("--extra-packages"));
+                args.push(OsString::from(extras.extra_packages.join(":")));
+            }
         }
-        args.push(res_zip.as_os_str().to_os_string());
+        if extras.library_res_zips.is_empty() {
+            if let Some(res_zip) = compiled_res_zip {
+                args.push(res_zip.as_os_str().to_os_string());
+            }
+        } else {
+            // `aapt2 link -R` applies overlay semantics where the last conflicting resource wins:
+            // emit libraries in reverse declared order, then the app's own resources last.
+            for lib_zip in extras.library_res_zips.iter().rev() {
+                args.push(OsString::from("-R"));
+                args.push(lib_zip.as_os_str().to_os_string());
+            }
+            if let Some(res_zip) = compiled_res_zip {
+                args.push(OsString::from("-R"));
+                args.push(res_zip.as_os_str().to_os_string());
+            }
+        }
+    }
+    for asset_dir in extras.asset_dirs {
+        args.push(OsString::from("-A"));
+        args.push(asset_dir.as_os_str().to_os_string());
     }
     args.push(OsString::from("-o"));
     args.push(base_apk.as_os_str().to_os_string());
@@ -224,9 +286,35 @@ pub fn build_kotlinc_args(
     kotlin_files: &[PathBuf],
     java_files: &[PathBuf],
 ) -> Vec<OsString> {
+    build_kotlinc_args_with_classpath(
+        HostOs::Linux,
+        android_jar,
+        &[],
+        output,
+        kotlin_files,
+        java_files,
+    )
+}
+
+/// Constructs `kotlinc` arguments for JVM 11 bytecode targeting Android, appending any `.jar` /
+/// `.aar` library JARs to `-cp` using the host platform's classpath separator.
+pub fn build_kotlinc_args_with_classpath(
+    host: HostOs,
+    android_jar: &Path,
+    extra_jars: &[PathBuf],
+    output: &Path,
+    kotlin_files: &[PathBuf],
+    java_files: &[PathBuf],
+) -> Vec<OsString> {
+    let sep = host.classpath_separator();
+    let mut classpath = android_jar.as_os_str().to_os_string();
+    for jar in extra_jars {
+        classpath.push(sep);
+        classpath.push(jar.as_os_str());
+    }
     let mut args = vec![
         OsString::from("-cp"),
-        android_jar.as_os_str().to_os_string(),
+        classpath,
         OsString::from("-jvm-target"),
         OsString::from("11"),
         OsString::from("-d"),
@@ -251,6 +339,27 @@ pub fn build_javac_args(
     output_dir: &Path,
     java_files: &[PathBuf],
 ) -> Vec<OsString> {
+    build_javac_args_with_classpath(
+        host,
+        android_jar,
+        kotlin_classes_dir,
+        kotlin_stdlib,
+        &[],
+        output_dir,
+        java_files,
+    )
+}
+
+/// Constructs `javac` arguments with additional `.jar` / `.aar` library JARs on `-cp`.
+pub fn build_javac_args_with_classpath(
+    host: HostOs,
+    android_jar: &Path,
+    kotlin_classes_dir: &Path,
+    kotlin_stdlib: Option<&Path>,
+    extra_jars: &[PathBuf],
+    output_dir: &Path,
+    java_files: &[PathBuf],
+) -> Vec<OsString> {
     let sep = host.classpath_separator();
     let mut classpath = OsString::new();
     classpath.push(android_jar.as_os_str());
@@ -259,6 +368,10 @@ pub fn build_javac_args(
     if let Some(stdlib) = kotlin_stdlib {
         classpath.push(sep);
         classpath.push(stdlib.as_os_str());
+    }
+    for jar in extra_jars {
+        classpath.push(sep);
+        classpath.push(jar.as_os_str());
     }
 
     let mut args = vec![
@@ -285,7 +398,19 @@ pub fn build_d8_args(
     classes_jar: &Path,
     kotlin_stdlib: &Path,
 ) -> Vec<OsString> {
-    vec![
+    build_d8_args_with_libraries(android_jar, min_sdk, dex_dir, classes_jar, kotlin_stdlib, &[])
+}
+
+/// Constructs `d8` arguments including extra `.jar` / `.aar` library JARs as program inputs.
+pub fn build_d8_args_with_libraries(
+    android_jar: &Path,
+    min_sdk: u32,
+    dex_dir: &Path,
+    classes_jar: &Path,
+    kotlin_stdlib: &Path,
+    library_jars: &[PathBuf],
+) -> Vec<OsString> {
+    let mut args = vec![
         OsString::from("--lib"),
         android_jar.as_os_str().to_os_string(),
         OsString::from("--min-api"),
@@ -294,7 +419,11 @@ pub fn build_d8_args(
         dex_dir.as_os_str().to_os_string(),
         classes_jar.as_os_str().to_os_string(),
         kotlin_stdlib.as_os_str().to_os_string(),
-    ]
+    ];
+    for jar in library_jars {
+        args.push(jar.as_os_str().to_os_string());
+    }
+    args
 }
 
 /// Constructs `java -cp <d8.jar> com.android.tools.r8.R8 --version` probe arguments.
@@ -318,6 +447,31 @@ pub fn build_r8_args(
     classes_jar: &Path,
     kotlin_stdlib: &Path,
 ) -> Vec<OsString> {
+    build_r8_args_with_libraries(
+        d8_jar,
+        android_jar,
+        min_sdk,
+        dex_dir,
+        proguard_files,
+        classes_jar,
+        kotlin_stdlib,
+        &[],
+    )
+}
+
+/// Constructs `java -cp <d8.jar> com.android.tools.r8.R8 ...` arguments including extra
+/// `.jar` / `.aar` library JARs as program inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn build_r8_args_with_libraries(
+    d8_jar: &Path,
+    android_jar: &Path,
+    min_sdk: u32,
+    dex_dir: &Path,
+    proguard_files: &[PathBuf],
+    classes_jar: &Path,
+    kotlin_stdlib: &Path,
+    library_jars: &[PathBuf],
+) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("-cp"),
         d8_jar.as_os_str().to_os_string(),
@@ -336,6 +490,9 @@ pub fn build_r8_args(
     }
     args.push(classes_jar.as_os_str().to_os_string());
     args.push(kotlin_stdlib.as_os_str().to_os_string());
+    for jar in library_jars {
+        args.push(jar.as_os_str().to_os_string());
+    }
     args
 }
 
@@ -457,24 +614,12 @@ pub(crate) fn walk_jvm_sources(
     kt_files: &mut Vec<PathBuf>,
     java_files: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
-    if path.is_file() {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("kt") => kt_files.push(path.to_path_buf()),
-            Some("java") => java_files.push(path.to_path_buf()),
+    crate::fs_safe::walk_regular_files(path, |file_path, _meta| {
+        match file_path.extension().and_then(|e| e.to_str()) {
+            Some("kt") => kt_files.push(file_path),
+            Some("java") => java_files.push(file_path),
             _ => {}
         }
-        return Ok(());
-    }
-    if !path.is_dir() {
-        return Ok(());
-    }
-    let mut entries: Vec<PathBuf> = fs::read_dir(path)
-        .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", path.display())))?
-        .filter_map(|e| e.ok().map(|ent| ent.path()))
-        .collect();
-    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a < b);
-    for entry in entries {
-        walk_jvm_sources(&entry, kt_files, java_files)?;
-    }
-    Ok(())
+        Ok(std::ops::ControlFlow::Continue(()))
+    })
 }

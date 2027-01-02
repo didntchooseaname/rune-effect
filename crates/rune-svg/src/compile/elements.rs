@@ -19,7 +19,9 @@ use super::resources::{
     PendingPattern, charge_text_subtree_budgets, is_non_rendering_tag, record_bbox,
     resolve_paint_nonrecursive,
 };
-use super::shapes::{build_shape, concat_tf, parse_transform, transform_rect_aabb};
+#[cfg(not(feature = "animated"))]
+use super::shapes::parse_transform;
+use super::shapes::{build_shape, concat_tf, transform_rect_aabb};
 use super::style::{InheritedStyle, LocalProps, SvgTag};
 use super::walk::{ChildCtx, CompileEngine, PendingLayer, WalkTask};
 use super::{DrawCmd, FillStyle, StrokeStyle};
@@ -94,7 +96,18 @@ impl CompileEngine {
             budget,
             std::mem::take(&mut self.css_scratch),
         )?;
-        let local = InheritedStyle::apply_props_cow(&mut style, &props, parent_local.as_deref(), vp);
+        #[cfg_attr(not(feature = "animated"), allow(unused_mut))]
+        let mut local = InheritedStyle::apply_props_cow(&mut style, &props, parent_local.as_deref(), vp);
+        #[cfg(feature = "animated")]
+        let elem_tf = {
+            let ov = (doc_idx == 0).then(|| self.anim_snap.as_ref().and_then(|s| s.get(node))).flatten();
+            if let Some(ov) = ov {
+                crate::anim::apply::apply_style_override_cow(&mut style, &mut local, ov);
+            }
+            crate::anim::apply::resolve_element_transform(
+                &self.docs[doc_idx].doc, node, tag.as_str(), &props, ov, vp, style.font_size,
+            )
+        };
         let overflow_visible = props.get(PropId::Overflow).is_some_and(|v| v.trim() == "visible");
         self.css_scratch = props.into_scratch();
         if local.display_none {
@@ -105,6 +118,11 @@ impl CompileEngine {
             return Ok(());
         }
 
+        #[cfg(feature = "animated")]
+        if let Some(tf) = elem_tf {
+            ctm = concat_tf(ctm, tf);
+        }
+        #[cfg(not(feature = "animated"))]
         if let Some(tf_str) = self.docs[doc_idx].doc.attr(node, "transform") {
             ctm = concat_tf(ctm, parse_transform(tf_str));
         }
@@ -317,9 +335,14 @@ impl CompileEngine {
                         }
                     }
                 }
-                if let Some(path) =
-                    build_shape(&self.docs[doc_idx].doc, node, tag.as_str(), vp, style.font_size)
-                {
+                #[cfg(feature = "animated")]
+                let built = match (doc_idx == 0).then(|| self.anim_snap.as_ref().and_then(|s| s.get(node))).flatten() {
+                    Some(ov) => crate::anim::apply::build_animated_shape(&self.docs[doc_idx].doc, node, tag.as_str(), vp, style.font_size, ov),
+                    None => build_shape(&self.docs[doc_idx].doc, node, tag.as_str(), vp, style.font_size),
+                };
+                #[cfg(not(feature = "animated"))]
+                let built = build_shape(&self.docs[doc_idx].doc, node, tag.as_str(), vp, style.font_size);
+                if let Some(path) = built {
                     if tag == SvgTag::Line
                         && !matches!(style.fill, crate::css::color::PaintValue::None)
                     {
@@ -443,26 +466,34 @@ impl CompileEngine {
                     budget,
                 )?;
                 #[cfg(feature = "text")]
-                if style.visible
-                    && let Some(ref fonts) = options.fonts
-                {
-                    let glyphs = crate::text::layout::compile_text_element(
-                        &self.docs[doc_idx].doc,
-                        &self.docs[doc_idx].sheet,
-                        &self.docs[doc_idx].defs,
-                        node,
-                        &self.ancestors,
-                        &style,
-                        vp,
-                        fonts,
-                        &mut self.text_scratch,
-                        budget,
-                    )?;
-                    for gp in glyphs {
-                        self.emit_shape_nonrecursive(
-                            doc_idx, gp.path, ctm, vp, &gp.style, &local, sub_depth, budget,
+                if style.visible {
+                    if let Some(ref fonts) = options.fonts
+                        && !fonts.is_empty()
+                    {
+                        let glyphs = crate::text::layout::compile_text_element(
+                            &self.docs[doc_idx].doc,
+                            &self.docs[doc_idx].sheet,
+                            &self.docs[doc_idx].defs,
+                            node,
+                            &self.ancestors,
+                            &style,
+                            vp,
+                            fonts,
+                            &mut self.text_scratch,
+                            budget,
                         )?;
+                        for gp in glyphs {
+                            self.emit_shape_nonrecursive(
+                                doc_idx, gp.path, ctm, vp, &gp.style, &local, sub_depth, budget,
+                            )?;
+                        }
+                    } else {
+                        self.dropped_text = true;
                     }
+                }
+                #[cfg(not(feature = "text"))]
+                if style.visible {
+                    self.dropped_text = true;
                 }
             }
             SvgTag::Other => {}
@@ -576,7 +607,6 @@ impl CompileEngine {
                     ctm: full_tf,
                     clip,
                     vp: marker_vp,
-                    color: style.color,
                     sub_depth,
                 });
             }
@@ -632,6 +662,7 @@ impl CompileEngine {
         doc_idx: usize,
         pat: PendingPattern,
         sub_depth: usize,
+        root_color: [u8; 4],
         budget: &mut CompileBudget,
     ) -> Result<(), SvgError> {
         if !self.guard.enter(doc_idx, pat.pattern_node, budget)? {
@@ -652,20 +683,16 @@ impl CompileEngine {
             cmd_idx,
             is_stroke,
         });
-        if let Some(last_child) = self.docs[doc_idx].doc.node(pat.content_node).last_child {
-            let ctx = ChildCtx {
-                doc_idx,
-                ctm: pat.content_tf,
-                vp: pat.tile_vp,
-                xml_depth: 1,
-                sub_depth,
-            };
-            self.push_children(
-                last_child,
-                ctx,
-                Rc::new(InheritedStyle::root(pat.current_color)),
-                None,
-            );
+        let ctx = ChildCtx {
+            doc_idx,
+            ctm: pat.content_tf,
+            vp: pat.tile_vp,
+            xml_depth: 1,
+            sub_depth,
+        };
+        if let Err(e) = self.push_isolated_children(pat.content_node, ctx, root_color, budget) {
+            self.guard.exit();
+            return Err(e);
         }
         Ok(())
     }

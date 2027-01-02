@@ -26,7 +26,11 @@ use super::loader::{
     query_driver_version, supports_d3d12_placed_suballocation,
 };
 
-pub(crate) type PrecreatedDevice = (ID3D12Device, D3D12_FEATURE_DATA_D3D12_OPTIONS);
+pub(crate) type PrecreatedDevice = (ID3D12Device, D3D12_FEATURE_DATA_D3D12_OPTIONS, Option<bool>);
+
+/// Threshold used to classify a hardware DXGI adapter without an `ID3D12Device` (or when
+/// `D3D12_FEATURE_ARCHITECTURE` cannot be queried).
+pub(super) const DISCRETE_VRAM_HEURISTIC_BYTES: usize = 512 * 1024 * 1024;
 
 /// Returns whether `tier` satisfies D3D12 Resource Binding Tier 2 or higher.
 ///
@@ -40,28 +44,152 @@ pub(crate) const fn supports_d3d12_resource_binding_tier(
     tier.0 >= D3D12_RESOURCE_BINDING_TIER_2.0
 }
 
+/// Baseline features guaranteed by every DX12 adapter Rune accepts (`D3D_FEATURE_LEVEL_11_0`+).
+///
+/// Direct3D feature level 11_0 mandates all six 16-bit normalized formats (`R16`/`RG16`/`RGBA16`
+/// `UNORM` and `SNORM`), so `TEXTURE_FORMAT_16BIT_NORM` is advertised without creating an
+/// `ID3D12Device` (preserving zero-device [`Dx12Instance::enumerate_adapters`]).
+const BASE_DX12_FEATURES: types::Features = types::Features::DUAL_SOURCE_BLENDING
+    .union(types::Features::TEXTURE_FORMAT_16BIT_NORM)
+    .union(types::Features::TEXTURE_COMPRESSION_BC)
+    .union(types::Features::TIMESTAMP_QUERY)
+    .union(types::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    .union(types::Features::IMMEDIATES);
+
+/// Lowest Intel Windows DX12 driver major version allowed to use `ID3D12PipelineLibrary`.
+const MIN_INTEL_DX12_PIPELINE_LIBRARY_MAJOR: u16 = 31;
+
+/// Returns whether `ID3D12PipelineLibrary` is safe to enable for `vendor_id` and `driver_version`.
+///
+/// Pre-31 Intel DX12 user-mode drivers (`igd12umd64.dll`, such as WDDM 2.1/2.2 `21.x`/`22.x`) can
+/// fault with an access violation when serializing or loading pipeline libraries. Treats `None` and
+/// `0.0.0.0` (`major == 0`) as unknown so modern Intel adapters are not gated off.
+#[inline]
+#[must_use]
+pub(super) fn supports_d3d12_pipeline_library_driver(
+    vendor_id: u32,
+    driver_version: Option<[u16; 4]>,
+) -> bool {
+    !(vendor_id == crate::present_policy::INTEL_VENDOR_ID
+        && matches!(
+            driver_version,
+            Some([major, ..]) if (1..MIN_INTEL_DX12_PIPELINE_LIBRARY_MAJOR).contains(&major)
+        ))
+}
+
+/// Returns whether verified DXIL-only `Create*PipelineState` calls may bypass `DX12_PSO_LOCK` on
+/// this adapter.
+///
+/// Software rasterizers (WARP) and pre-31 Intel DX12 user-mode drivers stay serialized to match
+/// the existing legacy-driver safety baseline.
+#[inline]
+#[must_use]
+pub(super) fn supports_parallel_dxil_pso(
+    is_software: bool,
+    vendor_id: u32,
+    driver_version: Option<[u16; 4]>,
+) -> bool {
+    !is_software && supports_d3d12_pipeline_library_driver(vendor_id, driver_version)
+}
+
 /// Takes a cached precreated value out of `slot` at most once (recovering from mutex poison).
 #[inline]
 pub(super) fn take_precreated<T>(slot: &Mutex<Option<T>>) -> Option<T> {
     slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
+/// Returns whether `device` supports 2D texture creation, shader load, and shader sampling for
+/// `format` (used to probe optional packed 4:4:4 YCbCr formats `AYUV` and `Y410`).
+fn supports_d3d12_sampled_texture2d(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut data = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: format,
+        ..Default::default()
+    };
+    let required = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    // SAFETY: `data` matches `D3D12_FEATURE_FORMAT_SUPPORT` in type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            ptr::from_mut(&mut data).cast(),
+            size_of_val(&data) as u32,
+        )
+    }
+    .is_ok()
+        && data.Support1.contains(required)
+}
+
+pub(super) fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
     (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
         || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008C)
 }
 
+/// Classifies a DXGI adapter's [`types::DeviceType`].
+///
+/// Software adapters (including WARP, which reports `UMA = 1`) always stay `DeviceType::Cpu`.
+/// Hardware adapters prefer the authoritative `D3D12_FEATURE_DATA_ARCHITECTURE::UMA` result when
+/// available so APUs with `> 512 MiB` BIOS UMA carve-outs report `IntegratedGpu`, and fall back to
+/// `dedicated_video_memory > 512 MiB` when `is_uma` is `None` (zero-device enumeration or a failed
+/// `CheckFeatureSupport` query).
+#[inline]
+#[must_use]
+pub(super) const fn classify_device_type(
+    is_software: bool,
+    dedicated_video_memory: usize,
+    is_uma: Option<bool>,
+) -> types::DeviceType {
+    if is_software {
+        types::DeviceType::Cpu
+    } else if let Some(uma) = is_uma {
+        if uma {
+            types::DeviceType::IntegratedGpu
+        } else {
+            types::DeviceType::DiscreteGpu
+        }
+    } else if dedicated_video_memory > DISCRETE_VRAM_HEURISTIC_BYTES {
+        types::DeviceType::DiscreteGpu
+    } else {
+        types::DeviceType::IntegratedGpu
+    }
+}
+
+/// Queries `D3D12_FEATURE_DATA_ARCHITECTURE::UMA` on `device` (node 0), returning `None` if
+/// `CheckFeatureSupport` fails so callers fall back to the VRAM heuristic or an already-resolved
+/// [`types::AdapterInfo`].
+fn query_device_uma(device: &ID3D12Device) -> Option<bool> {
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: `arch` matches `D3D12_FEATURE_ARCHITECTURE` in type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            ptr::from_mut(&mut arch).cast(),
+            size_of_val(&arch) as u32,
+        )
+    }
+    .is_ok()
+    .then_some(arch.UMA != 0)
+}
+
 /// Creates an `ID3D12Device` on `raw` with `D3D_FEATURE_LEVEL_11_0` as the minimum feature level
 /// through [`D3d12Lib::create_device`] (D3D12 exposes the adapter's highest supported feature
-/// level above the floor) and verifies D3D12 Resource Binding Tier 2 or higher via
-/// `D3D12_FEATURE_D3D12_OPTIONS`.
+/// level above the floor), verifies D3D12 Resource Binding Tier 2 or higher via
+/// `D3D12_FEATURE_D3D12_OPTIONS`, and queries `D3D12_FEATURE_DATA_ARCHITECTURE::UMA` once.
 pub(crate) fn create_tier2_device(
     lib: &D3d12Lib,
     raw: &IDXGIAdapter1,
     name: &str,
 ) -> Result<PrecreatedDevice, Dx12Error> {
     let device = lib.create_device(raw, D3D_FEATURE_LEVEL_11_0)?;
+    let opts = verify_tier2_device(&device, name)?;
+    let is_uma = query_device_uma(&device);
+    Ok((device, opts, is_uma))
+}
 
+fn verify_tier2_device(
+    device: &ID3D12Device,
+    name: &str,
+) -> Result<D3D12_FEATURE_DATA_D3D12_OPTIONS, Dx12Error> {
     let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS` in type and size.
     let queried = unsafe {
@@ -78,13 +206,12 @@ pub(crate) fn create_tier2_device(
         D3D12_RESOURCE_BINDING_TIER(0)
     };
     if !supports_d3d12_resource_binding_tier(tier) {
-        drop(device);
         return Err(Dx12Error::UnsupportedResourceBindingTier {
             adapter: name.to_owned(),
             tier: tier.0,
         });
     }
-    Ok((device, opts))
+    Ok(opts)
 }
 
 /// Top-level direct DX12 instance owning the DXGI factory and System32 DLL handles.
@@ -94,29 +221,36 @@ pub struct Dx12Instance {
     pub(crate) factory: IDXGIFactory4,
     pub(crate) allow_tearing: bool,
     pub(crate) waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
+    pub(crate) shader_compiler: types::Dx12Compiler,
 }
 
 impl Dx12Instance {
     /// Creates a DX12 instance using System32 `d3d12.dll` and `dxgi.dll` (zero compiler DLLs)
     /// with the default `Wait` frame-latency waitable-object policy.
     pub fn new(flags: types::InstanceFlags) -> Result<Self, Dx12Error> {
-        Self::new_inner(flags, types::Dx12UseFrameLatencyWaitableObject::Wait)
+        Self::new_inner(
+            flags,
+            types::Dx12UseFrameLatencyWaitableObject::Wait,
+            types::Dx12Compiler::Auto,
+        )
     }
 
     /// Creates a DX12 instance honoring `options` (applying environment overrides to instance
-    /// flags and the frame-latency waitable-object policy).
+    /// flags, shader compiler selection, and the frame-latency waitable-object policy).
     pub fn new_with_options(
         flags: types::InstanceFlags,
         options: &types::Dx12BackendOptions,
     ) -> Result<Self, Dx12Error> {
         let flags = flags.with_env();
         let waitable_mode = options.latency_waitable_object.clone().with_env();
-        Self::new_inner(flags, waitable_mode)
+        let shader_compiler = options.shader_compiler.clone().with_env();
+        Self::new_inner(flags, waitable_mode, shader_compiler)
     }
 
     fn new_inner(
         flags: types::InstanceFlags,
         waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
+        shader_compiler: types::Dx12Compiler,
     ) -> Result<Self, Dx12Error> {
         let lib = D3d12Lib::load()?;
         let validation = flags.intersects(
@@ -132,7 +266,70 @@ impl Dx12Instance {
             factory,
             allow_tearing,
             waitable_mode,
+            shader_compiler,
         })
+    }
+
+    /// Wraps an externally created `IDXGIFactory4` without enabling the D3D12 debug layer.
+    pub(crate) fn from_raw_factory(
+        factory: IDXGIFactory4,
+        options: &types::Dx12BackendOptions,
+    ) -> Result<Self, Dx12Error> {
+        let lib = D3d12Lib::load()?;
+        let allow_tearing = query_allow_tearing(&factory);
+        Ok(Self {
+            lib,
+            factory,
+            allow_tearing,
+            waitable_mode: options.latency_waitable_object.clone().with_env(),
+            shader_compiler: options.shader_compiler.clone().with_env(),
+        })
+    }
+
+    /// Adopts an externally owned `ID3D12Device` and direct `ID3D12CommandQueue`, verifying queue
+    /// type, device ownership, adapter LUID resolution, and Resource Binding Tier 2+.
+    pub(crate) fn adopt_device_and_queue(
+        &self,
+        raw_device: ID3D12Device,
+        raw_queue: ID3D12CommandQueue,
+        desc: &types::DeviceDescriptor<types::Label<'_>>,
+    ) -> Result<(Dx12Adapter, Dx12Device, Dx12Queue), Dx12Error> {
+        // SAFETY: `raw_queue` is a live `ID3D12CommandQueue`.
+        let q_desc = unsafe { raw_queue.GetDesc() };
+        if q_desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "adopted D3D12 command queue must be DIRECT (got type {})",
+                q_desc.Type.0,
+            )));
+        }
+        let mut q_owner: Option<ID3D12Device> = None;
+        // SAFETY: `raw_queue` is a live `ID3D12CommandQueue`.
+        unsafe { raw_queue.GetDevice(&mut q_owner) }
+            .map_err(|e| Dx12Error::from_win("ID3D12CommandQueue::GetDevice", &e))?;
+        let Some(q_owner) = q_owner else {
+            return Err(Dx12Error::InvalidArgument(
+                "ID3D12CommandQueue::GetDevice returned null".to_owned(),
+            ));
+        };
+        if q_owner.as_raw() != raw_device.as_raw() {
+            return Err(Dx12Error::InvalidArgument(
+                "adopted D3D12 command queue belongs to a different ID3D12Device".to_owned(),
+            ));
+        }
+        // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
+        let luid = unsafe { raw_device.GetAdapterLuid() };
+        // SAFETY: `self.factory` is a live `IDXGIFactory4`.
+        let adapter_raw: IDXGIAdapter1 = unsafe { self.factory.EnumAdapterByLuid(luid) }
+            .map_err(|e| Dx12Error::from_win("IDXGIFactory4::EnumAdapterByLuid", &e))?;
+        // SAFETY: `adapter_raw` is a live `IDXGIAdapter1`.
+        let adapter_desc = unsafe { adapter_raw.GetDesc1() }
+            .map_err(|e| Dx12Error::from_win("IDXGIAdapter1::GetDesc1", &e))?;
+        let adapter = self.wrap_adapter(adapter_raw, adapter_desc);
+        let opts = verify_tier2_device(&raw_device, &adapter.info.name)?;
+        let queried_uma = query_device_uma(&raw_device);
+        let (device, queue) =
+            adapter.open_with_raw(raw_device, opts, queried_uma, raw_queue, desc)?;
+        Ok((adapter, device, queue))
     }
 
     pub fn supports_allow_tearing(&self) -> bool {
@@ -273,12 +470,12 @@ impl Dx12Instance {
         Ok(self.wrap_adapter_inner(raw, desc, name, Some(precreated)))
     }
 
-    fn wrap_adapter(&self, raw: IDXGIAdapter1, desc: DXGI_ADAPTER_DESC1) -> Dx12Adapter {
+    pub(super) fn wrap_adapter(&self, raw: IDXGIAdapter1, desc: DXGI_ADAPTER_DESC1) -> Dx12Adapter {
         let name = decode_adapter_name(&desc);
         self.wrap_adapter_inner(raw, desc, name, None)
     }
 
-    fn wrap_adapter_inner(
+    pub(super) fn wrap_adapter_inner(
         &self,
         raw: IDXGIAdapter1,
         desc: DXGI_ADAPTER_DESC1,
@@ -286,13 +483,8 @@ impl Dx12Instance {
         precreated: Option<PrecreatedDevice>,
     ) -> Dx12Adapter {
         let is_software = is_software_desc(&desc);
-        let device_type = if is_software {
-            types::DeviceType::Cpu
-        } else if desc.DedicatedVideoMemory > 512 * 1024 * 1024 {
-            types::DeviceType::DiscreteGpu
-        } else {
-            types::DeviceType::IntegratedGpu
-        };
+        let is_uma = precreated.as_ref().and_then(|(_, _, uma)| *uma);
+        let device_type = classify_device_type(is_software, desc.DedicatedVideoMemory, is_uma);
         let mut info = types::AdapterInfo::new(device_type, types::Backend::Dx12);
         info.name = name;
         info.vendor = desc.VendorId;
@@ -300,14 +492,18 @@ impl Dx12Instance {
         if let Some([a, b, c, d]) = query_driver_version(&raw) {
             info.driver_info = format!("{a}.{b}.{c}.{d}");
         }
-        Dx12Adapter {
+        let adapter = Dx12Adapter {
             raw,
             desc,
             info,
+            resolved_info: Arc::new(OnceLock::new()),
             is_software,
             lib: Arc::clone(&self.lib),
+            shader_compiler: self.shader_compiler.clone(),
             precreated: Arc::new(Mutex::new(precreated)),
-        }
+        };
+        adapter.record_uma(is_uma);
+        adapter
     }
 }
 
@@ -318,14 +514,30 @@ pub struct Dx12Adapter {
     pub(crate) raw: IDXGIAdapter1,
     pub(crate) desc: DXGI_ADAPTER_DESC1,
     pub(crate) info: types::AdapterInfo,
+    pub(crate) resolved_info: Arc<OnceLock<types::AdapterInfo>>,
     pub(crate) is_software: bool,
     pub(crate) lib: Arc<D3d12Lib>,
+    pub(crate) shader_compiler: types::Dx12Compiler,
     pub(crate) precreated: Arc<Mutex<Option<PrecreatedDevice>>>,
 }
 
 impl Dx12Adapter {
     pub fn info(&self) -> &types::AdapterInfo {
-        &self.info
+        self.resolved_info.get().unwrap_or(&self.info)
+    }
+
+    /// Latches the authoritative `DeviceType` from a `D3D12_FEATURE_ARCHITECTURE` query across all
+    /// clones of this adapter.
+    ///
+    /// Software adapters stay `DeviceType::Cpu`, and `None` (a failed query) is ignored so it
+    /// neither locks in the VRAM heuristic nor overwrites an already-resolved adapter.
+    pub(super) fn record_uma(&self, is_uma: Option<bool>) {
+        if self.is_software || is_uma.is_none() || self.resolved_info.get().is_some() {
+            return;
+        }
+        let mut resolved = self.info.clone();
+        resolved.device_type = classify_device_type(false, self.desc.DedicatedVideoMemory, is_uma);
+        self.resolved_info.set(resolved).ok();
     }
 
     pub fn is_software(&self) -> bool {
@@ -348,6 +560,7 @@ impl Dx12Adapter {
             return Ok(());
         }
         let dev = create_tier2_device(&self.lib, &self.raw, &self.info.name)?;
+        self.record_uma(dev.2);
         let mut slot = self.precreated.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(dev);
@@ -357,16 +570,21 @@ impl Dx12Adapter {
 
     #[must_use]
     pub fn get_info(&self) -> types::AdapterInfo {
-        self.info.clone()
+        self.info().clone()
     }
 
     #[must_use]
     pub fn features(&self) -> types::Features {
-        let mut features = types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::IMMEDIATES;
-        if !self.is_software {
+        let mut features = BASE_DX12_FEATURES
+            | types::Features::TEXTURE_BINDING_ARRAY
+            | types::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | types::Features::MULTI_DRAW_INDIRECT_COUNT;
+        if !self.is_software
+            && supports_d3d12_pipeline_library_driver(
+                self.desc.VendorId,
+                query_driver_version(&self.raw),
+            )
+        {
             features |= types::Features::PIPELINE_CACHE;
         }
         features
@@ -402,33 +620,12 @@ impl Dx12Adapter {
         &self,
         desc: &types::DeviceDescriptor<types::Label<'_>>,
     ) -> Result<(Dx12Device, Dx12Queue), Dx12Error> {
-        let (raw, opts) = match take_precreated(&self.precreated) {
+        let (raw, opts, queried_uma) = match take_precreated(&self.precreated) {
             Some(precreated) => precreated,
             None => create_tier2_device(&self.lib, &self.raw, &self.info.name)?,
         };
+        self.record_uma(queried_uma);
         set_debug_name(&raw, desc.label);
-
-        let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-        // SAFETY: `arch` matches `D3D12_FEATURE_ARCHITECTURE`.
-        let is_uma = unsafe {
-            raw.CheckFeatureSupport(
-                D3D12_FEATURE_ARCHITECTURE,
-                ptr::from_mut(&mut arch).cast(),
-                size_of_val(&arch) as u32,
-            )
-        }
-        .is_ok()
-            && arch.UMA != 0;
-
-        let driver_ver = query_driver_version(&self.raw);
-        let placed_suballoc_safe = supports_d3d12_placed_suballocation(
-            self.desc.VendorId,
-            self.desc.DeviceId,
-            is_uma,
-            opts.ResourceHeapTier,
-            driver_ver,
-            &self.info.name,
-        );
 
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -439,6 +636,29 @@ impl Dx12Adapter {
         // SAFETY: creating the primary direct command queue on `raw`.
         let queue_raw: ID3D12CommandQueue = unsafe { raw.CreateCommandQueue(&queue_desc) }
             .map_err(|e| Dx12Error::from_win("CreateCommandQueue", &e))?;
+        self.open_with_raw(raw, opts, queried_uma, queue_raw, desc)
+    }
+
+    fn open_with_raw(
+        &self,
+        raw: ID3D12Device,
+        opts: D3D12_FEATURE_DATA_D3D12_OPTIONS,
+        queried_uma: Option<bool>,
+        queue_raw: ID3D12CommandQueue,
+        desc: &types::DeviceDescriptor<types::Label<'_>>,
+    ) -> Result<(Dx12Device, Dx12Queue), Dx12Error> {
+        self.record_uma(queried_uma);
+        let is_uma = queried_uma.unwrap_or(false);
+
+        let driver_ver = query_driver_version(&self.raw);
+        let placed_suballoc_safe = supports_d3d12_placed_suballocation(
+            self.desc.VendorId,
+            self.desc.DeviceId,
+            is_uma,
+            opts.ResourceHeapTier,
+            driver_ver,
+            &self.info.name,
+        );
 
         let removed = Arc::new(AtomicBool::new(false));
         let limits = device_limits(desc.required_limits.max_non_sampler_bindings);
@@ -457,17 +677,12 @@ impl Dx12Adapter {
 
         // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
         let adapter_luid = unsafe { raw.GetAdapterLuid() };
-        let mut info = self.info.clone();
-        if !self.is_software {
-            info.device_type = if is_uma {
-                types::DeviceType::IntegratedGpu
-            } else {
-                types::DeviceType::DiscreteGpu
-            };
-        }
+        let info = self.get_info();
         let mut shader_cache = D3D12_FEATURE_DATA_SHADER_CACHE::default();
+        let allow_parallel_dxil_pso =
+            supports_parallel_dxil_pso(self.is_software, self.desc.VendorId, driver_ver);
         // SAFETY: `shader_cache` matches `D3D12_FEATURE_SHADER_CACHE`.
-        let supports_pipeline_library = !self.is_software
+        let supports_pipeline_library = allow_parallel_dxil_pso
             && unsafe {
                 raw.CheckFeatureSupport(
                     D3D12_FEATURE_SHADER_CACHE,
@@ -479,15 +694,21 @@ impl Dx12Adapter {
             && shader_cache.SupportFlags.contains(D3D12_SHADER_CACHE_SUPPORT_LIBRARY)
             && raw.cast::<ID3D12Device1>().is_ok();
 
-        let mut features = types::Features::DUAL_SOURCE_BLENDING
-            | types::Features::TEXTURE_COMPRESSION_BC
-            | types::Features::TIMESTAMP_QUERY
-            | types::Features::IMMEDIATES
-            | desc.required_features;
+        let mut features = BASE_DX12_FEATURES | desc.required_features;
         if supports_pipeline_library {
             features |= types::Features::PIPELINE_CACHE;
         } else {
             features -= types::Features::PIPELINE_CACHE;
+        }
+        for (dxgi_fmt, flag) in [
+            (DXGI_FORMAT_AYUV, types::Features::TEXTURE_FORMAT_AYUV),
+            (DXGI_FORMAT_Y410, types::Features::TEXTURE_FORMAT_Y410),
+        ] {
+            if supports_d3d12_sampled_texture2d(&raw, dxgi_fmt) {
+                features |= flag;
+            } else {
+                features -= flag;
+            }
         }
 
         let device = Dx12Device {
@@ -498,12 +719,14 @@ impl Dx12Adapter {
             sub_sys_id: self.desc.SubSysId,
             revision: self.desc.Revision,
             is_software: self.is_software,
+            allow_parallel_dxil_pso,
             supports_pipeline_library,
             is_uma,
             info,
             features,
             limits,
             lib: Arc::clone(&self.lib),
+            shader_compiler: self.shader_compiler.clone(),
             heaps,
             allocator,
             sync: Arc::clone(&sync),

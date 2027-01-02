@@ -8,7 +8,6 @@
 //! before exit.
 
 use std::cell::RefCell;
-use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
@@ -34,16 +33,16 @@ use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 use std::borrow::Cow;
 
 use super::machine::{
-    self, Effect, Event, OfferId, OfferSet, ReadOutcome, ReadPhase,
+    self, Effect, Event, OfferId, OfferSet, ReadOutcome,
     SelectedAction, State, SurfaceId, WindowMap, WindowToken,
 };
 use crate::platform::wayland::drain_queue;
-use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
+use crate::platform::wayland::pipe::unix::ActiveReader;
 use super::watch::{
     WakePool, destroy_globals, has_viewporter_global, seat_globals, wayland_ids,
     wayland_surface_id,
 };
-use rune_transfer::drag_out::DragOutcome;
+use rune_transfer::drag_out::{DragImage, DragOutcome, OnDragAction};
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
 use crate::platform::wayland::drag_source::machine::DragId;
@@ -57,10 +56,15 @@ use crate::window::FileStep;
 #[doc(hidden)] pub mod app_drag;
 #[doc(hidden)] pub mod clipboard;
 #[doc(hidden)] pub mod overlay;
+mod offer;
 mod promised;
+#[doc(hidden)] pub use offer::{cancel_offer_read, finish_drop, read_offer, set_interest};
 #[doc(hidden)] pub use promised::{has_pending_promised_feedback, next_feedback_deadline, poll_feedback_timeouts, set_feedback};
 use app_drag::AppDragWire;
-#[doc(hidden)] pub use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
+#[doc(hidden)] pub use app_drag::{
+    ExternalAppDrag, begin_app_drag, can_begin_app_drag, is_app_drag_hovering_window,
+    owns_active_app_drag, sync_app_drag, take_app_drag,
+};
 use clipboard::{ClipboardWorker, OwnedClipboard};
 #[doc(hidden)] pub use clipboard::{
     ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_display_ptr, ensure_clipboard_for_event_loop,
@@ -151,23 +155,51 @@ impl Drop for DropTarget {
     icon: Option<PreparedIcon>,
     done: Done,
 ) {
+    begin_drag_with_action(window, within_app, offers, actions_mask, icon, ([0.0; 4], (0.0, 0.0), None), None, done);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn begin_drag_with_action(
+    window: &winit::window::Window,
+    within_app: bool,
+    offers: Vec<OfferedMime>,
+    actions_mask: u32,
+    icon: Option<PreparedIcon>,
+    icon_meta: ([f32; 4], (f32, f32), Option<rune_core::color::Color>),
+    on_action: Option<OnDragAction>,
+    done: Done,
+) {
     let Some((display_ptr, surface_id, surface_obj_id)) = wayland_surface_id(window) else {
-        report_done(done, DragOutcome::Cancelled);
-        return;
+        return report_done(done, DragOutcome::Cancelled);
     };
     let Some(captured) = serial::wire::latest_press(display_ptr, surface_id) else {
-        report_done(done, DragOutcome::Cancelled);
-        return;
+        return report_done(done, DragOutcome::Cancelled);
     };
     let mut done_opt = Some(done);
     CONTROLLERS.with(|map| {
         let mut map = map.borrow_mut();
         let Some(controller) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return };
         if let Some(done) = done_opt.take() {
-            controller.begin_drag(captured.seat, captured.serial, surface_id, surface_obj_id, within_app, offers, actions_mask, icon, done);
+            controller.begin_drag(captured.seat, captured.serial, surface_id, surface_obj_id, within_app, offers, actions_mask, icon, icon_meta, on_action, done);
         }
     });
     if let Some(done) = done_opt { report_done(done, DragOutcome::Cancelled); }
+}
+
+/// Replaces the drag-icon buffer of the active outgoing Wayland drag started by `window`.
+#[doc(hidden)] pub fn set_drag_image(window: &winit::window::Window, image: &DragImage) -> bool {
+    if !has_any_controller() || image.is_deferred() { return false; }
+    let Some((display_ptr, surface_id, _)) = wayland_surface_id(window) else { return false };
+    let scale = window.scale_factor() as f32;
+    CONTROLLERS.try_with(|map| {
+        let mut map = map.borrow_mut();
+        let Some(c) = map.get_mut(&display_ptr).filter(|c| !c.is_dead()) else { return false };
+        let has_vp = c.globals.as_ref().is_some_and(has_viewporter_global);
+        let qh = c.queue.handle();
+        let ok = c.state.drag_source.update_icon(surface_id, c.globals.as_ref(), &qh, image, scale, has_vp, &mut c.state.needs_flush);
+        if ok { let _ = c.flush_queue(); }
+        ok
+    }).unwrap_or(false)
 }
 
 /// Whether `window`'s display controller currently has an outgoing Wayland drag in flight.
@@ -202,24 +234,6 @@ pub(super) fn with_window_seats(window: &winit::window::Window, mut f: impl FnMu
             f(&mut c.state, seat, surface_id, token);
         }
         c.flush_if_needed();
-    });
-}
-
-/// Updates which incoming drop payload classes `window`'s registered surface inspects.
-#[doc(hidden)] pub fn set_interest(window: &winit::window::Window, interest: super::types::DropInterest) {
-    if !has_any_controller() { return; }
-    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
-    CONTROLLERS.with(|map| {
-        if let Some(c) = map.borrow_mut().get_mut(&display_ptr) {
-            c.state.windows.set_interest(surface_id, interest);
-        }
-    });
-}
-
-/// Resolves or cancels a pending Wayland v3 `Ask` drop on `window` (`Tx::finish_drop`).
-#[doc(hidden)] pub fn finish_drop(window: &winit::window::Window, action: Option<rune_transfer::drag_out::DragOperation>) {
-    with_window_seats(window, |state, seat, surface, token| {
-        state.step_seat(seat, Event::FinishAsk { surface, token, action });
     });
 }
 
@@ -362,42 +376,6 @@ impl QueueState {
                     drop_delivery = self.enqueue_step(surface, token, step, drop_delivery);
                 }
             }
-        }
-    }
-
-    fn fail_read(&self, seat: u32, attempt: Attempt) {
-        if self.reply_tx.send(WorkerReply { seat, attempt, outcome: ReadOutcome::Error }).is_ok() {
-            self.reply_pending.store(true, Ordering::Release);
-            self.wakers.wake();
-        }
-    }
-
-    fn start_read(&mut self, seat_name: u32, offer: OfferId, mime: Cow<'static, str>, max_bytes: usize, attempt: Attempt, phase: ReadPhase) {
-        let Some(wl_offer) = self.offers.get(&offer) else { self.fail_read(seat_name, attempt); return };
-        let (Some((read_fd, write_fd)), Some(cancel)) = (make_pipe(), CancelToken::new()) else {
-            self.fail_read(seat_name, attempt);
-            return;
-        };
-        wl_offer.receive(mime.into_owned(), write_fd.as_fd());
-        drop(write_fd);
-        self.needs_flush = true;
-
-        let cancel = Arc::new(cancel);
-        let reply_tx = self.reply_tx.clone();
-        let reply_pending = Arc::clone(&self.reply_pending);
-        let wakers = self.wakers.clone();
-        if let Some(reader) = ActiveReader::spawn(
-            "rune-wayland-drop-read", read_fd, cancel, max_bytes, phase.timeout(),
-            move |outcome| {
-                if reply_tx.send(WorkerReply { seat: seat_name, attempt, outcome }).is_ok() {
-                    reply_pending.store(true, Ordering::Release);
-                    wakers.wake();
-                }
-            },
-        ) {
-            self.readers.insert(attempt, reader);
-        } else {
-            self.fail_read(seat_name, attempt);
         }
     }
 }
@@ -684,6 +662,8 @@ impl Controller {
         offers: Vec<OfferedMime>,
         actions_mask: u32,
         icon: Option<PreparedIcon>,
+        icon_meta: ([f32; 4], (f32, f32), Option<rune_core::color::Color>),
+        on_action: Option<OnDragAction>,
         done: Done,
     ) {
         let Ok(origin_wl_surface) = WlSurface::from_id(&self.conn, origin_obj_id) else {
@@ -702,7 +682,7 @@ impl Controller {
         let qh = self.queue.handle();
         self.state.drag_source.start_drag(
             manager, self.globals.as_ref(), &seat_dev.device, &origin_wl_surface,
-            origin_surface, seat, serial, within_app, offers, actions_mask, icon, done,
+            origin_surface, seat, serial, within_app, offers, actions_mask, icon, icon_meta, on_action, done,
             &qh, &self.state.wakers, &mut self.state.needs_flush,
         );
         self.flush_if_needed();
@@ -719,6 +699,7 @@ impl Controller {
         }
         let dispatch_err = self.queue.dispatch_pending(&mut self.state).is_err();
         self.state.drag_source.pump_writers(&self.state.wakers, &mut self.state.needs_flush);
+        self.state.pump_app_drag_writers();
         self.state.reply_pending.store(false, Ordering::Release);
         let mut reaped = 0usize;
         for _ in 0..64 {

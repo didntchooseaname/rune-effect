@@ -38,6 +38,7 @@ enum DecodedOp<T> { Snap(T), Set(T), Moving { to: T, velocity: u128 }, Pulse { a
 #[inline] fn f32_finite(b: u128) -> f32 { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }
 #[inline] fn vec2_decode(b: u128) -> rune_motion::Vec2 { let [x, y] = <[f32; 2]>::decode(b); rune_motion::Vec2::new(x, y) }
 #[inline] fn corners_decode(b: u128) -> rune_motion::Corners { rune_motion::Corners(<[f32; 4]>::decode(b)) }
+#[inline] fn cutout_decode(b: u128) -> rune_motion::Corners { rune_motion::Corners(crate::runtime::motion::props::sanitize_cutout(<[f32; 4]>::decode(b))) }
 #[inline] fn f32_lower(cur: Option<f32>, to: f32) -> bool { cur.is_some_and(|c| to < c) }
 #[inline] fn no_leave<T>(_: Option<T>, _: T) -> bool { false }
 
@@ -200,6 +201,12 @@ impl timer_wake::FrameState {
                 apply_op(scene, target.id, p, anim, decode_op(op, vec2_decode), no_leave);
             }
             Property::MotionBlurAffine => apply_op(scene, target.id, P_MOTION_BLUR_AFFINE, anim, decode_op(op, corners_decode), no_leave),
+            Property::EffectData(lane) => apply_op(scene, target.id, P_EFFECT_DATA[usize::from(lane & 3)], anim, decode_op(op, f32_finite), f32_lower),
+            Property::CutoutCircle(slot) => apply_op(scene, target.id, crate::runtime::motion::props::p_cutout_circle(slot), anim, decode_op(op, cutout_decode), no_leave),
+            Property::ShaderF32(off) => apply_op(scene, target.id, crate::runtime::motion::props::p_shader_f32(off), anim, decode_op(op, f32_finite), f32_lower),
+            Property::ShaderVec2(off) => apply_op(scene, target.id, crate::runtime::motion::props::p_shader_vec2(off), anim, decode_op(op, vec2_decode), no_leave),
+            Property::ShaderVec4(off) => apply_op(scene, target.id, crate::runtime::motion::props::p_shader_vec4(off), anim, decode_op(op, corners_decode), no_leave),
+            Property::ShaderColor(off) => apply_color_op(scene, target.id, crate::runtime::motion::props::p_shader_color(off), anim, op),
             Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                 apply_color_bound(bound.property, target, scene, anim, op);
             }

@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CliError;
 use crate::args::error_fmt;
@@ -16,6 +15,7 @@ use crate::bundle::archive::{
 use crate::bundle::config::{BundleEnv, ResolvedBundleConfig, validate_xml_text};
 use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::{BundleFormat, BundleTargetOs, CommandSpec};
+use crate::fs_safe::PrivateTempDir;
 
 /// macOS codesigning mode resolved from explicit identity, `--sign`, `--notarize`, and host OS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +39,6 @@ pub enum NotaryAuth {
         issuer_id: String,
     },
 }
-
-static ACTOOL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the icon stem when `path` points to an Apple Icon Composer `.icon` bundle.
 pub fn icon_composer_stem(path: &Path) -> Option<&str> {
@@ -408,15 +406,14 @@ fn compile_icon_composer_bundle(
         ));
     }
 
-    let seq = ACTOOL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let partial_plist = std::env::temp_dir().join(format!(
-        "rune-actool-partial-{}-{seq}.plist",
-        std::process::id()
-    ));
+    let tmp_dir = PrivateTempDir::new("rune-actool-partial").map_err(|err| {
+        error_fmt(format_args!(
+            "failed to create temp directory for `xcrun actool`: {err}"
+        ))
+    })?;
+    let partial_plist = tmp_dir.path().join("partial.plist");
     let spec = build_actool_command(icon, res_dir, stem, &cfg.min_macos, &partial_plist);
-    let result = run_command_spec(&spec, "xcrun actool");
-    fs::remove_file(&partial_plist).ok();
-    result?;
+    run_command_spec(&spec, "xcrun actool")?;
 
     let assets_car = res_dir.join("Assets.car");
     if !assets_car.is_file() {
@@ -439,6 +436,17 @@ pub fn assemble_app_bundle(cfg: &ResolvedBundleConfig, binary: &Path) -> Result<
 pub fn assemble_app_bundle_for_host(
     cfg: &ResolvedBundleConfig,
     binary: &Path,
+    host_os: BundleTargetOs,
+) -> Result<PathBuf, CliError> {
+    assemble_app_bundle_with_helper(cfg, binary, None, host_os)
+}
+
+/// Like [`assemble_app_bundle_for_host`], accepting a pre-resolved privileged updater helper
+/// binary path when `[bundle.privileged_updater]` is configured.
+pub fn assemble_app_bundle_with_helper(
+    cfg: &ResolvedBundleConfig,
+    binary: &Path,
+    helper_binary: Option<&Path>,
     host_os: BundleTargetOs,
 ) -> Result<PathBuf, CliError> {
     let app_dir = planned_output_path(cfg, BundleFormat::App);
@@ -480,6 +488,15 @@ pub fn assemble_app_bundle_for_host(
     for res in &cfg.resources {
         copy_path_recursive(&res.src, &res_dir.join(&res.dst))?;
     }
+    if let Some(helper) = &cfg.privileged_updater {
+        let resolved = match helper_binary {
+            Some(path) => path.to_path_buf(),
+            None => crate::bundle::privileged_updater::resolve_existing_helper_binary(
+                helper, binary,
+            )?,
+        };
+        crate::bundle::privileged_updater::stage_into_app_bundle(&app_dir, helper, &resolved)?;
+    }
     Ok(app_dir)
 }
 
@@ -489,6 +506,9 @@ pub fn build_app_zip(cfg: &ResolvedBundleConfig, app_dir: &Path) -> Result<PathB
     let prefix = format!("{}.app", cfg.name);
     let mut exec_paths = BTreeSet::new();
     exec_paths.insert(format!("Contents/MacOS/{}", cfg.bin));
+    if let Some(helper) = &cfg.privileged_updater {
+        exec_paths.insert(helper.bundle_program.clone());
+    }
     let entries = collect_dir_entries(app_dir, &prefix, &exec_paths)?;
     let bytes = write_bundle_zip(&entries)?;
     fs::write(&zip_path, bytes)
@@ -502,14 +522,25 @@ pub fn package_macos(
     binary: &Path,
     host_os: BundleTargetOs,
 ) -> Result<MacOsOutcome, CliError> {
+    package_macos_with_helper(cfg, binary, None, host_os)
+}
+
+/// Like [`package_macos`], accepting a pre-resolved privileged updater helper binary path.
+pub fn package_macos_with_helper(
+    cfg: &ResolvedBundleConfig,
+    binary: &Path,
+    helper_binary: Option<&Path>,
+    host_os: BundleTargetOs,
+) -> Result<MacOsOutcome, CliError> {
     let sign_mode = resolve_sign_mode(cfg, host_os)?;
+    crate::bundle::privileged_updater::validate_signing_gate(cfg, sign_mode.as_ref())?;
     let notary_auth = if cfg.notarize {
         Some(resolve_notary_auth(&cfg.env)?)
     } else {
         None
     };
 
-    let app_dir = assemble_app_bundle_for_host(cfg, binary, host_os)?;
+    let app_dir = assemble_app_bundle_with_helper(cfg, binary, helper_binary, host_os)?;
     let mut signed = false;
     if let Some(mode) = &sign_mode {
         if host_os != BundleTargetOs::MacOs {
@@ -518,7 +549,19 @@ pub fn package_macos(
             ));
         }
         // Hard rule: explicit identity MUST fail hard if codesign fails; never fall back to `-`.
-        run_command_spec(&build_codesign_command(&app_dir, mode), "codesign")?;
+        // Sign nested code inside-out without `--deep` so helpers keep their own entitlements.
+        let identifiers = crate::bundle::privileged_updater::codesign_identifiers(cfg);
+        let sign_cmds =
+            crate::bundle::nested_sign::plan_macos_codesign_commands_with_identifiers(
+                &app_dir,
+                &cfg.bin,
+                mode,
+                &cfg.signing,
+                &identifiers,
+            )?;
+        for cmd in &sign_cmds {
+            run_command_spec(cmd, "codesign")?;
+        }
         signed = true;
     }
 
@@ -560,7 +603,7 @@ pub fn package_macos(
             return Err(CliError::new("building `.dmg` images requires a macOS host with `hdiutil`"));
         }
         let dmg_path = planned_output_path(cfg, BundleFormat::Dmg);
-        run_command_spec(&build_hdiutil_command(&app_dir, &cfg.name, &dmg_path), "hdiutil")?;
+        crate::bundle::dmg::build_dmg(cfg, &app_dir, &dmg_path, sign_mode.as_ref())?;
         if let Some(auth) = &notary_auth {
             run_command_spec(&build_notarytool_command(&dmg_path, auth), "xcrun notarytool")?;
             run_command_spec(&build_stapler_command(&dmg_path), "xcrun stapler")?;

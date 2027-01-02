@@ -181,6 +181,7 @@ impl OverlayCore {
     /// surface was destroyed as part of the hide.
     fn hide_window(&mut self, app: &mut dyn OverlayApp, fade: Duration) -> bool {
         self.key_hold.step(keys::KeyHoldEvent::Release);
+        self.clear_a11y_focus();
         // A hide need not report a blur (a Wayland surface goes without `wl_keyboard.leave`),
         // and a hidden overlay hears none. A focused one blurs here, so `on_focus(false)` runs
         // and the next show's focus is a change; what it held is released.
@@ -198,6 +199,8 @@ impl OverlayCore {
         self.control_click = false;
         self.ime.clear();
         self.files = Default::default();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.clear_native_drop_target();
         self.pointer_owner.step(pointer_inject::OwnershipEvent::Reset);
         self.drop_injected_pointers();
         self.publish_screen_transform(app.rt());
@@ -260,6 +263,7 @@ impl OverlayCore {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 if toplevel::is_toplevel(window) {
                     crate::platform::wayland::pointer::clear_window_focus(window);
+                    self.clear_raw_handles();
                     self.surface.take_live();
                     let rt = app.rt_mut();
                     crate::overlay::surface::clear_detached_render_tier(rt);
@@ -272,6 +276,7 @@ impl OverlayCore {
             Backing::Layer(_) => {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
                 self.staged_layer_deadline = None;
+                self.clear_raw_handles();
                 self.surface.take_live();
                 let rt = app.rt_mut();
                 crate::overlay::surface::clear_detached_render_tier(rt);
@@ -282,6 +287,7 @@ impl OverlayCore {
             #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
             Backing::Xwayland(_) => {
                 self.wayland_resize.step(sizing::WaylandResizeEvent::Reset);
+                self.clear_raw_handles();
                 self.surface.take_live();
                 let rt = app.rt_mut();
                 crate::overlay::surface::clear_detached_render_tier(rt);

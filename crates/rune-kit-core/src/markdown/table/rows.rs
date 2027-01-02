@@ -19,7 +19,7 @@ impl Rows<'_> {
     pub(super) fn head(self, renderer: &Renderer<'_>, geom: &Geometry, outline_clipped: bool) -> El {
         let Self { t, pre, head_maps, .. } = self;
         let s = renderer.s;
-        let live = renderer.has_streaming_motion();
+        let live = geom.live_cols(renderer);
         let font = renderer.head_font();
         let pad = renderer.head_pad();
         let card = s.table_body.is_some();
@@ -31,10 +31,11 @@ impl Rows<'_> {
             true,
             || {
                 let wire_extra = renderer.table_header_digest_extra()?;
+                let opt_d = geom.row_digest();
                 let extra = if card {
-                    hash_of((1u8, clip, radius.to_bits(), live, wire_extra))
+                    hash_of((1u8, clip, radius.to_bits(), live, wire_extra, opt_d))
                 } else {
-                    hash_of((3u8, clip, radius.to_bits(), bottom.to_bits(), live, wire_extra))
+                    hash_of((3u8, clip, radius.to_bits(), bottom.to_bits(), live, wire_extra, opt_d))
                 };
                 renderer.settled_table_row_digest(
                     &t.head,
@@ -61,7 +62,7 @@ impl Rows<'_> {
                     if clip { row.clip_corners([radius, radius, bottom, bottom]) } else { row }
                 }
             },
-            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true).key("th"),
+            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true).key("th").row_index(1),
         )
     }
 
@@ -147,7 +148,7 @@ impl Renderer<'_> {
         let s = self.s;
         let mut key_buf = [0u8; 24];
         let key = fmt_prefixed_usize(&mut key_buf, b'r', i);
-        let live = self.has_streaming_motion();
+        let live = geom.live_cols(self);
         let last = i + 1 == row_count;
         let card = s.table_body.is_some();
         let card_rule = if top_card_rule { i > 0 } else { !last };
@@ -156,12 +157,13 @@ impl Renderer<'_> {
         self.memoized_table_row(
             !self.streaming || !open || !last,
             || {
+                let opt_d = geom.row_digest();
                 let extra = if card {
-                    hash_of((2u8, card_rule, top_card_rule, live))
+                    hash_of((2u8, card_rule, top_card_rule, live, opt_d))
                 } else if rounded {
-                    hash_of((4u8, true, radius.to_bits(), live))
+                    hash_of((4u8, true, radius.to_bits(), live, opt_d))
                 } else {
-                    hash_of((4u8, false, live))
+                    hash_of((4u8, false, live, opt_d))
                 };
                 self.settled_table_row_digest(
                     cells,
@@ -197,7 +199,8 @@ impl Renderer<'_> {
                 let keep_trailing = self.streaming && open && last;
                 let row = self
                     .table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell", keep_trailing)
-                    .key(key);
+                    .key(key)
+                    .row_index(i + 2);
                 let Some(color) = s.table_row_hover else { return row };
                 let row = row.hover(color);
                 match s.hover_motion {
@@ -218,7 +221,13 @@ impl Renderer<'_> {
         };
         let mut key_buf = [0u8; 24];
         let key = before.map_or("s-end", |i| fmt_prefixed_usize(&mut key_buf, b's', i));
-        col_motion(el().key(key).w_full().h(0.5).fill(color).a11y_hidden(), self.has_streaming_motion())
+        let rule = el().key(key).w_full().h(0.5).fill(color).a11y_hidden();
+        let live = self.has_streaming_motion();
+        if self.s.table_shrink == TableShrink::Optimal && self.scroll_wide && self.s.text_width.is_some() {
+            outer_motion(rule, live)
+        } else {
+            col_motion(rule, live)
+        }
     }
 
     /// Reserves the width of omitted trailing columns `rendered_len..col_count`: a single spacer
@@ -238,16 +247,15 @@ impl Renderer<'_> {
         widest_first: bool,
         live_cols: bool,
     ) -> El {
+        let is_opt = geom.optimal.is_some();
+        let mv = |e: El| if is_opt { outer_motion(e, live_cols) } else { col_motion(e, live_cols) };
         let with_leading_rule = |e: El| match self.s.table_col_rule {
-            Some(c) => e.child(col_motion(
-                el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden(),
-                live_cols,
-            )),
+            Some(c) => e.child(mv(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden())),
             None => e,
         };
         if let Some(ws) = geom.widths().filter(|ws| ws.len() >= col_count) {
             let tail_w: f32 = ws[rendered_len..col_count].iter().sum();
-            let spacer = col_motion(el().key("ct").w(tail_w).min_w(tail_w).max_w(tail_w).a11y_hidden(), live_cols);
+            let spacer = mv(el().key("ct").w(tail_w).min_w(tail_w).max_w(tail_w).a11y_hidden());
             return r.child(with_leading_rule(spacer));
         }
         let cols = &geom.cols;
