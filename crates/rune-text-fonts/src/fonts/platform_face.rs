@@ -11,7 +11,7 @@
 //! image. An image is an atlas mask like any glyph's (text) or an RGBA image like an emoji's
 //! (colour), so the CPU and GPU renderers draw it as they draw any.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -26,7 +26,8 @@ use super::web_fallback::{
 #[cfg(test)]
 use super::width_cache::{CachedWidths, SCRATCH_CAP, UnitMode, UnitPlan, WidthSource};
 use super::width_cache::{
-    PlatformGlyph, PlatformText, ShapeScratch, ShapeStore, Unit, WidthCache, shape_with_families,
+    PlatformGlyph, PlatformText, ShapeScratch, ShapeStore, Unit, WidthCache, sanitize_scale,
+    shape_with_families,
 };
 pub(super) use super::width_cache::{UnitKey, Units};
 
@@ -43,8 +44,9 @@ extern "C" {
         lang: &str,
         spans: &[u32],
         ends: &[u32],
+        scale: f64,
     ) -> Vec<f64>;
-    fn rasterize(font: &str, text: &str, rtl: bool, lang: &str, phase: f64) -> Vec<u8>;
+    fn rasterize(font: &str, text: &str, rtl: bool, lang: &str, phase: f64, scale: f64) -> Vec<u8>;
     #[wasm_bindgen(js_name = rasterizeBatch)]
     fn rasterize_batch_js(
         font: &str,
@@ -53,6 +55,7 @@ extern "C" {
         texts: &str,
         text_ends: &[u32],
         phases: &[f64],
+        scale: f64,
     ) -> Vec<u8>;
 }
 
@@ -73,7 +76,14 @@ pub fn generation() -> u32 {
 }
 
 fn blob() -> FontBlob {
-    BLOB.get_or_init(|| FontBlob::from_vec(font())).clone()
+    BLOB.get_or_init(|| {
+        if super::WEB_PLATFORM_TEXT {
+            FontBlob::from_static(b"RUNE-PLATFORM")
+        } else {
+            FontBlob::from_vec(font())
+        }
+    })
+    .clone()
 }
 
 /// Adds the face to `collection` and gives Parley its shaper.
@@ -93,6 +103,25 @@ pub fn is(font: &crate::fonts::blob::FontData) -> bool {
     is_blob(font.data.id())
 }
 
+/// Measures the horizontal advance in device pixels of `text` using the browser's Canvas 2D
+/// font stack for `css_family`, without touching layout or glyph caches.
+pub fn advance(text: &str, size_px: f32, weight: f32, italic: bool, css_family: &str) -> Option<f32> {
+    if text.is_empty() || !(size_px.is_finite() && size_px > 0.0) {
+        return None;
+    }
+    let scale = current_scale();
+    let logical_size = size_px / scale;
+    if !(logical_size.is_finite() && logical_size > 0.0) {
+        return None;
+    }
+    let len_utf16 = u32::try_from(text.encode_utf16().count()).ok()?;
+    let canvas_weight = super::web_fallback::canvas_weight_for_run(weight, text);
+    let font = format_canvas_font(logical_size, canvas_weight, italic, css_family);
+    let widths = measure_run(&font, text, false, "", &[0, len_utf16, 1], &[len_utf16], f64::from(scale));
+    let adv = *widths.first()? as f32;
+    (adv.is_finite() && adv > 0.0).then_some(adv)
+}
+
 /// Shapes one engine run through the browser Canvas 2D platform face directly.
 pub fn shape_engine_run(
     run_text: &str,
@@ -105,8 +134,9 @@ pub fn shape_engine_run(
     graphemes: &[u32],
 ) -> Vec<(u32, f32, f32)> {
     let mut out = Vec::with_capacity(graphemes.len());
+    let scale = current_scale();
     shape(
-        &PlatformText { text: run_text, size, weight, italic, rtl, language, units, graphemes },
+        &PlatformText { text: run_text, size, scale, weight, italic, rtl, language, units, graphemes },
         &mut out,
     );
     out.into_iter().map(|g| (g.id, g.advance, g.x_offset)).collect()
@@ -133,7 +163,29 @@ thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
     static WIDTH_CACHE: RefCell<WidthCache> = RefCell::default();
     static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };
+    static SCALE_SCOPE: Cell<f32> = const { Cell::new(1.0) };
     static SHAPE_SCRATCH: RefCell<ShapeScratch> = RefCell::default();
+}
+
+struct ScaleGuard(f32);
+
+impl Drop for ScaleGuard {
+    fn drop(&mut self) {
+        SCALE_SCOPE.set(self.0);
+    }
+}
+
+/// Installs the active layout's device-pixel scale on this thread while `f` shapes or measures so
+/// Canvas 2D keeps the logical CSS font size in `ctx.font` and scales via the context transform.
+pub fn with_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
+    let prev = SCALE_SCOPE.replace(sanitize_scale(scale));
+    let _guard = ScaleGuard(prev);
+    f()
+}
+
+#[inline]
+fn current_scale() -> f32 {
+    sanitize_scale(SCALE_SCOPE.get())
 }
 
 struct ScopeGuard(Option<PlatformFamilyScope>);
@@ -188,6 +240,7 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
             None => (DEFAULT_WEB_SANS.to_owned(), None),
         });
     let current_gen = generation();
+    let scale = f64::from(sanitize_scale(run.scale));
     let mut scratch_guard = ShapeScratchGuard::take();
     let scratch = scratch_guard.0.as_mut().expect("ShapeScratchGuard active");
     shape_with_families(
@@ -197,7 +250,7 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         current_gen,
         scratch,
         &mut ThreadLocalStore,
-        |font, text, spans, ends| measure_run(font, text, run.rtl, lang, spans, ends),
+        |font, text, spans, ends| measure_run(font, text, run.rtl, lang, spans, ends, scale),
         out,
     );
 }
@@ -205,9 +258,17 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
 /// A glyph's image at `size` device px, its pen `phase` px right of a whole pixel: `None` for
 /// one that draws nothing. Text is a coverage mask; colour (emoji) premultiplied RGBA.
 pub fn image(glyph: u32, size: f32, phase: f32) -> Option<Image> {
+    if !(size.is_finite() && size > 0.0) {
+        return None;
+    }
     let unit = UNITS.with_borrow(|u| u.get(glyph).cloned())?;
-    let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
-    let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase));
+    let scale = sanitize_scale(f32::from_bits(unit.scale_bits));
+    let logical_size = size / scale;
+    if !(logical_size.is_finite() && logical_size > 0.0) {
+        return None;
+    }
+    let font = format_canvas_font(logical_size, unit.weight, unit.italic, &unit.family);
+    let bytes = rasterize(&font, &unit.text, unit.rtl, &unit.lang, f64::from(phase), f64::from(scale));
     let head = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     let (w, h, left, top, color) = (head(0)?, head(1)?, head(2)?, head(3)?, head(4)? == 1);
     Some(Image { w: w as u32, h: h as u32, left, top, color, data: bytes[20..].to_vec() })
@@ -223,8 +284,16 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
     let resolved: Vec<Option<(String, Unit, f64)>> = UNITS.with_borrow(|u| {
         reqs.iter()
             .map(|&(glyph, size, phase)| {
+                if !(size.is_finite() && size > 0.0) {
+                    return None;
+                }
                 let unit = u.get(glyph)?.clone();
-                let font = format_canvas_font(size, unit.weight, unit.italic, &unit.family);
+                let scale = sanitize_scale(f32::from_bits(unit.scale_bits));
+                let logical_size = size / scale;
+                if !(logical_size.is_finite() && logical_size > 0.0) {
+                    return None;
+                }
+                let font = format_canvas_font(logical_size, unit.weight, unit.italic, &unit.family);
                 Some((font, unit, f64::from(phase)))
             })
             .collect()
@@ -241,6 +310,7 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
         };
         let rtl = first_unit.rtl;
         let lang = first_unit.lang.as_str();
+        let scale_bits = first_unit.scale_bits;
         joined.clear();
         text_ends.clear();
         phases.clear();
@@ -250,7 +320,7 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
             let Some((f, u, phase)) = &resolved[pos] else {
                 break;
             };
-            if f != font || u.rtl != rtl || u.lang != lang {
+            if f != font || u.rtl != rtl || u.lang != lang || u.scale_bits != scale_bits {
                 break;
             }
             joined.push_str(&u.text);
@@ -260,7 +330,8 @@ pub fn rasterize_batch(reqs: &[(u32, f32, f32)]) -> Vec<Option<Image>> {
             indices.push(pos);
             pos += 1;
         }
-        let packed = rasterize_batch_js(font, rtl, lang, &joined, &text_ends, &phases);
+        let scale = f64::from(sanitize_scale(f32::from_bits(scale_bits)));
+        let packed = rasterize_batch_js(font, rtl, lang, &joined, &text_ends, &phases, scale);
         let mut off = 0usize;
         for &slot in &indices {
             let Some(hdr) = packed.get(off..off + 20) else {

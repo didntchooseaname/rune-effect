@@ -29,6 +29,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     base.set_wheel_glide(true);
     base.set_wheel_curve(crate::WheelCurve::FastStart);
     base.set_trackpad_momentum(true);
+    base.set_trackpad_scroll_multiplier(1.5);
     base.fly_text("from", "to");
     base.grow_visible_tail("rows");
     base.set_drop_operation(Some(crate::DragOperation::Copy));
@@ -41,6 +42,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     later.set_srgb_blend(false);
     later.set_wheel_glide(false);
     later.set_trackpad_momentum(false);
+    later.set_trackpad_scroll_multiplier(3.0);
     later.launch("composer", "message");
     later.unclipped_flights();
     later.grow_visible_tail_with_ink("rows");
@@ -59,6 +61,7 @@ fn merging_scroll_flight_growth_and_appearance_requests_keeps_their_rules() {
     assert_eq!(cold.wheel_glide, Some(false), "the later wheel_glide wins");
     assert_eq!(cold.wheel_curve, Some(crate::WheelCurve::FastStart), "an unset wheel_curve keeps the earlier one");
     assert_eq!(cold.trackpad_momentum, Some(false), "the later trackpad_momentum wins");
+    assert_eq!(cold.trackpad_scroll_multiplier, Some(3.0), "the later trackpad_scroll_multiplier wins");
     assert_eq!(cold.text_flights, [("from".to_owned(), "to".to_owned())]);
     assert_eq!(cold.launches.len(), 1);
     assert_eq!((cold.launches[0].source.as_str(), cold.launches[0].target.as_str()), ("composer", "message"));
@@ -188,4 +191,30 @@ fn action_queue_recycle_preserves_capacity_and_caps_at_64() {
     rt.frame(0.0);
     assert!(rt.core().frame.queue.is_empty());
     assert!(rt.core().frame.queue.capacity() <= 64, "recycled queue capacity must cap at 64");
+}
+
+#[test]
+fn action_queue_preserves_capacity_across_timer_catch_up_and_prequeued_input() {
+    use super::Action;
+    use crate::{Cx, El, Env, Runtime, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { el().size(40.0, 40.0) }
+    let mut rt = Runtime::new((), view, (40.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.core_mut().frame.queue.push(Action::Blur);
+    let cap0 = rt.core().frame.queue.capacity();
+    assert!(cap0 > 0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().frame.queue.capacity(), cap0);
+
+    // Schedule an intermediate timer wake and pre-queue input before advancing past it.
+    rt.update(|_, tx| tx.wake_after(std::time::Duration::from_millis(5)));
+    rt.core_mut().frame.queue.push(Action::Blur);
+    rt.frame(0.02);
+    assert!(rt.core().frame.queue.is_empty());
+    assert!(
+        rt.core().frame.queue.capacity() >= cap0,
+        "timer catch-up must retain pre-queued ActionQueue capacity",
+    );
 }

@@ -176,7 +176,6 @@ use crate::app::shell_hooks::MenuError;
     any(target_os = "macos", all(target_os = "linux", feature = "dbus"))
 ))]
 #[doc(hidden)] pub struct NativeMenuHostHooks {
-    #[cfg(all(target_os = "linux", feature = "dbus"))]
     #[doc(hidden)] pub shutdown: fn(),
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub bar_waits: fn() -> bool,
@@ -332,10 +331,10 @@ static NATIVE_MENU_HOST: OnceLock<NativeMenuHostHooks> = OnceLock::new();
     }
 }
 
-/// Tears down any process-wide native menu worker before exit (Linux `com.canonical.dbusmenu`).
+/// Tears down any process-wide native menu state before exit (Linux `com.canonical.dbusmenu`, macOS repeat monitor).
 #[inline]
 #[doc(hidden)] pub fn native_menu_shutdown() {
-    #[cfg(all(target_os = "linux", feature = "dbus", feature = "desktop-shell"))]
+    #[cfg(all(feature = "desktop-shell", any(target_os = "macos", all(target_os = "linux", feature = "dbus"))))]
     if let Some(h) = NATIVE_MENU_HOST.get() {
         (h.shutdown)();
     }
@@ -999,6 +998,7 @@ impl ClipboardWatch {
         Option<SnapshotSource<'_>>,
         Arc<dyn Fn() + Send + Sync>,
     ),
+    #[doc(hidden)] pub set_image: fn(&Window, &DragImage),
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub consume_macos_escape: fn(bool, bool) -> bool,
     #[cfg(all(
@@ -1113,4 +1113,12 @@ fn drag_out_hooks() -> Option<&'static DragOutHostHooks> {
         return;
     };
     (h.begin_from)(window, rt, start, source, Arc::new(wake));
+}
+
+/// Replaces the picture of the active OS drag started by `window`; no-op when unregistered.
+#[inline]
+#[doc(hidden)] pub fn drag_out_set_image(window: &Window, image: &DragImage) {
+    if let Some(h) = drag_out_hooks() {
+        (h.set_image)(window, image);
+    }
 }

@@ -118,6 +118,46 @@ fn query_continue_drag_records_escape_and_release_separately() {
 }
 
 #[test]
+fn give_feedback_reports_deduplicated_action_changes_and_catches_panics() {
+    use std::rc::Rc;
+    let end = Arc::new(AtomicU8::new(SourceEnd::None as u8));
+    let seen: Rc<RefCell<Vec<Option<DragOperation>>>> = Rc::default();
+    let sink = Rc::clone(&seen);
+    let source = DropSourceCom::create_with_action(
+        Arc::clone(&end),
+        Some(Box::new(move |op| sink.borrow_mut().push(op))),
+    );
+    // SAFETY: calling our own in-process `IDropSource` implementation on the creating thread.
+    unsafe {
+        // Initial None matches default, so no spurious callback.
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_NONE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_MOVE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_MOVE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_COPY), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_LINK), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+        assert_eq!((source.vtbl().GiveFeedback)(source.as_raw(), DROPEFFECT_NONE), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+    }
+    assert_eq!(
+        *seen.borrow(),
+        [
+            Some(DragOperation::Move),
+            Some(DragOperation::Copy),
+            Some(DragOperation::Link),
+            None,
+        ]
+    );
+
+    let panicking = DropSourceCom::create_with_action(
+        end,
+        Some(Box::new(|_| panic!("boom"))),
+    );
+    // SAFETY: calling our own in-process `IDropSource` implementation; panic is caught.
+    unsafe {
+        assert_eq!((panicking.vtbl().GiveFeedback)(panicking.as_raw(), DROPEFFECT_COPY), HResult(DRAGDROP_S_USEDEFAULTCURSORS));
+    }
+}
+
+#[test]
 fn drop_source_com_identity_refcount_and_clsid_match_contract() {
     assert_eq!(
         CLSID_DRAG_DROP_HELPER,
@@ -552,4 +592,49 @@ fn drag_image_dib_layout_validates_dimensions_scale_and_hotspot() {
         drag_image_dib_layout(48, 32, &centered, bounds, (f32::NAN, f32::INFINITY), 1.0),
         Some((48, 32, -32, 48 * 32 * 4, (0, 0))),
     );
+}
+
+#[test]
+fn populate_data_object_files_only_omits_path_text_but_keeps_explicit_payloads() {
+    let path = r"C:\nonexistent-rune-test-a\report.pdf";
+    let only = DragItem::new().file(path).files_only();
+    let explicit = DragItem::new()
+        .file(path)
+        .files_only()
+        .text("report.pdf")
+        .png(b"PNG".as_slice())
+        .data("application/x-rune-files-only", b"ok".as_slice());
+
+    // SAFETY: in-process COM/OLE data object test (no window, no DoDragDrop, no clipboard).
+    unsafe {
+        let _ole = OleGuard::init().expect("OleInitialize");
+
+        let data_only = populate_data_object(&only).expect("IDataObject");
+        let fmts_only = enumerated_formats(&data_only);
+        assert!(fmts_only.contains(&CF_HDROP));
+        assert!(!fmts_only.contains(&CF_UNICODETEXT));
+        assert_eq!(
+            decode_hdrop(&read_data_object_format(&data_only, CF_HDROP)),
+            vec![path.to_owned()],
+        );
+
+        let data_explicit = populate_data_object(&explicit).expect("IDataObject");
+        let fmts_explicit = enumerated_formats(&data_explicit);
+        assert!(fmts_explicit.contains(&CF_HDROP));
+        assert!(fmts_explicit.contains(&CF_UNICODETEXT));
+        assert_eq!(
+            crate::clipboard::windows::decode_utf16_nul(&read_data_object_format(
+                &data_explicit,
+                CF_UNICODETEXT,
+            ))
+            .as_deref(),
+            Some("report.pdf"),
+        );
+        let png_fmt = png_format();
+        if png_fmt != 0 {
+            assert_eq!(read_data_object_format(&data_explicit, png_fmt), b"PNG");
+        }
+        let custom_fmt = custom_format("application/x-rune-files-only").expect("custom format");
+        assert_eq!(read_data_object_format(&data_explicit, custom_fmt), b"ok");
+    }
 }

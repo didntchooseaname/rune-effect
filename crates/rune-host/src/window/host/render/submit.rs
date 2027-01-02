@@ -84,8 +84,8 @@ use super::*;
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
     let frame_submission = {
         let _submit = StageGuard::enter(FrameStage::Submit);
-        #[cfg(target_os = "windows")]
-        gpu.transition_for_dx12_present(encoder.encoder_mut(), &frame.texture);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        gpu.transition_for_present(encoder.encoder_mut(), &frame.texture);
         renderer.core.submit_tracked(&gpu.queue, encoder)
     };
     #[cfg(all(target_os = "linux", not(feature = "test-gpu-noop")))]
@@ -366,7 +366,15 @@ use super::*;
     );
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     gpu.queue.present(frame);
-    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
+    let present_uncommitted = l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted);
+    if present_uncommitted { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if !present_uncommitted {
+        l.native.native_views.after_present();
+        if std::mem::take(&mut l.native.wayland_pending_transparent) {
+            l.window.set_transparent(true); l.damage.reset(); l.presented = None; host.app.rt_mut().commit.dirty = true; l.window.request_redraw();
+        }
+    }
     present_stage.end(); drop(present_wd);
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();

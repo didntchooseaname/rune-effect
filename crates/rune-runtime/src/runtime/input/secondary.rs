@@ -99,7 +99,7 @@ impl RuntimeCore {
                 && j != i && self.tree.contains_descendant(i, j)
         };
         if let Some(indices) = self.tree.fresh_input_indices() {
-            let start = if indices.preorder { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
+            let start = if indices.preorder && !self.tree.has_exiting() { indices.inputs.partition_point(|&j| j <= i) } else { 0 };
             let mut inputs = indices.inputs[start..].iter().copied().filter(|&j| matches(j));
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
@@ -284,17 +284,17 @@ impl RuntimeCore {
 
     /// Capture a secondary gesture without activating primary actions or text selection.
     pub fn secondary_down(&mut self, x: f32, y: f32) {
-        self.observe_pointer_down(x, y, false, None, |rt| rt.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, false));
+        self.observe_pointer_down(x, y, Some(crate::PointerButton::Secondary), None, |rt| rt.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, false));
     }
 
     /// Touch long-press secondary capture: carries no mouse press-activation classification.
     #[doc(hidden)] pub fn secondary_down_touch(&mut self, x: f32, y: f32) {
-        self.observe_pointer_down(x, y, false, None, |rt| rt.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, true));
+        self.observe_pointer_down(x, y, None, None, |rt| rt.secondary_down_inner(x, y, SecondaryPlatform::CURRENT, true));
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn secondary_down_for(&mut self, x: f32, y: f32, platform: SecondaryPlatform) {
-        self.observe_pointer_down(x, y, false, None, |rt| rt.secondary_down_inner(x, y, platform, false));
+        self.observe_pointer_down(x, y, Some(crate::PointerButton::Secondary), None, |rt| rt.secondary_down_inner(x, y, platform, false));
     }
 
     fn secondary_down_inner(&mut self, x: f32, y: f32, platform: SecondaryPlatform, touch: bool) {
@@ -314,7 +314,7 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         self.queue_press_finish_ime();
-        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
+        if self.finish_autoscroll_press(crate::PointerButton::Secondary, x, y, touch, starts_gesture) { return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();
@@ -381,9 +381,8 @@ impl RuntimeCore {
             self.refresh_hover(x, y);
         }
         self.secondary_region_down(x, y, self.pointer.secondary_held() || secondary_drag);
-        if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) {
-            self.frame.queue.push(Action::FocusControl(control));
-        }
+        if let Some(control) = i.and_then(|i| self.secondary_focus_control(i)) { self.frame.queue.push(Action::FocusControl(control)); }
+        self.queue_press_within(crate::PointerButton::Secondary, x, y, None, activation);
     }
 
     fn count_secondary_press(
@@ -421,7 +420,7 @@ impl RuntimeCore {
         else {
             return false;
         };
-        let now = self.now_clock();
+        let now = self.input_clock();
         let path = self.tree.node(di).path.clone();
         let clicks = if touch {
             self.pointer.clear_press_clicks();
@@ -524,7 +523,8 @@ impl RuntimeCore {
         self.pointer.abandon_secondary();
     }
 
-    #[doc(hidden)] pub fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.observe_pointer_up(x, y, false, None, false, |rt| rt.secondary_up_inner(app, x, y)); }
+    #[doc(hidden)] pub fn secondary_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.observe_pointer_up(x, y, Some(crate::PointerButton::Secondary), None, false, |rt| rt.secondary_up_inner(app, x, y)); }
+    #[doc(hidden)] pub fn secondary_up_touch(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.observe_pointer_up(x, y, None, None, false, |rt| rt.secondary_up_inner(app, x, y)); }
     fn secondary_up_inner(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         if self.record_raw_pointer_button(crate::PointerButton::Secondary, false) {
             return;

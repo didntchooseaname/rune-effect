@@ -166,6 +166,7 @@ impl dyn DesktopApp + '_ {
     fn cancel_popups(&mut self) { self.driver(|rt, app| rt.cancel_popups(app)); }
     fn cancel_file_dialogs(&mut self) { self.driver(|rt, app| rt.cancel_file_dialogs(app)); }
     fn cancel_shares(&mut self) { self.driver(|rt, app| rt.cancel_shares(app)); }
+    fn cancel_auth_sessions(&mut self) { self.driver(|rt, app| rt.cancel_auth_sessions(app)); }
     fn cancel_user_presence(&mut self) { self.driver(|rt, app| rt.cancel_user_presence(app)); }
     fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError> {
@@ -382,7 +383,9 @@ impl Window {
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
+        let init_size = own.size.unwrap_or(app.spec.size);
         rune_host::app::headless_run::note_headless_runtime();
+        rune_host::app::headless_run::set_headless_popup_viewport(Some((init_size.0, init_size.1, scale)));
         let (spec, state, shared, mut runtime) = app
             .try_into_parts(own.scene.as_deref())
             .map_err(crate::tooling::StartError::Headless)?;
@@ -556,6 +559,7 @@ impl Window {
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
+        self.app.cancel_auth_sessions();
         self.app.cancel_user_presence();
         self.app.rt_mut().cancel_pointer();
         self.publish();
@@ -580,6 +584,7 @@ impl Window {
             self.app.cancel_popups();
             self.app.cancel_file_dialogs();
             self.app.cancel_shares();
+            self.app.cancel_auth_sessions();
             self.app.cancel_user_presence();
             self.app.drop_compositor();
             self.renderer = None;

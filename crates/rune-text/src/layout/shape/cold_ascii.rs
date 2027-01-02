@@ -296,6 +296,9 @@ impl TextSystem {
             RuneFontWeight::new(weight),
         );
         let matched = self.font_state.fonts.first_matching_face(stack, attrs)?;
+        if matched.face.has_unicode_ranges() {
+            return None;
+        }
         let cm = matched.face.charmap_index().charmap(matched.face.blob().data())?;
         let (mask, punct_mask) =
             cached_ascii_cmap_masks_with(matched.face.blob().id(), matched.face.index(), |cp| cm.map(cp));
@@ -409,11 +412,7 @@ impl TextSystem {
         let stripped = resolved_features.stripped();
         let ligated_slice = resolved_features.ligated();
         let unligated_vec: Vec<crate::engine::Feature> = if mono_style && !features_slice.is_empty() {
-            features_slice
-                .iter()
-                .chain(&crate::layout::span::LIGATURES_OFF)
-                .copied()
-                .collect()
+            crate::layout::span::with_ligatures_off(features_slice)
         } else {
             Vec::new()
         };
@@ -573,6 +572,7 @@ impl TextSystem {
                     ext_punct_mask: ui_punct_mask,
                     compact: !no_wrap_analysis && (byte_order || base != BaseDirection::Rtl),
                 };
+                let platform_scale = self.platform_scale_for(scale);
                 let es = &mut *self.engine_scratch;
                 es.analyzer.analyze_with_hint(
                     text,
@@ -583,15 +583,17 @@ impl TextSystem {
                     Some(hint),
                     &mut es.analysis,
                 );
-                es.shape_analyzed_paragraph_with_recycled(
-                    text,
-                    &default_span,
-                    &[],
-                    &[],
-                    true,
-                    &self.font_state.fonts,
-                    recycled_shaped,
-                )
+                crate::fonts::web_fallback::with_platform_scale(platform_scale, || {
+                    es.shape_analyzed_paragraph_with_recycled(
+                        text,
+                        &default_span,
+                        &[],
+                        &[],
+                        true,
+                        &self.font_state.fonts,
+                        recycled_shaped,
+                    )
+                })
             },
         );
         self.engine_scratch.shaper.ascii_font_hint = None;

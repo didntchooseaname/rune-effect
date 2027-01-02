@@ -224,6 +224,11 @@ impl Props {
                     } else {
                         (x, true)
                     });
+                    if env.scroll_wrap.is_some() {
+                        // Defer `finish` until after children attach so the wrapper encloses the
+                        // populated viewport instead of receiving its children.
+                        self.uncacheable = true;
+                    }
                 }
             }
             Atom::StickBottom => self.stick_bottom = flag(v)?,
@@ -279,6 +284,7 @@ impl Props {
                 with(e, |e| e.dir(dir));
             }
             Atom::Cursor => with_ok(e, string(v).and_then(parse_cursor), El::cursor)?,
+            Atom::Hit => self.hit = flag(v)?,
             Atom::MaxLines => self.max_lines = Some(non_neg_int(pname, v)?),
             Atom::Matched => {
                 let s = string(v)?;

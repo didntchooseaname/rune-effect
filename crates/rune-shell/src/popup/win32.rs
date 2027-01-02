@@ -12,12 +12,13 @@
 //! - Full interactive pointer hover/move/click/wheel, grabbed keyboard navigation, Escape, outside
 //!   click, and parent move/minimize/deactivate/close teardown parity with Wayland.
 
+#[doc(hidden)] pub mod drop_target;
 #[doc(hidden)] pub mod geometry;
 #[doc(hidden)] pub mod input;
 #[doc(hidden)] pub mod machine;
+#[doc(hidden)] pub mod reactive;
 #[doc(hidden)] pub mod surface;
 #[doc(hidden)] pub mod window;
-
 
 use std::rc::Rc;
 
@@ -42,7 +43,7 @@ use self::geometry::{
 };
 use self::input::{PopupWindowData, Win32Event, Win32EventInbox};
 use self::machine::{
-    Win32PopupEffect, Win32PopupEvent, Win32PopupState, resolve_popup_window_chrome, step_lifecycle,
+    Win32PopupEffect, Win32PopupEvent, Win32PopupState, step_lifecycle,
 };
 use self::surface::Win32PopupSurface;
 use self::window::{
@@ -58,6 +59,7 @@ use self::window::{
     #[doc(hidden)] pub state: Win32PopupState,
     #[doc(hidden)] pub hwnd: HWND,
     #[doc(hidden)] pub parent_popup: Option<PopupId>,
+    #[doc(hidden)] pub placement: PopupPlacement,
     #[doc(hidden)] pub translucent: bool,
     #[doc(hidden)] pub requested_shadow_insets: f32,
     #[doc(hidden)] pub effective_shadow_insets: f32,
@@ -251,7 +253,8 @@ impl Win32PopupBackend {
                 .surface
                 .as_mut()
                 .ok_or(PopupFallbackReason::SurfaceCreationFailed)?;
-            let outcome = surf.configure_and_present((phys_w, phys_h), rt)?;
+            let origin = entry.state.physical_rect().map_or((0, 0), |r| (r.x, r.y));
+            let outcome = surf.configure_and_present(origin, (phys_w, phys_h), rt)?;
             let mut revealed_grab = false;
             if let Some(serial) = configure_serial
                 && outcome == PresentOutcome::Presented
@@ -313,6 +316,7 @@ impl Win32PopupBackend {
         let Some(mut entry) = self.popups.remove(&id) else {
             return;
         };
+        entry.window_data.clear_drop_target();
 
         let already_destroyed = external_destroy || entry.window_data.is_destroyed();
         let begin = if already_destroyed {
@@ -369,7 +373,7 @@ impl PopupBackend for Win32PopupBackend {
         let Some(hwnd) = window_hwnd(&window) else {
             return false;
         };
-        is_hwnd_on_current_thread(hwnd) && is_hwnd_available_parent(hwnd) && surface::has_live_gpu()
+        is_hwnd_on_current_thread(hwnd) && is_hwnd_available_parent(hwnd) && surface::has_surface_renderer()
     }
 
     fn needs_runtime(&self) -> bool {
@@ -439,7 +443,7 @@ impl PopupBackend for Win32PopupBackend {
         if !is_hwnd_available_parent(root_hwnd) {
             return Err(PopupFallbackReason::ParentNotAvailable);
         }
-        if !surface::has_live_gpu() {
+        if !surface::has_surface_renderer() {
             return Err(PopupFallbackReason::NoSurfaceRenderer);
         }
 
@@ -449,21 +453,19 @@ impl PopupBackend for Win32PopupBackend {
 
         let (owner_hwnd, parent_origin) =
             self.resolve_owner_and_origin(root_hwnd, req.parent_popup)?;
-        let use_dcomp = surface::prefers_direct_composition();
-        let chrome = resolve_popup_window_chrome(
+        let plan = surface::resolve_open_plan(
             dark_mode::windows_build(),
-            use_dcomp,
             is_hwnd_topmost(owner_hwnd),
             req.passive,
-        );
-        let translucent = chrome.dwm.supports_transparency();
-        let requested_shadow_insets = chrome.dwm.effective_shadow_insets(req.shadow_insets);
+        )?;
+        let translucent = plan.chrome.dwm.supports_transparency();
+        let requested_shadow_insets = plan.chrome.dwm.effective_shadow_insets(req.shadow_insets);
         let (resolved, effective_shadow_insets) = Self::resolve_placement_for_owner(
             owner_hwnd,
             parent_origin,
             req.placement,
             req.scale_factor,
-            surface::live_max_texture_dim(),
+            plan.max_dim,
             requested_shadow_insets,
         );
         let window_data = PopupWindowData::new(
@@ -475,14 +477,14 @@ impl PopupBackend for Win32PopupBackend {
         let hwnd = create_popup_hwnd(
             owner_hwnd,
             resolved.physical_rect,
-            chrome,
+            plan.chrome,
             window_data.clone(),
         )
         .ok_or(PopupFallbackReason::BackendError)?;
 
         // SAFETY: `hwnd` is our freshly created live UI-thread window and `Win32PopupSurface` is
         // always torn down in `teardown_popup` strictly before `destroy_popup_hwnd(hwnd)`.
-        let gpu_surface = match unsafe { Win32PopupSurface::try_create(hwnd, use_dcomp) } {
+        let gpu_surface = match unsafe { Win32PopupSurface::try_create_for(hwnd, plan) } {
             Ok(surf) => surf,
             Err(reason) => {
                 window_data.mark_closing();
@@ -512,6 +514,7 @@ impl PopupBackend for Win32PopupBackend {
                 state,
                 hwnd,
                 parent_popup: req.parent_popup,
+                placement: *req.placement,
                 translucent,
                 requested_shadow_insets,
                 effective_shadow_insets,
@@ -599,6 +602,7 @@ impl PopupBackend for Win32PopupBackend {
             .popups
             .get_mut(&id)
             .ok_or(PopupFallbackReason::ParentPopupNotMapped)?;
+        entry.placement = *placement;
         entry.effective_shadow_insets = effective_bleed;
         entry.window_data.set_scale(resolved.scale_factor);
         let effects = step_lifecycle(
@@ -670,6 +674,24 @@ impl PopupBackend for Win32PopupBackend {
             .map_or(0.0, |e| e.effective_shadow_insets)
     }
 
+    fn create_a11y_adapter(&mut self, id: PopupId, wake: crate::Waker) -> Option<crate::a11y_host::Adapter> {
+        let entry = self.popups.get(&id)?;
+        input::create_popup_a11y_adapter(entry.hwnd, &entry.window_data, wake)
+    }
+
+    fn set_drop_interest(
+        &mut self,
+        id: PopupId,
+        interest: crate::popup::host::backend::PopupDropInterest,
+        _wake: Option<crate::Waker>,
+    ) {
+        self.apply_drop_interest(id, interest);
+    }
+
+    fn set_drop_feedback(&mut self, id: PopupId, feedback: Option<&crate::el::DropFeedback>) {
+        self.apply_drop_feedback(id, feedback);
+    }
+
     fn destroy(&mut self, id: PopupId) {
         self.teardown_popup(id, false);
     }
@@ -689,23 +711,9 @@ impl PopupBackend for Win32PopupBackend {
                 Win32Event::PointerEnter { id, x, y } => BackendEvent::PointerEnter { id, x, y },
                 Win32Event::PointerMotion { id, x, y } => BackendEvent::PointerMotion { id, x, y },
                 Win32Event::PointerLeave { id } => BackendEvent::PointerLeave { id },
-                Win32Event::PointerButton {
-                    id,
-                    seat,
-                    serial,
-                    button,
-                    pressed,
-                    x,
-                    y,
-                } => BackendEvent::PointerButton {
-                    id,
-                    seat,
-                    serial,
-                    button,
-                    pressed,
-                    x,
-                    y,
-                },
+                Win32Event::PointerButton { id, seat, serial, button, pressed, x, y } => {
+                    BackendEvent::PointerButton { id, seat, serial, button, pressed, x, y }
+                }
                 Win32Event::PointerWheel { id, x, y, wheel } => {
                     BackendEvent::PointerWheel { id, x, y, wheel }
                 }
@@ -737,8 +745,9 @@ impl PopupBackend for Win32PopupBackend {
                     pressed,
                     repeat,
                 })),
+                Win32Event::FileDrop { id, step } => BackendEvent::FileDrop { id, step },
                 Win32Event::OutsidePointerPress => BackendEvent::OutsidePointerPress,
-                Win32Event::ParentMoved => BackendEvent::ParentMoved,
+                Win32Event::ParentMoved => { self.handle_parent_moved(&mut out); continue; }
                 Win32Event::ParentMinimized => {
                     self.focused_grab_popup = None;
                     BackendEvent::ParentMinimized

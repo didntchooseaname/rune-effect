@@ -18,7 +18,7 @@ mod coreaudio_hal;
 mod fake_devices;
 pub(crate) mod input;
 #[cfg(target_os = "ios")]
-mod ios;
+pub(crate) mod ios;
 #[cfg(target_os = "linux")]
 mod linux;
 mod machine;
@@ -30,6 +30,7 @@ mod render;
 pub(crate) mod scrub;
 mod silent;
 mod spec;
+mod timestamp;
 mod types;
 #[cfg(not(any(
     target_os = "linux",
@@ -49,7 +50,8 @@ mod worker;
 pub use clip::{AudioClip, AudioClipError, AudioClipPlayer, AudioLoopBounds, AudioTrim};
 pub use input::{
     AudioInputCallback, AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder,
-    AudioInputState, AudioInputStream, list_audio_input_devices, list_audio_input_devices_async,
+    AudioInputInfo, AudioInputInfoCallback, AudioInputState, AudioInputStream,
+    list_audio_input_devices, list_audio_input_devices_async,
 };
 pub use mixer::{
     AudioMixerOutput, MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer,

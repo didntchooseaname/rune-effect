@@ -7,7 +7,7 @@
 //! window close, display loss, or shutdown.
 
 use super::mime::{DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime, OfferedPayload};
-use rune_transfer::drag_out::DragOutcome;
+use rune_transfer::drag_out::{DragOperation, DragOutcome};
 use crate::platform::wayland::drop::machine::SurfaceId;
 
 /// Maximum concurrent background pipe-writer threads permitted for one active drag session.
@@ -46,6 +46,17 @@ impl SourceAction {
         }
     }
 
+    /// Maps this Wayland `dnd_action` to the public [`DragOperation`], if any.
+    #[inline]
+    #[doc(hidden)] pub const fn to_drag_operation(self) -> Option<DragOperation> {
+        match self {
+            Self::None => None,
+            Self::Copy => Some(DragOperation::Copy),
+            Self::Move => Some(DragOperation::Move),
+            Self::Ask => Some(DragOperation::Ask),
+        }
+    }
+
     /// Resolves the final [`DragOutcome`] when `wl_data_source.dnd_finished` arrives.
     ///
     /// Per the Wayland protocol, `dnd_finished` only fires after the drop destination accepted
@@ -56,7 +67,8 @@ impl SourceAction {
     /// If a compositor emits `dnd_finished` while `self` is still `None` (notably Hyprland <=
     /// v0.57.2) or unresolved `Ask`, fall back to `Copied` whenever `Copy` was offered
     /// (including `Copy | Move`, so a caller never deletes its original on an ambiguous move),
-    /// to `Moved` when only `Move` was offered, and to `Cancelled` otherwise.
+    /// to `MovedInferred` when only `Move` was offered (so callers do not treat an unconfirmed
+    /// fallback as permission to delete originals), and to `Cancelled` otherwise.
     #[inline]
     #[doc(hidden)] pub const fn finished_outcome(self, offered_actions: u32) -> DragOutcome {
         match self {
@@ -66,7 +78,7 @@ impl SourceAction {
                 if offered_actions & DND_ACTION_COPY != 0 {
                     DragOutcome::Copied
                 } else if offered_actions & DND_ACTION_MOVE != 0 {
-                    DragOutcome::Moved
+                    DragOutcome::MovedInferred
                 } else {
                     DragOutcome::Cancelled
                 }
@@ -89,6 +101,7 @@ impl SourceAction {
     pub accepted_mime: Option<String>,
     pub selected_action: SourceAction,
     pub sent_any: bool,
+    pub transfer_failed: bool,
     pub active_writers: usize,
 }
 
@@ -142,8 +155,11 @@ impl State {
     Action { drag_id: DragId, mask: u32 },
     /// `wl_data_source.send(mime, fd)`.
     Send { drag_id: DragId, mime: String, fd_id: FdId },
-    /// Background pipe writer for `drag_id` finished.
+    /// Background pipe writer for `drag_id` finished without a reportable producer/I/O failure.
     WriterFinished { drag_id: DragId },
+    /// Background streaming pipe writer for `drag_id` failed (producer error, panic, byte-limit
+    /// overflow, timeout, or I/O error) so truncated output must not be reported as success.
+    WriterFailed { drag_id: DragId },
     /// `wl_data_source.dnd_drop_performed` (v3+).
     DropPerformed { drag_id: DragId },
     /// `wl_data_source.dnd_finished` (v3+).
@@ -180,6 +196,8 @@ impl State {
     CancelWriters { drag_id: DragId },
     /// Destroy the `wl_data_source` proxy and its drag icon surface.
     DestroySource { drag_id: DragId },
+    /// Notify the source that the compositor/target's chosen action changed.
+    ActionChanged { drag_id: DragId, action: Option<DragOperation> },
     /// Deliver the final [`DragOutcome`] to the app's `on_drag_end` sink (exactly once).
     Complete { drag_id: DragId, outcome: DragOutcome },
     /// Flush the Wayland queue.
@@ -222,6 +240,7 @@ impl State {
                 accepted_mime: None,
                 selected_action: SourceAction::None,
                 sent_any: false,
+                transfer_failed: false,
                 active_writers: 0,
             });
             out.push(Effect::StartDrag {
@@ -244,7 +263,11 @@ impl State {
             if let Some(s) = session_mut(state, drag_id)
                 && s.version >= 3
             {
-                s.selected_action = SourceAction::from_wayland_mask(mask);
+                let next = SourceAction::from_wayland_mask(mask);
+                if next != s.selected_action {
+                    s.selected_action = next;
+                    out.push(Effect::ActionChanged { drag_id, action: next.to_drag_operation() });
+                }
             }
         }
         Event::Send { drag_id, mime, fd_id } => {
@@ -269,6 +292,12 @@ impl State {
                 s.active_writers = s.active_writers.saturating_sub(1);
             }
         }
+        Event::WriterFailed { drag_id } => {
+            if let Some(s) = session_mut(state, drag_id) {
+                s.active_writers = s.active_writers.saturating_sub(1);
+                s.transfer_failed = true;
+            }
+        }
         Event::DropPerformed { drag_id } => {
             if matches!(state, State::Active(s) if s.drag_id == drag_id && s.version >= 3)
                 && let State::Active(s) = std::mem::take(state)
@@ -280,7 +309,9 @@ impl State {
             if state.active_drag_id() == Some(drag_id)
                 && let Some(s) = take_session(state)
             {
-                let outcome = if s.version >= 3 {
+                let outcome = if s.transfer_failed {
+                    DragOutcome::Cancelled
+                } else if s.version >= 3 {
                     s.selected_action.finished_outcome(s.offered_actions)
                 } else {
                     DragOutcome::Copied
@@ -297,7 +328,7 @@ impl State {
                 };
                 let outcome = if dropped {
                     DragOutcome::NotAccepted
-                } else if s.version < 3 && s.sent_any {
+                } else if s.version < 3 && s.sent_any && !s.transfer_failed {
                     DragOutcome::Copied
                 } else {
                     DragOutcome::Cancelled

@@ -12,7 +12,7 @@ use rune_core::android_ffi::{jint, jobject, jvalue};
 
 use super::util::android_filter as filter;
 #[cfg(any(all(target_os = "android", feature = "android"), test))]
-use crate::filter::FilterResult;
+use crate::filter::{FilterResult, VisibleClip, visible_clip_rect};
 #[cfg(any(all(target_os = "android", feature = "android"), test))]
 use crate::geometry::Rect;
 #[cfg(any(all(target_os = "android", feature = "android"), test))]
@@ -26,7 +26,8 @@ use super::jni_ext::{Jni, jbool, range_to_java};
 use super::util::{
     ACTION_CLICK, ACTION_FOCUS, ACTION_NEXT_AT_MOVEMENT_GRANULARITY,
     ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, ACTION_SCROLL_BACKWARD, ACTION_SCROLL_FORWARD,
-    ACTION_SET_SELECTION, MOVEMENT_GRANULARITY_CHARACTER, MOVEMENT_GRANULARITY_LINE,
+    ACTION_SET_SELECTION, ACTION_SET_TEXT, MOVEMENT_GRANULARITY_CHARACTER,
+    MOVEMENT_GRANULARITY_LINE,
     MOVEMENT_GRANULARITY_PARAGRAPH, MOVEMENT_GRANULARITY_WORD,
 };
 #[cfg(any(all(target_os = "android", feature = "android"), test))]
@@ -116,6 +117,12 @@ impl NodeWrapper<'_> {
         Range::from_node(self.0)
     }
 
+    pub(crate) fn supports_set_text(&self) -> bool {
+        self.is_editable()
+            && self.is_enabled()
+            && self.0.supports_action(Action::SetValue, &filter)
+    }
+
     #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
     pub(crate) fn supports_set_progress(&self) -> bool {
         self.range().is_some() && self.0.supports_action(Action::SetValue, &filter)
@@ -148,9 +155,21 @@ impl NodeWrapper<'_> {
             && (self.0.supports_text_ranges() || crate::long_text::long_text(self.0).is_some())
     }
 
+    #[cfg(any(all(target_os = "android", feature = "android"), test))]
+    fn visible_bounds(&self, raw_rect: Option<Rect>) -> (Option<Rect>, bool) {
+        let clip = visible_clip_rect(self.0);
+        let visible = !matches!(clip, VisibleClip::Hidden);
+        let clipped = raw_rect.and(match clip {
+            VisibleClip::Rect(rect) => Some(rect),
+            VisibleClip::Hidden | VisibleClip::Unbounded => None,
+        });
+        (clipped, visible)
+    }
+
     #[cfg(test)]
     pub(crate) fn bounds_in_parent(&self) -> Option<[i32; 4]> {
-        let rect = self.0.bounding_box()?;
+        let (rect, _) = self.visible_bounds(self.0.bounding_box());
+        let rect = rect?;
         let parent_rect =
             android_filtered_parent(self.0).and_then(|parent| parent.bounding_box());
         Some(bounds_relative_to(rect, parent_rect))
@@ -264,6 +283,7 @@ impl NodeWrapper<'_> {
     #[cfg(any(all(target_os = "android", feature = "android"), test))]
     pub(crate) fn snapshot_node_info(&self, id_map: &mut NodeIdMap) -> NodeInfoSnapshot {
         let rect = self.0.bounding_box();
+        let (clipped_rect, visible_to_user) = self.visible_bounds(rect);
         let child_ids = if self.0.data().is_hidden() {
             Vec::new()
         } else {
@@ -286,7 +306,7 @@ impl NodeWrapper<'_> {
                 Some(id_map.get_or_create_java_id(&p))
             }
         });
-        let bounds = rect.map(|rect| {
+        let bounds = clipped_rect.map(|rect| {
             let parent_rect = filtered_parent.and_then(|p| p.bounding_box());
             (rect, Some(bounds_relative_to(rect, parent_rect)))
         });
@@ -312,7 +332,7 @@ impl NodeWrapper<'_> {
                 self.is_password(),
                 self.is_scrollable(),
                 self.is_selected(),
-                true,
+                visible_to_user,
             ],
             content_description: self.content_description(),
             text: self.text(),
@@ -321,6 +341,7 @@ impl NodeWrapper<'_> {
             class_name: self.class_name(),
             add_click: clickable,
             add_focus: can_focus,
+            supports_set_text: self.supports_set_text(),
             supports_text_navigation: self.supports_text_navigation(),
             scroll_backward: self.0.supports_action(Action::ScrollLeft, &filter)
                 || self.0.supports_action(Action::ScrollUp, &filter)
@@ -354,7 +375,7 @@ fn bounds_relative_to(rect: Rect, parent_rect: Option<Rect>) -> [i32; 4] {
 pub(crate) struct NodeInfoSnapshot {
     child_ids: Vec<i32>,
     parent: Option<Option<i32>>,
-    bounds: Option<(crate::geometry::Rect, Option<[i32; 4]>)>,
+    pub(crate) bounds: Option<(crate::geometry::Rect, Option<[i32; 4]>)>,
     checkable: bool,
     checked: bool,
     pub(crate) bool_props: [bool; 9],
@@ -365,6 +386,7 @@ pub(crate) struct NodeInfoSnapshot {
     class_name: &'static str,
     pub(crate) add_click: bool,
     add_focus: bool,
+    pub(crate) supports_set_text: bool,
     supports_text_navigation: bool,
     scroll_backward: bool,
     scroll_forward: bool,
@@ -575,6 +597,9 @@ impl NodeInfoSnapshot {
             return false;
         }
         if self.add_focus && !add_action(jni, node_info, ACTION_FOCUS) {
+            return false;
+        }
+        if self.supports_set_text && !add_action(jni, node_info, ACTION_SET_TEXT) {
             return false;
         }
         if self.supports_text_navigation {

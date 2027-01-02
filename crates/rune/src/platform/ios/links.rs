@@ -49,7 +49,13 @@ mod native {
 
     use super::{format_open_failure, prepare_outgoing_url, sanitize_incoming_url};
     use crate::open_url::OpenUrlError;
-    use crate::platform::ios::host::objc::{downcast_ref, read_nsstring_if_kind};
+    use crate::platform::ios::host::objc::{downcast_ref, read_nsstring_if_kind, read_nsstring_opt};
+    use crate::platform::main_queue;
+
+    #[link(name = "UIKit", kind = "framework")]
+    unsafe extern "C" {
+        static UIApplicationOpenSettingsURLString: *const AnyObject;
+    }
 
     const BROWSING_WEB_ACTIVITY: &str = "NSUserActivityTypeBrowsingWeb";
 
@@ -57,6 +63,35 @@ mod native {
         let ns = NSString::from_str(encoded);
         NSURL::with_string(&ns)
             .or_else(|| NSURLComponents::with_string(&ns).and_then(|c| c.url()))
+    }
+
+    /// Calls `UIApplication.sharedApplication.openURL:options:completionHandler:` on the verified
+    /// UIKit main thread inside an active autorelease pool.
+    unsafe fn open_nsurl_on_main(ns_url: &NSURL, failure_log: String) -> Result<(), String> {
+        let Some(app_cls) = lookup_class(c"UIApplication") else {
+            return Err("UIApplication unavailable".into());
+        };
+        // SAFETY: caller guarantees UIKit's main thread and an active autorelease pool; the
+        // completion block matches `void (^)(BOOL success)`.
+        unsafe {
+            let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if app.is_null() {
+                return Err("UIApplication.sharedApplication returned nil".into());
+            }
+            let options = NSDictionary::new();
+            let completion = RcBlock::new(move |success: BOOL| {
+                if !from_objc_bool(success) {
+                    rune_core::eprintln_lossy!("{failure_log}");
+                }
+            });
+            let _: () = msg_send![
+                app,
+                openURL: ns_url.as_ptr(),
+                options: options.as_ptr(),
+                completionHandler: completion.as_ptr()
+            ];
+        }
+        Ok(())
     }
 
     /// Opens `url` in the system handler via `UIApplication.sharedApplication.openURL:options:completionHandler:`.
@@ -67,35 +102,56 @@ mod native {
                 "UIApplication.openURL must be called on the main thread".into(),
             ));
         }
-        // SAFETY: UIKit's `UIApplication` and Foundation's `NSURL` / `NSDictionary` calls run on
-        // the verified main thread inside an autorelease pool; the completion block matches
-        // `void (^)(BOOL success)`.
-        autoreleasepool(|| unsafe {
+        autoreleasepool(|| {
             let ns_url = build_ios_url(&encoded).ok_or(OpenUrlError::Invalid)?;
-            let Some(app_cls) = lookup_class(c"UIApplication") else {
-                return Err(OpenUrlError::Failed("UIApplication unavailable".into()));
-            };
-            let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
-            if app.is_null() {
-                return Err(OpenUrlError::Failed(
-                    "UIApplication.sharedApplication returned nil".into(),
-                ));
-            }
-            let options = NSDictionary::new();
             let failure_log = format_open_failure(url, redact_logs);
-            let completion = RcBlock::new(move |success: BOOL| {
-                if !from_objc_bool(success) {
-                    eprintln!("{failure_log}");
+            // SAFETY: verified UIKit main thread inside an autorelease pool.
+            unsafe { open_nsurl_on_main(&ns_url, failure_log) }.map_err(OpenUrlError::Failed)
+        })
+    }
+
+    fn resolve_app_settings_url() -> Result<String, String> {
+        // SAFETY: `UIApplicationOpenSettingsURLString` is an immutable public UIKit
+        // `NSString * const` global (iOS 8+); `read_nsstring_opt` checks for null before reading.
+        autoreleasepool(|| unsafe { read_nsstring_opt(UIApplicationOpenSettingsURLString) })
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "UIApplicationOpenSettingsURLString is unavailable".to_owned())
+    }
+
+    fn open_app_settings_on_main(url: &str) -> Result<(), String> {
+        autoreleasepool(|| {
+            let ns = NSString::from_str(url);
+            let ns_url = NSURL::with_string(&ns).ok_or_else(|| {
+                "NSURL.URLWithString: returned nil for app settings URL".to_owned()
+            })?;
+            // SAFETY: caller guarantees UIKit's main thread; runs inside an autorelease pool.
+            unsafe {
+                open_nsurl_on_main(
+                    &ns_url,
+                    "rune: UIApplication failed to open app settings".to_owned(),
+                )
+            }
+        })
+    }
+
+    /// Opens this app's own page in iOS Settings via UIKit's public
+    /// `UIApplicationOpenSettingsURLString` constant and
+    /// `UIApplication.sharedApplication.openURL:options:completionHandler:`.
+    ///
+    /// Safe to call from any thread: runs directly on UIKit's main thread when already there, and
+    /// otherwise dispatches onto the main queue.
+    pub(crate) fn open_app_settings() -> Result<(), String> {
+        let url = resolve_app_settings_url()?;
+        if NSThread::is_main_thread() {
+            open_app_settings_on_main(&url)
+        } else {
+            main_queue::on_main(move || {
+                if let Err(err) = open_app_settings_on_main(&url) {
+                    rune_core::eprintln_lossy!("rune: failed to open app settings: {err}");
                 }
             });
-            let _: () = msg_send![
-                app,
-                openURL: ns_url.as_ptr(),
-                options: options.as_ptr(),
-                completionHandler: completion.as_ptr()
-            ];
             Ok(())
-        })
+        }
     }
 
     /// Delivers an incoming URL (from `UIApplicationDelegate`, `UISceneDelegate`, SwiftUI
@@ -198,7 +254,7 @@ mod native {
 #[cfg(target_os = "ios")]
 pub use native::handle_open_url;
 #[cfg(target_os = "ios")]
-pub(crate) use native::open_url;
+pub(crate) use native::{open_app_settings, open_url};
 #[cfg(target_os = "ios")]
 pub(super) use native::{
     handle_nsurl, handle_nsurl_or_nsstring, handle_url_contexts, handle_user_activity,

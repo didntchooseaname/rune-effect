@@ -1,5 +1,6 @@
 //! Shaped-layout epoch tracking, cache invalidation, and resolved family inspection.
 
+use crate::fonts::fallback::TextEmojiFallback;
 use crate::fonts::state::FontInvalidation;
 use crate::{TextLayout, TextSystem};
 
@@ -32,6 +33,7 @@ impl TextSystem {
         self.ascii.clear();
         self.tabular.clear();
         self.incremental_edit.clear();
+        self.stream_append.clear();
         self.last_paragraphs = None;
     }
 
@@ -40,6 +42,23 @@ impl TextSystem {
         self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
         self.clear_layout_shaped_caches();
         self.paragraphs.clear();
+    }
+
+    /// Drops cached shaped layouts when the process-wide [`crate::set_unicode_line_breaks`] switch
+    /// changed since this text system last observed it.
+    #[inline(always)]
+    pub(crate) fn follow_unicode_line_breaks(&mut self) {
+        let enabled = crate::engine::break_table::unicode_line_breaks();
+        if enabled != self.last_unicode_line_breaks {
+            self.follow_unicode_line_breaks_cold(enabled);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn follow_unicode_line_breaks_cold(&mut self, enabled: bool) {
+        self.last_unicode_line_breaks = enabled;
+        self.drop_shaped_caches();
     }
 
     fn invalidate_for_system_fallback_caches(&mut self) {
@@ -73,6 +92,88 @@ impl TextSystem {
         }
         if effects.sync_gauge {
             self.sync_fonts_gauge();
+        }
+    }
+
+    /// Returns whether `letter_spacing` is added once per shaped glyph rather than once per
+    /// shaped cluster (see [`Self::set_per_glyph_letter_spacing`]).
+    #[inline]
+    pub fn per_glyph_letter_spacing(&self) -> bool {
+        self.engine_scratch.per_glyph_letter_spacing()
+    }
+
+    /// Controls whether `letter_spacing` is added once per shaped glyph (matching Skia's
+    /// `SkParagraph` on multi-glyph clusters such as Thai) instead of once per shaped cluster
+    /// (the default, matching CSS Text 3, Blink, and CoreText). Returns `true` and drops cached
+    /// shaped layouts when the setting changes.
+    ///
+    /// Joined/cursive scripts (`Arab`, `Rohg`, `Mand`, `Mong`, `Nkoo`, `Phag`, `Syrc`) suppress
+    /// `letter_spacing` regardless of this setting. On the `web-browser` platform-face path,
+    /// spacing remains per grapheme.
+    pub fn set_per_glyph_letter_spacing(&mut self, enabled: bool) -> bool {
+        if !self.engine_scratch.set_per_glyph_letter_spacing(enabled) {
+            return false;
+        }
+        self.drop_shaped();
+        true
+    }
+
+    /// Returns the fallback policy for text-presentation emoji missing from the active font
+    /// family (see [`Self::set_text_emoji_fallback`]).
+    #[inline]
+    pub fn text_emoji_fallback(&self) -> TextEmojiFallback {
+        self.font_state.text_emoji_fallback
+    }
+
+    /// Sets the fallback policy for text-presentation emoji (such as `♥`, `☺`, `♠`, `©`) when
+    /// the active font family does not cover them. Defaults to [`TextEmojiFallback::Text`].
+    /// Returns `true` and drops cached shaped layouts when the setting changes.
+    pub fn set_text_emoji_fallback(&mut self, mode: TextEmojiFallback) -> bool {
+        if self.font_state.text_emoji_fallback == mode {
+            return false;
+        }
+        self.font_state.text_emoji_fallback = mode;
+        self.drop_shaped();
+        true
+    }
+
+    /// Records the host window's backing scale (device pixels per CSS pixel) and active UI zoom
+    /// (`Cx::zoom`) so the browser `platform_face` backend divides device-pixel font sizes by the
+    /// window scale only, keeping `style.size * zoom` in Canvas 2D `ctx.font`.
+    ///
+    /// On `wasm32` (`web-browser`), changing `zoom` drops cached shaped layouts because optical
+    /// sizing and tracking depend on the zoomed CSS font size (including when
+    /// `window_scale * zoom` stays constant or when lent measurement runs at scale `1.0`).
+    #[doc(hidden)]
+    pub fn set_platform_scale(&mut self, window_scale: f32, zoom: f32) {
+        let ws = if window_scale.is_finite() && window_scale > 0.0 { window_scale } else { 0.0 };
+        let z = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+        self.platform_window_scale = ws;
+        if self.platform_zoom.to_bits() != z.to_bits() {
+            self.platform_zoom = z;
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+            self.drop_shaped();
+        }
+    }
+
+    /// Effective Canvas 2D backing scale for a layout shaped at `layout_scale`
+    /// (`window_scale * zoom`).
+    ///
+    /// Returns `window_scale` directly when `layout_scale == window_scale * zoom` (avoiding `f32`
+    /// round-trip drift), `layout_scale / zoom` for other scales (such as lent `scale = 1.0`
+    /// measurement calls or oversampled ink probes), and `layout_scale` unchanged when `zoom == 1.0`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn platform_scale_for(&self, layout_scale: f32) -> f32 {
+        let zoom = self.platform_zoom;
+        if zoom == 1.0 {
+            return layout_scale;
+        }
+        let ws = self.platform_window_scale;
+        if ws > 0.0 && layout_scale == ws * zoom {
+            ws
+        } else {
+            layout_scale / zoom
         }
     }
 

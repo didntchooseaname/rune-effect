@@ -58,7 +58,7 @@ pub(crate) fn build(
             Base::Box(_, kind) => kind,
             Base::Text(_) | Base::Rich(_) => u8::MAX,
         };
-        let Frame { arena, attach, env } = frame;
+        let Frame { arena, attach, env, staged_scrolls, .. } = frame;
         // Decode `ui.rich` segments before any template colour recording begins.
         let (box_fn, text_content, rich) = match base {
             Base::Box(f, _) => (Some(f), None, None),
@@ -183,6 +183,7 @@ pub(crate) fn build(
             let (slots, el) = arena.split(slot);
             let mut failed = None;
             el.extend_children(Children::new(ctx, children, slots, env, &mut failed));
+            crate::ui::reparent_taken_scrolls(arena, staged_scrolls, slot);
             if let Some(message) = failed {
                 return Err(message);
             }
@@ -192,7 +193,18 @@ pub(crate) fn build(
             if rich.is_some() {
                 rich_default_color = Some(p.resolved_text_color(env));
             }
-            p.finish(arena.get_mut(slot), env, is_text, press, attach);
+            let had_key = p.key.is_some();
+            let el = arena.get_mut(slot);
+            if let Some(axes) = p.finish_unwrapped(el, env, is_text, press, attach)
+                && !is_text
+                && env.scroll_wrap.is_some()
+            {
+                if !had_key {
+                    el.set_key(env.next_scroll_key());
+                }
+                let taken = std::mem::replace(el, rune::el());
+                *el = env.wrap_scroll(taken, axes);
+            }
         }
         if let Some(rich) = rich {
             rich.apply(

@@ -207,6 +207,9 @@ pub enum Event {
     CheckSucceededRebuild(Attempt, String),
     CheckFailed(Attempt, String),
     StageSucceeded(Attempt),
+    /// A verified newer release appeared while this attempt was downloading: cancel it and stage
+    /// the newer version while preserving any already-staged release and all waiting callers.
+    StageSuperseded(Attempt, String),
     StageFailed(Attempt, String),
     /// In-app staging failed on a platform with a manual download link: fall back to `DownloadRequired`.
     StageFallback(Attempt, String, String),
@@ -251,7 +254,7 @@ pub type Transition = (State, Vec<Effect>);
 
 pub(super) const NOT_READY: &str = "Update is not ready to install";
 pub(super) const STOPPED: &str = "Updater stopped";
-pub(super) const QUIT_CANCELLED: &str = "Update cancelled";
+pub(crate) const QUIT_CANCELLED: &str = "Update cancelled";
 pub(super) const EXTERNAL_UNAVAILABLE: &str = "External installer is unavailable";
 pub(super) const CHANNEL_CHANGED: &str = "Feed channel changed";
 

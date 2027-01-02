@@ -5,7 +5,10 @@ use std::time::Duration;
 use super::super::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
 use super::devices::clean_device_string;
 use super::ring::{DEFAULT_INPUT_BUFFER_SAMPLES, MAX_INPUT_BUFFER_SAMPLES};
-use super::{AudioInputCallback, AudioInputError, DEFAULT_INPUT_CHANNELS, DEFAULT_INPUT_SAMPLE_RATE};
+use super::{
+    AudioInputCallback, AudioInputError, AudioInputInfo, AudioInputInfoCallback,
+    DEFAULT_INPUT_CHANNELS, DEFAULT_INPUT_SAMPLE_RATE,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum BufferSizing {
@@ -37,10 +40,12 @@ impl BufferSizing {
 #[derive(Clone)]
 pub struct AudioInputConfig {
     device_id: Option<String>,
+    loopback: bool,
     sample_rate: u32,
     channels: u16,
     buffer_sizing: BufferSizing,
     callback: Option<AudioInputCallback>,
+    info_callback: Option<AudioInputInfoCallback>,
     waker: Option<rune_core::Waker>,
 }
 
@@ -55,10 +60,12 @@ impl fmt::Debug for AudioInputConfig {
         let resolved_samples = self.buffer_sizing.resolve(self.sample_rate, self.channels);
         f.debug_struct("AudioInputConfig")
             .field("device_id", &self.device_id)
+            .field("loopback", &self.loopback)
             .field("sample_rate", &self.sample_rate)
             .field("channels", &self.channels)
             .field("buffer_capacity_samples", &resolved_samples)
             .field("callback", &self.callback.is_some())
+            .field("info_callback", &self.info_callback.is_some())
             .field("waker", &self.waker.is_some())
             .finish()
     }
@@ -70,10 +77,12 @@ impl AudioInputConfig {
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         Self {
             device_id: None,
+            loopback: false,
             sample_rate,
             channels,
             buffer_sizing: BufferSizing::Samples(DEFAULT_INPUT_BUFFER_SAMPLES),
             callback: None,
+            info_callback: None,
             waker: None,
         }
     }
@@ -83,6 +92,18 @@ impl AudioInputConfig {
     pub fn device_id(mut self, id: impl Into<String>) -> Self {
         let cleaned = clean_device_string(&id.into());
         self.device_id = (!cleaned.is_empty()).then_some(cleaned);
+        self
+    }
+
+    /// Captures system/output-device loopback audio instead of a microphone (`false` by default).
+    ///
+    /// [`list_audio_input_devices`](super::list_audio_input_devices) stays microphone-only. When
+    /// enabled, omitting [`device_id`](Self::device_id) captures the default system output; passing
+    /// an ID targets a specific render endpoint (Windows WASAPI) or sink / `.monitor` source (Linux
+    /// PulseAudio / PipeWire). Platforms without a native loopback backend yet (including macOS and
+    /// web) return [`AudioInputError::Unsupported`].
+    pub fn loopback(mut self, enabled: bool) -> Self {
+        self.loopback = enabled;
         self
     }
 
@@ -120,6 +141,21 @@ impl AudioInputConfig {
         self
     }
 
+    /// Installs a real-time callback invoked with each captured chunk of interleaved `f32`
+    /// samples and its [`AudioInputInfo`] timing snapshot (capture timestamp, included hardware
+    /// latency, running frame index, and capture-side discontinuity flag).
+    ///
+    /// Called outside internal ring locks so reading levels or calling `stop` inside the callback
+    /// will not deadlock. Independent of [`on_samples`](Self::on_samples); if both are installed,
+    /// `on_samples` runs first, then `on_samples_with_info`, then the waker.
+    pub fn on_samples_with_info(
+        mut self,
+        callback: impl Fn(&[f32], AudioInputInfo) + Send + Sync + 'static,
+    ) -> Self {
+        self.info_callback = Some(Arc::new(callback));
+        self
+    }
+
     /// Installs a waker notified when captured samples arrive or the stream state changes.
     pub fn waker(mut self, waker: rune_core::Waker) -> Self {
         self.waker = Some(waker);
@@ -147,10 +183,12 @@ impl AudioInputConfig {
         }
         Ok(ValidatedInputConfig {
             device_id: self.device_id,
+            loopback: self.loopback,
             sample_rate: self.sample_rate,
             channels: self.channels,
             buffer_capacity_samples,
             callback: self.callback,
+            info_callback: self.info_callback,
             waker: self.waker,
         })
     }
@@ -158,9 +196,11 @@ impl AudioInputConfig {
 
 pub(crate) struct ValidatedInputConfig {
     pub(crate) device_id: Option<String>,
+    pub(crate) loopback: bool,
     pub(crate) sample_rate: u32,
     pub(crate) channels: u16,
     pub(crate) buffer_capacity_samples: usize,
     pub(crate) callback: Option<AudioInputCallback>,
+    pub(crate) info_callback: Option<AudioInputInfoCallback>,
     pub(crate) waker: Option<rune_core::Waker>,
 }

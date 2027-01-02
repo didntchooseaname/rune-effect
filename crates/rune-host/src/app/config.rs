@@ -33,6 +33,13 @@ use crate::el::Tx;
     rune_el::runtime_pods::app::normalize_wheel_line(points)
 }
 
+/// Normalizes a precise trackpad/touchpad scroll multiplier: positive finite values are kept;
+/// zero, negative, NaN, and infinite values restore the default `1.0`.
+#[inline]
+#[doc(hidden)] pub fn normalize_trackpad_scroll_multiplier(multiplier: f32) -> f32 {
+    rune_el::runtime_pods::app::normalize_trackpad_scroll_multiplier(multiplier)
+}
+
 #[doc(hidden)] pub use crate::runtime::api::{OnFrameLanded, RuntimeConfig};
 // Compatibility re-exports kept for callers outside `runtime` during crate extraction.
 #[allow(unused_imports)]
@@ -62,6 +69,24 @@ impl<S: 'static> crate::App<S> {
     /// ```
     pub fn on_popup_menu(mut self, f: fn(&mut S, PopupMenuRequest, &mut Tx)) -> Self {
         self.runtime.on_popup_menu = Some(f);
+        self
+    }
+
+    /// Connects a `PopupHost` stored inside the app's state `S` so popups opened with
+    /// `PopupHost::open_shared` run their views and handlers directly against the app's single
+    /// `S` instance, and changes on either side automatically redraw the other.
+    ///
+    /// No-op on `wasm32`, where native `PopupHost` surfaces are unavailable.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    pub fn popup_host<H: SharedPopupHost>(mut self, host: fn(&mut S) -> &mut H) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.runtime.shared_popup_sync = Some(std::sync::Arc::new(move |state, op, tx| {
+                H::shared_popup_op_for(state, host, op, tx)
+            }));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = host;
         self
     }
 
@@ -212,6 +237,46 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Sets the default touch and phased-trackpad stretch, bounce, and coast laws for scroll
+    /// viewports in this app's windows (including shared secondary windows).
+    ///
+    /// Individual viewports can override this with
+    /// [`El::scroll_physics`](crate::El::scroll_physics). Unless [`Self::trackpad_momentum`] is
+    /// explicitly set to `false`, setting custom scroll physics enables phased trackpad handling
+    /// across platforms (including macOS, where
+    /// [`ScrollPhysics::host_momentum`](crate::ScrollPhysics::host_momentum) chooses whether to
+    /// follow or ignore AppKit's momentum events). Discrete mouse-wheel notch scrolling
+    /// ([`Self::wheel_glide`]) is unaffected.
+    #[inline]
+    pub fn scroll_physics(mut self, physics: impl Into<crate::SharedScrollPhysics>) -> Self {
+        set_app_scroll_physics(&mut self.runtime, physics.into());
+        self
+    }
+
+    /// Sets the default keyboard scrolling and [`Tx::scroll_page`](crate::Tx::scroll_page)
+    /// settings (arrow-key line step, page step, and optional glide curve) for this app's windows
+    /// (including shared secondary windows).
+    ///
+    /// Individual scroll viewports can override this with [`El::key_scroll`](crate::El::key_scroll),
+    /// and [`Tx::set_key_scroll`](crate::Tx::set_key_scroll) updates it while running.
+    #[inline]
+    pub fn key_scroll(mut self, spec: crate::KeyScroll) -> Self {
+        self.runtime.key_scroll = spec;
+        self
+    }
+
+    /// Sets the default focus-reveal scrolling settings (such as gliding focus reveals) for this
+    /// app's windows (including shared secondary windows).
+    ///
+    /// Individual scroll viewports can override this with
+    /// [`El::focus_reveal`](crate::El::focus_reveal), and
+    /// [`Tx::set_focus_reveal`](crate::Tx::set_focus_reveal) updates it while running.
+    #[inline]
+    pub fn focus_reveal(mut self, spec: crate::FocusReveal) -> Self {
+        self.runtime.focus_reveal = spec;
+        self
+    }
+
     /// Sets the easing curve whole mouse-wheel notches use when [`Self::wheel_glide`] is enabled
     /// for this app's window and overlays (default [`crate::WheelCurve::Chromium`]).
     ///
@@ -258,6 +323,35 @@ impl<S: 'static> crate::App<S> {
         self.runtime.wheel_line = points;
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         inherit_overlays_wheel_line(&mut self.overlays, points);
+        self
+    }
+
+    /// Sets a multiplier applied to precise trackpad/touchpad scroll deltas for this app's windows
+    /// (including shared secondary windows), overlays, and popups connected via
+    /// [`Self::popup_host`] (default `1.0`).
+    ///
+    /// Positive finite values scale precise deltas before axis locking, `on_wheel`, pan, and
+    /// velocity tracking, so release coasting scales too. Zero, negative, or non-finite values
+    /// restore `1.0`. Overlays added with [`Self::overlay`] (before or after this call) inherit
+    /// this setting unless overridden with
+    /// [`OverlaySpec::trackpad_scroll_multiplier`](crate::OverlaySpec::trackpad_scroll_multiplier).
+    /// [`Tx::set_trackpad_scroll_multiplier`](crate::Tx::set_trackpad_scroll_multiplier) updates it
+    /// while running. Discrete mouse-wheel notches, page scrolls, touchscreen pans, and pinch zoom
+    /// (both native pinch gestures and Ctrl+wheel `on_magnify`) are unaffected.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Reader", (720.0, 540.0), || (), |_, _| el()))
+    ///     .trackpad_scroll_multiplier(2.0)
+    ///     .run();
+    /// ```
+    #[inline]
+    pub fn trackpad_scroll_multiplier(mut self, multiplier: f32) -> Self {
+        let multiplier = normalize_trackpad_scroll_multiplier(multiplier);
+        self.runtime.trackpad_scroll_multiplier = multiplier;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        inherit_overlays_trackpad_scroll_multiplier(&mut self.overlays, multiplier);
         self
     }
 
@@ -432,6 +526,17 @@ fn inherit_overlays_wheel_line(
     }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(never)]
+fn inherit_overlays_trackpad_scroll_multiplier(
+    overlays: &mut [Box<dyn crate::overlay::PendingOverlay>],
+    multiplier: f32,
+) {
+    for overlay in overlays {
+        overlay.inherit_trackpad_scroll_multiplier(multiplier);
+    }
+}
+
 
 #[inline(never)]
 fn set_present_mode_fields(
@@ -447,4 +552,53 @@ fn set_present_mode_fields(
 }
 
 
+#[inline(never)]
+fn set_app_scroll_physics(cfg: &mut CoreConfig, physics: crate::SharedScrollPhysics) {
+    cfg.scroll_physics = Some(physics);
+    cfg.trackpad_momentum.get_or_insert(true);
+}
+
 use rune_el::popup_menu::PopupMenuRequest;
+
+/// Implemented by `PopupHost` so [`App::popup_host`](crate::App::popup_host) can synchronize
+/// shared-state popups against the app's state `S` without coupling `rune-host` to `rune-shell`.
+pub trait SharedPopupHost: 'static {
+    #[doc(hidden)]
+    fn sync_shared_for<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut Self,
+        parent_commit_gen: u64,
+        tx: &mut Tx,
+    ) -> bool;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    fn shared_popup_op_for<S: 'static>(
+        state: &mut S,
+        host: fn(&mut S) -> &mut Self,
+        op: crate::runtime::api::shared_popup::SharedPopupOp,
+        tx: &mut Tx,
+    ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {
+        use crate::runtime::api::shared_popup::{SharedPopupOp, SharedPopupOutcome};
+        match op {
+            SharedPopupOp::Sync(req) => SharedPopupOutcome {
+                mutated: Self::sync_shared_for(state, host, req.parent_commit_gen, tx),
+                ..Default::default()
+            },
+            SharedPopupOp::ForwardInput(_)
+            | SharedPopupOp::BlurAll
+            | SharedPopupOp::ParentClosed => SharedPopupOutcome::default(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    fn shared_popup_op_with<S: 'static>(
+        _state: &mut S,
+        _host: &dyn Fn(&mut S) -> &mut Self,
+        _op: crate::runtime::api::shared_popup::SharedPopupOp,
+        _tx: &mut Tx,
+    ) -> crate::runtime::api::shared_popup::SharedPopupOutcome {
+        Default::default()
+    }
+}

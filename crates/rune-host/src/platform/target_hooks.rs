@@ -219,10 +219,20 @@ impl Default for WebGpuCanvasProfile {
     #[doc(hidden)] pub android_notify_opened: fn(),
     #[cfg(target_os = "android")]
     #[doc(hidden)] pub android_open_url: fn(&str) -> Result<(), String>,
+    #[cfg(target_os = "android")]
+    #[doc(hidden)] pub android_open_in_app_browser: fn(&str) -> Result<(), String>,
+    #[cfg(target_os = "android")]
+    #[doc(hidden)] pub android_open_app_settings: fn() -> Result<(), String>,
     #[cfg(target_os = "ios")]
     #[doc(hidden)] pub ios_register_remote_notifications: fn(),
     #[cfg(target_os = "ios")]
+    #[doc(hidden)] pub ios_unregister_remote_notifications: fn(),
+    #[cfg(target_os = "ios")]
     #[doc(hidden)] pub ios_open_url: fn(&str, bool) -> Result<(), OpenUrlError>,
+    #[cfg(target_os = "ios")]
+    #[doc(hidden)] pub ios_open_in_app_browser: fn(&str) -> Result<(), OpenUrlError>,
+    #[cfg(target_os = "ios")]
+    #[doc(hidden)] pub ios_open_app_settings: fn() -> Result<(), String>,
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
@@ -643,6 +653,24 @@ fn unregistered_web_promise() -> js_sys::Promise {
     }
 }
 
+#[cfg(target_os = "android")]
+#[inline]
+#[doc(hidden)] pub fn android_open_in_app_browser(url: &str) -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.android_open_in_app_browser)(url),
+        None => Err("android host is not registered".into()),
+    }
+}
+
+#[cfg(target_os = "android")]
+#[inline]
+#[doc(hidden)] pub fn android_open_app_settings() -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.android_open_app_settings)(),
+        None => Err("android host is not registered".into()),
+    }
+}
+
 #[cfg(target_os = "ios")]
 static IOS_RUN: OnceLock<fn(ErasedIosApp) -> Result<(), String>> = OnceLock::new();
 
@@ -675,10 +703,37 @@ static IOS_RUN: OnceLock<fn(ErasedIosApp) -> Result<(), String>> = OnceLock::new
 }
 
 #[cfg(target_os = "ios")]
+#[allow(dead_code)]
+#[inline]
+#[doc(hidden)] pub fn ios_unregister_remote_notifications() {
+    if let Some(hooks) = get() {
+        (hooks.ios_unregister_remote_notifications)();
+    }
+}
+
+#[cfg(target_os = "ios")]
 #[inline]
 #[doc(hidden)] pub fn ios_open_url(url: &str, redact_logs: bool) -> Result<(), OpenUrlError> {
     match get() {
         Some(hooks) => (hooks.ios_open_url)(url, redact_logs),
         None => Err(OpenUrlError::Failed("iOS host is not registered".into())),
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[inline]
+#[doc(hidden)] pub fn ios_open_in_app_browser(url: &str) -> Result<(), OpenUrlError> {
+    match get() {
+        Some(hooks) => (hooks.ios_open_in_app_browser)(url),
+        None => Err(OpenUrlError::Failed("iOS host is not registered".into())),
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[inline]
+#[doc(hidden)] pub fn ios_open_app_settings() -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.ios_open_app_settings)(),
+        None => Err("iOS host is not registered".into()),
     }
 }

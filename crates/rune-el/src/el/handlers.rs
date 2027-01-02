@@ -34,7 +34,8 @@ pub use into_press::IntoPressHandler;
 #[doc(hidden)] pub use keymap::ActionFn;
 pub use keymap::ActionHandler;
 pub use observers::{
-    AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler,
+    AnyPressHandler, ButtonHandler, DragActionHandler, DragEndHandler, GestureArenaHandler,
+    RotateHandler,
     ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler,
     SpellcheckLanguagesHandler, TouchHandler, VisibleRowsDetailHandler, VisibleRowsHandler,
 };
@@ -403,6 +404,7 @@ pub type PointerMotionFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 2], &mut T
     Rc<dyn Fn(crate::states::States<'_>, crate::PointerButton, PointerEvent, &mut Tx)>;
 #[doc(hidden)] pub type DragFn = Rc<dyn Fn(crate::states::States<'_>, &mut Drag, &mut Tx)>;
 pub type DragOutFn = Rc<dyn Fn(crate::states::StatesRef<'_>) -> Option<crate::DragItem>>;
+#[doc(hidden)] pub type DragActionFn = Rc<dyn Fn(crate::states::States<'_>, Option<crate::DragOperation>, &mut Tx)>;
 #[doc(hidden)] pub type DragEndFn = Rc<dyn Fn(crate::states::States<'_>, crate::DragOutcome, &mut Tx)>;
 
 impl El {
@@ -414,7 +416,7 @@ impl El {
     }
 
     /// Requests declarative pointer lock on this element for relative mouse-look (games, 3D
-    /// viewports) on desktop windows and web browsers.
+    /// viewports) on desktop windows, web browsers, and Android (API 26+).
     ///
     /// A primary mouse press whose primary target is this element captures the pointer (a press
     /// on a child control that handles primary input or on a covering element does not). While
@@ -449,8 +451,18 @@ impl El {
     ///   cooldown, unfocused document, or `pointerlockerror`), `Cx::pointer_locked()` stays
     ///   `false`, normal pointer input continues without getting stuck, and a later press can try
     ///   again.
-    /// - **iOS and native overlays**: unsupported; the element never captures and
-    ///   `Cx::pointer_locked()` stays `false`.
+    /// - **Android (API 26+)**: requests capture asynchronously with
+    ///   `View.requestPointerCapture()` (focusing the view if needed);
+    ///   [`Cx::pointer_locked`](crate::Cx::pointer_locked) stays `false` until
+    ///   `onPointerCaptureChange(true)`. Relative deltas (including batched historical samples)
+    ///   come from `onCapturedPointerEvent` (`getX`/`getY` for `SOURCE_MOUSE_RELATIVE`,
+    ///   `AXIS_RELATIVE_X`/`AXIS_RELATIVE_Y` for `SOURCE_TOUCHPAD`) divided by display density,
+    ///   while captured mouse buttons and scroll wheel events stay pinned to the press point.
+    ///   `onPointerCaptureChange(false)` or losing window focus ends the capture; on API < 26 or
+    ///   when the window lacks focus, capture is unsupported/refused and `Cx::pointer_locked()`
+    ///   stays `false`.
+    /// - **iOS, Android API < 26, and native overlays**: unsupported; the element never captures
+    ///   and `Cx::pointer_locked()` stays `false`.
     ///
     /// ```
     /// # use rune::{Cx, El, Env, Key, KeyEvent, Runtime, el};

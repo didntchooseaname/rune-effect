@@ -4,6 +4,7 @@
 
 use super::ring::decode_f32_le_into;
 use super::{AudioInputDevice, AudioInputError, SharedInput};
+use crate::audio::timestamp::{sample_qpc_anchor, wasapi_capture_timing};
 use crate::audio::wasapi::{
     CaptureBufferGuard, ComGuard, OwnedEvent, SHARED_STREAM_FLAGS, WasapiSampleFormat,
     checked_f32_buffer_layout, wave_format_ex,
@@ -19,6 +20,7 @@ use crate::win_com::{DxWrapper, Guid, hr_message, pwstr_to_string_and_free, wide
 use rune_win32::Win32::Foundation::{E_ACCESSDENIED, PROPERTYKEY, WAIT_OBJECT_0};
 use rune_win32::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, eCapture, eConsole,
+    eRender,
 };
 use rune_win32::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree, STGM_READ};
 use rune_win32::Win32::System::Threading::WaitForSingleObject;
@@ -29,6 +31,8 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 14,
 };
 
+/// `AUDCLNT_STREAMFLAGS_LOOPBACK` (`AudioSessionTypes.h`): capture a render endpoint's mix.
+const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
 /// WASAPI shared-mode capture buffer duration (50 ms in 100 ns units).
 const CAPTURE_BUFFER_HNS: i64 = 500_000;
 /// Startup handshake timeout for the WASAPI worker thread.
@@ -130,6 +134,7 @@ pub(super) fn open_stream(
     device_id: Option<&str>,
     sample_rate: u32,
     channels: u16,
+    loopback: bool,
 ) -> Result<PlatformHandle, AudioInputError> {
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Option<String>, AudioInputError>>(1);
     let shared_thread = Arc::clone(shared);
@@ -145,7 +150,7 @@ pub(super) fn open_stream(
                     return;
                 }
             };
-            match open_capture(requested_id.as_deref(), sample_rate, channels) {
+            match open_capture(requested_id.as_deref(), sample_rate, channels, loopback) {
                 Ok((capture, resolved_id)) => {
                     if ready_tx.send(Ok(resolved_id)).is_ok() {
                         capture.run(&shared_thread, channels);
@@ -185,7 +190,9 @@ fn open_capture(
     device_id: Option<&str>,
     sample_rate: u32,
     channels: u16,
+    loopback: bool,
 ) -> Result<(CaptureSession, Option<String>), AudioInputError> {
+    let flow = if loopback { eRender } else { eCapture };
     // SAFETY: COM is initialized on the worker thread and all COM pointers stay thread-local.
     unsafe {
         let enumerator = IMMDeviceEnumerator::create()
@@ -197,17 +204,25 @@ fn open_capture(
                     .GetDevice(wide.as_ptr())
                     .map_err(|_| AudioInputError::DeviceNotFound(id.to_owned()))?;
                 if let Ok(endpoint) = dev.cast::<IMMEndpoint>()
-                    && endpoint.GetDataFlow().ok() != Some(eCapture)
+                    && endpoint.GetDataFlow().ok() != Some(flow)
                 {
+                    let kind = if loopback { "render" } else { "capture" };
                     return Err(AudioInputError::DeviceNotFound(format!(
-                        "device '{id}' is not an audio capture endpoint"
+                        "device '{id}' is not an audio {kind} endpoint"
                     )));
                 }
                 dev
             }
             None => enumerator
-                .GetDefaultAudioEndpoint(eCapture, eConsole)
-                .map_err(|_| AudioInputError::DeviceNotFound("no default audio input device".to_owned()))?,
+                .GetDefaultAudioEndpoint(flow, eConsole)
+                .map_err(|_| {
+                    let msg = if loopback {
+                        "no default audio output device"
+                    } else {
+                        "no default audio input device"
+                    };
+                    AudioInputError::DeviceNotFound(msg.to_owned())
+                })?,
         };
 
         let resolved_id = device_id_string(&device);
@@ -232,7 +247,11 @@ fn open_capture(
             sample_format.bits_per_sample,
             0,
         );
-        let flags = SHARED_STREAM_FLAGS;
+        let flags = if loopback {
+            SHARED_STREAM_FLAGS | AUDCLNT_STREAMFLAGS_LOOPBACK
+        } else {
+            SHARED_STREAM_FLAGS
+        };
         if let Err(err) = client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             flags,
@@ -291,13 +310,21 @@ impl CaptureSession {
             let mut data_ptr = std::ptr::null_mut();
             let mut frames_available = 0u32;
             let mut flags = 0u32;
+            let mut qpc_100ns = 0u64;
             // SAFETY: Acquires the next WASAPI capture packet; paired with `buf_guard` below.
             unsafe {
                 self.capture
-                    .GetBuffer(&mut data_ptr, &mut frames_available, &mut flags, None, None)
+                    .GetBuffer(
+                        &mut data_ptr,
+                        &mut frames_available,
+                        &mut flags,
+                        None,
+                        Some(&mut qpc_100ns),
+                    )
                     .map_err(hr_message)?;
             }
             let buf_guard = CaptureBufferGuard::new(&self.capture, frames_available);
+            let timing = wasapi_capture_timing(flags, qpc_100ns, sample_qpc_anchor());
             let sample_count = if frames_available > 0 {
                 let layout = checked_f32_buffer_layout(frames_available as usize, channels)
                     .map_err(|_| "WASAPI capture packet size overflow".to_owned())?;
@@ -318,8 +345,15 @@ impl CaptureSession {
                 0
             };
             let release_res = buf_guard.release();
-            if sample_count > 0 && !shared.is_stopped() {
-                shared.push_captured(&scratch[..sample_count.min(scratch.len())]);
+            if !shared.is_stopped() {
+                if sample_count > 0 {
+                    shared.push_captured_with_timing(
+                        &scratch[..sample_count.min(scratch.len())],
+                        timing,
+                    );
+                } else if timing.discontinuity {
+                    shared.push_captured_with_timing(&[], timing);
+                }
             }
             release_res.map_err(hr_message)?;
         }
